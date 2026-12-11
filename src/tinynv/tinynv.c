@@ -90,7 +90,15 @@ struct tinynv_kernel {
 };
 
 struct tinynv_stream { tinynv_device_t dev; uint64_t submitted; };
-struct tinynv_event { tinynv_device_t dev; uint64_t value; };
+struct tinynv_event {
+  tinynv_device_t dev;
+  uint64_t value;
+  unsigned flags;
+  int recorded;
+  int ts_slot;
+  uint64_t ts_token;
+  uint64_t host_ts_ns;
+};
 
 static struct tinynv_device g_dev;
 static int g_inited;
@@ -1182,26 +1190,50 @@ tinynv_status_t tinynv_stream_sync(tinynv_stream_t s) {
   return TINYNV_OK;
 }
 
-tinynv_status_t tinynv_event_create(tinynv_device_t d, tinynv_event_t *out) {
+tinynv_status_t tinynv_event_create_flags(tinynv_device_t d, unsigned flags, tinynv_event_t *out) {
+  if (!d || !out) return TINYNV_ERR_INVALID;
   tinynv_event_t e = calloc(1, sizeof(*e));
+  if (!e) return TINYNV_ERR_OOM;
   e->dev = d;
+  e->flags = flags;
+  e->ts_slot = -1;
   *out = e;
   return TINYNV_OK;
 }
+tinynv_status_t tinynv_event_create(tinynv_device_t d, tinynv_event_t *out) {
+  return tinynv_event_create_flags(d, TINYNV_EVENT_DEFAULT, out);
+}
 tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
   if (!e || !s) return TINYNV_ERR_INVALID;
-  // The value the engine will have released once everything submitted so far is done. On the null device there is no
-  // engine and the submission count is all there is to remember.
-  //
-  // Recording has to hand over any chain still being built first. An event names a point in the stream, and a launch
-  // that has been built but not submitted is already behind that point as far as the caller is concerned - but its
-  // timeline value will not be released until something hands it over, so an event recorded without flushing names a
-  // value that may never arrive.
   if (s->dev->has_pci && s->dev->booted) {
-    if (WITH_LOCK(tinynv_exec_flush(&s->dev->exec))) return TINYNV_ERR_DRIVER;
-    e->value = s->dev->exec.timeline;
+    int want_timing = (e->flags & TINYNV_EVENT_DISABLE_TIMING) == 0;
+    pthread_mutex_lock(&g_lock);
+    if (want_timing && !s->dev->exec.rec) {
+      if (e->ts_slot < 0) e->ts_slot = tinynv_exec_event_slot_alloc(&s->dev->exec);
+      if (e->ts_slot >= 0) {
+        uint64_t tok = 0, tl = 0;
+        int rc = tinynv_exec_event_stamp(&s->dev->exec, e->ts_slot, &tok, &tl);
+        pthread_mutex_unlock(&g_lock);
+        if (rc) return TINYNV_ERR_DRIVER;
+        e->ts_token = tok;
+        e->value = tl;
+        e->recorded = 1;
+        return TINYNV_OK;
+      }
+    }
+    int frc = tinynv_exec_flush(&s->dev->exec);
+    uint64_t tl = s->dev->exec.timeline;
+    pthread_mutex_unlock(&g_lock);
+    if (frc) return TINYNV_ERR_DRIVER;
+    e->value = tl;
+    e->ts_token = 0;
+    e->recorded = 1;
   } else {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     e->value = s->submitted;
+    e->host_ts_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    e->recorded = 1;
   }
   return TINYNV_OK;
 }
@@ -1222,14 +1254,55 @@ tinynv_status_t tinynv_event_query(tinynv_event_t e, int *complete) {
 }
 tinynv_status_t tinynv_event_destroy(tinynv_event_t e) {
   if (!e) return TINYNV_ERR_INVALID;
-  free(e);                 // an event is a remembered timeline value: there is nothing on the device to release
+  if (e->ts_slot >= 0 && e->dev && e->dev->has_pci && e->dev->booted && e->dev->exec_ready) {
+    pthread_mutex_lock(&g_lock);
+    tinynv_exec_event_slot_free(&e->dev->exec, e->ts_slot);
+    pthread_mutex_unlock(&g_lock);
+  }
+  free(e);
+  return TINYNV_OK;
+}
+tinynv_status_t tinynv_event_elapsed_ns(int64_t *ns, tinynv_event_t start, tinynv_event_t end) {
+  if (!ns || !start || !end) return TINYNV_ERR_INVALID;
+  if ((start->flags & TINYNV_EVENT_DISABLE_TIMING) || (end->flags & TINYNV_EVENT_DISABLE_TIMING))
+    return tinynv_fail("event elapsed time requested on an event created with DISABLE_TIMING"), TINYNV_ERR_INVALID;
+  if (!start->recorded || !end->recorded)
+    return tinynv_fail("event elapsed time requested on an unrecorded event"), TINYNV_ERR_INVALID;
+  if (start->dev != end->dev)
+    return tinynv_fail("events belong to different devices"), TINYNV_ERR_INVALID;
+  if (start->dev->has_pci && start->dev->booted) {
+    if (start->ts_slot < 0 || end->ts_slot < 0 || !start->ts_token || !end->ts_token)
+      return tinynv_fail("event timestamp slot unavailable"), TINYNV_ERR_INVALID;
+    pthread_mutex_lock(&g_lock);
+    int rs = tinynv_exec_reached(&start->dev->exec, start->value);
+    int re = tinynv_exec_reached(&end->dev->exec, end->value);
+    if (rs < 0 || re < 0) {
+      pthread_mutex_unlock(&g_lock);
+      return TINYNV_ERR_DRIVER;
+    }
+    if (!rs || !re) {
+      pthread_mutex_unlock(&g_lock);
+      return TINYNV_ERR_NOT_READY;
+    }
+    uint64_t ts0 = 0, ts1 = 0;
+    int ok0 = tinynv_exec_event_read_ts(&start->dev->exec, start->ts_slot, start->ts_token, &ts0);
+    int ok1 = tinynv_exec_event_read_ts(&end->dev->exec, end->ts_slot, end->ts_token, &ts1);
+    pthread_mutex_unlock(&g_lock);
+    if (ok0 != 0 || ok1 != 0)
+      return tinynv_fail("hardware event timestamp not landed yet"), TINYNV_ERR_DRIVER;
+    *ns = (int64_t)(ts1 - ts0);
+    return TINYNV_OK;
+  }
+  *ns = (int64_t)(end->host_ts_ns - start->host_ts_ns);
   return TINYNV_OK;
 }
 tinynv_status_t tinynv_event_elapsed(float *ms, tinynv_event_t start, tinynv_event_t end) {
-  if (!ms || !start || !end) return TINYNV_ERR_INVALID;
-  return tinynv_fail("event elapsed time is not recorded by this driver: an event is a timeline value, and no timestamp "
-                     "is taken at the point it names, so there is nothing true to subtract"),
-         TINYNV_ERR_INVALID;
+  if (!ms) return TINYNV_ERR_INVALID;
+  int64_t ns = 0;
+  tinynv_status_t st = tinynv_event_elapsed_ns(&ns, start, end);
+  if (st != TINYNV_OK) return st;
+  *ms = (float)((double)ns / 1e6);
+  return TINYNV_OK;
 }
 tinynv_status_t tinynv_mem_info(tinynv_device_t d, uint64_t *free_bytes, uint64_t *total_bytes) {
   if (!d || !free_bytes || !total_bytes) return TINYNV_ERR_INVALID;
@@ -1326,6 +1399,7 @@ const char *tinynv_status_str(tinynv_status_t s) {
     case TINYNV_ERR_INVALID: return "invalid argument";
     case TINYNV_ERR_DRIVER: return "the driver could not do it: tinynv_last_error() says what went wrong";
     case TINYNV_ERR_UNSUPPORTED: return "not supported here";
+    case TINYNV_ERR_NOT_READY: return "not ready";
   }
   return "unknown";
 }

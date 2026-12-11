@@ -17,7 +17,7 @@ typedef struct tinynv_stream* tinynv_stream_t;   // in-order queue (GPFIFO sub-q
 typedef struct tinynv_event*  tinynv_event_t;    // timeline value
 typedef uint64_t tinynv_devptr_t;                // device VA
 
-typedef enum { TINYNV_OK=0, TINYNV_ERR_NODEV, TINYNV_ERR_OOM, TINYNV_ERR_LAUNCH, TINYNV_ERR_INVALID, TINYNV_ERR_DRIVER, TINYNV_ERR_UNSUPPORTED } tinynv_status_t;
+typedef enum { TINYNV_OK=0, TINYNV_ERR_NODEV, TINYNV_ERR_OOM, TINYNV_ERR_LAUNCH, TINYNV_ERR_INVALID, TINYNV_ERR_DRIVER, TINYNV_ERR_UNSUPPORTED, TINYNV_ERR_NOT_READY } tinynv_status_t;
 
 // Why the last call failed, in a sentence, for the thread that made it. A status says which kind of thing went wrong;
 // this says which thing. Without it a launch refused for asking 131,200 bytes of shared memory when the driver has
@@ -151,7 +151,11 @@ tinynv_status_t tinynv_graph_end(tinynv_stream_t, tinynv_graph_t *out);
 tinynv_status_t tinynv_graph_end_noreplay(tinynv_stream_t, tinynv_graph_t *out);
 tinynv_status_t tinynv_graph_launch(tinynv_stream_t, tinynv_graph_t);
 void tinynv_graph_free(tinynv_stream_t, tinynv_graph_t);
+#define TINYNV_EVENT_DEFAULT        0x0u
+#define TINYNV_EVENT_BLOCKING_SYNC  0x1u
+#define TINYNV_EVENT_DISABLE_TIMING 0x2u
 tinynv_status_t tinynv_event_create(tinynv_device_t, tinynv_event_t* out);
+tinynv_status_t tinynv_event_create_flags(tinynv_device_t, unsigned flags, tinynv_event_t* out);
 tinynv_status_t tinynv_event_record(tinynv_event_t, tinynv_stream_t);
 tinynv_status_t tinynv_event_sync(tinynv_event_t);
 // Has the work before the event's record point finished, WITHOUT waiting: *complete = 1 or 0. Never 1 before the
@@ -159,10 +163,11 @@ tinynv_status_t tinynv_event_sync(tinynv_event_t);
 // is complete (CUDA's rule). On the null device nothing executes and every event is complete.
 tinynv_status_t tinynv_event_query(tinynv_event_t, int *complete);
 tinynv_status_t tinynv_event_destroy(tinynv_event_t);
-// Milliseconds between two recorded events - REFUSED BY NAME, always, for now: an event here is a timeline value and
-// no timestamp is taken at the point it names, so there is nothing true to subtract (CUDA refuses the same way for
-// events created without timing). A number made up here would be believed.
+// Elapsed time between two recorded, completed events (hardware GPU nanosecond clock on real devices).
+// Returns TINYNV_ERR_NOT_READY if either event has not retired, or TINYNV_ERR_INVALID if either event was never
+// recorded or was created with TINYNV_EVENT_DISABLE_TIMING.
 tinynv_status_t tinynv_event_elapsed(float *ms, tinynv_event_t start, tinynv_event_t end);
+tinynv_status_t tinynv_event_elapsed_ns(int64_t *ns, tinynv_event_t start, tinynv_event_t end);
 // Free and total bytes of device memory AS THE ALLOCATOR SEES IT: total is what it manages (never the physical size),
 // free is total minus what it has handed out and not had back, so a malloc that lands moves it. Refused by name on
 // the null device, which has no allocator to ask.

@@ -2920,6 +2920,10 @@ int tinynv_exec_init(tinynv_gpu_t *g, tinynv_exec_t *ex) {
   // N yet", so a single non-zero byte here means the first wait returns immediately and nothing is ever really waited
   // for: work would appear to complete before it ran, and the first symptom would be a result read back too early.
   memset(ex->sem.dma.va, 0, (size_t)ex->sem.size);
+  if (tinynv_mm_alloc_buffer(&g->mm, TINYNV_EV_TS_BYTES, 1, 1, 1, 0, 1, &ex->ev_ts)) return -1;
+  memset(ex->ev_ts.dma.va, 0, (size_t)ex->ev_ts.size);
+  memset(ex->ev_ts_bitmap, 0, sizeof(ex->ev_ts_bitmap));
+  ex->ev_ts_seq = 0;
   // In video memory, where the engine reads a descriptor without crossing the link. That is the difference between a
   // launch costing twenty-nine microseconds and eleven: on the 27B, decode went from 17.9 tokens a second to 45.5, and
   // on the 8B, which is smaller and so more launch-bound still, from about thirty to a hundred and thirty.
@@ -3259,6 +3263,7 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
     free(ex->region[r].last_delivered);
   }
   tinynv_vmap_free(&ex->g->mm, &ex->sem);
+  if (ex->ev_ts.size) tinynv_vmap_free(&ex->g->mm, &ex->ev_ts);
   if (ex->kring.size) tinynv_vmap_free(&ex->g->mm, &ex->kring);
   for (int i = 0; i < ex->graph_pool_n; i++) { tinynv_vmap_free(&ex->g->mm, &ex->graph_pool[i].mem); tinynv_vmap_free(&ex->g->mm, &ex->graph_pool[i].mirror); }
   if (ex->ka_flag.size) tinynv_vmap_free(&ex->g->mm, &ex->ka_flag);
@@ -3266,4 +3271,47 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
   free(ex->krow);
   free(ex->kindex);
   memset(ex, 0, sizeof(*ex));
+}
+
+int tinynv_exec_event_slot_alloc(tinynv_exec_t *ex) {
+  if (!ex || !ex->ev_ts.size) return -1;
+  for (unsigned w = 0; w < TINYNV_EV_TS_SLOTS / 64u; w++) {
+    uint64_t free_bits = ~ex->ev_ts_bitmap[w];
+    if (!free_bits) continue;
+    unsigned bit = (unsigned)__builtin_ctzll(free_bits);
+    ex->ev_ts_bitmap[w] |= (1ull << bit);
+    return (int)(w * 64u + bit);
+  }
+  return -1;
+}
+
+void tinynv_exec_event_slot_free(tinynv_exec_t *ex, int slot) {
+  if (!ex || slot < 0 || (unsigned)slot >= TINYNV_EV_TS_SLOTS) return;
+  ex->ev_ts_bitmap[(unsigned)slot / 64u] &= ~(1ull << ((unsigned)slot % 64u));
+}
+
+int tinynv_exec_event_stamp(tinynv_exec_t *ex, int slot, uint64_t *token_out, uint64_t *timeline_out) {
+  if (!ex || !token_out || !timeline_out || !ex->ev_ts.size || slot < 0 || (unsigned)slot >= TINYNV_EV_TS_SLOTS)
+    return tinynv_fail("invalid event timestamp slot");
+  if (tinynv_exec_flush(ex)) return -1;
+  tinynv_cmdbuf_t c;
+  uint64_t va = 0;
+  if (batch_begin(ex, &ex->g->gsp.compute_q, 64, &c, &va)) return -1;
+  uint64_t tok = ++ex->ev_ts_seq;
+  if (tok == 0) tok = ++ex->ev_ts_seq;
+  uint64_t dst_va = ex->ev_ts.va + (uint64_t)(unsigned)slot * 16ull;
+  if (tinynv_cmd_release_ts(&c, dst_va, tok, 1)) return -1;
+  if (run(ex, &ex->g->gsp.compute_q, &c, va)) return -1;
+  *token_out = tok;
+  *timeline_out = ex->timeline;
+  return 0;
+}
+
+int tinynv_exec_event_read_ts(tinynv_exec_t *ex, int slot, uint64_t expected_token, uint64_t *ts_ns_out) {
+  if (!ex || !ts_ns_out || !ex->ev_ts.size || slot < 0 || (unsigned)slot >= TINYNV_EV_TS_SLOTS) return -1;
+  uint64_t rep[2] = {0, 0};
+  nv_rd_block(&ex->ev_ts.dma.view, (uint64_t)(unsigned)slot * 16ull, rep, sizeof(rep));
+  if (rep[0] != expected_token || rep[1] == 0) return -1;
+  *ts_ns_out = rep[1];
+  return 0;
 }

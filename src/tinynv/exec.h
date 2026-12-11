@@ -461,6 +461,12 @@ typedef struct {
   uint64_t refill_reach_ns, refill_acq_ns, refill_reach_n;
   // The copy engine's clock at the instant the host's wait returned: the token's last copy, which on a decode is the
   // logits coming back. Sits inside the compute-side gap and is not latency.
+  // Hardware event timestamp pool (1024 x 16-byte semaphore reports = 16 KiB host-visible DMA).
+#define TINYNV_EV_TS_SLOTS 1024u
+#define TINYNV_EV_TS_BYTES (TINYNV_EV_TS_SLOTS * 16u)
+  tinynv_vmap_t ev_ts;
+  uint64_t ev_ts_bitmap[TINYNV_EV_TS_SLOTS / 64u];
+  uint64_t ev_ts_seq;
   uint64_t refill_copy_from, refill_copy_ns, refill_copy_n;
   // The same interval split at the moment the copy engine actually began: late to start, or slow to run.
   uint64_t refill_cstart, refill_cwait_ns, refill_crun_ns, refill_cstart_n;
@@ -560,6 +566,12 @@ int tinynv_exec_wait(tinynv_exec_t *ex, uint64_t value, double seconds);
 // would return at once, and can never say "complete" for work the engine has not retired.
 int tinynv_exec_reached(tinynv_exec_t *ex, uint64_t value);
 
+
+// Hardware event timestamp slot management and compute-channel WFI timestamp emission.
+int  tinynv_exec_event_slot_alloc(tinynv_exec_t *ex);
+void tinynv_exec_event_slot_free(tinynv_exec_t *ex, int slot);
+int  tinynv_exec_event_stamp(tinynv_exec_t *ex, int slot, uint64_t *token_out, uint64_t *timeline_out);
+int  tinynv_exec_event_read_ts(tinynv_exec_t *ex, int slot, uint64_t expected_token, uint64_t *ts_ns_out);
 // Wait for everything submitted so far. The caller needs this before it reads a result, before it takes away memory the
 // engine might still be reading, and nowhere else - which is the whole point of submitting without waiting.
 int tinynv_exec_idle(tinynv_exec_t *ex);

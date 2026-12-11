@@ -43,6 +43,8 @@ struct CUmod_st {
 struct CUfunc_st {
 	uint64_t                          kernel_id;
 	struct macnv_cuda_get_kernel_resp meta;
+	int                               max_dyn_smem;
+	bool                              has_max_dyn_smem;
 };
 
 struct CUstream_st {
@@ -1282,7 +1284,8 @@ CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib, CUfunction hfu
 		*pi = (int)(info.cc_major * 10u + info.cc_minor);
 		return CUDA_SUCCESS;
 	case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
-		*pi = (int)info.max_shared_per_block;
+		*pi = hfunc->has_max_dyn_smem ? hfunc->max_dyn_smem
+					      : (int)info.max_shared_per_block;
 		return CUDA_SUCCESS;
 	case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
 		*pi = -1;
@@ -1299,10 +1302,22 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib, int v
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
 		return cr;
-	(void)value;
-	if (attrib == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES ||
-	    attrib == CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT)
+	if (attrib == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
+		pthread_mutex_lock(&g_mu);
+		int limit = (int)(g_info.max_shared_per_sm ? g_info.max_shared_per_sm
+							   : g_info.max_shared_per_block);
+		pthread_mutex_unlock(&g_mu);
+		if (value < 0 || (limit > 0 && value > limit))
+			return CUDA_ERROR_INVALID_VALUE;
+		hfunc->max_dyn_smem     = value;
+		hfunc->has_max_dyn_smem = true;
 		return CUDA_SUCCESS;
+	}
+	if (attrib == CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT) {
+		if (value < -1 || value > 100)
+			return CUDA_ERROR_INVALID_VALUE;
+		return CUDA_SUCCESS;
+	}
 	return CUDA_ERROR_INVALID_VALUE;
 }
 
@@ -1436,8 +1451,8 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
 {
 	if (!config)
 		return CUDA_ERROR_INVALID_VALUE;
-	if (config->numAttrs > 0 && config->attrs != NULL)
-		return CUDA_ERROR_NOT_SUPPORTED;
+	/* Launch attributes (e.g. programmatic stream serialization) are scheduling hints;
+	 * ignoring them preserves strict in-order execution. */
 	return cuLaunchKernel(f, config->gridDimX, config->gridDimY, config->gridDimZ,
 			      config->blockDimX, config->blockDimY, config->blockDimZ,
 			      config->sharedMemBytes, config->hStream, kernelParams, extra);
@@ -1740,10 +1755,38 @@ CUresult cuEventQuery(CUevent hEvent)
 
 CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd)
 {
-	(void)pMilliseconds;
-	(void)hStart;
-	(void)hEnd;
-	return CUDA_ERROR_NOT_SUPPORTED;
+	if (!pMilliseconds)
+		return CUDA_ERROR_INVALID_VALUE;
+	if (!hStart || !hEnd)
+		return CUDA_ERROR_INVALID_HANDLE;
+	CUresult cr = require_init();
+	if (cr != CUDA_SUCCESS)
+		return cr;
+
+	struct macnv_cuda_event_elapsed_req req = {
+		.start_event_id = hStart->handle,
+		.end_event_id   = hEnd->handle,
+	};
+	uint8_t *resp     = NULL;
+	uint32_t resp_len = 0;
+
+	pthread_mutex_lock(&g_mu);
+	cr = wire_call_locked(MACNV_OP_CUDA_EVENT_ELAPSED, &req, (uint32_t)sizeof(req), &resp,
+			      &resp_len);
+	pthread_mutex_unlock(&g_mu);
+	if (cr != CUDA_SUCCESS)
+		return cr;
+	if (!resp || resp_len < sizeof(struct macnv_cuda_event_elapsed_resp)) {
+		free(resp);
+		return CUDA_ERROR_UNKNOWN;
+	}
+	struct macnv_cuda_event_elapsed_resp eresp;
+	memcpy(&eresp, resp, sizeof(eresp));
+	free(resp);
+
+	int64_t signed_ns = (int64_t)eresp.elapsed_ns;
+	*pMilliseconds    = (float)((double)signed_ns / 1e6);
+	return CUDA_SUCCESS;
 }
 
 /* ------------------------------------------------------------------------- */

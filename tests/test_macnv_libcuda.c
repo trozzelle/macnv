@@ -49,6 +49,8 @@ struct mock_server {
 	uint32_t graph_destroy_calls;
 	uint32_t event_query_count;
 	bool     event_ready;
+	int32_t  event_elapsed_status;
+	int64_t  event_elapsed_ns;
 
 	struct macnv_cuda_launch_req last_launch;
 	uint8_t                      last_launch_params[256];
@@ -248,6 +250,19 @@ static void *mock_server_thread(void *arg)
 				.reserved = 0u,
 			};
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
+			break;
+		}
+		case MACNV_OP_CUDA_EVENT_ELAPSED: {
+			if (s->event_elapsed_status != 0) {
+				send_reply(cfd, hdr.op, hdr.req_id, s->event_elapsed_status, NULL,
+					   0u);
+			} else {
+				struct macnv_cuda_event_elapsed_resp resp = {
+					.elapsed_ns = (uint64_t)s->event_elapsed_ns,
+				};
+				send_reply(cfd, hdr.op, hdr.req_id, 0, &resp,
+					   (uint32_t)sizeof(resp));
+			}
 			break;
 		}
 		case MACNV_OP_CUDA_STREAM_CREATE:
@@ -533,7 +548,17 @@ static void test_modules_and_launch(struct mock_server *s)
 	       attr == 512);
 	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 32768) ==
 	       CUDA_SUCCESS);
-
+	assert(cuFuncGetAttribute(&attr, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) ==
+		       CUDA_SUCCESS &&
+	       attr == 32768);
+	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, -1) ==
+	       CUDA_ERROR_INVALID_VALUE);
+	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 262144) ==
+	       CUDA_ERROR_INVALID_VALUE);
+	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 50) ==
+	       CUDA_SUCCESS);
+	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 101) ==
+	       CUDA_ERROR_INVALID_VALUE);
 	int blocks = 0;
 	assert(cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(&blocks, fn, 256, 0, 0) ==
 		       CUDA_SUCCESS &&
@@ -582,8 +607,8 @@ static void test_modules_and_launch(struct mock_server *s)
 		.blockDimZ      = 1,
 		.sharedMemBytes = 512,
 		.hStream        = NULL,
-		.attrs          = NULL,
-		.numAttrs       = 0,
+		.attrs          = (CUlaunchAttribute *)&packed,
+		.numAttrs       = 1,
 	};
 	assert(cuLaunchKernelEx(&cfg, fn, NULL, extra) == CUDA_SUCCESS);
 	assert(cuStreamSynchronize(NULL) == CUDA_SUCCESS);
@@ -613,6 +638,33 @@ static void test_streams_events_graphs(struct mock_server *s)
 	assert(cuEventSynchronize(ev) == CUDA_SUCCESS);
 	assert(cuEventQuery(ev) == CUDA_SUCCESS);
 
+
+	/* Hardware event elapsed timing (positive, negative, not-ready, disabled/invalid) */
+	CUevent ev2 = NULL;
+	assert(cuEventCreate(&ev2, CU_EVENT_DEFAULT) == CUDA_SUCCESS && ev2 != NULL);
+	assert(cuEventRecord(ev2, st) == CUDA_SUCCESS);
+
+	float elapsed_ms = 0.0f;
+	s->event_elapsed_status = 0;
+	s->event_elapsed_ns     = 2500000; /* 2.5 ms */
+	assert(cuEventElapsedTime(&elapsed_ms, ev, ev2) == CUDA_SUCCESS);
+	assert(elapsed_ms > 2.49f && elapsed_ms < 2.51f);
+
+	s->event_elapsed_ns = -1250000; /* -1.25 ms */
+	assert(cuEventElapsedTime(&elapsed_ms, ev2, ev) == CUDA_SUCCESS);
+	assert(elapsed_ms < -1.24f && elapsed_ms > -1.26f);
+
+	s->event_elapsed_status = -MACNV_LX_EAGAIN;
+	assert(cuEventElapsedTime(&elapsed_ms, ev, ev2) == CUDA_ERROR_NOT_READY);
+
+	s->event_elapsed_status = -MACNV_LX_EBADF;
+	assert(cuEventElapsedTime(&elapsed_ms, ev, ev2) == CUDA_ERROR_INVALID_HANDLE);
+
+	assert(cuEventElapsedTime(NULL, ev, ev2) == CUDA_ERROR_INVALID_VALUE);
+	assert(cuEventElapsedTime(&elapsed_ms, NULL, ev2) == CUDA_ERROR_INVALID_HANDLE);
+	assert(cuEventElapsedTime(&elapsed_ms, ev, NULL) == CUDA_ERROR_INVALID_HANDLE);
+	s->event_elapsed_status = 0;
+	assert(cuEventDestroy_v2(ev2) == CUDA_SUCCESS);
 	/* Graph capture, instantiate, launch, refcounted destroy */
 	CUstreamCaptureStatus cap = CU_STREAM_CAPTURE_STATUS_NONE;
 	assert(cuStreamIsCapturing(st, &cap) == CUDA_SUCCESS &&
@@ -645,7 +697,7 @@ static void test_not_supported_and_errors(void)
 	assert(cuMemHostGetDevicePointer_v2(&dp, NULL, 0) == CUDA_ERROR_NOT_SUPPORTED);
 
 	float ms = 0.0f;
-	assert(cuEventElapsedTime(&ms, NULL, NULL) == CUDA_ERROR_NOT_SUPPORTED);
+	assert(cuEventElapsedTime(&ms, NULL, NULL) == CUDA_ERROR_INVALID_HANDLE);
 	assert(cuLaunchCooperativeKernel(NULL, 1, 1, 1, 1, 1, 1, 0, NULL, NULL) ==
 	       CUDA_ERROR_NOT_SUPPORTED);
 

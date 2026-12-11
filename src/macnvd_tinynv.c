@@ -42,6 +42,8 @@ static int status_to_lx(tinynv_status_t st)
 		return -MACNV_LX_EINVAL;
 	case TINYNV_ERR_UNSUPPORTED:
 		return -MACNV_LX_EOPNOTSUPP;
+	case TINYNV_ERR_NOT_READY:
+		return -MACNV_LX_EAGAIN;
 	case TINYNV_ERR_LAUNCH:
 	case TINYNV_ERR_DRIVER:
 		return -MACNV_LX_EIO;
@@ -406,10 +408,9 @@ static int tnv_stream_wait_event(void *ctx, void *stream, void *event)
 static int tnv_event_create(void *ctx, uint32_t flags, void **event_out)
 {
 	tinynv_event_t e = NULL;
-	tinynv_status_t st = tinynv_event_create(g_tnv.dev, &e);
+	tinynv_status_t st = tinynv_event_create_flags(g_tnv.dev, flags, &e);
 
 	(void)ctx;
-	(void)flags;
 	if (st == TINYNV_OK)
 		*event_out = e;
 	return status_to_lx(st);
@@ -437,6 +438,21 @@ static int tnv_event_query(void *ctx, void *event, int *complete_out)
 {
 	(void)ctx;
 	return status_to_lx(tinynv_event_query((tinynv_event_t)event, complete_out));
+}
+
+static int tnv_event_elapsed(void *ctx, void *start, void *end, uint64_t *ns_out)
+{
+	int64_t ns = 0;
+	tinynv_status_t st = tinynv_event_elapsed_ns(&ns, (tinynv_event_t)start, (tinynv_event_t)end);
+
+	(void)ctx;
+	if (st == TINYNV_OK) {
+		*ns_out = (uint64_t)ns;
+		return 0;
+	}
+	if (st == TINYNV_ERR_INVALID)
+		return -MACNV_LX_EBADF;
+	return status_to_lx(st);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -511,10 +527,7 @@ static int tnv_sensors(void *ctx, struct macnv_driver_sensors *out)
 	return 0;
 }
 
-/*
- * event_elapsed stays NULL: libtinynv refuses it by name (an event is a timeline value with no
- * timestamp), so the daemon answers -EOPNOTSUPP instead of inventing a number.
- */
+/* Event timing uses libtinynv's hardware GPU semaphore timestamp pool. */
 static const struct macnvd_ops g_tinynv_ops = {
 	.ctx = &g_tnv,
 	.init = tnv_init,
@@ -542,7 +555,7 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.event_record = tnv_event_record,
 	.event_sync = tnv_event_sync,
 	.event_query = tnv_event_query,
-	.event_elapsed = NULL,
+	.event_elapsed = tnv_event_elapsed,
 	.graph_begin = tnv_graph_begin,
 	.graph_end = tnv_graph_end,
 	.graph_launch = tnv_graph_launch,
