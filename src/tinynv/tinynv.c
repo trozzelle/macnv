@@ -840,6 +840,9 @@ tinynv_status_t tinynv_unmap_host_dma(tinynv_device_t d, tinynv_devptr_t va) {
     return tinynv_fail("unmap_host_dma: %#llx is not a mapped host DMA region", (unsigned long long)va),
            TINYNV_ERR_INVALID;
   }
+  // The record goes either way; a failed invalidation is reported so the caller quarantines the host pages, which the
+  // GPU may still reach through stale translations, instead of handing them to anyone else.
+  tinynv_status_t st = TINYNV_OK;
   if (!d->torn_down) {
     if (d->booted && d->exec_ready && tinynv_exec_idle(&d->exec)) {
       pthread_mutex_unlock(&g_lock);
@@ -851,6 +854,7 @@ tinynv_status_t tinynv_unmap_host_dma(tinynv_device_t d, tinynv_devptr_t va) {
       d->gpu.mm.leaked_n++;
       tinynv_fail("unmap_host_dma: failed to invalidate MMU for %#llx (%#llx bytes leaked)",
                   (unsigned long long)a->map.va, (unsigned long long)a->map.size);
+      st = TINYNV_ERR_DRIVER;
     } else {
       tinynv_va_ledger_free(a->map.va, a->map.size);
       tinynv_tlsf_release(d->gpu.mm.va, a->map.va);
@@ -859,7 +863,7 @@ tinynv_status_t tinynv_unmap_host_dma(tinynv_device_t d, tinynv_devptr_t va) {
   free(a->map.ranges);
   *a = d->host_maps[--d->nhost_maps];
   pthread_mutex_unlock(&g_lock);
-  return TINYNV_OK;
+  return st;
 }
 
 // Every copy on a real device goes through the copy engine, and host memory reaches it by being staged: the pages a
@@ -1215,13 +1219,11 @@ tinynv_status_t tinynv_power_limits_get(tinynv_device_t d, tinynv_power_limits_t
   tinynv_sensors_t s;
   tinynv_status_t st = tinynv_sensors(d, &s);
   if (st != TINYNV_OK) return st;
+  // RUSD only reports the enforced limit: the default/min/max bounds stay 0, meaning unknown.
   if (s.limit_ok && s.power_limit_mw > 0) {
     out->readable = 1;
     out->writable = 0;
     out->current_mw = s.power_limit_mw;
-    out->default_mw = s.power_limit_mw;
-    out->min_mw = s.power_limit_mw;
-    out->max_mw = s.power_limit_mw;
   }
   return TINYNV_OK;
 }

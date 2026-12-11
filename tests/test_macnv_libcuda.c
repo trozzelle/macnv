@@ -1,6 +1,6 @@
 /*
  * test_macnv_libcuda.c — Offline unit tests for libcuda.c against an in-process
- * mock AF_UNIX Wire v2 server thread.
+ * mock AF_UNIX Wire v3 server thread.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
-/* In-process mock Wire v2 server                                            */
+/* In-process mock Wire v3 server                                            */
 /* ------------------------------------------------------------------------- */
 
 #define MAX_MOCK_ALLOCS 32u

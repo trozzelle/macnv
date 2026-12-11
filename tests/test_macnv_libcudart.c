@@ -3,7 +3,7 @@
  * libcudart (fatbin parsing, cubin kernel enumeration, Itanium demangling &
  * canonical matching, deferred registration, runtime launch/memory/2D/streams/
  * events/graphs/attributes/occupancy/TLS errors) against an in-process mock
- * AF_UNIX Wire v2 server.
+ * AF_UNIX Wire v3 server.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -194,7 +194,7 @@ struct test_fat_wrapper {
 };
 
 /* ------------------------------------------------------------------------- */
-/* In-process mock AF_UNIX Wire v2 server                                    */
+/* In-process mock AF_UNIX Wire v3 server                                    */
 /* ------------------------------------------------------------------------- */
 
 #define MAX_MOCK_ALLOCS 64u

@@ -2,6 +2,12 @@
  * test_macnv_slabs_e2e.c — End-to-end ASan/UBSan test exercising libcuda +
  * libcudart + libmacnv_wire + macnvd_server + macnvd_cuda + macnv_slab_pool +
  * macnvd_power over a real Unix socket.
+ *
+ * Slab lifetime follows the peer process: helper clients run as separate processes (this binary
+ * re-executed with --slab-child) so that "the process exited" is real. Covered: a crashed client's
+ * slab is reclaimed and zeroed once its process is gone; a client that closes its connection while
+ * its process keeps the slab mapped never has that slab handed to another connection until the
+ * process exits; libcuda revokes its slab mappings to PROT_NONE when its daemon connection drops.
  */
 #if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -25,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
@@ -348,6 +355,18 @@ static void drv_slab_release_owner(void *ctx, uint64_t owner_id)
 	macnv_slab_pool_release_owner(d->pool, owner_id);
 }
 
+static void drv_slab_retain_owner(void *ctx, uint64_t owner_id, int32_t pid)
+{
+	struct e2e_drv *d = (struct e2e_drv *)ctx;
+	(void)macnv_slab_pool_retain_owner(d->pool, owner_id, pid);
+}
+
+static void drv_slab_release_retained(void *ctx, int32_t pid)
+{
+	struct e2e_drv *d = (struct e2e_drv *)ctx;
+	(void)macnv_slab_pool_release_retained(d->pool, pid);
+}
+
 static int drv_slab_info(void *ctx, uint64_t *pool_b, uint64_t *used_b, uint32_t *nslabs)
 {
 	struct e2e_drv *d = (struct e2e_drv *)ctx;
@@ -403,8 +422,131 @@ static void *srv_thread_fn(void *arg)
 	return NULL;
 }
 
-int main(void)
+/* ------------------------------------------------------------------------- */
+/* Helper client processes                                                   */
+/* ------------------------------------------------------------------------- */
+
+#define SLAB_BYTES (256u * 1024u)
+
+/*
+ * --slab-child MODE SOCK REPORT_FD GO_FD OTHER_SLAB. Allocates 64 KiB of pinned memory over a raw
+ * connection, maps the slab and fills all of it with 0xA5, then reports the slab id on REPORT_FD.
+ *   crash: also checks SLAB_INFO and fd-once delivery, then exits without freeing anything.
+ *   hold:  closes its connection, keeps the slab mapped, and exits once GO_FD is readable.
+ */
+static int slab_child(const char *mode, const char *sock, int report_fd, int go_fd,
+                      uint32_t other_slab)
 {
+	int fd = -1;
+	int32_t st = 0;
+	if (macnv_wire_connect(sock, &fd) != 0)
+		return 10;
+	bool crash = strcmp(mode, "crash") == 0;
+	if (crash) {
+		struct macnv_slab_info_resp si;
+		if (macnv_wire_slab_info(fd, 1, &si, &st) != 0 || st != 0 ||
+		    si.pool_bytes != SLAB_BYTES || si.used_bytes != 49152u || si.nslabs != 1u)
+			return 11;
+	}
+
+	struct macnv_slab_alloc_resp r;
+	int sfd = -1;
+	uint64_t total = 0;
+	if (macnv_wire_slab_alloc(fd, 2, 65536u, 0, &r, &sfd, &total, &st) != 0 || st != 0 ||
+	    sfd < 0 || total != SLAB_BYTES || r.alloc_size != 65536u || r.slab_id == other_slab)
+		return 12;
+	uint8_t *m =
+		(uint8_t *)mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+	close(sfd);
+	if (m == MAP_FAILED)
+		return 13;
+	memset(m, 0xA5, (size_t)total);
+
+	if (crash) {
+		/* A second allocation from the same slab must not carry the fd again. */
+		struct macnv_slab_alloc_resp r2;
+		int sfd2 = 99;
+		uint64_t total2 = 99;
+		if (macnv_wire_slab_alloc(fd, 3, 16384u, 0, &r2, &sfd2, &total2, &st) != 0 ||
+		    st != 0 || sfd2 != -1 || total2 != 0 || r2.slab_id != r.slab_id)
+			return 14;
+	} else {
+		close(fd); /* the connection is gone; the process still maps the slab */
+		fd = -1;
+	}
+	if (write(report_fd, &r.slab_id, sizeof(r.slab_id)) != (ssize_t)sizeof(r.slab_id))
+		return 15;
+	if (!crash) {
+		char ch;
+		if (read(go_fd, &ch, 1) != 1 || m[0] != 0xA5 || m[total - 1] != 0xA5)
+			return 16;
+	}
+	_exit(0); /* never frees: the daemon must reclaim everything */
+}
+
+static pid_t spawn_slab_child(const char *self, const char *mode, const char *sock,
+                              uint32_t other_slab, int report[2], int go[2])
+{
+	assert(pipe(report) == 0 && pipe(go) == 0);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		char rfd[16], gfd[16], other[16];
+		close(report[0]);
+		close(go[1]);
+		snprintf(rfd, sizeof(rfd), "%d", report[1]);
+		snprintf(gfd, sizeof(gfd), "%d", go[0]);
+		snprintf(other, sizeof(other), "%u", other_slab);
+		execl(self, self, "--slab-child", mode, sock, rfd, gfd, other, (char *)NULL);
+		_exit(127);
+	}
+	close(report[1]);
+	close(go[0]);
+	return pid;
+}
+
+static void wait_child_ok(pid_t pid)
+{
+	int status = 0;
+	assert(waitpid(pid, &status, 0) == pid);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static enum macnv_slab_state slab_state(struct macnv_slab_pool *pool, uint32_t sid, int32_t *pid)
+{
+	struct macnv_slab_state_info si;
+	assert(macnv_slab_pool_slab_state(pool, sid, &si) == 0);
+	if (pid)
+		*pid = si.retain_pid;
+	return si.state;
+}
+
+/* Waits up to 5 s for the server thread to move slab sid into state want. */
+static bool await_slab_state(struct macnv_slab_pool *pool, uint32_t sid, enum macnv_slab_state want)
+{
+	for (int tries = 0; tries < 500; ++tries) {
+		if (slab_state(pool, sid, NULL) == want)
+			return true;
+		usleep(10000);
+	}
+	return false;
+}
+
+static bool all_zero(const uint8_t *p, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (p[i] != 0)
+			return false;
+	}
+	return true;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc == 7 && strcmp(argv[1], "--slab-child") == 0)
+		return slab_child(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]),
+		                  (uint32_t)strtoul(argv[6], NULL, 10));
+
 	char tmpdir[] = "/tmp/macnv_e2e_XXXXXX";
 	assert(mkdtemp(tmpdir) != NULL);
 
@@ -445,6 +587,8 @@ int main(void)
 		.slab_alloc = drv_slab_alloc,
 		.slab_free = drv_slab_free,
 		.slab_release_owner = drv_slab_release_owner,
+		.slab_retain_owner = drv_slab_retain_owner,
+		.slab_release_retained = drv_slab_release_retained,
 		.slab_info = drv_slab_info,
 	};
 
@@ -518,43 +662,25 @@ int main(void)
 	assert(tel.slab_pool_bytes == 256u * 1024u);
 	assert(tel.slab_used_bytes == 49152u);
 
-	/* Raw client tests: SLAB_INFO, foreign-handle refusal, crash-disconnect cleanup. */
-	int raw_fd = -1;
-	assert(macnv_wire_connect(sock_path, &raw_fd) == 0);
-	struct macnv_slab_info_resp sinfo;
-	int32_t st = 0;
-	assert(macnv_wire_slab_info(raw_fd, 1, &sinfo, &st) == 0 && st == 0);
-	assert(sinfo.pool_bytes == 256u * 1024u && sinfo.used_bytes == 49152u &&
-	       sinfo.nslabs == 1u);
-
-	/* Allocate on raw_fd and drop the connection without freeing -> daemon must reclaim it!
-	 * The raw connection is a different client, so it gets its own slab and fd. */
-	struct macnv_slab_alloc_resp rresp;
-	int rfd = -1;
-	uint64_t rtotal = 0;
-	assert(macnv_wire_slab_alloc(raw_fd, 2, 65536u, 0, &rresp, &rfd, &rtotal, &st) == 0 &&
-	       st == 0);
-	assert(rfd >= 0 && rtotal == 256u * 1024u && rresp.alloc_size == 65536u);
-	assert(rresp.slab_id != h1_slab);
-	close(rfd);
-
-	/* Second alloc on raw_fd from same slab_id must NOT attach an fd! */
-	struct macnv_slab_alloc_resp rresp2;
-	int rfd2 = 99;
-	uint64_t rtotal2 = 99;
-	assert(macnv_wire_slab_alloc(raw_fd, 3, 16384u, 0, &rresp2, &rfd2, &rtotal2, &st) == 0 &&
-	       st == 0);
-	assert(rfd2 == -1 && rtotal2 == 0 && rresp2.slab_id == rresp.slab_id);
-
-	/* Drop raw_fd abruptly without freeing rresp or rresp2. */
-	close(raw_fd);
+	/* A crashing client process: SLAB_INFO, fd-once delivery, then exit without freeing. It is
+	 * a different client, so it gets its own slab and fd. */
+	int report[2], go[2];
+	uint32_t crash_slab = UINT32_MAX;
+	pid_t crash_pid = spawn_slab_child(argv[0], "crash", sock_path, h1_slab, report, go);
+	assert(read(report[0], &crash_slab, sizeof(crash_slab)) == (ssize_t)sizeof(crash_slab));
+	wait_child_ok(crash_pid);
+	close(report[0]);
+	close(go[1]);
+	assert(crash_slab != h1_slab);
+	void *crash_srv_cpu = drv.last_slab_cpu;
 
 	/* Free h1 and h2 cleanly via CUDA APIs. */
 	assert(cuMemFreeHost(h1) == CUDA_SUCCESS);
 	assert(cudaFreeHost(h2) == cudaSuccess);
 
-	/* Wait briefly for server poll loop to process raw_fd EOF and reclaim its 2 slabs. */
-	for (int tries = 0; tries < 50; ++tries) {
+	/* The daemon frees the crashed client's allocations, and since its process is gone, zeroes
+	 * its slab (the child filled it with 0xA5) and makes it claimable again. */
+	for (int tries = 0; tries < 500; ++tries) {
 		assert(macnv_wire_query_telemetry(sock_path, &tel) == 0);
 		if (tel.slab_used_bytes == 0)
 			break;
@@ -562,6 +688,56 @@ int main(void)
 	}
 	assert(tel.slab_used_bytes == 0);
 	assert(drv.slab_alloc_calls == 4u && drv.slab_free_calls == 4u);
+	assert(await_slab_state(drv.pool, crash_slab, MACNV_SLAB_STATE_UNOWNED));
+	uint32_t sid = UINT32_MAX;
+	uint64_t soff = 0, srem = 0;
+	assert(macnv_slab_pool_va_to_slab(drv.pool, crash_srv_cpu, &sid, &soff, &srem) == 0);
+	assert(sid == crash_slab && soff + srem == SLAB_BYTES);
+	assert(all_zero((const uint8_t *)crash_srv_cpu - soff, SLAB_BYTES));
+
+	/* Regression: connection A maps a slab and closes its socket while its process lives. */
+	uint32_t a_slab = UINT32_MAX;
+	pid_t a_pid = spawn_slab_child(argv[0], "hold", sock_path, UINT32_MAX, report, go);
+	assert(read(report[0], &a_slab, sizeof(a_slab)) == (ssize_t)sizeof(a_slab));
+	close(report[0]);
+	assert(await_slab_state(drv.pool, a_slab, MACNV_SLAB_STATE_RETAINED));
+	int32_t rpid = 0;
+	assert(slab_state(drv.pool, a_slab, &rpid) == MACNV_SLAB_STATE_RETAINED && rpid == a_pid);
+
+	/* Connection B never receives A's slab while A's process may still write to it. */
+	int raw_fd = -1;
+	int32_t st = 0;
+	assert(macnv_wire_connect(sock_path, &raw_fd) == 0);
+	struct macnv_slab_alloc_resp rresp;
+	int rfd = -1;
+	uint64_t rtotal = 0;
+	assert(macnv_wire_slab_alloc(raw_fd, 2, 65536u, 0, &rresp, &rfd, &rtotal, &st) == 0);
+	assert(st == -MACNV_LX_ENOMEM && rfd == -1);
+	assert(slab_state(drv.pool, a_slab, NULL) == MACNV_SLAB_STATE_RETAINED);
+
+	/* A's process exits: the slab is zeroed and B gets it. */
+	assert(write(go[1], "x", 1) == 1);
+	close(go[1]);
+	wait_child_ok(a_pid);
+	for (int tries = 0; tries < 500; ++tries) {
+		assert(macnv_wire_slab_alloc(raw_fd, 3, 65536u, 0, &rresp, &rfd, &rtotal, &st) ==
+		       0);
+		if (st == 0)
+			break;
+		assert(st == -MACNV_LX_ENOMEM);
+		usleep(10000);
+	}
+	assert(st == 0 && rresp.slab_id == a_slab && rfd >= 0 && rtotal == SLAB_BYTES);
+	uint8_t *bmap =
+		(uint8_t *)mmap(NULL, (size_t)rtotal, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+	close(rfd);
+	assert(bmap != MAP_FAILED);
+	assert(all_zero(bmap, SLAB_BYTES));
+	assert(munmap(bmap, SLAB_BYTES) == 0);
+	close(raw_fd); /* B's process (this one) is alive: its slab stays retained to the end */
+	assert(await_slab_state(drv.pool, a_slab, MACNV_SLAB_STATE_RETAINED));
+	assert(drv.slab_alloc_calls == 6u);
+	assert(drv.slab_free_calls == 6u);
 
 	/* Pool exhausted (both slabs exist, the 1 MiB request fits neither): plain host memory
 	 * falls back to pageable memory, mapped host memory reports out of memory. */
@@ -575,9 +751,9 @@ int main(void)
 	       CUDA_ERROR_OUT_OF_MEMORY);
 	assert(h4 == NULL);
 	assert(cuMemFreeHost(h3) == CUDA_SUCCESS);
-	assert(drv.slab_alloc_calls == 4u);
+	assert(drv.slab_alloc_calls == 6u);
 
-	/* 2. Power GET / SET over Wire v2 */
+	/* 2. Power GET / SET over Wire v3 */
 	struct macnv_power_state_resp pstate;
 	assert(macnv_wire_power_get(sock_path, &pstate, &st) == 0 && st == 0);
 	assert(pstate.power_now_mw == 123456u);
@@ -607,7 +783,14 @@ int main(void)
 	assert(pstate.power_limit_current_mw == 350000u);
 	assert(pstate.persisted_mask == 0);
 
-	/* Shutdown server cleanly. */
+	/* 3. libcuda revokes its slab mappings when the daemon connection drops. */
+	void *h5 = NULL;
+	assert(cuMemHostAlloc(&h5, 16384u, CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS);
+	memset(h5, 0x5C, 16384u);
+	void *srv_h5 = drv.last_slab_cpu;
+	assert(((const uint8_t *)srv_h5)[0] == 0x5C);
+
+	/* Shutdown server cleanly: this also drops libcuda's connection. */
 	uint8_t b = 1;
 	assert(write(stop_pipe[1], &b, 1) == 1);
 	assert(pthread_join(tid, NULL) == 0);
@@ -615,6 +798,21 @@ int main(void)
 	close(stop_pipe[0]);
 
 	macnvd_server_destroy(srv);
+
+	/* libcuda notices on its next call: every slab view becomes PROT_NONE in place. */
+	void *h6 = NULL;
+	assert(cuMemHostAlloc(&h6, 16384u, CU_MEMHOSTALLOC_DEVICEMAP) != CUDA_SUCCESS);
+	assert(h6 == NULL);
+	char core = 0;
+	assert(mincore(h5, 16384u, &core) == 0); /* still reserved: no new mapping can alias it */
+	int probe[2];
+	assert(pipe(probe) == 0);
+	errno = 0;
+	assert(write(probe[1], h5, 1) == -1 && errno == EFAULT); /* no access */
+	close(probe[0]);
+	close(probe[1]);
+	assert(((const uint8_t *)srv_h5)[0] == 0x5C); /* the shared slab itself is untouched */
+	assert(cuMemFreeHost(h5) == CUDA_ERROR_INVALID_VALUE); /* its record is gone */
 	macnvd_cuda_set_power(dev, NULL);
 	macnvd_power_destroy(pwr);
 	macnvd_cuda_destroy(dev);

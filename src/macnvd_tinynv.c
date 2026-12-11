@@ -164,6 +164,7 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		ccfg.max_slabs = ccfg.initial_slabs;
 	ccfg.slab_size_bytes =
 		(cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64u * 1024u * 1024u);
+	ccfg.max_slabs_per_owner = cfg ? cfg->slab_max_per_client : 0u;
 	ccfg.page_size = MACNV_SLAB_PAGE_SIZE;
 	ccfg.verbose = true;
 
@@ -659,6 +660,18 @@ static void tnv_slab_release_owner(void *ctx, uint64_t owner_id)
 	macnv_slab_pool_release_owner(g_tnv.client_pool, owner_id);
 }
 
+static void tnv_slab_retain_owner(void *ctx, uint64_t owner_id, int32_t pid)
+{
+	(void)ctx;
+	(void)macnv_slab_pool_retain_owner(g_tnv.client_pool, owner_id, pid);
+}
+
+static void tnv_slab_release_retained(void *ctx, int32_t pid)
+{
+	(void)ctx;
+	(void)macnv_slab_pool_release_retained(g_tnv.client_pool, pid);
+}
+
 static int tnv_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
 {
 	struct macnv_slab_pool_stats st;
@@ -782,6 +795,8 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.slab_alloc = tnv_slab_alloc,
 	.slab_free = tnv_slab_free,
 	.slab_release_owner = tnv_slab_release_owner,
+	.slab_retain_owner = tnv_slab_retain_owner,
+	.slab_release_retained = tnv_slab_release_retained,
 	.slab_info = tnv_slab_info,
 };
 

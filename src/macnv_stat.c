@@ -1,5 +1,5 @@
 /*
- * macnv-stat: Dependency-free Wire v2 telemetry client for macnvd.
+ * macnv-stat: Dependency-free Wire v3 telemetry client for macnvd.
  */
 #include "macnv/wire.h"
 

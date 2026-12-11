@@ -60,7 +60,7 @@ libdir=\${exec_prefix}/lib
 includedir=\${prefix}/include
 
 Name: macnv-wire
-Description: macnv Wire v2 daemon client transport
+Description: macnv Wire v3 daemon client transport
 Version: $VERSION
 Cflags: -I\${includedir}
 Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lmacnv_wire

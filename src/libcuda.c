@@ -1,5 +1,5 @@
 /*
- * libcuda.c — macnv Phase 1 CUDA Driver API shim over Wire v2.
+ * libcuda.c — macnv Phase 1 CUDA Driver API shim over Wire v3.
  *
  * SPDX-License-Identifier: MIT
  *
@@ -102,10 +102,15 @@ static size_t g_host_alloc_count = 0;
 static size_t g_host_alloc_cap = 0;
 
 /*
- * Unmap every slab and forget the allocations living in them. Slab handles, ids and fds belong
- * to one daemon session: after a reconnect the daemon numbers them afresh.
+ * Drop every slab mapping and forget the allocations living in them. Slab handles, ids and fds
+ * belong to one daemon session: after a reconnect the daemon numbers them afresh, and may hand
+ * the same slabs to another client once this process no longer maps them.
+ *
+ * With keep_reservation, each mapping is replaced in place by an inaccessible anonymous one: the
+ * shared slab pages are released at once, while the address range stays reserved so a stale
+ * pointer faults instead of silently aliasing a slab mapped later at the same address.
  */
-static void slab_state_reset_locked(void)
+static void slab_maps_drop_locked(bool keep_reservation)
 {
 	size_t w = 0;
 
@@ -115,17 +120,37 @@ static void slab_state_reset_locked(void)
 	}
 	g_host_alloc_count = w;
 	for (uint32_t i = 0; i < MACNV_MAX_WIRE_SLABS; ++i) {
-		if (g_slab_maps[i].mapped && g_slab_maps[i].base && g_slab_maps[i].size > 0)
-			munmap(g_slab_maps[i].base, g_slab_maps[i].size);
-		g_slab_maps[i].mapped = false;
-		g_slab_maps[i].base = NULL;
-		g_slab_maps[i].size = 0;
+		struct macnv_slab_map_entry *sm = &g_slab_maps[i];
+
+		if (sm->mapped && sm->base && sm->size > 0) {
+			void *p = MAP_FAILED;
+
+			if (keep_reservation)
+				p = mmap(sm->base, sm->size, PROT_NONE,
+				         MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+			if (p == MAP_FAILED)
+				munmap(sm->base, sm->size);
+		}
+		sm->mapped = false;
+		sm->base = NULL;
+		sm->size = 0;
 	}
+}
+
+/* Caller holds g_mu. Ends the daemon session and revokes every slab mapping in place. */
+static void disconnect_locked(void)
+{
+	if (g_fd >= 0) {
+		close(g_fd);
+		g_fd = -1;
+	}
+	g_conn_lost = true;
+	slab_maps_drop_locked(true);
 }
 
 static void host_alloc_cleanup_all_locked(void)
 {
-	slab_state_reset_locked();
+	slab_maps_drop_locked(false);
 	for (size_t i = 0; i < g_host_alloc_count; ++i)
 		free(g_host_allocs[i].cpu_ptr);
 	free(g_host_allocs);
@@ -239,7 +264,7 @@ static CUresult ensure_connected_locked(void)
 	if (rc != 0)
 		return CUDA_ERROR_NO_DEVICE;
 	/* A new connection is a new daemon session: nothing slab-backed carries over. */
-	slab_state_reset_locked();
+	slab_maps_drop_locked(true);
 	g_fd = fd;
 	return CUDA_SUCCESS;
 }
@@ -256,9 +281,7 @@ static CUresult wire_call_locked(uint16_t op, const void *req, uint32_t req_len,
 	int rc = macnv_wire_call(g_fd, op, 0u, req_id, req, req_len, resp_out, resp_len_out,
 	                         &status);
 	if (rc != 0) {
-		close(g_fd);
-		g_fd = -1;
-		g_conn_lost = true;
+		disconnect_locked();
 		return lx_to_cu(rc);
 	}
 	if (status != 0) {
@@ -282,9 +305,7 @@ static CUresult wire_noreply_locked(uint16_t op, const void *req, uint32_t req_l
 	uint32_t req_id = g_next_req_id++;
 	int rc = macnv_wire_send_noreply(g_fd, op, req_id, req, req_len);
 	if (rc != 0) {
-		close(g_fd);
-		g_fd = -1;
-		g_conn_lost = true;
+		disconnect_locked();
 		return lx_to_cu(rc);
 	}
 	return CUDA_SUCCESS;
@@ -1143,9 +1164,7 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags)
 	int rc = macnv_wire_slab_alloc(g_fd, req_id, (uint64_t)req_bytes, Flags, &resp, &slab_fd,
 	                               &slab_total, &status);
 	if (rc != 0) {
-		close(g_fd);
-		g_fd = -1;
-		g_conn_lost = true;
+		disconnect_locked();
 		pthread_mutex_unlock(&g_mu);
 		return lx_to_cu(rc);
 	}
@@ -1205,9 +1224,7 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags)
 				int32_t ignore_st = 0;
 				(void)macnv_wire_slab_free(g_fd, g_next_req_id++, resp.handle,
 				                           &ignore_st);
-				close(g_fd);
-				g_fd = -1;
-				g_conn_lost = true;
+				disconnect_locked();
 				pthread_mutex_unlock(&g_mu);
 				return CUDA_ERROR_OUT_OF_MEMORY;
 			}
@@ -1275,9 +1292,7 @@ CUresult cuMemFreeHost(void *p)
 		int32_t status = 0;
 		int rc = macnv_wire_slab_free(g_fd, g_next_req_id++, ent.handle, &status);
 		if (rc != 0) {
-			close(g_fd);
-			g_fd = -1;
-			g_conn_lost = true;
+			disconnect_locked();
 			cr = lx_to_cu(rc);
 		} else if (status != 0) {
 			cr = lx_to_cu(status);

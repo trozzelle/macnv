@@ -3,7 +3,8 @@
  *
  * Persistent multi-client Unix socket server for macnvd:
  *   - Exclusive O_CLOEXEC | O_NOFOLLOW flock lockfile
- *   - 0600 AF_UNIX listen socket + getpeereid() same-UID check
+ *   - 0600 AF_UNIX listen socket + getpeereid() same-UID check; the peer PID
+ *     (LOCAL_PEERPID / SO_PEERCRED) keeps its delivered slabs retained until it exits
  *   - Up to 128 concurrent clients multiplexed with poll()
  *   - Self-pipe wakeup for clean SIGINT/SIGTERM GSP unload
  */

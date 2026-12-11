@@ -13,6 +13,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include "macnv/metal.h"
 
@@ -22,8 +23,6 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
-
-#include <sched.h>
 
 #if __has_feature(objc_arc)
 #error "macnv_metal.mm must be compiled with -fno-objc-arc"
@@ -44,7 +43,6 @@ struct macnv_metal_ctx {
 };
 
 struct macnv_metal_buf {
-	macnv_metal_ctx_t *ctx;
 	void *cpu_ptr;
 	uint64_t nv_gpuva;
 	size_t size;
@@ -53,8 +51,12 @@ struct macnv_metal_buf {
 	macnv_metal_backing_free_fn backing_free;
 	void *backing_ctx;
 	std::atomic<uint32_t> active_users;
-	/* Asynchronous dispatches committed on this buffer whose completion has not run yet. */
-	std::atomic<uint32_t> inflight_dispatches;
+	/*
+	 * Asynchronous dispatches committed on this buffer whose completion handler has not run
+	 * yet. Owned by the buffer; each pending completion handler holds its own reference, so
+	 * waiting on it needs neither the context nor any polling.
+	 */
+	dispatch_group_t inflight;
 };
 
 struct macnv_metal_pipeline {
@@ -162,6 +164,9 @@ void macnv_metal_ctx_destroy(macnv_metal_ctx_t *ctx)
 	if (!ctx)
 		return;
 
+	/* Let committed work finish before the queue and device go away. */
+	if (ctx->queue)
+		(void)macnv_metal_queue_wait_idle(ctx);
 	@autoreleasepool {
 		[ctx->queue release];
 		ctx->queue = nil;
@@ -237,8 +242,11 @@ int macnv_metal_buf_wrap(macnv_metal_ctx_t *ctx, void *cpu_ptr, uint64_t nv_gpuv
 	if (rc != 0)
 		return rc;
 
-	auto *buf = new (std::nothrow) macnv_metal_buf();
+	dispatch_group_t inflight = dispatch_group_create();
+	auto *buf = inflight ? new (std::nothrow) macnv_metal_buf() : nullptr;
 	if (!buf) {
+		if (inflight)
+			dispatch_release(inflight);
 		@autoreleasepool {
 			[mb release];
 		}
@@ -253,8 +261,7 @@ int macnv_metal_buf_wrap(macnv_metal_ctx_t *ctx, void *cpu_ptr, uint64_t nv_gpuv
 	buf->backing_free = backing_free;
 	buf->backing_ctx = backing_ctx;
 	buf->active_users.store(0u, std::memory_order_relaxed);
-	buf->inflight_dispatches.store(0u, std::memory_order_relaxed);
-	buf->ctx = ctx;
+	buf->inflight = inflight;
 
 	*out_buf = buf;
 	return 0;
@@ -308,14 +315,13 @@ int macnv_metal_buf_destroy(macnv_metal_buf_t *buf)
 		return -EBUSY;
 
 	/*
-	 * Asynchronous dispatches may still access the backing memory: drain the queue, then wait
-	 * for their completion handlers, which run shortly after the command buffers complete.
+	 * Asynchronous dispatches may still access the backing memory: block until every one of
+	 * their completion handlers ran. Command buffers keep their queue alive, so this holds
+	 * even when the context was destroyed first.
 	 */
-	if (buf->inflight_dispatches.load(std::memory_order_acquire) != 0u) {
-		(void)macnv_metal_queue_wait_idle(buf->ctx);
-		while (buf->inflight_dispatches.load(std::memory_order_acquire) != 0u)
-			sched_yield();
-	}
+	(void)dispatch_group_wait(buf->inflight, DISPATCH_TIME_FOREVER);
+	dispatch_release(buf->inflight);
+	buf->inflight = nullptr;
 
 	/* Release the MTLBuffer inside an explicit pool BEFORE the backing memory goes away. */
 	@autoreleasepool {
@@ -513,11 +519,15 @@ int macnv_metal_dispatch_1d(macnv_metal_ctx_t *ctx, macnv_metal_pipeline_t *pipe
 			threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
 		[enc endEncoding];
 		if (!wait_completed) {
-			/* buf_destroy() waits for this handler before releasing the backing memory. */
-			macnv_metal_buf_t *tracked = buf;
-			tracked->inflight_dispatches.fetch_add(1u, std::memory_order_relaxed);
+			/*
+			 * buf_destroy() waits for this handler before releasing the backing memory.
+			 * The handler only touches the group, which the copied block retains, never
+			 * the buffer.
+			 */
+			dispatch_group_t group = buf->inflight;
+			dispatch_group_enter(group);
 			[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-			  tracked->inflight_dispatches.fetch_sub(1u, std::memory_order_release);
+			  dispatch_group_leave(group);
 			}];
 		}
 		[cb commit];

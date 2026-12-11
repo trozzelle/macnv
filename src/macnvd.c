@@ -20,11 +20,24 @@
 
 static void usage(FILE *out)
 {
-	fprintf(out, "Usage: macnvd [--socket PATH] [--device SEL] [--firmware-dir DIR]\n"
-	             "              [--tinygpu-socket PATH] [--lock-path PATH]\n"
-	             "              [--slabs N] [--max-slabs N] [--slab-mib N]\n"
-	             "              [--power-limit WATTS] [--allow-over-default]\n"
-	             "              [--power-config PATH] [--no-power-control] [--version]\n");
+	fprintf(out,
+	        "Usage: macnvd [--socket PATH] [--device SEL] [--firmware-dir DIR]\n"
+	        "              [--tinygpu-socket PATH] [--lock-path PATH]\n"
+	        "              [--slabs N] [--max-slabs N] [--max-slabs-per-client N]\n"
+	        "              [--slab-mib N] [--power-limit WATTS] [--allow-over-default]\n"
+	        "              [--power-config PATH] [--no-power-control] [--version]\n"
+	        "\n"
+	        "Pinned host memory (cuMemHostAlloc / cudaHostAlloc) comes from shared slabs:\n"
+	        "  --slabs N                 slabs mapped at startup (default 2, max %u)\n"
+	        "  --max-slabs N             slab growth ceiling (default 8, max %u)\n"
+	        "  --max-slabs-per-client N  slabs one client may hold at once (default\n"
+	        "                            max(1, max-slabs / 2); clamped to 1..max-slabs)\n"
+	        "  --slab-mib N              slab size in MiB (default 64, max 512)\n"
+	        "A slab serves one client at a time: at most max-slabs clients hold pinned\n"
+	        "memory concurrently, and one request is at most %llu MiB. A slab whose fd a\n"
+	        "client received stays reserved until that client's process exits.\n",
+	        MACNV_SLAB_MAX_SLABS, MACNV_SLAB_MAX_SLABS,
+	        (unsigned long long)(MACNV_SLAB_MAX_ALLOC_BYTES >> 20));
 }
 
 static bool parse_u32_arg(const char *s, uint32_t *out)
@@ -48,8 +61,9 @@ int main(int argc, char **argv)
 	const char *tg_sock = getenv("TINYNV_SOCKET");
 	const char *lock_path = NULL;
 	const char *power_cfg_path = NULL;
-	uint32_t slabs = 2u;     /* client pinned-memory slabs mapped at startup */
-	uint32_t max_slabs = 8u; /* client slab growth ceiling */
+	uint32_t slabs = 2u;          /* client pinned-memory slabs mapped at startup */
+	uint32_t max_slabs = 8u;      /* client slab growth ceiling */
+	uint32_t max_per_client = 0u; /* 0: max(1, max_slabs / 2) */
 	uint32_t slab_mib = 64u;
 	bool has_power_limit = false;
 	uint32_t power_limit_w = 0;
@@ -77,6 +91,13 @@ int main(int argc, char **argv)
 			if (!parse_u32_arg(argv[++i], &max_slabs) ||
 			    max_slabs > MACNV_SLAB_MAX_SLABS) {
 				fprintf(stderr, "macnvd: invalid --max-slabs (1..%u)\n",
+				        MACNV_SLAB_MAX_SLABS);
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--max-slabs-per-client") == 0 && i + 1 < argc) {
+			if (!parse_u32_arg(argv[++i], &max_per_client) ||
+			    max_per_client > MACNV_SLAB_MAX_SLABS) {
+				fprintf(stderr, "macnvd: invalid --max-slabs-per-client (1..%u)\n",
 				        MACNV_SLAB_MAX_SLABS);
 				return 2;
 			}
@@ -137,6 +158,7 @@ int main(int argc, char **argv)
 	dcfg.slab_initial_slabs = slabs;
 	dcfg.slab_max_slabs = max_slabs < slabs ? slabs : max_slabs;
 	dcfg.slab_size_bytes = (size_t)slab_mib * 1024u * 1024u;
+	dcfg.slab_max_per_client = max_per_client;
 
 	struct macnvd_cuda_device *dev = NULL;
 	rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);

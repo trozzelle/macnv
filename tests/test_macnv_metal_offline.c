@@ -3,7 +3,8 @@
  * device info, wrap validation, 256 KiB shm_open + MAP_SHARED zero-copy MTLBuffers mutated
  * in place by an MSL compute kernel, the FORCE_STAGED A/B baseline, ring attachment with the
  * -EBUSY destroy guard, strict MTLBuffer-release-before-backing_free ordering, destroy waiting for
- * asynchronous dispatches, and the header-only CUDA adapter against mock driver functions
+ * asynchronous dispatches (also after the context was destroyed first), and the header-only CUDA
+ * adapter against mock driver functions
  * (success and every rollback path).
  *
  * Link with macnv_metal.mm, macnv_metal_ring.c, -framework Metal -framework Foundation.
@@ -591,6 +592,41 @@ static int test_async_dispatch_destroy_waits(void)
 	return 0;
 }
 
+/*
+ * The context may go first: buf_destroy() never touches it, still waits for the asynchronous
+ * dispatches committed on the buffer, and only then hands the backing memory back.
+ */
+static int test_ctx_destroy_before_buf_destroy(void)
+{
+	const size_t size = 256u * PAGE; /* 4 MiB */
+	const uint32_t elems = (uint32_t)(size / sizeof(uint32_t));
+	for (int iter = 0; iter < 4; iter++) {
+		macnv_metal_ctx_t *ctx = NULL;
+		CHECK(macnv_metal_ctx_create(&ctx) == 0);
+		macnv_metal_pipeline_t *pipe = NULL;
+		CHECK(macnv_metal_pipeline_compile_msl(ctx, k_affine_msl, "affine_u32", &pipe, NULL,
+		                                       0u) == 0);
+		void *ptr = alloc_shm_slab(size);
+		CHECK(ptr != MAP_FAILED);
+		memset(ptr, 0, size);
+		struct async_probe probe = {.expect = 3280u};
+		macnv_metal_buf_t *buf = NULL;
+		CHECK(macnv_metal_buf_wrap(ctx, ptr, 0u, size, MACNV_METAL_FLAG_ZERO_COPY_ONLY,
+		                           async_probe_free, &probe, &buf) == 0);
+		uint32_t bias = 1u;
+		for (int k = 0; k < 8; k++)
+			CHECK(macnv_metal_dispatch_1d(ctx, pipe, buf, 0u, &bias, sizeof(bias),
+			                              elems, false) == 0);
+		macnv_metal_pipeline_destroy(pipe);
+		macnv_metal_ctx_destroy(ctx);
+		CHECK(probe.calls == 0);
+		CHECK(macnv_metal_buf_destroy(buf) == 0);
+		CHECK(probe.calls == 1);
+		CHECK(probe.mismatches == 0u);
+	}
+	return 0;
+}
+
 /* ---- Mock CUDA driver for the header-only adapter ---- */
 
 enum mock_alloc_mode {
@@ -817,6 +853,7 @@ int main(void)
 		{"ring_attach_and_busy_guard", test_ring_attach_and_busy_guard},
 		{"strict_teardown_order", test_strict_teardown_order},
 		{"async_dispatch_destroy_waits", test_async_dispatch_destroy_waits},
+		{"ctx_destroy_before_buf_destroy", test_ctx_destroy_before_buf_destroy},
 		{"cuda_adapter_success", test_cuda_adapter_success},
 		{"cuda_adapter_rollback", test_cuda_adapter_rollback},
 	};

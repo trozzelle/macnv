@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Zero dependency on tinynv or Wire v2; all device memory, module loading,
+ * Zero dependency on tinynv or Wire v3; all device memory, module loading,
  * stream queries, and kernel launches go through include/macnv/cuda_driver.h.
  */
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)

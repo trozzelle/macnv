@@ -4,13 +4,16 @@
  * Input layout:
  *   bytes 0..3  pool config (page size, slab size, initial slabs, max slabs)
  *   rest        a byte stream consumed by both the operation loop (owned alloc / free / double
- *               free / interior free / va_to_slab / expand_4k_pages / release_owner) and the
+ *               free / interior free / va_to_slab / expand_4k_pages / release_owner /
+ *               retain_owner / release_retained) and the
  *               in-memory mock slab adapter (failures, segment counts, lengths, IOVA gaps and
  *               injected invalid segments)
  *
  * Every successful allocation is checked for alignment, zeroing, overlap and its first IOVA, and
  * against a model of slab ownership: a slab never serves two owners until release_owner() frees
- * it, which must zero it. expand_4k_pages() results are checked against an independent walk of
+ * it, which must zero it; a slab retained for a process is never claimed until
+ * release_retained() for that process zeroes it; no owner holds more than max_slabs_per_owner
+ * slabs. expand_4k_pages() results are checked against an independent walk of
  * the mock's segments. All slabs handed to the pool, including rejected ones, must be released
  * by the end.
  *
@@ -37,6 +40,7 @@
 #define FUZZ_MAX_OPS 512u
 #define FUZZ_MAX_PAGES 1024u
 #define MMU ((uint64_t)MACNV_SLAB_MMU_PAGE_SIZE)
+#define RETAINED_FOR(pid) ((1ULL << 63) | (uint64_t)(pid)) /* model: slab retained for pid */
 
 struct fuzz_in {
 	const uint8_t *data;
@@ -252,6 +256,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	cfg.slab_size_bytes = (1u + in_u8(&in) % 16u) * 16384u;
 	cfg.initial_slabs = 1u + in_u8(&in) % 3u;
 	cfg.max_slabs = in_u8(&in) % 6u;
+	cfg.max_slabs_per_owner = in_u8(&in) % 4u;
 	struct macnv_slab_allocator_ops ops = {
 		.ctx = &m,
 		.alloc_slab = mock_alloc_slab,
@@ -273,7 +278,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	uint8_t next_tag = 1;
 
 	for (unsigned op_no = 0; op_no < FUZZ_MAX_OPS && in.pos < in.size; op_no++) {
-		uint8_t op = in_u8(&in) % 8u;
+		uint8_t op = in_u8(&in) % 10u;
 		size_t idx = nlive ? in_u8(&in) % nlive : 0;
 		switch (op) {
 		case 0:
@@ -299,6 +304,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			     live_in_slab(live, nlive, a.slab_id) != 0))
 				abort();
 			slab_owner[a.slab_id] = owner;
+			if (owner != 0) {
+				struct macnv_slab_pool_stats qs;
+				size_t held = 0;
+				macnv_slab_pool_get_stats(pool, &qs);
+				for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++)
+					held += slab_owner[sid] == owner;
+				if (held > qs.max_slabs_per_owner)
+					abort(); /* per-owner slab quota exceeded */
+			}
 			live[nlive].info = a;
 			live[nlive].owner = owner;
 			live[nlive].tag = next_tag;
@@ -377,6 +391,44 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			macnv_slab_pool_release_owner(pool, owner);
 			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
 				if (slab_owner[sid] != owner || live_in_slab(live, nlive, sid) != 0)
+					continue;
+				if (!filled(mock_for(&m, pool, sid)->mem, cfg.page_size, 0))
+					abort();
+				slab_owner[sid] = 0;
+			}
+			break;
+		}
+		case 8: { /* owner gone, process alive: its empty slabs are retained, not zeroed */
+			uint64_t owner = 1u + in_u8(&in) % 3u;
+			int32_t pid = (int32_t)(1u + in_u8(&in) % 3u);
+			size_t want = 0;
+			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
+				if (slab_owner[sid] != owner || live_in_slab(live, nlive, sid) != 0)
+					continue;
+				slab_owner[sid] = RETAINED_FOR(pid);
+				want++;
+			}
+			if (macnv_slab_pool_retain_owner(pool, owner, pid) != want)
+				abort();
+			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
+				struct macnv_slab_state_info si;
+				if (slab_owner[sid] != RETAINED_FOR(pid))
+					continue;
+				if (macnv_slab_pool_slab_state(pool, sid, &si) != 0 ||
+				    si.state != MACNV_SLAB_STATE_RETAINED || si.retain_pid != pid)
+					abort();
+			}
+			break;
+		}
+		case 9: { /* process exit: its retained slabs are zeroed and unbound */
+			int32_t pid = (int32_t)(1u + in_u8(&in) % 3u);
+			size_t want = 0;
+			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++)
+				want += slab_owner[sid] == RETAINED_FOR(pid);
+			if (macnv_slab_pool_release_retained(pool, pid) != want)
+				abort();
+			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
+				if (slab_owner[sid] != RETAINED_FOR(pid))
 					continue;
 				if (!filled(mock_for(&m, pool, sid)->mem, cfg.page_size, 0))
 					abort();

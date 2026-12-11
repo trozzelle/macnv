@@ -1,11 +1,13 @@
 /*
- * macnvd CUDA backend tests (offline): the whole Wire v2 CUDA handler runs against a mock driver
+ * macnvd CUDA backend tests (offline): the whole Wire v3 CUDA handler runs against a mock driver
  * that counts every live allocation, module, kernel, stream, event and graph.
  *
  * Covered: per-client handle isolation across two concurrent clients, the full resource
  * lifecycle, sticky NOREPLY error latching, crash-disconnect cleanup with exactly zero leaks and
  * the teardown order, telemetry and read-only power, and pinned slabs (per-client slab owners,
- * NOREPLY refusal, fd delivery rollback, failing frees that never double-free).
+ * NOREPLY refusal, fd delivery rollback, failing frees that never double-free, slabs retained
+ * until the peer process exits, released outside the device lock, through a liveness hook and
+ * through the real kqueue process watch).
  *
  * Replies travel over a real AF_UNIX socketpair through macnv_wire_send()/macnv_wire_recv().
  */
@@ -19,12 +21,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_fail;
@@ -1572,9 +1577,10 @@ static void test_telemetry_and_power(void)
 	CHECK_EQ(p.caps_mask, MACNV_POWER_CAP_POWER_NOW | MACNV_POWER_CAP_POWER_LIMIT);
 	CHECK_EQ(p.power_now_mw, 98765);
 	CHECK_EQ(p.power_limit_current_mw, 170000);
-	CHECK_EQ(p.power_limit_default_mw, 170000);
-	CHECK_EQ(p.power_limit_min_mw, 170000);
-	CHECK_EQ(p.power_limit_max_mw, 170000);
+	/* Only the enforced limit is known: the bounds report 0 (unknown). */
+	CHECK_EQ(p.power_limit_default_mw, 0);
+	CHECK_EQ(p.power_limit_min_mw, 0);
+	CHECK_EQ(p.power_limit_max_mw, 0);
 	CHECK_EQ(p.source_mask, MACNV_POWER_SRC_BOOT_DEFAULT);
 	CHECK_EQ(p.persisted_mask, 0);
 	CHECK_EQ(p.persist_err, 0);
@@ -1629,11 +1635,18 @@ struct mock_slab_alloc {
 static struct {
 	int fd[MOCK_SLABS];
 	uint64_t owner[MOCK_SLABS];
+	int32_t retained[MOCK_SLABS]; /* pid the slab is retained for, or 0 */
 	int nallocs[MOCK_SLABS];
 	int live;      /* driver handles not yet consumed by slab_free */
 	int frees;     /* slab_free calls */
 	int fail_free; /* the next slab_free fails (and quarantines its memory) */
 	uint64_t next_devptr;
+	int retains;          /* slab_retain_owner calls */
+	int releases;         /* slab_release_retained calls */
+	int probe_lock;       /* release callbacks check the device lock is free */
+	int lock_busy;        /* ... and found it held */
+	int32_t exited_pid;   /* the liveness hook reports this pid as gone */
+	bool all_exited;      /* ... or every pid */
 } g_sm;
 
 static int mock_slab_alloc(void *ctx, uint64_t owner, size_t nbytes, uint32_t flags,
@@ -1649,7 +1662,7 @@ static int mock_slab_alloc(void *ctx, uint64_t owner, size_t nbytes, uint32_t fl
 			pick = i;
 	}
 	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
-		if (g_sm.owner[i] == 0 && g_sm.nallocs[i] == 0)
+		if (g_sm.owner[i] == 0 && g_sm.nallocs[i] == 0 && g_sm.retained[i] == 0)
 			pick = i;
 	}
 	if (pick < 0)
@@ -1699,6 +1712,69 @@ static void mock_slab_release_owner(void *ctx, uint64_t owner)
 		if (g_sm.owner[i] == owner && g_sm.nallocs[i] == 0)
 			g_sm.owner[i] = 0;
 	}
+}
+
+static atomic_int g_probe_done;
+
+static void *lock_probe_thread(void *arg)
+{
+	struct macnv_cuda_info_resp info;
+
+	(void)arg;
+	(void)macnvd_cuda_get_info(g_dev, &info);
+	atomic_store(&g_probe_done, 1);
+	return NULL;
+}
+
+/* Whether another thread can take the device lock within two seconds. */
+static bool dev_lock_free(void)
+{
+	pthread_t t;
+	bool ok;
+
+	atomic_store(&g_probe_done, 0);
+	if (pthread_create(&t, NULL, lock_probe_thread, NULL) != 0)
+		return false;
+	for (int i = 0; i < 2000 && !atomic_load(&g_probe_done); i++)
+		usleep(1000);
+	ok = atomic_load(&g_probe_done) != 0;
+	if (ok)
+		pthread_join(t, NULL);
+	else
+		pthread_detach(t);
+	return ok;
+}
+
+static void mock_slab_retain_owner(void *ctx, uint64_t owner, int32_t pid)
+{
+	(void)ctx;
+	g_sm.retains++;
+	if (g_sm.probe_lock && !dev_lock_free())
+		g_sm.lock_busy++;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.owner[i] == owner && g_sm.nallocs[i] == 0) {
+			g_sm.owner[i] = 0;
+			g_sm.retained[i] = pid;
+		}
+	}
+}
+
+static void mock_slab_release_retained(void *ctx, int32_t pid)
+{
+	(void)ctx;
+	g_sm.releases++;
+	if (g_sm.probe_lock && !dev_lock_free())
+		g_sm.lock_busy++;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.retained[i] == pid)
+			g_sm.retained[i] = 0;
+	}
+}
+
+static bool mock_peer_alive(void *ctx, int32_t pid)
+{
+	(void)ctx;
+	return !g_sm.all_exited && pid != g_sm.exited_pid;
 }
 
 static int mock_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
@@ -1888,6 +1964,221 @@ static void test_slabs(void)
 		close(g_sm.fd[i]);
 }
 
+static int slab_of_pid(int32_t pid)
+{
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.retained[i] == pid)
+			return i;
+	}
+	return -1;
+}
+
+/* Allocates one slab for a client with a known peer process; returns the slab, fd closed. */
+static uint32_t alloc_one(struct macnv_client **slot)
+{
+	struct macnv_slab_alloc_resp r;
+	int fd = -1;
+
+	CHECK_EQ(slab_alloc_rpc(slot, 0, 4096, &r, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	return r.slab_id;
+}
+
+static void slab_retention_setup(struct macnvd_ops *ops)
+{
+	*ops = g_ops;
+	ops->slab_alloc = mock_slab_alloc;
+	ops->slab_free = mock_slab_free;
+	ops->slab_release_owner = mock_slab_release_owner;
+	ops->slab_retain_owner = mock_slab_retain_owner;
+	ops->slab_release_retained = mock_slab_release_retained;
+	ops->slab_info = mock_slab_info;
+	memset(&g_sm, 0, sizeof(g_sm));
+	g_sm.next_devptr = 0xa000000000ull;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		g_sm.fd[i] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		CHECK(g_sm.fd[i] >= 0);
+	}
+	mock_reset();
+}
+
+static void slab_retention_teardown(void)
+{
+	macnvd_cuda_destroy(g_dev);
+	g_dev = NULL;
+	CHECK_EQ(live_total(), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		close(g_sm.fd[i]);
+}
+
+/*
+ * A client whose process received a slab fd may keep the slab mapped after disconnecting: its
+ * slab must never reach another client until that process exits (liveness hook).
+ */
+static void test_slab_retention(void)
+{
+	struct macnvd_cuda_config cfg;
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL, *b = NULL, *c = NULL, *d = NULL, *r = NULL;
+	struct macnv_slab_alloc_resp resp;
+	int fd = -1;
+
+	slab_retention_setup(&ops);
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.peer_alive = mock_peer_alive;
+	CHECK_EQ(macnvd_cuda_create(&ops, &cfg, &g_dev), 0);
+	if (!g_dev)
+		return;
+	CHECK_EQ(macnvd_cuda_peer_watch_fd(g_dev), -1); /* the hook replaces the kqueue watch */
+
+	/* retain/release_retained come only as a pair */
+	{
+		struct macnvd_ops half = ops;
+		struct macnvd_cuda_device *bad = NULL;
+
+		half.slab_release_retained = NULL;
+		CHECK_EQ(macnvd_cuda_create(&half, NULL, &bad), EINVAL_);
+		CHECK(bad == NULL);
+	}
+
+	/* A slab whose fd never reached the client is released at once, even while it lives. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 1111, &r), 0);
+	{
+		struct macnv_slab_alloc_req q = { .nbytes = 4096 };
+		struct macnv_msg_hdr hdr;
+		int dead[2];
+
+		CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, dead), 0);
+		close(dead[1]);
+		slab_alloc_hdr(&hdr, 0, &q);
+		macnvd_cuda_handle(g_dev, dead[0], &r, &hdr, (const uint8_t *)&q);
+		close(dead[0]);
+	}
+	macnvd_cuda_client_destroy(r);
+	CHECK_EQ(g_sm.retains, 0);
+	CHECK_EQ(slab_of_pid(1111), -1);
+
+	/* Connection A maps a slab and disconnects while its process still runs. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 4242, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	g_sm.probe_lock = 1;
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(g_sm.retains, 1);
+	CHECK_EQ(slab_of_pid(4242), (int)sa);
+	CHECK_EQ(g_sm.lock_busy, 0); /* retained outside the device lock */
+
+	/* Nobody else gets A's slab: the other two serve B and C, then the pool is exhausted. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 5353, &b), 0);
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 6464, &c), 0);
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 7575, &d), 0);
+	const uint32_t sb = alloc_one(&b);
+	const uint32_t sc = alloc_one(&c);
+	CHECK(sb != sa && sc != sa && sb != sc);
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &resp, &fd), -MACNV_LX_ENOMEM);
+	CHECK(fd == -1);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+
+	/* A's process exits: the next SLAB_ALLOC reaps it and D gets the slab back. */
+	g_sm.exited_pid = 4242;
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &resp, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK_EQ(resp.slab_id, sa);
+	CHECK_EQ(g_sm.releases, 1);
+	CHECK_EQ(g_sm.lock_busy, 0); /* zeroed outside the device lock */
+
+	/* A process already gone when its connection closes is released immediately. */
+	g_sm.exited_pid = 5353;
+	macnvd_cuda_client_destroy(b);
+	CHECK_EQ(slab_of_pid(5353), -1);
+	CHECK_EQ(g_sm.owner[sb], 0);
+	CHECK_EQ(g_sm.releases, 2);
+
+	/* Live processes keep their slabs until an explicit reap observes their exit. */
+	macnvd_cuda_client_destroy(c);
+	macnvd_cuda_client_destroy(d);
+	CHECK_EQ(slab_of_pid(6464), (int)sc);
+	CHECK_EQ(slab_of_pid(7575), (int)sa);
+	g_sm.all_exited = true;
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 2);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		CHECK(g_sm.owner[i] == 0 && g_sm.retained[i] == 0 && g_sm.nallocs[i] == 0);
+	CHECK_EQ(g_sm.lock_busy, 0);
+	CHECK_EQ(g_sm.live, 0);
+	g_sm.probe_lock = 0;
+
+	slab_retention_teardown();
+}
+
+/* The production watch: kqueue EVFILT_PROC on Darwin, kill(pid, 0) polling elsewhere. */
+static void test_slab_retention_process_watch(void)
+{
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL, *z = NULL;
+	int go[2];
+
+	slab_retention_setup(&ops);
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+#ifdef __APPLE__
+	CHECK(macnvd_cuda_peer_watch_fd(g_dev) >= 0);
+#endif
+
+	CHECK_EQ(pipe(go), 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		char ch;
+
+		close(go[1]);
+		_exit(read(go[0], &ch, 1) == 1 ? 0 : 1);
+	}
+	close(go[0]);
+
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+
+	CHECK_EQ(write(go[1], "x", 1), 1);
+	close(go[1]);
+	int st = 0;
+	CHECK_EQ(waitpid(child, &st, 0), child);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+	size_t reaped = 0;
+	int wfd = macnvd_cuda_peer_watch_fd(g_dev);
+	for (int i = 0; i < 200 && reaped == 0; i++) {
+		if (wfd >= 0) {
+			struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+
+			(void)poll(&pfd, 1, 10);
+		} else {
+			usleep(10000);
+		}
+		reaped = macnvd_cuda_reap_exited_peers(g_dev);
+	}
+	CHECK_EQ(reaped, 1);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.releases, 1);
+
+	/* The child is gone for good now: its next connection's slab is never retained. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &z), 0);
+	const uint32_t sz = alloc_one(&z);
+	macnvd_cuda_client_destroy(z);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.owner[sz], 0);
+	CHECK_EQ(g_sm.releases, 2);
+
+	slab_retention_teardown();
+}
+
 int main(void)
 {
 	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv), 0);
@@ -1914,6 +2205,8 @@ int main(void)
 	CHECK(!socket_readable());
 
 	test_slabs();
+	test_slab_retention();
+	test_slab_retention_process_watch();
 
 	close(g_sv[0]);
 	close(g_sv[1]);

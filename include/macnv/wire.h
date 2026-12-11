@@ -1,5 +1,5 @@
 /*
- * macnv wire protocol (Wire v2)
+ * macnv wire protocol (Wire v3)
  *
  * Framed little-endian binary RPC over AF_UNIX SOCK_STREAM between macnvd and macOS clients
  * (CUDA shim, macnv-stat, offline socketpair tests).
@@ -33,12 +33,14 @@ extern "C" {
 #endif
 
 #define MACNV_WIRE_MAGIC 0x4D434E56u /* "MCNV" */
-#define MACNV_WIRE_VERSION 2u
+#define MACNV_WIRE_VERSION 3u
 #define MACNV_DEFAULT_SOCK_PATH "/tmp/macnvd.sock"
 #define MACNV_LOCK_PATH_ENV "MACNV_LOCK_PATH"
 /* Last-resort lockfile location when neither MACNV_LOCK_PATH nor HOME is set; %u is the user id. */
 #define MACNV_LOCK_FALLBACK_FMT "/tmp/macnvd-%u.lock"
 #define MACNV_MAX_WIRE_SLABS 16u
+/* Largest single MACNV_OP_SLAB_ALLOC request; larger ones fail with -MACNV_LX_ENOMEM. */
+#define MACNV_SLAB_MAX_ALLOC_BYTES (256ull << 20)
 #define MACNV_MAX_MMAP_EXTENTS 4096u
 #define MACNV_MAX_PAYLOAD_BYTES (20u * 1024u * 1024u)
 
@@ -262,7 +264,12 @@ struct macnv_power_state_resp {
 	uint32_t persisted_mask;
 	int32_t persist_err; /* 0 or -MACNV_LX_* if save failed */
 	uint32_t power_now_mw;
-	uint32_t power_limit_current_mw;
+	uint32_t
+		power_limit_current_mw; /* enforced limit (valid with MACNV_POWER_CAP_POWER_LIMIT) */
+	/*
+	 * Limit bounds. 0 means the bound is unknown: hardware that only reports its enforced
+	 * limit read-only leaves all three at 0 while power_limit_current_mw holds that limit.
+	 */
 	uint32_t power_limit_default_mw;
 	uint32_t power_limit_min_mw;
 	uint32_t power_limit_max_mw;

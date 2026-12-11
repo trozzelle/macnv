@@ -53,6 +53,7 @@ struct macnv_metal_buf_info {
 
 /* Context and Metal device lifecycle. */
 int macnv_metal_ctx_create(macnv_metal_ctx_t **out_ctx);
+/* Waits for committed work, then releases the queue and device. Wrapped buffers may outlive it. */
 void macnv_metal_ctx_destroy(macnv_metal_ctx_t *ctx);
 int macnv_metal_get_device_info(const macnv_metal_ctx_t *ctx,
                                 struct macnv_metal_device_info *out_info);
@@ -81,7 +82,8 @@ void macnv_metal_buf_release_user(macnv_metal_buf_t *buf);
  * Destroy a wrapped buffer. Returns -EBUSY while active users remain. Otherwise first waits
  * for every dispatch committed on it with wait_completed == false, then releases the
  * id<MTLBuffer> inside an explicit @autoreleasepool strictly BEFORE invoking
- * backing_free(backing_ctx, cpu_ptr, size). The buffer's context must still be alive.
+ * backing_free(backing_ctx, cpu_ptr, size). It never touches the buffer's context, which may
+ * already have been destroyed.
  */
 int macnv_metal_buf_destroy(macnv_metal_buf_t *buf);
 

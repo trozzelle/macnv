@@ -1,5 +1,5 @@
 /*
- * macnv wire protocol (Wire v2): framing, slab bundle and client helpers.
+ * macnv wire protocol (Wire v3): framing, slab bundle and client helpers.
  *
  * SOCK_STREAM + SCM_RIGHTS exact framing: fds travel only on the 24-byte header, every received
  * fd is close-on-exec, and every received fd is closed on any validation or transport error.

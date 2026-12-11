@@ -19,6 +19,26 @@
 
 `macnv` only ever opens NVIDIA (`0x10de`) devices and safely coexists side-by-side with `macrdna` on the same Mac.
 
+## Pinned Host Memory Slabs
+
+`cuMemHostAlloc` / `cudaHostAlloc` memory comes from shared-memory slabs that `macnvd` maps into the GPU's DMA address space and hands to each client as a file descriptor:
+
+| `macnvd` option | Default | Meaning |
+| --- | --- | --- |
+| `--slabs N` | `2` | Slabs mapped at startup (max 16) |
+| `--max-slabs N` | `8` | Slab growth ceiling (max 16) |
+| `--max-slabs-per-client N` | `max(1, max-slabs / 2)` (`4` with the defaults) | Slabs one client may hold at once, clamped to `1..max-slabs` |
+| `--slab-mib N` | `64` | Slab size in MiB (max 512) |
+
+- A slab serves exactly one client at a time, so at most `max-slabs` clients hold pinned memory concurrently, and no single client can take more than `max-slabs-per-client` of them. One request is at most `MACNV_SLAB_MAX_ALLOC_BYTES` (256 MiB, `<macnv/wire.h>`). When pinned memory is unavailable, plain `cuMemHostAlloc` falls back to pageable memory, while `CU_MEMHOSTALLOC_DEVICEMAP` requests fail with `CUDA_ERROR_OUT_OF_MEMORY`.
+- A slab whose descriptor a client received stays reserved for that client's **process** until the process exits, even after its connection closes, because the process may still have the slab mapped. `macnvd` watches the process (kqueue `NOTE_EXIT`) and then zeroes the slab before any other client can get it. Slabs whose descriptor never reached the client are zeroed and released immediately.
+- When `libcuda` loses its daemon connection, it immediately replaces every slab mapping with an inaccessible (`PROT_NONE`) reservation and forgets the slab-backed allocations: stale pointers fault instead of reading or writing memory that may later belong to someone else.
+- Accepted residual limit: a same-user process that forwards a received slab descriptor to a third process out of band lets that third process keep the slab mapped after the original client exits. `macnvd` only tracks the process it delivered the descriptor to.
+
+## Power Limits
+
+When the GPU only reports its enforced power limit (read-only), `POWER_GET` returns that limit in `power_limit_current_mw` and leaves `power_limit_default_mw`, `power_limit_min_mw` and `power_limit_max_mw` at `0`, meaning unknown; `POWER_SET` of the limit then answers `EOPNOTSUPP`.
+
 ## Build & Test
 
 ```sh

@@ -423,7 +423,7 @@ int main(int argc, char **argv)
 		CHECK_ZERO(macnv_wire_power_get(sock_path, &ps, &st));
 		assert(st == 0);
 		printf("  [INFO] power_get: caps=0x%x src=0x%x now=%u mW limit=%u mW (min=%u "
-		       "default=%u max=%u)\n",
+		       "default=%u max=%u; 0 = unknown)\n",
 		       ps.caps_mask, ps.source_mask, ps.power_now_mw, ps.power_limit_current_mw,
 		       ps.power_limit_min_mw, ps.power_limit_default_mw, ps.power_limit_max_mw);
 		assert((ps.caps_mask & MACNV_POWER_CAP_POWER_NOW) != 0);
@@ -444,8 +444,13 @@ int main(int argc, char **argv)
 			assert(st == 0);
 			printf("  [PASS] power_control_writable_roundtrip\n");
 		} else {
-			/* Graceful read-only fallback on GSP-RM 570.144 MIT headers. */
-			req.power_limit_mw = ps.power_limit_default_mw;
+			/*
+			 * Graceful read-only fallback on GSP-RM 570.144 MIT headers: only the enforced
+			 * limit is known, so every bound reads 0 (unknown).
+			 */
+			assert(ps.power_limit_min_mw == 0 && ps.power_limit_default_mw == 0 &&
+			       ps.power_limit_max_mw == 0);
+			req.power_limit_mw = ps.power_limit_current_mw;
 			CHECK_ZERO(macnv_wire_power_set(sock_path, &req, &ps, &st));
 			assert(st == -MACNV_LX_EOPNOTSUPP);
 			printf("  [PASS] power_telemetry_and_graceful_readonly_fallback\n");

@@ -1,13 +1,22 @@
 /*
  * macnv: macnvd_cuda.h
  *
- * NVIDIA / libtinynv compute backend for the macnv Wire v2 CUDA opcodes (0x100..0x11A), daemon
+ * NVIDIA / libtinynv compute backend for the macnv Wire v3 CUDA opcodes (0x100..0x11A), daemon
  * telemetry, and read-only power queries.
  *
  * The backend is decoupled from libtinynv through struct macnvd_ops so the whole protocol
  * handler (per-client handle isolation, NOREPLY error latching, leak-free disconnect teardown)
  * can be exercised offline against a mock driver. The production adapter lives in
  * macnvd_tinynv.h.
+ *
+ * Pinned slab lifetime: a client that received a slab's shared-memory fd may keep the slab mapped
+ * after its connection closes, for as long as its process lives. Such slabs are therefore retained
+ * (unclaimable by any other client) until the peer process exits; the exit is observed through a
+ * kqueue EVFILT_PROC/NOTE_EXIT watch (kill(pid, 0) polling where kqueue is unavailable), and the
+ * slabs are then zeroed and returned to the pool. Accepted residual limit: a same-user process
+ * that forwards a received slab fd to a third process out of band (for example over its own
+ * SCM_RIGHTS socket) lets that third process keep the slab mapped after the peer exits; the
+ * daemon only tracks the process it delivered the fd to.
  */
 #ifndef MACNVD_CUDA_H
 #define MACNVD_CUDA_H
@@ -60,10 +69,15 @@ struct macnvd_cuda_config {
 	size_t slab_initial_slabs; /* 0 => default (2) */
 	size_t slab_max_slabs;     /* 0 => default (8) */
 	size_t slab_size_bytes;    /* 0 => default (64 MiB) */
+	/* Slabs one client may hold at once: 0 => max(1, slab_max_slabs / 2), clamped to [1, max]. */
+	size_t slab_max_per_client;
+	/*
+	 * Optional peer-process liveness hook (tests): returns whether process pid is still running.
+	 * NULL watches peers with kqueue EVFILT_PROC (kill(pid, 0) where kqueue is unavailable).
+	 */
+	bool (*peer_alive)(void *ctx, int32_t pid);
+	void *peer_alive_ctx;
 };
-
-/* Largest single MACNV_OP_SLAB_ALLOC request; larger ones fail with -MACNV_LX_ENOMEM. */
-#define MACNV_SLAB_MAX_ALLOC_BYTES (256ull << 20)
 
 struct macnv_driver_slab_alloc {
 	void *drv_handle;
@@ -83,7 +97,12 @@ struct macnv_driver_slab_alloc {
  * module_unload, get_kernel, launch, stream_create/destroy/sync, event_create/destroy/record/sync.
  * Optional (NULL answers -MACNV_LX_EOPNOTSUPP where the client asked for it): get_global,
  * stream_wait_event, event_query, event_elapsed, graph_*, slab_*; shutdown, kernel_release,
- * sensors and slab_release_owner may be NULL as well.
+ * sensors, slab_release_owner, slab_retain_owner and slab_release_retained may be NULL as well
+ * (slab_retain_owner and slab_release_retained only together).
+ *
+ * Every callback runs under the device lock except slab_release_owner, slab_retain_owner and
+ * slab_release_retained, which run without it (they may zero whole slabs) and must therefore be
+ * safe to call concurrently with the others.
  */
 struct macnvd_ops {
 	void *ctx;
@@ -141,10 +160,19 @@ struct macnvd_ops {
 	 */
 	int (*slab_free)(void *ctx, void *drv_handle);
 	/*
-	 * Called once a client is gone and all of its allocations were passed to slab_free: its
-	 * now-empty slabs may be zeroed and handed to other owners.
+	 * Called once a client is gone and all of its allocations were passed to slab_free, when
+	 * nothing outside the daemon can still map its slabs: its now-empty slabs may be zeroed and
+	 * handed to other owners.
 	 */
 	void (*slab_release_owner)(void *ctx, uint64_t owner_id);
+	/*
+	 * Called instead of slab_release_owner when the gone client's process pid received slab fds
+	 * and may still map them: its now-empty slabs must stay unclaimable by every owner until
+	 * slab_release_retained(pid).
+	 */
+	void (*slab_retain_owner)(void *ctx, uint64_t owner_id, int32_t pid);
+	/* Process pid has exited: zero the slabs retained for it and hand them to other owners. */
+	void (*slab_release_retained)(void *ctx, int32_t pid);
 	int (*slab_info)(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs);
 	int32_t (*power_get)(void *ctx, struct macnv_power_state_resp *out);
 	int32_t (*power_set)(void *ctx, const struct macnv_power_set_req *req,
@@ -164,17 +192,41 @@ void macnvd_cuda_destroy(struct macnvd_cuda_device *dev);
 int macnvd_cuda_get_info(struct macnvd_cuda_device *dev, struct macnv_cuda_info_resp *out);
 
 /*
+ * Create the backend state of a new connection whose peer is process peer_pid (> 0), or 0 when
+ * the peer process is unknown (its slabs are then released, not retained, on disconnect).
+ * Returns 0 or a negated Linux errno.
+ */
+int macnvd_cuda_client_create(struct macnvd_cuda_device *dev, int32_t peer_pid,
+                              struct macnv_client **out);
+
+/*
  * Serve one request: PING, TELEMETRY, POWER_GET/SET, every MACNV_OP_CUDA_* and MACNV_OP_SLAB_*.
  * The reply (unless MACNV_FLAG_NOREPLY) is written to peer_fd with macnv_wire_send(). *client_slot
- * is the connection's backend state; it is created on the first CUDA op and released with
- * macnvd_cuda_client_destroy() when the peer disconnects.
+ * is the connection's backend state; when NULL it is created (peer process unknown) on the first
+ * CUDA or slab op. Release it with macnvd_cuda_client_destroy() when the peer disconnects.
  */
 void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
                         struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
                         const uint8_t *payload);
 
-/* Drain and release every resource a client still owns (crash-safe disconnect cleanup). */
+/*
+ * Drain and release every resource a client still owns (crash-safe disconnect cleanup). If the
+ * client ever received a slab fd and its peer process is known and alive, its slabs are retained
+ * until that process exits; otherwise they are zeroed and released immediately.
+ */
 void macnvd_cuda_client_destroy(struct macnv_client *client);
+
+/*
+ * Release the slabs retained for peer processes that have exited. Also run before SLAB_ALLOC and
+ * SLAB_INFO and on client create/destroy. Returns the number of exited processes reaped.
+ */
+size_t macnvd_cuda_reap_exited_peers(struct macnvd_cuda_device *dev);
+
+/*
+ * Descriptor that becomes readable when a watched peer process exits (then call
+ * macnvd_cuda_reap_exited_peers()), or -1 when exits are only found by polling.
+ */
+int macnvd_cuda_peer_watch_fd(struct macnvd_cuda_device *dev);
 
 void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_clients,
                                 uint64_t uptime_ms, struct macnv_telemetry_resp *out);

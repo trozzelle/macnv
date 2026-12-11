@@ -177,7 +177,7 @@ static void test_layout(void)
 	CHECK(offsetof(struct macnv_cuda_get_kernel_resp, params) == 32);
 
 	CHECK(MACNV_WIRE_MAGIC == 0x4D434E56u);
-	CHECK(MACNV_WIRE_VERSION == 2u);
+	CHECK(MACNV_WIRE_VERSION == 3u);
 	CHECK(MACNV_MAX_WIRE_SLABS == 16u);
 	CHECK(MACNV_MAX_PAYLOAD_BYTES == 20u * 1024u * 1024u);
 	CHECK(strcmp(MACNV_DEFAULT_SOCK_PATH, "/tmp/macnvd.sock") == 0);
@@ -791,7 +791,7 @@ static void test_malformed(void)
 	/* bad version */
 	make_pair(sv);
 	h         = make_hdr(MACNV_OP_PING, 0, 1, 0);
-	h.version = 1;
+	h.version = MACNV_WIRE_VERSION - 1u; /* the previous protocol revision */
 	raw_send(sv[0], &h, sizeof(h), NULL, 0, NULL, 0, 0, 0);
 	CHECK_RC(recv_expect(sv[1], 0), -MACNV_LX_EPROTO);
 	close(sv[0]);
@@ -954,7 +954,7 @@ static void test_send_validation(void)
 	h.magic = 0;
 	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, NULL, 0), -MACNV_LX_EINVAL);
 	h         = make_hdr(MACNV_OP_PING, 0, 1, 0);
-	h.version = 3;
+	h.version = MACNV_WIRE_VERSION + 1u;
 	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, NULL, 0), -MACNV_LX_EINVAL);
 	CHECK_RC(macnv_wire_send(sv[0], NULL, NULL, NULL, 0), -MACNV_LX_EINVAL);
 
