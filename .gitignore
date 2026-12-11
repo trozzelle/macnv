@@ -5,6 +5,7 @@ third_party/
 *.a
 *.dylib
 *.cubin
+!share/macnv/kernels/*.cubin
 *.profraw
 *.profdata
 .DS_Store

@@ -1,4 +1,5 @@
 CC ?= cc
+CXX ?= c++
 UNAME_S := $(shell uname -s)
 PREFIX ?= $(HOME)/.local/macnv
 VERSION ?= 0.1.0-dev
@@ -12,21 +13,37 @@ DEPFLAGS := -MMD -MP
 
 CFLAGS_BASE := -std=c11 -O2 -g -fPIC $(DEPFLAGS)
 CFLAGS_STRICT := $(CFLAGS_BASE) -Wall -Wextra -Werror -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes $(COMMON_INC)
+CXXFLAGS_STRICT := -std=c++17 -O2 -g -fPIC $(DEPFLAGS) -Wall -Wextra -Werror $(COMMON_INC)
 CFLAGS_TINYNV := $(CFLAGS_BASE) -Wall -Wextra -Werror -Wno-unused-parameter $(TINYNV_INC)
 ASAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g
+
+LLVM_DEMANGLE_LIB := $(firstword $(wildcard \
+	/opt/homebrew/opt/llvm/lib/libLLVMDemangle.a \
+	/opt/homebrew/opt/llvm@*/lib/libLLVMDemangle.a \
+	/usr/local/opt/llvm/lib/libLLVMDemangle.a \
+	/usr/local/opt/llvm@*/lib/libLLVMDemangle.a))
+ifneq ($(LLVM_DEMANGLE_LIB),)
+LLVM_DEMANGLE_ROOT := $(patsubst %/lib/libLLVMDemangle.a,%,$(LLVM_DEMANGLE_LIB))
+DEMANGLE_CXXFLAGS := -DMACNV_USE_LLVM_DEMANGLE -I$(LLVM_DEMANGLE_ROOT)/include
+DEMANGLE_LIBS := $(LLVM_DEMANGLE_LIB)
+else
+DEMANGLE_CXXFLAGS :=
+DEMANGLE_LIBS :=
+endif
 
 ifeq ($(UNAME_S),Darwin)
 LDFLAGS_HEADERPAD := -Wl,-headerpad_max_install_names
 DYLIB_EXT := dylib
 DYLIB_FLAG = -dynamiclib -install_name @rpath/$(1) $(LDFLAGS_HEADERPAD)
 BIN_RPATH := -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/../../lib -Wl,-rpath,@loader_path/../lib -Wl,-rpath,@loader_path $(LDFLAGS_HEADERPAD)
+CXX_STDLIB := -lc++
 else
 LDFLAGS_HEADERPAD :=
 DYLIB_EXT := so
 DYLIB_FLAG = -shared -Wl,-soname,$(1)
 BIN_RPATH := -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib' -Wl,-rpath,'$$ORIGIN'
+CXX_STDLIB := -lstdc++
 endif
-
 BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
 
 TINYNV_SRCS := \
@@ -60,6 +77,8 @@ TINYNV_ASAN_OBJS := $(TINYNV_SRCS:%.c=$(ASAN_DIR)/%.o)
 
 LIBWIRE := $(BUILD_DIR)/libmacnv_wire.$(DYLIB_EXT)
 LIBCUDA := $(BUILD_DIR)/libcuda.$(DYLIB_EXT)
+LIBCUDART := $(BUILD_DIR)/libcudart.$(DYLIB_EXT)
+LIBCUBLAS := $(BUILD_DIR)/libcublas.$(DYLIB_EXT)
 BIN_MACNVD := $(BUILD_DIR)/macnvd
 BIN_PROBE := $(BUILD_DIR)/macnv-probe
 BIN_STAT := $(BUILD_DIR)/macnv-stat
@@ -72,12 +91,13 @@ ASAN_TESTS := \
 	$(ASAN_DIR)/test_macnv_discover \
 	$(ASAN_DIR)/test_macnvd_cuda \
 	$(ASAN_DIR)/test_macnv_libcuda \
+	$(ASAN_DIR)/test_macnv_libcudart \
+	$(ASAN_DIR)/test_macnv_libcublas \
 	$(ASAN_DIR)/test_macnvd_server
 
 .PHONY: all test test-asan fuzz lint format-check install-prefix clean
 
-all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
-
+all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(LIBCUDART) $(LIBCUBLAS) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
 $(BUILD_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
 $(ASAN_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
 
@@ -97,6 +117,14 @@ $(ASAN_DIR)/src/%.o: src/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) -DMACNV_VERSION='"$(VERSION)"' $(ASAN_FLAGS) -c $< -o $@
 
+$(BUILD_DIR)/src/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_STRICT) $(DEMANGLE_CXXFLAGS) -c $< -o $@
+
+$(ASAN_DIR)/src/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_STRICT) $(DEMANGLE_CXXFLAGS) $(ASAN_FLAGS) -c $< -o $@
+
 $(BUILD_DIR)/libtinynv.a: $(TINYNV_OBJS)
 	@mkdir -p $(@D)
 	ar rcs $@ $^
@@ -112,6 +140,14 @@ $(LIBWIRE): $(BUILD_DIR)/src/macnv_wire.o
 $(LIBCUDA): $(BUILD_DIR)/src/libcuda.o $(LIBWIRE)
 	@mkdir -p $(@D)
 	$(CC) $(call DYLIB_FLAG,libcuda.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcuda.o -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+
+$(LIBCUDART): $(BUILD_DIR)/src/libcudart.o $(BUILD_DIR)/src/cudart_fatbin.o $(BUILD_DIR)/src/cudart_demangle.o $(LIBCUDA)
+	@mkdir -p $(@D)
+	$(CC) $(call DYLIB_FLAG,libcudart.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcudart.o $(BUILD_DIR)/src/cudart_fatbin.o $(BUILD_DIR)/src/cudart_demangle.o $(DEMANGLE_LIBS) -L$(BUILD_DIR) -lcuda -lpthread $(CXX_STDLIB) -o $@
+
+$(LIBCUBLAS): $(BUILD_DIR)/src/libcublas.o $(LIBCUDA)
+	@mkdir -p $(@D)
+	$(CC) $(call DYLIB_FLAG,libcublas.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcublas.o -L$(BUILD_DIR) -lcuda -lpthread -o $@
 
 $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
 	@mkdir -p $(@D)
@@ -157,6 +193,14 @@ $(ASAN_DIR)/test_macnv_libcuda: tests/test_macnv_libcuda.c $(ASAN_DIR)/src/libcu
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
+$(ASAN_DIR)/test_macnv_libcudart: tests/test_macnv_libcudart.c $(ASAN_DIR)/src/libcudart.o $(ASAN_DIR)/src/cudart_fatbin.o $(ASAN_DIR)/src/cudart_demangle.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) $(DEMANGLE_LIBS) -lpthread $(CXX_STDLIB) -o $@
+
+$(ASAN_DIR)/test_macnv_libcublas: tests/test_macnv_libcublas.c $(ASAN_DIR)/src/libcublas.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
 $(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
@@ -180,7 +224,7 @@ lint:
 
 format-check:
 	@if command -v clang-format >/dev/null 2>&1; then \
-		files="$$(find src include tests -maxdepth 2 -name '*.[ch]' -not -path 'src/tinynv/*' 2>/dev/null)"; \
+		files="$$(find src include tests -maxdepth 2 \( -name '*.[ch]' -o -name '*.cpp' \) -not -path 'src/tinynv/*' 2>/dev/null)"; \
 		if [ -n "$$files" ]; then clang-format --dry-run --Werror $$files; fi; \
 	fi
 

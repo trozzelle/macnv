@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 #
 # scripts/macnv-nvcc.sh — macOS arm64 driver for compiling CUDA device code
-# objects (.cubin) for macnv.
+# (.cubin) and split host+device object files (.o) for macnv.
+#
+# Modes:
+#   -cubin (default)            Compile device code to .cubin via nvcc runner.
+#   -c / -o *.o (split mode)    Device pass via nvcc runner (--fatbin) + local
+#                               host pass via Clang (--cuda-host-only) embedding
+#                               the fatbin via -fcuda-include-gpubinary.
 #
 # Runner priority:
 #   1. MACNV_NVCC_SSH=user@host   syncs inputs, runs nvcc remotely over SSH
 #                                 (with ControlPath under /tmp), and streams
-#                                 the .cubin back atomically.
+#                                 the .cubin/.fatbin back atomically.
 #   2. MACNV_CONTAINER_BIN        explicit container CLI path.
 #   3. Apple `container`          local container runtime.
 #   4. `docker`                   local Docker runtime.
@@ -24,6 +30,10 @@
 #   MACNV_CONTAINER_BIN      explicit container CLI path
 #   MACNV_CUDA_IMAGE         container image override
 #   MACNV_CUDA_PLATFORM      optional --platform=<arch> flag for container runtime
+#   MACNV_HOST_CXX           local Clang++ override for split-mode host pass
+#   MACNV_CUDA_SYSROOT       CUDA sysroot override for --cuda-path
+#   MACNV_MACOS_SDK          macOS SDK path override for -isysroot
+#   MACNV_HOME               macnv SDK prefix override
 
 set -euo pipefail
 
@@ -42,18 +52,22 @@ SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd -P)"
 
 usage() {
   cat <<'EOF'
-usage: macnv-nvcc.sh [options] <input.cu|input.hip> -o <out.cubin>
+usage: macnv-nvcc.sh [options] <input.cu|input.hip> -o <out.cubin|out.o>
 
 Options:
   -cubin, --cubin                Compile to CUBIN (default)
+  -c, --compile                  Split host+device compile to Mach-O .o
   -arch=sm_XY, -arch sm_XY,
   --gpu-architecture=sm_XY       Target SM architecture (or "auto")
   -o OUT                         Output file path (required)
   -I DIR                         Add include directory
+  -isystem DIR                   Add system include directory
   -D DEF                         Define preprocessor macro
-  -O N                           Optimization level (default: -O3)
+  -U DEF                         Undefine preprocessor macro
+  -O N                           Optimization level (default: -O3 device / -O2 host)
+  -Xcompiler OPT[,OPT...]        Forward host compiler options
   --print-arch                   Print resolved SM architecture and exit
-  --dry-run                      Print the runner command without executing
+  --dry-run                      Print the runner command(s) without executing
   -h, --help                     Show this help message
 EOF
 }
@@ -177,6 +191,99 @@ abspath() {
   python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$p"
 }
 
+shell_quote() {
+  local s="$1"
+  if [[ -z "$s" ]]; then
+    printf "''"
+  elif [[ "$s" =~ ^[A-Za-z0-9_./:=+,@-]+$ ]]; then
+    printf '%s' "$s"
+  elif [[ "$s" != *"'"* ]]; then
+    printf "'%s'" "$s"
+  else
+    printf '%q' "$s"
+  fi
+}
+
+resolve_host_cxx() {
+  if [[ -n "${MACNV_HOST_CXX:-}" ]]; then
+    if [[ -x "$MACNV_HOST_CXX" ]]; then
+      printf '%s\n' "$MACNV_HOST_CXX"
+      return 0
+    fi
+    if command -v "$MACNV_HOST_CXX" >/dev/null 2>&1; then
+      command -v "$MACNV_HOST_CXX"
+      return 0
+    fi
+    echo "macnv-nvcc: MACNV_HOST_CXX not found or not executable: $MACNV_HOST_CXX" >&2
+    return 1
+  fi
+
+  local cand=""
+  for cand in \
+    /opt/homebrew/opt/llvm/bin/clang++ \
+    /opt/homebrew/opt/llvm*/bin/clang++ \
+    /usr/local/opt/llvm/bin/clang++ \
+    /usr/local/opt/llvm*/bin/clang++; do
+    if [[ -x "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+
+  if command -v clang++ >/dev/null 2>&1; then
+    command -v clang++
+    return 0
+  fi
+
+  echo "macnv-nvcc: no host clang++ found (set MACNV_HOST_CXX or install Homebrew llvm)" >&2
+  return 1
+}
+
+resolve_prefix() {
+  if [[ -n "${MACNV_HOME:-}" ]]; then
+    printf '%s\n' "${MACNV_HOME%/}"
+    return 0
+  fi
+  (cd "$SCRIPT_DIR/.." && pwd -P)
+}
+
+resolve_cuda_sysroot() {
+  local prefix="$1"
+  if [[ -n "${MACNV_CUDA_SYSROOT:-}" ]]; then
+    printf '%s\n' "$MACNV_CUDA_SYSROOT"
+    return 0
+  fi
+  if [[ -d "$prefix/share/macnv/cuda-sysroot" ]]; then
+    printf '%s\n' "$prefix/share/macnv/cuda-sysroot"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -d "$HOME/.local/macnv/share/macnv/cuda-sysroot" ]]; then
+    printf '%s\n' "$HOME/.local/macnv/share/macnv/cuda-sysroot"
+    return 0
+  fi
+  printf '%s\n' "$prefix/share/macnv/cuda-sysroot"
+}
+
+resolve_macos_sdk() {
+  if [[ -n "${MACNV_MACOS_SDK:-}" ]]; then
+    printf '%s\n' "$MACNV_MACOS_SDK"
+    return 0
+  fi
+  local sdk=""
+  if command -v xcrun >/dev/null 2>&1; then
+    sdk="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  fi
+  if [[ -n "$sdk" ]]; then
+    printf '%s\n' "$sdk"
+    return 0
+  fi
+  if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" ]]; then
+    printf '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk\n'
+    return 0
+  fi
+  return 0
+}
+
 if [[ $# -eq 0 ]]; then
   usage >&2
   exit 1
@@ -187,13 +294,17 @@ dry_run=0
 explicit_arch=""
 out_path=""
 saw_cubin=0
+saw_c=0
 saw_opt=0
 saw_x=0
 saw_std=0
 saw_input=0
 expect_arg=""
+pending_flag=""
 
 nvcc_extra_args=()
+host_extra_args=()
+host_inputs=()
 stage_host_paths=()
 stage_rel_names=()
 stage_is_dir=()
@@ -219,6 +330,35 @@ register_path_arg() {
   REGISTERED_PATH="$rel"
 }
 
+append_xcompiler_host_flags() {
+  local raw="$1"
+  local -a parts=()
+  local tok=""
+  IFS=',' read -r -a parts <<< "$raw"
+  if (( ${#parts[@]} > 0 )); then
+    for tok in "${parts[@]}"; do
+      if [[ -n "$tok" ]]; then
+        host_extra_args+=("$tok")
+      fi
+    done
+  fi
+}
+
+append_opt_flag() {
+  local level="$1"
+  local full="-O${level}"
+  host_extra_args+=("$full")
+  case "$level" in
+    s|fast|z)
+      nvcc_extra_args+=("-O3")
+      ;;
+    *)
+      nvcc_extra_args+=("$full")
+      ;;
+  esac
+  saw_opt=1
+}
+
 for arg in "$@"; do
   if [[ -n "$expect_arg" ]]; then
     case "$expect_arg" in
@@ -231,20 +371,43 @@ for arg in "$@"; do
       inc)
         register_path_arg "$arg" 1
         nvcc_extra_args+=("-I${REGISTERED_PATH}")
+        host_extra_args+=("-I${arg}")
+        ;;
+      isystem)
+        register_path_arg "$arg" 1
+        nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
+        host_extra_args+=("-isystem" "${arg}")
         ;;
       def)
         nvcc_extra_args+=("-D${arg}")
+        host_extra_args+=("-D${arg}")
+        ;;
+      undef)
+        nvcc_extra_args+=("-U${arg}")
+        host_extra_args+=("-U${arg}")
         ;;
       opt)
-        nvcc_extra_args+=("-O${arg}")
-        saw_opt=1
+        append_opt_flag "$arg"
+        ;;
+      std)
+        nvcc_extra_args+=("-std=${arg}")
+        host_extra_args+=("-std=${arg}")
+        saw_std=1
         ;;
       x)
         nvcc_extra_args+=("-x" "$arg")
         saw_x=1
         ;;
+      xcompiler)
+        nvcc_extra_args+=("$pending_flag" "$arg")
+        append_xcompiler_host_flags "$arg"
+        ;;
+      nvcc_pair)
+        nvcc_extra_args+=("$pending_flag" "$arg")
+        ;;
     esac
     expect_arg=""
+    pending_flag=""
     continue
   fi
 
@@ -268,6 +431,9 @@ for arg in "$@"; do
     -cubin|--cubin)
       saw_cubin=1
       ;;
+    -c|--compile)
+      saw_c=1
+      ;;
     -arch=*)
       explicit_arch="${arg#-arch=}"
       ;;
@@ -286,30 +452,81 @@ for arg in "$@"; do
     -I*)
       register_path_arg "${arg#-I}" 1
       nvcc_extra_args+=("-I${REGISTERED_PATH}")
+      host_extra_args+=("$arg")
+      ;;
+    -isystem)
+      expect_arg="isystem"
+      ;;
+    -isystem=*)
+      isys_dir="${arg#*=}"
+      register_path_arg "$isys_dir" 1
+      nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
+      host_extra_args+=("-isystem" "$isys_dir")
       ;;
     -D)
       expect_arg="def"
       ;;
     -D*)
       nvcc_extra_args+=("$arg")
+      host_extra_args+=("$arg")
+      ;;
+    -U)
+      expect_arg="undef"
+      ;;
+    -U*)
+      nvcc_extra_args+=("$arg")
+      host_extra_args+=("$arg")
       ;;
     -O)
       expect_arg="opt"
       ;;
     -O*)
-      nvcc_extra_args+=("$arg")
-      saw_opt=1
+      append_opt_flag "${arg#-O}"
       ;;
     -x)
       expect_arg="x"
       ;;
     -std=*|--std=*)
       nvcc_extra_args+=("$arg")
+      host_extra_args+=("-std=${arg#*=}")
       saw_std=1
+      ;;
+    -std|--std)
+      expect_arg="std"
+      ;;
+    -Xcompiler=*|--compiler-options=*)
+      nvcc_extra_args+=("$arg")
+      append_xcompiler_host_flags "${arg#*=}"
+      ;;
+    -Xcompiler,*)
+      nvcc_extra_args+=("$arg")
+      append_xcompiler_host_flags "${arg#-Xcompiler,}"
+      ;;
+    -Xcompiler|--compiler-options)
+      expect_arg="xcompiler"
+      pending_flag="$arg"
+      ;;
+    -gencode=*|--generate-code=*|--ptxas-options=*|-ptxas-options=*|-Xptxas=*|-Xptxas,*|--diag-suppress=*|-diag-suppress=*|-rdc=*|--rdc=*|--relocatable-device-code=*|-maxrregcount=*|--maxrregcount=*)
+      nvcc_extra_args+=("$arg")
+      ;;
+    -gencode|--generate-code|--ptxas-options|-ptxas-options|-Xptxas|--diag-suppress|-diag-suppress|--relocatable-device-code|-rdc|-maxrregcount|--maxrregcount)
+      expect_arg="nvcc_pair"
+      pending_flag="$arg"
+      ;;
+    --use_fast_math|-use_fast_math|--expt-relaxed-constexpr|-expt-relaxed-constexpr|--expt-extended-lambda|-expt-extended-lambda|--extended-lambda|-extended-lambda|-lineinfo|--lineinfo|-G|--device-debug|-fatbin|--fatbin|-ptx|--ptx|-dc|--device-c|-dw|--device-w)
+      nvcc_extra_args+=("$arg")
+      ;;
+    -fPIC|-fpic|-fPIE|-fpie|-fno-*|-fvisibility=*|-ffast-math|-pthread|-W*)
+      host_extra_args+=("$arg")
+      ;;
+    -w|-g|-g0|-g1|-g2|-g3)
+      nvcc_extra_args+=("$arg")
+      host_extra_args+=("$arg")
       ;;
     *.cu|*.hip|*.c|*.cc|*.cpp)
       register_path_arg "$arg" 0
       nvcc_extra_args+=("$REGISTERED_PATH")
+      host_inputs+=("$arg")
       saw_input=1
       ;;
     *)
@@ -335,15 +552,25 @@ if (( ! saw_input )); then
   exit 1
 fi
 if [[ -z "$out_path" ]]; then
-  echo "macnv-nvcc: missing required -o <output.cubin>" >&2
+  echo "macnv-nvcc: missing required -o <output>" >&2
   exit 1
+fi
+
+split_mode=0
+if (( saw_c )) || [[ "$out_path" == *.o && "$saw_cubin" -eq 0 ]]; then
+  split_mode=1
 fi
 
 cmd_args=()
 if (( ! saw_x )); then
   cmd_args+=("-x" "cu")
 fi
-cmd_args+=("-cubin" "-arch=${resolved_arch}")
+if (( split_mode )); then
+  arch_num="${resolved_arch#sm_}"
+  cmd_args+=("--fatbin" "-gencode" "arch=compute_${arch_num},code=${resolved_arch}")
+else
+  cmd_args+=("-cubin" "-arch=${resolved_arch}")
+fi
 if (( ! saw_std )); then
   cmd_args+=("-std=c++17")
 fi
@@ -353,12 +580,104 @@ fi
 if (( ${#nvcc_extra_args[@]} > 0 )); then
   cmd_args+=("${nvcc_extra_args[@]}")
 fi
-# Mark saw_cubin as intentionally referenced (always emitted above).
-: "$saw_cubin"
 
 out_abs="$(abspath "$out_path")"
 out_dir="$(dirname "$out_abs")"
 out_base="$(basename "$out_abs")"
+
+host_cxx=""
+prefix=""
+cuda_sysroot=""
+macos_sdk=""
+fatbin_dir=""
+fatbin_tmp=""
+host_cmd=()
+
+if (( split_mode )); then
+  host_cxx="$(resolve_host_cxx)"
+  prefix="$(resolve_prefix)"
+  cuda_sysroot="$(resolve_cuda_sysroot "$prefix")"
+  macos_sdk="$(resolve_macos_sdk)"
+
+  if (( dry_run )); then
+    fatbin_tmp="/tmp/macnv-nvcc.XXXXXX/device.fatbin"
+  else
+    fatbin_dir="$(mktemp -d "${TMPDIR:-/tmp}/macnv-nvcc-fatbin.XXXXXX")"
+    fatbin_tmp="${fatbin_dir}/device.fatbin"
+  fi
+
+  host_cmd=(
+    "$host_cxx"
+    -x cuda
+    --cuda-host-only
+    "--offload-arch=${resolved_arch}"
+    "--cuda-path=${cuda_sysroot}"
+    -nocudalib
+    -Wno-unknown-cuda-version
+  )
+  if [[ -n "$macos_sdk" ]]; then
+    host_cmd+=(-isysroot "$macos_sdk")
+  fi
+  host_cmd+=("-I${prefix}/include")
+  if [[ -d "${cuda_sysroot}/include/cccl" ]]; then
+    host_cmd+=("-I${cuda_sysroot}/include/cccl")
+  fi
+  if (( ! saw_std )); then
+    host_cmd+=("-std=c++17")
+  fi
+  if (( ! saw_opt )); then
+    host_cmd+=("-O2")
+  fi
+  if (( ${#host_extra_args[@]} > 0 )); then
+    host_cmd+=("${host_extra_args[@]}")
+  fi
+  host_cmd+=(
+    -Xclang -fcuda-include-gpubinary
+    -Xclang "$fatbin_tmp"
+    -c "${host_inputs[@]}"
+    -o "$out_abs"
+  )
+fi
+
+local_tmp=""
+stage_dir=""
+remote_dir=""
+ssh_opts=()
+# shellcheck disable=SC2329
+cleanup_all() {
+  if [[ -n "${local_tmp:-}" && -f "$local_tmp" ]]; then
+    rm -f "$local_tmp"
+  fi
+  if [[ -n "${fatbin_dir:-}" && -d "$fatbin_dir" ]]; then
+    rm -rf "$fatbin_dir"
+  fi
+  if [[ -n "${stage_dir:-}" && -d "$stage_dir" ]]; then
+    rm -rf "$stage_dir"
+  fi
+  if [[ -n "${remote_dir:-}" && -n "${MACNV_NVCC_SSH:-}" ]]; then
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "rm -rf '$remote_dir'" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_all EXIT
+
+print_host_dry_run() {
+  printf '[host]'
+  for a in "${host_cmd[@]}"; do
+    printf ' %s' "$(shell_quote "$a")"
+  done
+  printf '\n'
+}
+
+run_host_pass() {
+  mkdir -p "$out_dir"
+  if ! "${host_cmd[@]}"; then
+    if [[ ! -f "${cuda_sysroot}/include/cuda_runtime.h" ]]; then
+      echo "macnv-nvcc: hint: CUDA sysroot headers not found at ${cuda_sysroot}; run fetch-cuda-headers.sh" >&2
+    fi
+    return 1
+  fi
+}
 
 if [[ -n "${MACNV_NVCC_SSH:-}" ]]; then
   nvcc_remote="${MACNV_NVCC_REMOTE_BIN:-nvcc}"
@@ -374,38 +693,30 @@ if [[ -n "${MACNV_NVCC_SSH:-}" ]]; then
   )
   quoted_args=""
   for a in "${cmd_args[@]}"; do
-    quoted_args+=" $(printf '%q' "$a")"
+    quoted_args+=" $(shell_quote "$a")"
   done
 
   if (( dry_run )); then
-    printf 'ssh'
-    for o in "${ssh_opts[@]}"; do
-      printf ' %q' "$o"
-    done
-    printf ' %q %q\n' \
-      "$MACNV_NVCC_SSH" \
-      "cd /tmp/macnv-nvcc.XXXXXX && ${nvcc_remote}${quoted_args} -o /tmp/macnv-nvcc.XXXXXX/out.cubin"
+    if (( split_mode )); then
+      printf '[device] ssh'
+      for o in "${ssh_opts[@]}"; do
+        printf ' %s' "$(shell_quote "$o")"
+      done
+      printf ' %s %s\n' \
+        "$(shell_quote "$MACNV_NVCC_SSH")" \
+        "$(shell_quote "cd /tmp/macnv-nvcc.XXXXXX && ${nvcc_remote}${quoted_args} -o /tmp/macnv-nvcc.XXXXXX/out.fatbin")"
+      print_host_dry_run
+    else
+      printf 'ssh'
+      for o in "${ssh_opts[@]}"; do
+        printf ' %s' "$(shell_quote "$o")"
+      done
+      printf ' %s %s\n' \
+        "$(shell_quote "$MACNV_NVCC_SSH")" \
+        "$(shell_quote "cd /tmp/macnv-nvcc.XXXXXX && ${nvcc_remote}${quoted_args} -o /tmp/macnv-nvcc.XXXXXX/out.cubin")"
+    fi
     exit 0
   fi
-
-  mkdir -p "$out_dir"
-  local_tmp="${out_abs}.tmp.$$"
-  stage_dir=""
-  remote_dir=""
-  # shellcheck disable=SC2329
-  cleanup_ssh() {
-    if [[ -n "${local_tmp:-}" && -f "$local_tmp" ]]; then
-      rm -f "$local_tmp"
-    fi
-    if [[ -n "${stage_dir:-}" && -d "$stage_dir" ]]; then
-      rm -rf "$stage_dir"
-    fi
-    if [[ -n "${remote_dir:-}" ]]; then
-      # shellcheck disable=SC2029
-      ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "rm -rf '$remote_dir'" >/dev/null 2>&1 || true
-    fi
-  }
-  trap cleanup_ssh EXIT
 
   remote_dir="$(ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "mktemp -d /tmp/macnv-nvcc.XXXXXX")"
   stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/macnv-nvcc-stage.XXXXXX")"
@@ -421,14 +732,25 @@ if [[ -n "${MACNV_NVCC_SSH:-}" ]]; then
   # shellcheck disable=SC2029
   tar -C "$stage_dir" -cf - _stage | ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "tar -xf - -C '$remote_dir'"
 
-  # shellcheck disable=SC2029
-  ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" \
-    "cd '$remote_dir' && ${nvcc_remote}${quoted_args} -o '$remote_dir/out.cubin'"
-  # shellcheck disable=SC2029
-  ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "cat '$remote_dir/out.cubin'" > "$local_tmp"
-  chmod 0644 "$local_tmp"
-  mv -f "$local_tmp" "$out_abs"
-  local_tmp=""
+  if (( split_mode )); then
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" \
+      "cd '$remote_dir' && ${nvcc_remote}${quoted_args} -o '$remote_dir/out.fatbin'"
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "cat '$remote_dir/out.fatbin'" > "$fatbin_tmp"
+    run_host_pass
+  else
+    mkdir -p "$out_dir"
+    local_tmp="${out_abs}.tmp.$$"
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" \
+      "cd '$remote_dir' && ${nvcc_remote}${quoted_args} -o '$remote_dir/out.cubin'"
+    # shellcheck disable=SC2029
+    ssh "${ssh_opts[@]}" "$MACNV_NVCC_SSH" "cat '$remote_dir/out.cubin'" > "$local_tmp"
+    chmod 0644 "$local_tmp"
+    mv -f "$local_tmp" "$out_abs"
+    local_tmp=""
+  fi
   exit 0
 fi
 
@@ -445,41 +767,57 @@ else
 fi
 
 cuda_image="${MACNV_CUDA_IMAGE:-$(default_cuda_image "$resolved_arch")}"
-local_tmp="${out_abs}.tmp.$$"
-tmp_name="${out_base}.tmp.$$"
 
 run_args=(run --rm)
 if [[ -n "${MACNV_CUDA_PLATFORM:-}" ]]; then
   run_args+=("--platform=${MACNV_CUDA_PLATFORM}")
 fi
-run_args+=(-v "$out_dir:/out:rw")
+
+if (( split_mode )); then
+  device_mount_dir="${fatbin_dir:-/tmp/macnv-nvcc.XXXXXX}"
+  device_out_name="device.fatbin"
+  run_args+=(-v "${device_mount_dir}:/out:rw")
+else
+  local_tmp="${out_abs}.tmp.$$"
+  tmp_name="${out_base}.tmp.$$"
+  run_args+=(-v "$out_dir:/out:rw")
+  device_out_name="$tmp_name"
+fi
+
 for ((i = 0; i < ${#stage_host_paths[@]}; i++)); do
   run_args+=(-v "${stage_host_paths[$i]}:/work/${stage_rel_names[$i]}:ro")
 done
 run_args+=(
   -w /work
   "$cuda_image"
-  nvcc "${cmd_args[@]}" -o "/out/$tmp_name"
+  nvcc "${cmd_args[@]}" -o "/out/${device_out_name}"
 )
 
 if (( dry_run )); then
-  printf '%q' "$container_bin"
-  for a in "${run_args[@]}"; do
-    printf ' %q' "$a"
-  done
-  printf '\n'
+  if (( split_mode )); then
+    printf '[device] %s' "$(shell_quote "$container_bin")"
+    for a in "${run_args[@]}"; do
+      printf ' %s' "$(shell_quote "$a")"
+    done
+    printf '\n'
+    print_host_dry_run
+  else
+    printf '%s' "$(shell_quote "$container_bin")"
+    for a in "${run_args[@]}"; do
+      printf ' %s' "$(shell_quote "$a")"
+    done
+    printf '\n'
+  fi
   exit 0
 fi
 
-mkdir -p "$out_dir"
-cleanup_container() {
-  if [[ -n "${local_tmp:-}" && -f "$local_tmp" ]]; then
-    rm -f "$local_tmp"
-  fi
-}
-trap cleanup_container EXIT
-
-"$container_bin" "${run_args[@]}"
-chmod 0644 "$local_tmp"
-mv -f "$local_tmp" "$out_abs"
-local_tmp=""
+if (( split_mode )); then
+  "$container_bin" "${run_args[@]}"
+  run_host_pass
+else
+  mkdir -p "$out_dir"
+  "$container_bin" "${run_args[@]}"
+  chmod 0644 "$local_tmp"
+  mv -f "$local_tmp" "$out_abs"
+  local_tmp=""
+fi

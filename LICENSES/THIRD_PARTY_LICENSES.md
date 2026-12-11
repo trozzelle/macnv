@@ -4,12 +4,11 @@
 
 ## Vendored Components
 
-### `Davinchy/macuda` (`src/tinynv/`)
+### `Davinchy/macuda` (`src/tinynv/`, `src/kernels/`, `share/macnv/kernels/`)
 - **Source:** `https://github.com/Davinchy/macuda` (pinned commit `e797e313654ad1c7dd86d60667751ab3872c3a12`)
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2026 Antonio Torres
-- **Notice:** `libtinynv` (`src/tinynv/`) is derived from `Davinchy/macuda` (`cuda-shim/libtinynv`), which is a C port of the userspace NVIDIA driver in `tinygrad` (`tinygrad/runtime/ops_nv.py`).
-
+- **Notice:** `libtinynv` (`src/tinynv/`) is derived from `Davinchy/macuda` (`cuda-shim/libtinynv`), which is a C port of the userspace NVIDIA driver in `tinygrad` (`tinygrad/runtime/ops_nv.py`). The 2D copy and GEMM device kernels (`src/kernels/copy2d.cu`, `src/kernels/gemm.cu`, and prebuilt `.cubin` objects under `share/macnv/kernels/`) are vendored from `Davinchy/macuda` (`cuda-shim/libtinycudart` and `cuda-shim/libtinycublas`).
 ### `tinygrad`
 - **Source:** `https://github.com/tinygrad/tinygrad`
 - **License:** MIT License

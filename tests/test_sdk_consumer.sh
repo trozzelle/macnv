@@ -21,13 +21,23 @@ d = json.loads(raw)
 assert d["installed"] is True, d
 assert d["prefix"] == prefix, d
 assert d["libs"]["cuda"].startswith(prefix + "/lib/libcuda."), d
+assert d["libs"]["cudart"].startswith(prefix + "/lib/libcudart."), d
+assert d["libs"]["cublas"].startswith(prefix + "/lib/libcublas."), d
 assert d["libs"]["wire"].startswith(prefix + "/lib/libmacnv_wire."), d
 assert d["nvcc"] == prefix + "/bin/macnv-nvcc", d
 PYEOF
 
+# 1b. Prebuilt kernels and header fetcher staged in relocated prefix
+for k in copy2d.sm_86.cubin copy2d.sm_120.cubin gemm.sm_86.cubin gemm.sm_120.cubin; do
+  [[ -f "$PREFIX_B/share/macnv/kernels/$k" ]] || { echo "missing staged kernel: $k" >&2; exit 1; }
+done
+[[ -x "$PREFIX_B/bin/macnv-fetch-cuda-headers" ]] || { echo "missing macnv-fetch-cuda-headers" >&2; exit 1; }
+
 # 2. C consumer via pkg-config (no DYLD_LIBRARY_PATH)
 cat > "$TMP/consumer.c" <<'EOF'
 #include <macnv/cuda_driver.h>
+#include <macnv/cuda_runtime.h>
+#include <macnv/cublas_v2.h>
 #include <macnv/discover.h>
 #include <assert.h>
 #include <stdio.h>
@@ -37,9 +47,13 @@ int main(void) {
   const char *name = NULL;
   assert(cuGetErrorName(CUDA_SUCCESS, &name) == CUDA_SUCCESS);
   assert(name != NULL && strcmp(name, "CUDA_SUCCESS") == 0);
+  assert(strcmp(cudaGetErrorName(cudaSuccess), "cudaSuccess") == 0);
+  assert(strcmp(cublasGetStatusName(CUBLAS_STATUS_SUCCESS), "CUBLAS_STATUS_SUCCESS") == 0);
   struct macnv_discovery d;
   assert(macnv_discover(&d) == 0);
   assert(d.cuda_lib[0] != '\0');
+  assert(d.cudart_lib[0] != '\0');
+  assert(d.cublas_lib[0] != '\0');
   puts("sdk_consumer_ok");
   return 0;
 }
@@ -49,7 +63,7 @@ if command -v pkg-config >/dev/null 2>&1; then
   # shellcheck disable=SC2046
   PKG_CONFIG_PATH="$PREFIX_B/lib/pkgconfig" \
     cc -std=c11 -Wall -Wextra -Werror "$TMP/consumer.c" \
-    $(PKG_CONFIG_PATH="$PREFIX_B/lib/pkgconfig" pkg-config --cflags --libs macnv-cuda macnv-wire) \
+    $(PKG_CONFIG_PATH="$PREFIX_B/lib/pkgconfig" pkg-config --cflags --libs macnv-cudart macnv-cublas macnv-cuda macnv-wire) \
     -o "$TMP/consumer_pc"
   OUT="$(MACNV_HOME="$PREFIX_B" "$TMP/consumer_pc")"
   [[ "$OUT" == "sdk_consumer_ok" ]] || { echo "unexpected pkg-config output: $OUT" >&2; exit 1; }
@@ -64,7 +78,7 @@ cmake_minimum_required(VERSION 3.20)
 project(macnv_consumer C)
 find_package(macnv REQUIRED)
 add_executable(consumer main.c)
-target_link_libraries(consumer PRIVATE macnv::cuda macnv::wire)
+target_link_libraries(consumer PRIVATE macnv::cudart macnv::cublas macnv::cuda macnv::wire)
 EOF
   cmake -S "$TMP/cmake_proj" -B "$TMP/cmake_build" -DCMAKE_PREFIX_PATH="$PREFIX_B" >/dev/null
   cmake --build "$TMP/cmake_build" >/dev/null
@@ -72,13 +86,27 @@ EOF
   [[ "$OUT" == "sdk_consumer_ok" ]] || { echo "unexpected CMake output: $OUT" >&2; exit 1; }
 fi
 
-# 4. macOS Homebrew-style install_name_tool headerpad check
+# 4. macOS Homebrew-style install_name_tool headerpad & zero-Homebrew-dylib check
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  LONG_ID="/opt/homebrew/Cellar/macnv/0.1.0-relocation-check-long-path-padding/libexec/lib/libcuda.dylib"
-  cp "$PREFIX_B/lib/libcuda.dylib" "$TMP/libcuda_pad.dylib"
-  install_name_tool -id "$LONG_ID" "$TMP/libcuda_pad.dylib"
-  cp "$PREFIX_B/lib/libmacnv_wire.dylib" "$TMP/libwire_pad.dylib"
-  install_name_tool -id "${LONG_ID/libcuda/libmacnv_wire}" "$TMP/libwire_pad.dylib"
+  for lib in libcuda libcudart libcublas libmacnv_wire; do
+    LONG_ID="/opt/homebrew/Cellar/macnv/0.1.0-relocation-check-long-path-padding/libexec/lib/${lib}.dylib"
+    cp "$PREFIX_B/lib/${lib}.dylib" "$TMP/${lib}_pad.dylib"
+    install_name_tool -id "$LONG_ID" "$TMP/${lib}_pad.dylib"
+    DEPS="$(otool -L "$PREFIX_B/lib/${lib}.dylib" | tail -n +2)"
+    if echo "$DEPS" | grep -E '/opt/homebrew|/usr/local/opt|'"$ROOT" >/dev/null; then
+      echo "FAIL: non-relocatable dependency in ${lib}.dylib:" >&2
+      echo "$DEPS" >&2
+      exit 1
+    fi
+  done
+  # Verify libcudart and libcublas depend on @rpath/libcuda.dylib and NOT libmacnv_wire.dylib
+  for lib in libcudart libcublas; do
+    DEPS="$(otool -L "$PREFIX_B/lib/${lib}.dylib" | tail -n +2)"
+    echo "$DEPS" | grep -q '@rpath/libcuda.dylib' || { echo "FAIL: ${lib}.dylib missing @rpath/libcuda.dylib" >&2; exit 1; }
+    if echo "$DEPS" | grep -q 'libmacnv_wire'; then
+      echo "FAIL: ${lib}.dylib must not link libmacnv_wire directly" >&2
+      exit 1
+    fi
+  done
 fi
-
 echo "test_sdk_consumer: PASS"

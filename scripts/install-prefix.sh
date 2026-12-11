@@ -21,6 +21,7 @@ mkdir -p \
   "$PREFIX/lib/cmake/macnv" \
   "$PREFIX/include/macnv" \
   "$PREFIX/share/macnv/python" \
+  "$PREFIX/share/macnv/kernels" \
   "$PREFIX/share/macnv/licenses"
 
 # Binaries & scripts
@@ -28,7 +29,7 @@ mkdir -p \
 [[ -f "$BUILD_DIR/macnv-probe" ]] && install -m 0755 "$BUILD_DIR/macnv-probe" "$PREFIX/libexec/macnv/macnv-probe"
 [[ -f "$BUILD_DIR/macnv-stat" ]] && install -m 0755 "$BUILD_DIR/macnv-stat" "$PREFIX/bin/macnv-stat"
 [[ -f "scripts/macnv-nvcc.sh" ]] && install -m 0755 "scripts/macnv-nvcc.sh" "$PREFIX/bin/macnv-nvcc"
-
+[[ -f "scripts/fetch-cuda-headers.sh" ]] && install -m 0755 "scripts/fetch-cuda-headers.sh" "$PREFIX/bin/macnv-fetch-cuda-headers"
 # Libraries
 for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
   if [[ -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
@@ -39,6 +40,11 @@ done
 # Public headers
 for hdr in include/macnv/*.h; do
   [[ -f "$hdr" ]] && install -m 0644 "$hdr" "$PREFIX/include/macnv/$(basename "$hdr")"
+done
+
+# Prebuilt device kernels
+for cubin in share/macnv/kernels/*.cubin; do
+  [[ -f "$cubin" ]] && install -m 0644 "$cubin" "$PREFIX/share/macnv/kernels/$(basename "$cubin")"
 done
 
 # Python discovery, licenses, VERSION
@@ -72,6 +78,34 @@ Version: $VERSION
 Requires.private: macnv-wire
 Cflags: -I\${includedir}
 Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcuda
+EOF
+
+cat > "$PREFIX/lib/pkgconfig/macnv-cudart.pc" <<EOF
+prefix=\${pcfiledir}/../..
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: macnv-cudart
+Description: macnv CUDA Runtime API over libcuda
+Version: $VERSION
+Requires.private: macnv-cuda
+Cflags: -I\${includedir}
+Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcudart
+EOF
+
+cat > "$PREFIX/lib/pkgconfig/macnv-cublas.pc" <<EOF
+prefix=\${pcfiledir}/../..
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: macnv-cublas
+Description: macnv cuBLAS v2 API over libcuda
+Version: $VERSION
+Requires.private: macnv-cuda
+Cflags: -I\${includedir}
+Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcublas
 EOF
 
 # Relocatable CMake config (symlink-safe REALPATH resolution)
@@ -109,6 +143,28 @@ if(NOT TARGET macnv::cuda AND EXISTS "${MACNV_LIB_DIR}/libcuda.${_macnv_ext}")
     set_property(TARGET macnv::cuda APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::wire)
   endif()
 endif()
+
+if(NOT TARGET macnv::cudart AND EXISTS "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}")
+  add_library(macnv::cudart SHARED IMPORTED)
+  set_target_properties(macnv::cudart PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+  )
+  if(TARGET macnv::cuda)
+    set_property(TARGET macnv::cudart APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
+  endif()
+endif()
+
+if(NOT TARGET macnv::cublas AND EXISTS "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}")
+  add_library(macnv::cublas SHARED IMPORTED)
+  set_target_properties(macnv::cublas PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+  )
+  if(TARGET macnv::cuda)
+    set_property(TARGET macnv::cublas APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
+  endif()
+endif()
 EOF
 sed -i.bak "s/@VERSION@/$VERSION/g" "$PREFIX/lib/cmake/macnv/macnvConfig.cmake"
 rm -f "$PREFIX/lib/cmake/macnv/macnvConfig.cmake.bak"
@@ -128,7 +184,9 @@ if [[ "$REGISTER_SDK" == "1" ]]; then
   "cmake_dir": "$ABS_PREFIX/lib/cmake/macnv",
   "libs": {
     "wire": "$ABS_PREFIX/lib/libmacnv_wire.${DYLIB_EXT}",
-    "cuda": "$ABS_PREFIX/lib/libcuda.${DYLIB_EXT}"
+    "cuda": "$ABS_PREFIX/lib/libcuda.${DYLIB_EXT}",
+    "cudart": "$ABS_PREFIX/lib/libcudart.${DYLIB_EXT}",
+    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}"
   }
 }
 EOF
