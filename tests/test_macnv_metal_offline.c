@@ -2,8 +2,9 @@
  * macnv metal offline tests (Apple Silicon, no NVIDIA GPU required): Metal context and
  * device info, wrap validation, 256 KiB shm_open + MAP_SHARED zero-copy MTLBuffers mutated
  * in place by an MSL compute kernel, the FORCE_STAGED A/B baseline, ring attachment with the
- * -EBUSY destroy guard, strict MTLBuffer-release-before-backing_free ordering, and the
- * header-only CUDA adapter against mock driver functions (success and every rollback path).
+ * -EBUSY destroy guard, strict MTLBuffer-release-before-backing_free ordering, destroy waiting for
+ * asynchronous dispatches, and the header-only CUDA adapter against mock driver functions
+ * (success and every rollback path).
  *
  * Link with macnv_metal.mm, macnv_metal_ring.c, -framework Metal -framework Foundation.
  */
@@ -535,6 +536,61 @@ static int test_strict_teardown_order(void)
 	return 0;
 }
 
+struct async_probe {
+	uint32_t expect;
+	size_t mismatches;
+	int calls;
+};
+
+static void async_probe_free(void *backing_ctx, void *cpu_ptr, size_t size)
+{
+	struct async_probe *p = backing_ctx;
+	const uint32_t *w = cpu_ptr;
+	p->calls++;
+	for (size_t i = 0; i < size / sizeof(uint32_t); i++) {
+		if (w[i] != p->expect)
+			p->mismatches++;
+	}
+	munmap(cpu_ptr, size);
+}
+
+/*
+ * Destroying a buffer right after asynchronous dispatches must wait for them: backing_free must
+ * observe every element updated by all of them before it unmaps the memory the GPU wrote.
+ */
+static int test_async_dispatch_destroy_waits(void)
+{
+	macnv_metal_ctx_t *ctx = NULL;
+	CHECK(macnv_metal_ctx_create(&ctx) == 0);
+	macnv_metal_pipeline_t *pipe = NULL;
+	CHECK(macnv_metal_pipeline_compile_msl(ctx, k_affine_msl, "affine_u32", &pipe, NULL, 0u) ==
+	      0);
+
+	const size_t size = 256u * PAGE; /* 4 MiB */
+	const uint32_t elems = (uint32_t)(size / sizeof(uint32_t));
+	for (int iter = 0; iter < 8; iter++) {
+		void *ptr = alloc_shm_slab(size);
+		CHECK(ptr != MAP_FAILED);
+		memset(ptr, 0, size);
+		/* Eight x -> 3x + 1 passes over zero. */
+		struct async_probe probe = {.expect = 3280u};
+		macnv_metal_buf_t *buf = NULL;
+		CHECK(macnv_metal_buf_wrap(ctx, ptr, 0u, size, MACNV_METAL_FLAG_ZERO_COPY_ONLY,
+		                           async_probe_free, &probe, &buf) == 0);
+		uint32_t bias = 1u;
+		for (int k = 0; k < 8; k++)
+			CHECK(macnv_metal_dispatch_1d(ctx, pipe, buf, 0u, &bias, sizeof(bias),
+			                              elems, false) == 0);
+		CHECK(macnv_metal_buf_destroy(buf) == 0);
+		CHECK(probe.calls == 1);
+		CHECK(probe.mismatches == 0u);
+	}
+
+	macnv_metal_pipeline_destroy(pipe);
+	macnv_metal_ctx_destroy(ctx);
+	return 0;
+}
+
 /* ---- Mock CUDA driver for the header-only adapter ---- */
 
 enum mock_alloc_mode {
@@ -760,6 +816,7 @@ int main(void)
 		{"force_staged_baseline", test_force_staged_baseline},
 		{"ring_attach_and_busy_guard", test_ring_attach_and_busy_guard},
 		{"strict_teardown_order", test_strict_teardown_order},
+		{"async_dispatch_destroy_waits", test_async_dispatch_destroy_waits},
 		{"cuda_adapter_success", test_cuda_adapter_success},
 		{"cuda_adapter_rollback", test_cuda_adapter_rollback},
 	};

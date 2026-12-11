@@ -1,6 +1,7 @@
 /*
  * test_macnv_pci_slab.c — Offline ASan/UBSan test for TinyGPU slab-pooled DMA in
- * macnv_pci.c and argument validation for tinynv_map_host_dma / power limits.
+ * macnv_pci.c (daemon-private internal pool vs client-exportable pool, adapter error
+ * propagation) and argument validation for tinynv_map_host_dma / power limits.
  */
 #if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -27,6 +28,7 @@
 struct mock_tgpu {
 	int fd;
 	uint32_t map_calls;
+	bool fail_map; /* answer CMD_MAP_SYSMEM_FD with a failed reply */
 	int open_fds[16];
 	size_t nopen_fds;
 };
@@ -126,6 +128,11 @@ static void *mock_tgpu_thread(void *arg)
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
 		case CMD_MAP_SYSMEM_FD: {
+			if (m->fail_map) {
+				rp.status = 1;
+				assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+				break;
+			}
 			size_t sz = (size_t)rq.arg0;
 			if (sz < 16384u)
 				sz = 16384u;
@@ -160,30 +167,35 @@ static void test_pci_slab_pooling(void)
 	pthread_t tid;
 	assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
 
-	struct macnv_slab_pool_config scfg;
-	memset(&scfg, 0, sizeof(scfg));
-	scfg.initial_slabs = 1;
-	scfg.max_slabs = 4;
-	scfg.slab_size_bytes = 256u * 1024u;
-	scfg.page_size = MACNV_SLAB_PAGE_SIZE;
+	struct macnv_slab_pool_config icfg;
+	memset(&icfg, 0, sizeof(icfg));
+	icfg.initial_slabs = 1;
+	icfg.max_slabs = 4;
+	icfg.slab_size_bytes = 256u * 1024u;
+	icfg.page_size = MACNV_SLAB_PAGE_SIZE;
+	struct macnv_slab_pool_config ccfg = icfg;
+	ccfg.max_slabs = 2;
 
 	struct macnv_tinygpu_selected sel;
 	tinynv_pci_t pci;
 	memset(&sel, 0, sizeof(sel));
 	memset(&pci, 0, sizeof(pci));
 
-	assert(macnv_pci_open_tinygpu_fd_with_slabs(sv[0], "auto", &scfg, &sel, &pci) == 0);
+	assert(macnv_pci_open_tinygpu_fd_with_slabs(sv[0], "auto", &icfg, &ccfg, &sel, &pci) == 0);
 	assert(sel.vendor_id == 0x10deu && sel.device_id == 0x2204u);
 
-	struct macnv_slab_pool *pool = macnv_pci_get_slab_pool(&pci);
-	assert(pool != NULL);
+	struct macnv_slab_pool *pool = macnv_pci_get_internal_slab_pool(&pci);
+	struct macnv_slab_pool *cpool = macnv_pci_get_client_slab_pool(&pci);
+	assert(pool != NULL && cpool != NULL && pool != cpool);
 	size_t slab_sz = 0;
 	int slab_fd = macnv_slab_pool_slab_fd(pool, 0, &slab_sz);
 	assert(slab_fd >= 0 && slab_sz == 256u * 1024u);
 	assert(fcntl(slab_fd, F_GETFD) >= 0);
+	int client_fd = macnv_slab_pool_slab_fd(cpool, 0, NULL);
+	assert(client_fd >= 0 && client_fd != slab_fd);
 
 	/* 200 alloc/free cycles of 160 KiB (crossing the 128 KiB segment boundary!) must reuse
-	 * the single pre-allocated slab and never issue another CMD_MAP_SYSMEM_FD RPC. */
+	 * the single pre-allocated internal slab and never issue another CMD_MAP_SYSMEM_FD RPC. */
 	for (int i = 0; i < 200; ++i) {
 		tinynv_dma_t dma;
 		memset(&dma, 0, sizeof(dma));
@@ -196,6 +208,7 @@ static void test_pci_slab_pooling(void)
 		assert(dma.pages[31] == 0x80000000ull + 31ull * PAGE_BYTES);
 		assert(dma.pages[32] == 0x90000000ull);
 		assert(dma.pages[39] == 0x90000000ull + 7ull * PAGE_BYTES);
+		assert(macnv_slab_pool_va_to_slab(cpool, dma.va, NULL, NULL, NULL) == -1);
 		memset(dma.va, (int)(i & 0xff), dma.size);
 		pci.dma_free(&pci, &dma);
 	}
@@ -205,10 +218,58 @@ static void test_pci_slab_pooling(void)
 	assert(st.slab_count == 1u);
 	assert(st.used_bytes == 0u);
 	assert(st.alloc_count == 200u && st.free_count == 200u);
+	macnv_slab_pool_get_stats(cpool, &st);
+	assert(st.slab_count == 1u && st.alloc_count == 0u);
+
+	/* Client slabs never alias internal DMA, and exhausting them never starves libtinynv. */
+	struct macnv_slab_alloc_info c0, c1, c2;
+	assert(macnv_slab_pool_alloc_owned(cpool, 7, 256u * 1024u, &c0) == 0);
+	assert(macnv_slab_pool_alloc_owned(cpool, 8, 256u * 1024u, &c1) == 0);
+	assert(macnv_slab_pool_alloc_owned(cpool, 9, 16384u, &c2) == -1);
+	assert(c0.shm_fd != slab_fd && c1.shm_fd != slab_fd && c0.shm_fd != c1.shm_fd);
+	assert(macnv_slab_pool_va_to_slab(pool, c0.cpu_addr, NULL, NULL, NULL) == -1);
+	assert(macnv_slab_pool_va_to_slab(pool, c1.cpu_addr, NULL, NULL, NULL) == -1);
+	tinynv_dma_t dma;
+	memset(&dma, 0, sizeof(dma));
+	assert(pci.dma_alloc(&pci, 64u * 1024u, &dma) == 0);
+	assert(macnv_slab_pool_va_to_slab(pool, dma.va, NULL, NULL, NULL) == 0);
+	pci.dma_free(&pci, &dma);
+	assert(macnv_slab_pool_free(cpool, c0.cpu_addr) == 0);
+	assert(macnv_slab_pool_free(cpool, c1.cpu_addr) == 0);
 
 	pci.close(&pci);
 	assert(pthread_join(tid, NULL) == 0);
-	assert(srv.map_calls == 1u);
+	assert(srv.map_calls == 3u);
+}
+
+/* A failed slab mapping surfaces the transport error instead of a generic -ENOMEM. */
+static void test_pci_slab_pool_error(void)
+{
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+	struct mock_tgpu srv;
+	memset(&srv, 0, sizeof(srv));
+	srv.fd = sv[1];
+	srv.fail_map = true;
+	pthread_t tid;
+	assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+	struct macnv_slab_pool_config cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.initial_slabs = 1;
+	cfg.slab_size_bytes = 256u * 1024u;
+
+	struct macnv_tinygpu_selected sel;
+	tinynv_pci_t pci;
+	memset(&sel, 0, sizeof(sel));
+	memset(&pci, 0, sizeof(pci));
+	assert(macnv_pci_open_tinygpu_fd_with_slabs(sv[0], "auto", NULL, &cfg, &sel, &pci) == -EIO);
+	assert(macnv_pci_get_client_slab_pool(&pci) == NULL);
+
+	close(sv[0]); /* on failure the caller keeps the socket */
+	assert(pthread_join(tid, NULL) == 0);
+	assert(srv.map_calls == 0u);
 }
 
 static void test_tinynv_host_dma_and_power_validation(void)
@@ -244,6 +305,7 @@ static void test_tinynv_host_dma_and_power_validation(void)
 int main(void)
 {
 	test_pci_slab_pooling();
+	test_pci_slab_pool_error();
 	test_tinynv_host_dma_and_power_validation();
 	printf("test_macnv_pci_slab: PASS\n");
 	return 0;

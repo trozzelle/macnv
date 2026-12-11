@@ -6,6 +6,10 @@
  * Zero Metal, CUDA, or macnvd dependencies; see include/macnv/metal_ring.h.
  */
 
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "macnv/metal_ring.h"
 
 #include <errno.h>
@@ -70,27 +74,64 @@ void macnv_metal_barrier_acquire(void)
 #endif
 }
 
-static int deadline_after(uint64_t timeout_ns, struct timespec *out_ts)
+#define RING_NSEC_PER_SEC 1000000000ULL
+/* Cap relative waits at ten years so neither time_t nor Darwin's ns conversion overflows. */
+#define RING_MAX_WAIT_NS (315360000ULL * RING_NSEC_PER_SEC)
+
+static int monotonic_now_ns(uint64_t *out)
 {
 	struct timespec now;
-	if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
 		return -errno;
-
-	uint64_t add_sec = timeout_ns / 1000000000ULL;
-	uint64_t nsec = (uint64_t)now.tv_nsec + timeout_ns % 1000000000ULL;
-	add_sec += nsec / 1000000000ULL;
-	nsec %= 1000000000ULL;
-
-	/* Cap relative waits at ten years so neither time_t nor Darwin's ns conversion overflows. */
-	const uint64_t max_add_sec = 315360000ULL;
-	if (add_sec > max_add_sec) {
-		add_sec = max_add_sec;
-		nsec = 0u;
-	}
-
-	out_ts->tv_sec = now.tv_sec + (time_t)add_sec;
-	out_ts->tv_nsec = (long)nsec;
+	*out = (uint64_t)now.tv_sec * RING_NSEC_PER_SEC + (uint64_t)now.tv_nsec;
 	return 0;
+}
+
+/*
+ * Ring waits time out against CLOCK_MONOTONIC so wall-clock steps never shorten or stretch
+ * them: Darwin waits relative to the remaining monotonic time, elsewhere the condition
+ * variables are bound to CLOCK_MONOTONIC.
+ */
+static int cond_init_monotonic(pthread_cond_t *cv)
+{
+#if defined(__APPLE__)
+	return pthread_cond_init(cv, NULL);
+#else
+	pthread_condattr_t attr;
+	int rc = pthread_condattr_init(&attr);
+	if (rc != 0)
+		return rc;
+	rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	if (rc == 0)
+		rc = pthread_cond_init(cv, &attr);
+	pthread_condattr_destroy(&attr);
+	return rc;
+#endif
+}
+
+/* One wait until the monotonic deadline. Returns a pthread error code (ETIMEDOUT once past). */
+static int cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t deadline_ns)
+{
+	uint64_t now;
+	int rc = monotonic_now_ns(&now);
+	if (rc != 0)
+		return -rc;
+	if (now >= deadline_ns)
+		return ETIMEDOUT;
+#if defined(__APPLE__)
+	uint64_t rem = deadline_ns - now;
+	struct timespec rel = {
+		.tv_sec = (time_t)(rem / RING_NSEC_PER_SEC),
+		.tv_nsec = (long)(rem % RING_NSEC_PER_SEC),
+	};
+	return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+#else
+	struct timespec abs = {
+		.tv_sec = (time_t)(deadline_ns / RING_NSEC_PER_SEC),
+		.tv_nsec = (long)(deadline_ns % RING_NSEC_PER_SEC),
+	};
+	return pthread_cond_timedwait(cv, mu, &abs);
+#endif
 }
 
 /*
@@ -111,13 +152,16 @@ static int wait_head_state(struct macnv_metal_ring *ring, pthread_cond_t *cv, co
 		return 0;
 	}
 
-	struct timespec deadline;
-	int rc = deadline_after(timeout_ns, &deadline);
+	if (timeout_ns > RING_MAX_WAIT_NS)
+		timeout_ns = RING_MAX_WAIT_NS;
+	uint64_t now;
+	int rc = monotonic_now_ns(&now);
 	if (rc != 0)
 		return rc;
+	const uint64_t deadline = now + timeout_ns;
 
 	while (ring->slots[*head].state != want) {
-		rc = pthread_cond_timedwait(cv, &ring->mu, &deadline);
+		rc = cond_wait_until(cv, &ring->mu, deadline);
 		if (ring->slots[*head].state == want)
 			break;
 		if (rc == ETIMEDOUT)
@@ -171,10 +215,10 @@ int macnv_metal_ring_create(uint32_t slot_count, size_t slot_stride, size_t aren
 	int rc = pthread_mutex_init(&ring->mu, NULL);
 	if (rc != 0)
 		goto err_free;
-	rc = pthread_cond_init(&ring->not_full, NULL);
+	rc = cond_init_monotonic(&ring->not_full);
 	if (rc != 0)
 		goto err_mutex;
-	rc = pthread_cond_init(&ring->not_empty, NULL);
+	rc = cond_init_monotonic(&ring->not_empty);
 	if (rc != 0)
 		goto err_not_full;
 

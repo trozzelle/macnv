@@ -52,14 +52,18 @@ struct macnv_driver_sensors {
 };
 
 struct macnvd_cuda_config {
-	const char *tinygpu_sock;  /* TinyGPU.app socket path; NULL/"" selects the default */
-	const char *device_spec;   /* NULL/"auto", "index:N" or "pci:10de:XXXX" */
-	const char *firmware_dir;  /* explicit firmware root, or NULL for the standard search */
-	const char *exe_path;      /* daemon executable path for firmware discovery, or NULL */
-	size_t slab_initial_slabs; /* 0 => default (8) */
-	size_t slab_max_slabs;     /* 0 => default (16) */
+	const char *tinygpu_sock; /* TinyGPU.app socket path; NULL/"" selects the default */
+	const char *device_spec;  /* NULL/"auto", "index:N" or "pci:10de:XXXX" */
+	const char *firmware_dir; /* explicit firmware root, or NULL for the standard search */
+	const char *exe_path;     /* daemon executable path for firmware discovery, or NULL */
+	/* Client-exportable pinned slab pool (MACNV_OP_SLAB_*); libtinynv DMA uses its own pool. */
+	size_t slab_initial_slabs; /* 0 => default (2) */
+	size_t slab_max_slabs;     /* 0 => default (8) */
 	size_t slab_size_bytes;    /* 0 => default (64 MiB) */
 };
+
+/* Largest single MACNV_OP_SLAB_ALLOC request; larger ones fail with -MACNV_LX_ENOMEM. */
+#define MACNV_SLAB_MAX_ALLOC_BYTES (256ull << 20)
 
 struct macnv_driver_slab_alloc {
 	void *drv_handle;
@@ -78,8 +82,8 @@ struct macnv_driver_slab_alloc {
  * Required: init, get_props, mem_info, malloc_dev, free_dev, memcpy_*, memset_dev, module_load,
  * module_unload, get_kernel, launch, stream_create/destroy/sync, event_create/destroy/record/sync.
  * Optional (NULL answers -MACNV_LX_EOPNOTSUPP where the client asked for it): get_global,
- * stream_wait_event, event_query, event_elapsed, graph_*; shutdown, kernel_release and sensors may
- * be NULL as well.
+ * stream_wait_event, event_query, event_elapsed, graph_*, slab_*; shutdown, kernel_release,
+ * sensors and slab_release_owner may be NULL as well.
  */
 struct macnvd_ops {
 	void *ctx;
@@ -123,9 +127,24 @@ struct macnvd_ops {
 	int (*graph_launch)(void *ctx, void *stream, void *graph);
 	int (*graph_destroy)(void *ctx, void *stream, void *graph);
 	int (*sensors)(void *ctx, struct macnv_driver_sensors *out);
-	int (*slab_alloc)(void *ctx, size_t nbytes, uint32_t flags,
+	/*
+	 * Allocate pinned host memory for one client. owner_id is the client's device-unique id:
+	 * the backing slab (and the shm_fd exported for it) must never hold memory of any other
+	 * owner. On success out->drv_handle is owned by the daemon until passed to slab_free.
+	 */
+	int (*slab_alloc)(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
 	                  struct macnv_driver_slab_alloc *out);
+	/*
+	 * Release one allocation. Always consumes drv_handle, even when it returns an error (for
+	 * example a GPU unmap failure, after which the backing memory must be quarantined rather
+	 * than reused): the caller must forget the handle and never pass it again.
+	 */
 	int (*slab_free)(void *ctx, void *drv_handle);
+	/*
+	 * Called once a client is gone and all of its allocations were passed to slab_free: its
+	 * now-empty slabs may be zeroed and handed to other owners.
+	 */
+	void (*slab_release_owner)(void *ctx, uint64_t owner_id);
 	int (*slab_info)(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs);
 	int32_t (*power_get)(void *ctx, struct macnv_power_state_resp *out);
 	int32_t (*power_set)(void *ctx, const struct macnv_power_set_req *req,

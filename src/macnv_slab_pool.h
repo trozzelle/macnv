@@ -95,9 +95,24 @@ int macnv_slab_pool_create(const struct macnv_slab_pool_config *cfg,
                            struct macnv_slab_pool **out);
 void macnv_slab_pool_destroy(struct macnv_slab_pool *pool);
 
-/* Allocates zeroed memory. */
+/* Allocates zeroed memory from slabs not bound to any owner (owner_id 0). */
 int macnv_slab_pool_alloc(struct macnv_slab_pool *pool, size_t size,
                           struct macnv_slab_alloc_info *out);
+/*
+ * Allocates zeroed memory for owner_id. A non-zero owner is served only from slabs already bound
+ * to it, or else from an empty unbound slab (zeroed first if it ever held data) that becomes
+ * bound to it, or else from a newly grown slab. A slab therefore never holds allocations of two
+ * different owners. owner_id 0 behaves like macnv_slab_pool_alloc().
+ */
+int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id, size_t size,
+                                struct macnv_slab_alloc_info *out);
+/*
+ * Unbinds every slab owned by owner_id that holds no live allocation: its usable range is zeroed
+ * and it returns to the unbound set. Slabs that still hold allocations of owner_id stay bound to
+ * it. Freeing an owner's last allocation does not unbind its slabs, because the owner may still
+ * map them; call this once the owner can no longer reach them.
+ */
+void macnv_slab_pool_release_owner(struct macnv_slab_pool *pool, uint64_t owner_id);
 /* cpu_addr must be exactly a cpu_addr returned by alloc and not yet freed. */
 int macnv_slab_pool_free(struct macnv_slab_pool *pool, void *cpu_addr);
 

@@ -3,13 +3,16 @@
  *
  * Input layout:
  *   bytes 0..3  pool config (page size, slab size, initial slabs, max slabs)
- *   rest        a byte stream consumed by both the operation loop (alloc / free / double free /
- *               interior free / va_to_slab / expand_4k_pages) and the in-memory mock slab adapter
- *               (failures, segment counts, lengths, IOVA gaps and injected invalid segments)
+ *   rest        a byte stream consumed by both the operation loop (owned alloc / free / double
+ *               free / interior free / va_to_slab / expand_4k_pages / release_owner) and the
+ *               in-memory mock slab adapter (failures, segment counts, lengths, IOVA gaps and
+ *               injected invalid segments)
  *
- * Every successful allocation is checked for alignment, zeroing, overlap and its first IOVA;
- * expand_4k_pages() results are checked against an independent walk of the mock's segments.
- * All slabs handed to the pool, including rejected ones, must be released by the end.
+ * Every successful allocation is checked for alignment, zeroing, overlap and its first IOVA, and
+ * against a model of slab ownership: a slab never serves two owners until release_owner() frees
+ * it, which must zero it. expand_4k_pages() results are checked against an independent walk of
+ * the mock's segments. All slabs handed to the pool, including rejected ones, must be released
+ * by the end.
  *
  * Build with:  cc -std=c11 -g -fsanitize=fuzzer,address,undefined -Iinclude -Isrc \
  *                 tests/fuzz/fuzz_slab_pool.c src/macnv_slab_pool.c
@@ -193,8 +196,17 @@ static void check_pages(struct mock *m, struct macnv_slab_pool *pool, uint32_t s
 
 struct live_alloc {
 	struct macnv_slab_alloc_info info;
+	uint64_t owner;
 	uint8_t tag;
 };
+
+static size_t live_in_slab(const struct live_alloc *live, size_t nlive, uint32_t slab_id)
+{
+	size_t n = 0;
+	for (size_t i = 0; i < nlive; i++)
+		n += live[i].info.slab_id == slab_id;
+	return n;
+}
 
 static bool filled(const uint8_t *p, size_t len, uint8_t v)
 {
@@ -254,12 +266,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	}
 
 	static struct live_alloc live[FUZZ_MAX_LIVE];
+	static uint64_t slab_owner[MACNV_SLAB_MAX_SLABS]; /* model: 0 = unbound */
+	memset(slab_owner, 0, sizeof(slab_owner));
 	size_t nlive = 0;
 	uint64_t bytes = 0;
 	uint8_t next_tag = 1;
 
 	for (unsigned op_no = 0; op_no < FUZZ_MAX_OPS && in.pos < in.size; op_no++) {
-		uint8_t op = in_u8(&in) % 7u;
+		uint8_t op = in_u8(&in) % 8u;
 		size_t idx = nlive ? in_u8(&in) % nlive : 0;
 		switch (op) {
 		case 0:
@@ -269,14 +283,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			size_t scale = 1u + in_u8(&in) % 8u; /* reach oversized requests */
 			size_t want =
 				1u + ((size_t)in_u16(&in) * scale) % (cfg.slab_size_bytes * 2u);
+			uint64_t owner = in_u8(&in) % 4u;
 			struct macnv_slab_alloc_info a;
-			if (macnv_slab_pool_alloc(pool, want, &a) != 0) {
+			if (macnv_slab_pool_alloc_owned(pool, owner, want, &a) != 0) {
 				if (a.cpu_addr != NULL)
 					abort();
 				break;
 			}
 			check_alloc(&m, pool, cfg.page_size, want, &a, live, nlive);
+			if (a.slab_id >= MACNV_SLAB_MAX_SLABS)
+				abort();
+			/* Bound to another owner, or claimed by an owner while holding data. */
+			if (slab_owner[a.slab_id] != owner &&
+			    (slab_owner[a.slab_id] != 0 ||
+			     live_in_slab(live, nlive, a.slab_id) != 0))
+				abort();
+			slab_owner[a.slab_id] = owner;
 			live[nlive].info = a;
+			live[nlive].owner = owner;
 			live[nlive].tag = next_tag;
 			memset(a.cpu_addr, next_tag, a.alloc_size);
 			next_tag = (uint8_t)(next_tag % 254u + 1u);
@@ -346,6 +370,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			if (unit & 2u)
 				len *= (size_t)MMU;
 			check_pages(&m, pool, sid, off, len, false);
+			break;
+		}
+		case 7: { /* release an owner: its empty slabs are zeroed and unbound */
+			uint64_t owner = 1u + in_u8(&in) % 3u;
+			macnv_slab_pool_release_owner(pool, owner);
+			for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
+				if (slab_owner[sid] != owner || live_in_slab(live, nlive, sid) != 0)
+					continue;
+				if (!filled(mock_for(&m, pool, sid)->mem, cfg.page_size, 0))
+					abort();
+				slab_owner[sid] = 0;
+			}
 			break;
 		}
 		default:

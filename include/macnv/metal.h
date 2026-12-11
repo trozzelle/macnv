@@ -78,9 +78,10 @@ int macnv_metal_buf_retain_user(macnv_metal_buf_t *buf);
 void macnv_metal_buf_release_user(macnv_metal_buf_t *buf);
 
 /*
- * Destroy a wrapped buffer. Returns -EBUSY while active users remain. Otherwise releases
- * the id<MTLBuffer> inside an explicit @autoreleasepool strictly BEFORE invoking
- * backing_free(backing_ctx, cpu_ptr, size).
+ * Destroy a wrapped buffer. Returns -EBUSY while active users remain. Otherwise first waits
+ * for every dispatch committed on it with wait_completed == false, then releases the
+ * id<MTLBuffer> inside an explicit @autoreleasepool strictly BEFORE invoking
+ * backing_free(backing_ctx, cpu_ptr, size). The buffer's context must still be alive.
  */
 int macnv_metal_buf_destroy(macnv_metal_buf_t *buf);
 
@@ -107,7 +108,8 @@ void macnv_metal_pipeline_destroy(macnv_metal_pipeline_t *pipe);
 
 /*
  * Bind `buf` at byte_offset to buffer(0) and optional const_bytes (<= 4096) to buffer(1),
- * then dispatch thread_count threads.
+ * then dispatch thread_count threads. With wait_completed == false the dispatch is only
+ * committed; macnv_metal_buf_destroy() waits for it.
  */
 int macnv_metal_dispatch_1d(macnv_metal_ctx_t *ctx, macnv_metal_pipeline_t *pipe,
                             macnv_metal_buf_t *buf, size_t byte_offset, const void *const_bytes,

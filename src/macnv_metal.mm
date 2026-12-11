@@ -23,6 +23,8 @@
 #include <cstring>
 #include <new>
 
+#include <sched.h>
+
 #if __has_feature(objc_arc)
 #error "macnv_metal.mm must be compiled with -fno-objc-arc"
 #endif
@@ -42,6 +44,7 @@ struct macnv_metal_ctx {
 };
 
 struct macnv_metal_buf {
+	macnv_metal_ctx_t *ctx;
 	void *cpu_ptr;
 	uint64_t nv_gpuva;
 	size_t size;
@@ -50,6 +53,8 @@ struct macnv_metal_buf {
 	macnv_metal_backing_free_fn backing_free;
 	void *backing_ctx;
 	std::atomic<uint32_t> active_users;
+	/* Asynchronous dispatches committed on this buffer whose completion has not run yet. */
+	std::atomic<uint32_t> inflight_dispatches;
 };
 
 struct macnv_metal_pipeline {
@@ -248,6 +253,8 @@ int macnv_metal_buf_wrap(macnv_metal_ctx_t *ctx, void *cpu_ptr, uint64_t nv_gpuv
 	buf->backing_free = backing_free;
 	buf->backing_ctx = backing_ctx;
 	buf->active_users.store(0u, std::memory_order_relaxed);
+	buf->inflight_dispatches.store(0u, std::memory_order_relaxed);
+	buf->ctx = ctx;
 
 	*out_buf = buf;
 	return 0;
@@ -299,6 +306,16 @@ int macnv_metal_buf_destroy(macnv_metal_buf_t *buf)
 		return -EINVAL;
 	if (buf->active_users.load(std::memory_order_acquire) != 0u)
 		return -EBUSY;
+
+	/*
+	 * Asynchronous dispatches may still access the backing memory: drain the queue, then wait
+	 * for their completion handlers, which run shortly after the command buffers complete.
+	 */
+	if (buf->inflight_dispatches.load(std::memory_order_acquire) != 0u) {
+		(void)macnv_metal_queue_wait_idle(buf->ctx);
+		while (buf->inflight_dispatches.load(std::memory_order_acquire) != 0u)
+			sched_yield();
+	}
 
 	/* Release the MTLBuffer inside an explicit pool BEFORE the backing memory goes away. */
 	@autoreleasepool {
@@ -495,6 +512,14 @@ int macnv_metal_dispatch_1d(macnv_metal_ctx_t *ctx, macnv_metal_pipeline_t *pipe
 		[enc dispatchThreads:MTLSizeMake(tc, 1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
 		[enc endEncoding];
+		if (!wait_completed) {
+			/* buf_destroy() waits for this handler before releasing the backing memory. */
+			macnv_metal_buf_t *tracked = buf;
+			tracked->inflight_dispatches.fetch_add(1u, std::memory_order_relaxed);
+			[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+			  tracked->inflight_dispatches.fetch_sub(1u, std::memory_order_release);
+			}];
+		}
 		[cb commit];
 
 		if (wait_completed) {

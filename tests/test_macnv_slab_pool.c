@@ -769,6 +769,79 @@ static void test_multithreaded_stress(void)
 	CHECK(a.release_calls == a.alloc_calls);
 }
 
+/*
+ * Owned allocations: two owners never share a slab (each slab is exported whole through its fd),
+ * owner-0 allocations never enter an owned slab, an owner's emptied slab stays bound to it until
+ * release_owner() zeroes and unbinds it, and an owner claiming a slab used by owner 0 gets it
+ * zeroed.
+ */
+static void test_owner_isolation(void)
+{
+	struct shm_adapter a = shm_adapter_split(2);
+	struct macnv_slab_allocator_ops ops = shm_ops(&a);
+	struct macnv_slab_pool *pool = make_pool(2, 3, KIB(128), &ops);
+	if (!pool)
+		return;
+
+	struct macnv_slab_alloc_info a1, a2, b1, b2, z, c1, c2, d1;
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101, KIB(16), &a1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 202, KIB(16), &b1) == 0);
+	CHECK(a1.slab_id != b1.slab_id && a1.shm_fd != b1.shm_fd);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101, KIB(32), &a2) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 202, KIB(32), &b2) == 0);
+	CHECK(a2.slab_id == a1.slab_id && b2.slab_id == b1.slab_id);
+	memset(a1.cpu_addr, 0xA1, a1.alloc_size);
+	memset(a2.cpu_addr, 0xA2, a2.alloc_size);
+	memset(b1.cpu_addr, 0xB1, b1.alloc_size);
+
+	/* Owner 0 cannot enter an owned slab, so it grows the last slab. */
+	CHECK(macnv_slab_pool_alloc(pool, KIB(16), &z) == 0);
+	CHECK(z.slab_id != a1.slab_id && z.slab_id != b1.slab_id);
+	memset(z.cpu_addr, 0x5A, z.alloc_size);
+	/* No empty unbound slab is left and the pool is at its ceiling. */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == -1);
+	CHECK(c1.cpu_addr == NULL && c1.shm_fd == -1);
+
+	/* Owner A's emptied slab stays bound to A: it may still map the slab. */
+	uint8_t *slab_a = (uint8_t *)a1.cpu_addr - a1.slab_offset;
+	CHECK(macnv_slab_pool_free(pool, a1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, a2.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == -1);
+	CHECK(all_bytes(slab_a + a2.slab_offset, a2.alloc_size, 0xA2));
+
+	/* Releasing A zeroes its slab and lets owner C take it cleanly. */
+	macnv_slab_pool_release_owner(pool, 101);
+	CHECK(all_bytes(slab_a, KIB(128), 0));
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == 0);
+	CHECK(c1.slab_id == a1.slab_id && c1.shm_fd == a1.shm_fd);
+
+	/* Releasing an owner that still holds allocations changes nothing. */
+	macnv_slab_pool_release_owner(pool, 202);
+	macnv_slab_pool_release_owner(pool, 0);
+	CHECK(all_bytes(b1.cpu_addr, b1.alloc_size, 0xB1));
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c2) == 0);
+	CHECK(c2.slab_id == c1.slab_id);
+
+	/* A slab emptied by owner 0 is zeroed before a new owner binds it. */
+	uint8_t *slab_z = (uint8_t *)z.cpu_addr - z.slab_offset;
+	CHECK(macnv_slab_pool_free(pool, z.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 404, KIB(16), &d1) == 0);
+	CHECK(d1.slab_id == z.slab_id);
+	CHECK(all_bytes(slab_z, KIB(128), 0));
+
+	struct macnv_slab_pool_stats st;
+	macnv_slab_pool_get_stats(pool, &st);
+	CHECK(st.slab_count == 3 && st.used_bytes == KIB(16) * 3 + KIB(32) + KIB(16));
+
+	CHECK(macnv_slab_pool_free(pool, b1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, b2.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, c1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, c2.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, d1.cpu_addr) == 0);
+	macnv_slab_pool_destroy(pool);
+	CHECK(a.release_calls == 3);
+}
+
 int main(void)
 {
 	test_preallocate();
@@ -781,6 +854,7 @@ int main(void)
 	test_default_release();
 	test_invalid_args();
 	test_multithreaded_stress();
+	test_owner_isolation();
 
 	if (g_fail) {
 		fprintf(stderr, "test_macnv_slab_pool: FAIL (%d check(s))\n", g_fail);

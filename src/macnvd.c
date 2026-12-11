@@ -48,8 +48,8 @@ int main(int argc, char **argv)
 	const char *tg_sock = getenv("TINYNV_SOCKET");
 	const char *lock_path = NULL;
 	const char *power_cfg_path = NULL;
-	uint32_t slabs = 8u;
-	uint32_t max_slabs = 16u;
+	uint32_t slabs = 2u;     /* client pinned-memory slabs mapped at startup */
+	uint32_t max_slabs = 8u; /* client slab growth ceiling */
 	uint32_t slab_mib = 64u;
 	bool has_power_limit = false;
 	uint32_t power_limit_w = 0;

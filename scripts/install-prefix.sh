@@ -196,6 +196,11 @@ if [[ "$REGISTER_SDK" == "1" ]]; then
   CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/macnv"
   mkdir -p "$CFG_DIR"
   ABS_PREFIX="$(cd "$PREFIX" && pwd -P)"
+  METAL_LIB_JSON=""
+  if [[ -f "$PREFIX/lib/libmacnv_metal.${DYLIB_EXT}" ]]; then
+    METAL_LIB_JSON=",
+    \"metal\": \"$ABS_PREFIX/lib/libmacnv_metal.${DYLIB_EXT}\""
+  fi
   cat > "$CFG_DIR/sdk.json.tmp.$$" <<EOF
 {
   "schema_version": 1,
@@ -209,8 +214,7 @@ if [[ "$REGISTER_SDK" == "1" ]]; then
     "wire": "$ABS_PREFIX/lib/libmacnv_wire.${DYLIB_EXT}",
     "cuda": "$ABS_PREFIX/lib/libcuda.${DYLIB_EXT}",
     "cudart": "$ABS_PREFIX/lib/libcudart.${DYLIB_EXT}",
-    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}",
-    "metal": "$ABS_PREFIX/lib/libmacnv_metal.${DYLIB_EXT}"
+    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}"${METAL_LIB_JSON}
   }
 }
 EOF

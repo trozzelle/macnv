@@ -101,16 +101,19 @@ static struct macnv_host_alloc_entry *g_host_allocs = NULL;
 static size_t g_host_alloc_count = 0;
 static size_t g_host_alloc_cap = 0;
 
-static void host_alloc_cleanup_all_locked(void)
+/*
+ * Unmap every slab and forget the allocations living in them. Slab handles, ids and fds belong
+ * to one daemon session: after a reconnect the daemon numbers them afresh.
+ */
+static void slab_state_reset_locked(void)
 {
+	size_t w = 0;
+
 	for (size_t i = 0; i < g_host_alloc_count; ++i) {
 		if (!g_host_allocs[i].is_slab)
-			free(g_host_allocs[i].cpu_ptr);
+			g_host_allocs[w++] = g_host_allocs[i];
 	}
-	free(g_host_allocs);
-	g_host_allocs = NULL;
-	g_host_alloc_count = 0;
-	g_host_alloc_cap = 0;
+	g_host_alloc_count = w;
 	for (uint32_t i = 0; i < MACNV_MAX_WIRE_SLABS; ++i) {
 		if (g_slab_maps[i].mapped && g_slab_maps[i].base && g_slab_maps[i].size > 0)
 			munmap(g_slab_maps[i].base, g_slab_maps[i].size);
@@ -118,6 +121,17 @@ static void host_alloc_cleanup_all_locked(void)
 		g_slab_maps[i].base = NULL;
 		g_slab_maps[i].size = 0;
 	}
+}
+
+static void host_alloc_cleanup_all_locked(void)
+{
+	slab_state_reset_locked();
+	for (size_t i = 0; i < g_host_alloc_count; ++i)
+		free(g_host_allocs[i].cpu_ptr);
+	free(g_host_allocs);
+	g_host_allocs = NULL;
+	g_host_alloc_count = 0;
+	g_host_alloc_cap = 0;
 }
 
 __attribute__((destructor)) static void libcuda_destructor(void)
@@ -224,6 +238,8 @@ static CUresult ensure_connected_locked(void)
 	int rc = macnv_wire_connect(sock_path, &fd);
 	if (rc != 0)
 		return CUDA_ERROR_NO_DEVICE;
+	/* A new connection is a new daemon session: nothing slab-backed carries over. */
+	slab_state_reset_locked();
 	g_fd = fd;
 	return CUDA_SUCCESS;
 }
@@ -1134,11 +1150,13 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags)
 		return lx_to_cu(rc);
 	}
 
-	if (status == -MACNV_LX_EOPNOTSUPP || status == -MACNV_LX_ENOSYS ||
-	    status == -MACNV_LX_ENOTTY) {
+	bool no_slabs = status == -MACNV_LX_EOPNOTSUPP || status == -MACNV_LX_ENOSYS ||
+	                status == -MACNV_LX_ENOTTY;
+	if (no_slabs || status == -MACNV_LX_ENOMEM) {
+		/* Without DEVICEMAP the caller only needs host memory: fall back to pageable. */
 		if (Flags & CU_MEMHOSTALLOC_DEVICEMAP) {
 			pthread_mutex_unlock(&g_mu);
-			return CUDA_ERROR_NOT_SUPPORTED;
+			return no_slabs ? CUDA_ERROR_NOT_SUPPORTED : CUDA_ERROR_OUT_OF_MEMORY;
 		}
 		void *ptr = NULL;
 		int prc = posix_memalign(&ptr, 16384u, req_bytes);
@@ -1173,21 +1191,23 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags)
 
 	if (slab_fd >= 0) {
 		if (!g_slab_maps[resp.slab_id].mapped) {
-			if (slab_total == 0 || slab_total > (uint64_t)SIZE_MAX) {
-				close(slab_fd);
-				int32_t ignore_st = 0;
-				(void)macnv_wire_slab_free(g_fd, g_next_req_id++, resp.handle,
-				                           &ignore_st);
-				pthread_mutex_unlock(&g_mu);
-				return CUDA_ERROR_OUT_OF_MEMORY;
-			}
-			void *base = mmap(NULL, (size_t)slab_total, PROT_READ | PROT_WRITE,
-			                  MAP_SHARED, slab_fd, 0);
+			void *base = MAP_FAILED;
+			if (slab_total != 0 && slab_total <= (uint64_t)SIZE_MAX)
+				base = mmap(NULL, (size_t)slab_total, PROT_READ | PROT_WRITE,
+				            MAP_SHARED, slab_fd, 0);
 			close(slab_fd);
 			if (base == MAP_FAILED) {
+				/*
+				 * The daemon already counts this slab's fd as delivered. Free the
+				 * allocation and end the session so neither side keeps a stale
+				 * delivery record; the next cuInit starts a fresh one.
+				 */
 				int32_t ignore_st = 0;
 				(void)macnv_wire_slab_free(g_fd, g_next_req_id++, resp.handle,
 				                           &ignore_st);
+				close(g_fd);
+				g_fd = -1;
+				g_conn_lost = true;
 				pthread_mutex_unlock(&g_mu);
 				return CUDA_ERROR_OUT_OF_MEMORY;
 			}

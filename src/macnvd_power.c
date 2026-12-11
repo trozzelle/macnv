@@ -23,11 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Linux asm-generic ELOOP; wire.h has no MACNV_LX_ELOOP yet. */
-#ifndef MACNV_LX_ELOOP
-#define MACNV_LX_ELOOP 40
-#endif
-
 #define FAN_PWM_MAX_PCT 100u
 
 struct macnvd_power {

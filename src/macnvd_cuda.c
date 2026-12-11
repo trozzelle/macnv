@@ -48,6 +48,7 @@ struct htab {
 
 struct macnv_client {
 	struct macnvd_cuda_device *dev;
+	uint64_t client_id;   /* device-unique, never 0: the owner of this client's pinned slabs */
 	void *default_stream; /* created on first use of stream id 0 */
 	int32_t latched_err;  /* first failed NOREPLY op, delivered at the next sync point */
 
@@ -448,7 +449,10 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	if (ops->slab_free) {
 		for (size_t i = 0; i < c->slabs.n; i++)
 			(void)ops->slab_free(ops->ctx, c->slabs.recs[i].drv);
+		c->slabs.n = 0;
 	}
+	if (ops->slab_release_owner)
+		ops->slab_release_owner(ops->ctx, c->client_id);
 
 	dev->nclients--;
 	pthread_mutex_unlock(&dev->lock);
@@ -1350,6 +1354,24 @@ static bool is_cuda_op(uint16_t op)
 	return op >= MACNV_OP_CUDA_INFO && op <= MACNV_OP_CUDA_GRAPH_DESTROY;
 }
 
+/* The connection's client, created on first use with a device-unique id. Caller holds dev->lock. */
+static struct macnv_client *client_get_locked(struct macnvd_cuda_device *dev,
+                                              struct macnv_client **slot)
+{
+	struct macnv_client *c = *slot;
+
+	if (c)
+		return c;
+	c = calloc(1, sizeof(*c));
+	if (!c)
+		return NULL;
+	c->dev = dev;
+	c->client_id = dev->next_id++;
+	dev->nclients++;
+	*slot = c;
+	return c;
+}
+
 static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
                         struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
                         const uint8_t *payload)
@@ -1359,15 +1381,7 @@ static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
 	int32_t status;
 
 	pthread_mutex_lock(&dev->lock);
-	c = *client_slot;
-	if (!c) {
-		c = calloc(1, sizeof(*c));
-		if (c) {
-			c->dev = dev;
-			dev->nclients++;
-			*client_slot = c;
-		}
-	}
+	c = client_get_locked(dev, client_slot);
 	if (!c) {
 		pthread_mutex_unlock(&dev->lock);
 		finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
@@ -1386,6 +1400,162 @@ static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
 
 	finish(peer_fd, c, hdr, status, r.out, r.out_len);
 	free(r.out_heap);
+}
+
+/* Drop a just-created slab allocation whose reply never reached the client. */
+static void slab_rollback(struct macnvd_cuda_device *dev, struct macnv_client *c, uint64_t handle)
+{
+	pthread_mutex_lock(&dev->lock);
+	struct hrec *rec = tab_find(&c->slabs, handle);
+	if (rec) {
+		void *drv = rec->drv;
+
+		tab_del(&c->slabs, rec);
+		(void)dev->ops->slab_free(dev->ops->ctx, drv);
+	}
+	pthread_mutex_unlock(&dev->lock);
+}
+
+/*
+ * SLAB_ALLOC. The first allocation from a slab carries the slab's fd; c->sent_slab_mask records
+ * delivery and is set only after that reply was sent, so a lost reply is rolled back and the next
+ * allocation from the slab carries the fd again. Slabs stay bound to their client for the whole
+ * connection (macnvd_ops.slab_alloc), so a delivered fd stays valid for that client.
+ */
+static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
+                              struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                              const uint8_t *payload)
+{
+	struct macnv_slab_alloc_req q;
+	struct macnv_driver_slab_alloc sa;
+	struct macnv_slab_alloc_resp resp;
+	struct macnv_client *c;
+	int32_t rc;
+	bool send_fd = false;
+
+	/* The reply carries state the client must apply: fire-and-forget is refused. */
+	if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != sizeof(q) || !payload) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	memcpy(&q, payload, sizeof(q));
+	if (q.nbytes == 0 || q.reserved != 0) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	if (q.nbytes > MACNV_SLAB_MAX_ALLOC_BYTES) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_ENOMEM, NULL, 0);
+		return;
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.shm_fd = -1;
+	memset(&resp, 0, sizeof(resp));
+	pthread_mutex_lock(&dev->lock);
+	if (!dev->ops->slab_alloc || !dev->ops->slab_free) {
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
+		return;
+	}
+	c = client_get_locked(dev, client_slot);
+	if (!c) {
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
+		return;
+	}
+	rc = tab_reserve(&c->slabs);
+	if (rc == 0)
+		rc = dev->ops->slab_alloc(dev->ops->ctx, c->client_id, (size_t)q.nbytes, q.flags,
+		                          &sa);
+	if (rc == 0 && (sa.slab_id >= MACNV_MAX_WIRE_SLABS || sa.alloc_size == 0 || sa.shm_fd < 0 ||
+	                sa.slab_total_size == 0)) {
+		(void)dev->ops->slab_free(dev->ops->ctx, sa.drv_handle);
+		rc = -MACNV_LX_EIO;
+	}
+	if (rc == 0) {
+		resp.handle = dev->next_id++;
+		resp.slab_id = sa.slab_id;
+		resp.slab_offset = sa.slab_offset;
+		resp.alloc_size = sa.alloc_size;
+		resp.devptr = sa.devptr;
+		tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
+		send_fd = (c->sent_slab_mask & (1u << sa.slab_id)) == 0;
+	}
+	pthread_mutex_unlock(&dev->lock);
+
+	if (rc != 0 || !send_fd) {
+		finish(peer_fd, c, hdr, rc, &resp, sizeof(resp));
+		return;
+	}
+
+	struct macnv_slab_desc desc = {
+		.slab_id = resp.slab_id,
+		.reserved = 0,
+		.slab_size = sa.slab_total_size,
+	};
+	uint8_t *wire = NULL;
+	uint32_t wlen = 0;
+	rc = macnv_wire_pack_slab_bundle(&desc, 1u, &resp, (uint32_t)sizeof(resp), &wire, &wlen);
+	if (rc != 0) {
+		slab_rollback(dev, c, resp.handle);
+		finish(peer_fd, c, hdr, rc, NULL, 0);
+		return;
+	}
+	struct macnv_msg_hdr rep;
+	memset(&rep, 0, sizeof(rep));
+	rep.magic = MACNV_WIRE_MAGIC;
+	rep.version = MACNV_WIRE_VERSION;
+	rep.op = hdr->op;
+	rep.flags = MACNV_FLAG_HAS_SLAB_FDS;
+	rep.req_id = hdr->req_id;
+	rep.payload_len = wlen;
+	rep.status = 0;
+	int shm_fd = sa.shm_fd; /* owned by the driver's pool for the device's lifetime */
+	rc = macnv_wire_send(peer_fd, &rep, wire, &shm_fd, 1u);
+	free(wire);
+	if (rc != 0) {
+		slab_rollback(dev, c, resp.handle);
+		return;
+	}
+	pthread_mutex_lock(&dev->lock);
+	c->sent_slab_mask |= 1u << resp.slab_id;
+	pthread_mutex_unlock(&dev->lock);
+}
+
+/*
+ * SLAB_FREE. The record is forgotten before slab_free runs: the driver consumes the handle even
+ * when it fails, so neither a retry nor disconnect teardown may ever see it again.
+ */
+static void handle_slab_free(struct macnvd_cuda_device *dev, int peer_fd,
+                             struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                             const uint8_t *payload)
+{
+	struct macnv_slab_free_req q;
+	struct macnv_client *c;
+	int32_t rc;
+
+	if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != sizeof(q) || !payload) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	memcpy(&q, payload, sizeof(q));
+	pthread_mutex_lock(&dev->lock);
+	if (!dev->ops->slab_free) {
+		rc = -MACNV_LX_EOPNOTSUPP;
+	} else {
+		c = *client_slot;
+		struct hrec *rec = c ? tab_find(&c->slabs, q.handle) : NULL;
+		if (!rec) {
+			rc = -MACNV_LX_EINVAL;
+		} else {
+			void *drv = rec->drv;
+
+			tab_del(&c->slabs, rec);
+			rc = dev->ops->slab_free(dev->ops->ctx, drv);
+		}
+	}
+	pthread_mutex_unlock(&dev->lock);
+	finish(peer_fd, *client_slot, hdr, rc, NULL, 0);
 }
 
 void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
@@ -1453,140 +1623,19 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 		return;
 	}
 
-	case MACNV_OP_SLAB_ALLOC: {
-		struct macnv_slab_alloc_req q;
-		struct macnv_driver_slab_alloc sa;
-		struct macnv_slab_alloc_resp resp;
-		struct macnv_client *c;
-		int32_t rc = 0;
-		bool send_fd = false;
-		int send_shm_fd = -1;
-		uint64_t send_slab_total = 0;
-
-		if (hdr->payload_len != sizeof(q) || !payload) {
-			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
-			return;
-		}
-		memcpy(&q, payload, sizeof(q));
-		if (q.nbytes == 0 || q.reserved != 0 || q.nbytes > (uint64_t)SIZE_MAX) {
-			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
-			return;
-		}
-
-		pthread_mutex_lock(&dev->lock);
-		if (!dev->ops->slab_alloc || !dev->ops->slab_free) {
-			pthread_mutex_unlock(&dev->lock);
-			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
-			return;
-		}
-		c = *client_slot;
-		if (!c) {
-			c = calloc(1, sizeof(*c));
-			if (c) {
-				c->dev = dev;
-				dev->nclients++;
-				*client_slot = c;
-			}
-		}
-		if (!c) {
-			pthread_mutex_unlock(&dev->lock);
-			finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
-			return;
-		}
-		rc = tab_reserve(&c->slabs);
-		memset(&sa, 0, sizeof(sa));
-		sa.shm_fd = -1;
-		if (rc == 0)
-			rc = dev->ops->slab_alloc(dev->ops->ctx, (size_t)q.nbytes, q.flags, &sa);
-		if (rc == 0 && (sa.slab_id >= MACNV_MAX_WIRE_SLABS || sa.alloc_size == 0 ||
-		                sa.shm_fd < 0 || sa.slab_total_size == 0)) {
-			(void)dev->ops->slab_free(dev->ops->ctx, sa.drv_handle);
-			rc = -MACNV_LX_EIO;
-		}
-		memset(&resp, 0, sizeof(resp));
-		if (rc == 0) {
-			resp.handle = dev->next_id++;
-			resp.slab_id = sa.slab_id;
-			resp.slab_offset = sa.slab_offset;
-			resp.alloc_size = sa.alloc_size;
-			resp.devptr = sa.devptr;
-			tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
-			if ((c->sent_slab_mask & (1u << sa.slab_id)) == 0) {
-				c->sent_slab_mask |= (1u << sa.slab_id);
-				send_fd = true;
-				send_shm_fd = sa.shm_fd;
-				send_slab_total = sa.slab_total_size;
-			}
-		}
-		pthread_mutex_unlock(&dev->lock);
-
-		if (rc != 0 || !send_fd) {
-			finish(peer_fd, c, hdr, rc, &resp, sizeof(resp));
-			return;
-		}
-		if (hdr->flags & MACNV_FLAG_NOREPLY)
-			return;
-		struct macnv_slab_desc desc = {
-			.slab_id = resp.slab_id,
-			.reserved = 0,
-			.slab_size = send_slab_total,
-		};
-		uint8_t *wire = NULL;
-		uint32_t wlen = 0;
-		int prc = macnv_wire_pack_slab_bundle(&desc, 1u, &resp, (uint32_t)sizeof(resp),
-		                                      &wire, &wlen);
-		if (prc != 0) {
-			finish(peer_fd, c, hdr, prc, NULL, 0);
-			return;
-		}
-		struct macnv_msg_hdr rep;
-		memset(&rep, 0, sizeof(rep));
-		rep.magic = MACNV_WIRE_MAGIC;
-		rep.version = MACNV_WIRE_VERSION;
-		rep.op = hdr->op;
-		rep.flags = MACNV_FLAG_HAS_SLAB_FDS;
-		rep.req_id = hdr->req_id;
-		rep.payload_len = wlen;
-		rep.status = 0;
-		(void)macnv_wire_send(peer_fd, &rep, wire, &send_shm_fd, 1u);
-		free(wire);
+	case MACNV_OP_SLAB_ALLOC:
+		handle_slab_alloc(dev, peer_fd, client_slot, hdr, payload);
 		return;
-	}
 
-	case MACNV_OP_SLAB_FREE: {
-		struct macnv_slab_free_req q;
-		struct macnv_client *c;
-		int32_t rc;
-
-		if (hdr->payload_len != sizeof(q) || !payload) {
-			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
-			return;
-		}
-		memcpy(&q, payload, sizeof(q));
-		pthread_mutex_lock(&dev->lock);
-		if (!dev->ops->slab_free) {
-			rc = -MACNV_LX_EOPNOTSUPP;
-		} else {
-			c = *client_slot;
-			struct hrec *rec = c ? tab_find(&c->slabs, q.handle) : NULL;
-			if (!rec) {
-				rc = -MACNV_LX_EINVAL;
-			} else {
-				rc = dev->ops->slab_free(dev->ops->ctx, rec->drv);
-				if (rc == 0)
-					tab_del(&c->slabs, rec);
-			}
-		}
-		pthread_mutex_unlock(&dev->lock);
-		finish(peer_fd, *client_slot, hdr, rc, NULL, 0);
+	case MACNV_OP_SLAB_FREE:
+		handle_slab_free(dev, peer_fd, client_slot, hdr, payload);
 		return;
-	}
 
 	case MACNV_OP_SLAB_INFO: {
 		struct macnv_slab_info_resp resp;
 		int32_t rc;
 
-		if (hdr->payload_len != 0) {
+		if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != 0) {
 			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
 			return;
 		}

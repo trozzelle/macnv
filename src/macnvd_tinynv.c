@@ -25,7 +25,8 @@ static struct {
 	tinynv_device_t dev;
 	char fw_root
 		[PATH_MAX]; /* tinynv_fw_set_root() keeps the pointer: must outlive the device */
-	struct macnv_slab_pool *slab_pool;
+	/* Client-exportable MACNV_OP_SLAB_* pool; libtinynv DMA uses the separate internal pool. */
+	struct macnv_slab_pool *client_pool;
 } g_tnv;
 
 /* ------------------------------------------------------------------------- */
@@ -145,30 +146,40 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		default_tinygpu_sock(sock, sizeof(sock));
 		sock_path = sock;
 	}
-	struct macnv_slab_pool_config scfg;
-	memset(&scfg, 0, sizeof(scfg));
-	scfg.initial_slabs = (cfg && cfg->slab_initial_slabs) ? cfg->slab_initial_slabs : 8u;
-	scfg.max_slabs = (cfg && cfg->slab_max_slabs) ? cfg->slab_max_slabs : 16u;
-	if (scfg.max_slabs < scfg.initial_slabs)
-		scfg.max_slabs = scfg.initial_slabs;
-	scfg.slab_size_bytes =
-		(cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64u * 1024u * 1024u);
-	scfg.page_size = MACNV_SLAB_PAGE_SIZE;
-	scfg.verbose = true;
+	/* Daemon-private libtinynv DMA (GSP queues, boot memory, sensors, copy staging). */
+	struct macnv_slab_pool_config icfg;
+	memset(&icfg, 0, sizeof(icfg));
+	icfg.initial_slabs = 2u;
+	icfg.max_slabs = 8u;
+	icfg.slab_size_bytes = 64u * 1024u * 1024u;
+	icfg.page_size = MACNV_SLAB_PAGE_SIZE;
+	icfg.verbose = true;
 
-	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &scfg,
-	                                       &sel, &pci);
+	/* Client-exportable pinned host memory (--slabs / --max-slabs / --slab-mib). */
+	struct macnv_slab_pool_config ccfg;
+	memset(&ccfg, 0, sizeof(ccfg));
+	ccfg.initial_slabs = (cfg && cfg->slab_initial_slabs) ? cfg->slab_initial_slabs : 2u;
+	ccfg.max_slabs = (cfg && cfg->slab_max_slabs) ? cfg->slab_max_slabs : 8u;
+	if (ccfg.max_slabs < ccfg.initial_slabs)
+		ccfg.max_slabs = ccfg.initial_slabs;
+	ccfg.slab_size_bytes =
+		(cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64u * 1024u * 1024u);
+	ccfg.page_size = MACNV_SLAB_PAGE_SIZE;
+	ccfg.verbose = true;
+
+	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &icfg,
+	                                       &ccfg, &sel, &pci);
 	if (rc != 0) {
 		fprintf(stderr, "[macnvd] TinyGPU open failed on %s: %s\n", sock_path,
 		        tinynv_last_error());
 		return host_errno_to_lx(rc);
 	}
-	g_tnv.slab_pool = macnv_pci_get_slab_pool(&pci);
+	g_tnv.client_pool = macnv_pci_get_client_slab_pool(&pci);
 
 	st = tinynv_init_with_pci(&pci);
 	if (st != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] tinynv_init_with_pci failed: %s\n", tinynv_last_error());
-		g_tnv.slab_pool = NULL;
+		g_tnv.client_pool = NULL;
 		if (pci.close)
 			pci.close(&pci);
 		return status_to_lx(st);
@@ -207,7 +218,7 @@ static void tnv_shutdown(void *ctx)
 {
 	(void)ctx;
 	g_tnv.dev = NULL;
-	g_tnv.slab_pool = NULL;
+	g_tnv.client_pool = NULL;
 	tinynv_shutdown();
 }
 
@@ -556,7 +567,7 @@ struct tnv_slab_rec {
 	uint64_t devptr;
 };
 
-static int tnv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
+static int tnv_slab_alloc(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
                           struct macnv_driver_slab_alloc *out)
 {
 	struct macnv_slab_alloc_info info;
@@ -568,36 +579,37 @@ static int tnv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
 
 	(void)ctx;
 	(void)flags;
-	if (!g_tnv.slab_pool || !g_tnv.dev || !out)
+	if (!g_tnv.client_pool || !g_tnv.dev || !out)
 		return -MACNV_LX_ENODEV;
-	if (macnv_slab_pool_alloc(g_tnv.slab_pool, nbytes, &info) != 0)
+	if (macnv_slab_pool_alloc_owned(g_tnv.client_pool, owner_id, nbytes, &info) != 0)
 		return -MACNV_LX_ENOMEM;
 
 	npages = info.alloc_size / MACNV_SLAB_MMU_PAGE_SIZE;
 	pages = (uint64_t *)calloc(npages, sizeof(*pages));
 	if (!pages) {
-		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
 		return -MACNV_LX_ENOMEM;
 	}
-	if (macnv_slab_pool_expand_4k_pages(g_tnv.slab_pool, info.slab_id, info.slab_offset,
+	if (macnv_slab_pool_expand_4k_pages(g_tnv.client_pool, info.slab_id, info.slab_offset,
 	                                    info.alloc_size, pages, npages, &got) != 0 ||
 	    got != npages) {
 		free(pages);
-		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
 		return -MACNV_LX_EIO;
 	}
 
 	st = tinynv_map_host_dma(g_tnv.dev, pages, npages, &gpu_va);
 	free(pages);
 	if (st != TINYNV_OK) {
-		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
 		return status_to_lx(st);
 	}
 
 	rec = (struct tnv_slab_rec *)calloc(1, sizeof(*rec));
 	if (!rec) {
-		(void)tinynv_unmap_host_dma(g_tnv.dev, gpu_va);
-		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		/* A failed unmap may leave the pages GPU-visible: never reuse them. */
+		if (tinynv_unmap_host_dma(g_tnv.dev, gpu_va) == TINYNV_OK)
+			(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
 		return -MACNV_LX_ENOMEM;
 	}
 	rec->cpu_addr = info.cpu_addr;
@@ -613,6 +625,10 @@ static int tnv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
 	return 0;
 }
 
+/*
+ * Always consumes drv_handle. When the GPU unmap fails the pages may still be mapped in the GPU
+ * MMU, so the slice is quarantined (never returned to the pool) instead of being reused.
+ */
 static int tnv_slab_free(void *ctx, void *drv_handle)
 {
 	struct tnv_slab_rec *rec = (struct tnv_slab_rec *)drv_handle;
@@ -623,13 +639,24 @@ static int tnv_slab_free(void *ctx, void *drv_handle)
 		return 0;
 	if (g_tnv.dev && rec->devptr != 0) {
 		tinynv_status_t st = tinynv_unmap_host_dma(g_tnv.dev, (tinynv_devptr_t)rec->devptr);
-		if (st != TINYNV_OK)
+		if (st != TINYNV_OK) {
 			rc = status_to_lx(st);
+			fprintf(stderr,
+			        "[macnvd] pinned slab unmap of GPU VA 0x%llx failed (%s); "
+			        "quarantining its host pages\n",
+			        (unsigned long long)rec->devptr, tinynv_last_error());
+		}
 	}
-	if (g_tnv.slab_pool && rec->cpu_addr)
-		(void)macnv_slab_pool_free(g_tnv.slab_pool, rec->cpu_addr);
+	if (rc == 0 && g_tnv.client_pool && rec->cpu_addr)
+		(void)macnv_slab_pool_free(g_tnv.client_pool, rec->cpu_addr);
 	free(rec);
 	return rc;
+}
+
+static void tnv_slab_release_owner(void *ctx, uint64_t owner_id)
+{
+	(void)ctx;
+	macnv_slab_pool_release_owner(g_tnv.client_pool, owner_id);
 }
 
 static int tnv_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
@@ -637,9 +664,9 @@ static int tnv_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, 
 	struct macnv_slab_pool_stats st;
 
 	(void)ctx;
-	if (!g_tnv.slab_pool)
+	if (!g_tnv.client_pool)
 		return -MACNV_LX_EOPNOTSUPP;
-	macnv_slab_pool_get_stats(g_tnv.slab_pool, &st);
+	macnv_slab_pool_get_stats(g_tnv.client_pool, &st);
 	if (pool_bytes)
 		*pool_bytes = st.pool_bytes;
 	if (used_bytes)
@@ -754,6 +781,7 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.sensors = tnv_sensors,
 	.slab_alloc = tnv_slab_alloc,
 	.slab_free = tnv_slab_free,
+	.slab_release_owner = tnv_slab_release_owner,
 	.slab_info = tnv_slab_info,
 };
 

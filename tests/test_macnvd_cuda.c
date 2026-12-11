@@ -4,7 +4,8 @@
  *
  * Covered: per-client handle isolation across two concurrent clients, the full resource
  * lifecycle, sticky NOREPLY error latching, crash-disconnect cleanup with exactly zero leaks and
- * the teardown order, telemetry and read-only power.
+ * the teardown order, telemetry and read-only power, and pinned slabs (per-client slab owners,
+ * NOREPLY refusal, fd delivery rollback, failing frees that never double-free).
  *
  * Replies travel over a real AF_UNIX socketpair through macnv_wire_send()/macnv_wire_recv().
  */
@@ -16,6 +17,7 @@
 #include "macnvd_cuda.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1613,6 +1615,279 @@ static void test_telemetry_and_power(void)
 	CHECK_EQ(live_total(), 1);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Pinned slabs                                                              */
+/* ------------------------------------------------------------------------- */
+
+#define MOCK_SLABS 3
+
+struct mock_slab_alloc {
+	uint32_t slab;
+};
+
+/* A driver with MOCK_SLABS slabs that each serve exactly one owner at a time. */
+static struct {
+	int fd[MOCK_SLABS];
+	uint64_t owner[MOCK_SLABS];
+	int nallocs[MOCK_SLABS];
+	int live;      /* driver handles not yet consumed by slab_free */
+	int frees;     /* slab_free calls */
+	int fail_free; /* the next slab_free fails (and quarantines its memory) */
+	uint64_t next_devptr;
+} g_sm;
+
+static int mock_slab_alloc(void *ctx, uint64_t owner, size_t nbytes, uint32_t flags,
+			   struct macnv_driver_slab_alloc *out)
+{
+	int pick = -1;
+
+	(void)ctx;
+	(void)flags;
+	CHECK(owner != 0);
+	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
+		if (g_sm.owner[i] == owner)
+			pick = i;
+	}
+	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
+		if (g_sm.owner[i] == 0 && g_sm.nallocs[i] == 0)
+			pick = i;
+	}
+	if (pick < 0)
+		return -MACNV_LX_ENOMEM;
+
+	struct mock_slab_alloc *h = calloc(1, sizeof(*h));
+	size_t sz = (nbytes + 16383u) & ~(size_t)16383u;
+
+	h->slab = (uint32_t)pick;
+	g_sm.owner[pick] = owner;
+	g_sm.nallocs[pick]++;
+	g_sm.live++;
+	out->drv_handle = h;
+	out->slab_id = (uint32_t)pick;
+	out->shm_fd = g_sm.fd[pick];
+	out->slab_total_size = 1u << 20;
+	out->slab_offset = 0;
+	out->alloc_size = sz;
+	out->devptr = g_sm.next_devptr;
+	g_sm.next_devptr += sz;
+	return 0;
+}
+
+/* Consumes the handle even on failure; a stale or repeated handle trips ASan. */
+static int mock_slab_free(void *ctx, void *drv_handle)
+{
+	struct mock_slab_alloc *h = drv_handle;
+	int rc = 0;
+
+	(void)ctx;
+	g_sm.frees++;
+	g_sm.live--;
+	if (g_sm.fail_free) {
+		g_sm.fail_free = 0;
+		rc = -MACNV_LX_EIO; /* quarantined: the slab keeps the allocation */
+	} else {
+		g_sm.nallocs[h->slab]--;
+	}
+	free(h);
+	return rc;
+}
+
+static void mock_slab_release_owner(void *ctx, uint64_t owner)
+{
+	(void)ctx;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.owner[i] == owner && g_sm.nallocs[i] == 0)
+			g_sm.owner[i] = 0;
+	}
+}
+
+static int mock_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
+{
+	(void)ctx;
+	*pool_bytes = (uint64_t)MOCK_SLABS << 20;
+	*used_bytes = (uint64_t)g_sm.live << 14;
+	*nslabs = MOCK_SLABS;
+	return 0;
+}
+
+static void slab_alloc_hdr(struct macnv_msg_hdr *hdr, uint32_t flags,
+			   const struct macnv_slab_alloc_req *q)
+{
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->magic = MACNV_WIRE_MAGIC;
+	hdr->version = MACNV_WIRE_VERSION;
+	hdr->op = MACNV_OP_SLAB_ALLOC;
+	hdr->flags = flags;
+	hdr->req_id = ++g_req_id;
+	hdr->payload_len = (uint32_t)sizeof(*q);
+}
+
+/* SLAB_ALLOC for a client slot; *fd_out receives the slab fd when the reply carried one. */
+static int32_t slab_alloc_rpc(struct macnv_client **slot, uint32_t flags, uint64_t nbytes,
+			      struct macnv_slab_alloc_resp *resp, int *fd_out)
+{
+	struct macnv_slab_alloc_req q = { .nbytes = nbytes };
+	struct macnv_msg_hdr hdr, rh;
+	uint8_t *rp = NULL;
+	uint32_t nfds = 0;
+	int fds[4];
+	int rc;
+
+	memset(resp, 0, sizeof(*resp));
+	*fd_out = -1;
+	slab_alloc_hdr(&hdr, flags, &q);
+	macnvd_cuda_handle(g_dev, g_sv[0], slot, &hdr, (const uint8_t *)&q);
+	if (flags & MACNV_FLAG_NOREPLY) {
+		CHECK(!socket_readable());
+		return 0;
+	}
+	rc = macnv_wire_recv(g_sv[1], &rh, &rp, fds, &nfds, 4);
+	CHECK_EQ(rc, 0);
+	if (rc != 0)
+		return rc;
+	CHECK_EQ(rh.req_id, hdr.req_id);
+	if (rh.flags & MACNV_FLAG_HAS_SLAB_FDS) {
+		struct macnv_slab_desc d;
+		const uint8_t *op = NULL;
+		uint32_t op_len = 0;
+
+		CHECK_EQ(nfds, 1);
+		CHECK_EQ(macnv_wire_unpack_slab_bundle(rp, rh.payload_len, nfds, &d, 1, &op, &op_len),
+			 0);
+		CHECK_EQ(op_len, sizeof(*resp));
+		if (op && op_len == sizeof(*resp))
+			memcpy(resp, op, sizeof(*resp));
+		CHECK_EQ(d.slab_id, resp->slab_id);
+		*fd_out = fds[0];
+	} else {
+		CHECK_EQ(nfds, 0);
+		if (rh.status == 0 && rp && rh.payload_len == sizeof(*resp))
+			memcpy(resp, rp, sizeof(*resp));
+	}
+	free(rp);
+	return rh.status;
+}
+
+static int32_t c_slab_free(CLIENT, uint64_t handle)
+{
+	struct macnv_slab_free_req q = { .handle = handle };
+
+	return rpc(c, MACNV_OP_SLAB_FREE, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
+}
+
+static void test_slabs(void)
+{
+	struct macnvd_ops ops = g_ops;
+	struct macnv_client *a = NULL, *b = NULL, *c = NULL, *d = NULL, *probe = NULL;
+	struct macnv_slab_alloc_resp ra, ra2, rb, r;
+	struct macnv_slab_free_req fq;
+	int fd = -1, live;
+
+	ops.slab_alloc = mock_slab_alloc;
+	ops.slab_free = mock_slab_free;
+	ops.slab_release_owner = mock_slab_release_owner;
+	ops.slab_info = mock_slab_info;
+	memset(&g_sm, 0, sizeof(g_sm));
+	g_sm.next_devptr = 0x9000000000ull;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		g_sm.fd[i] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		CHECK(g_sm.fd[i] >= 0);
+	}
+	mock_reset();
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+
+	/* NOREPLY is refused: nothing is allocated and, without a client, nothing latches. */
+	CHECK_EQ(slab_alloc_rpc(&probe, MACNV_FLAG_NOREPLY, 4096, &r, &fd), 0);
+	CHECK(probe == NULL && g_sm.live == 0 && fd == -1);
+
+	/* Two clients are served from distinct slabs and each receives its own slab fd. */
+	CHECK_EQ(slab_alloc_rpc(&a, 0, 4096, &ra, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK_EQ(slab_alloc_rpc(&b, 0, 4096, &rb, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK(ra.slab_id != rb.slab_id);
+	CHECK(g_sm.owner[ra.slab_id] != 0 && g_sm.owner[rb.slab_id] != 0);
+	CHECK(g_sm.owner[ra.slab_id] != g_sm.owner[rb.slab_id]);
+	/* A slab whose fd was delivered is not sent again. */
+	CHECK_EQ(slab_alloc_rpc(&a, 0, 4096, &ra2, &fd), 0);
+	CHECK(fd == -1 && ra2.slab_id == ra.slab_id && ra2.handle != ra.handle);
+
+	/* NOREPLY slab ops on a live client latch -EINVAL and change nothing. */
+	live = g_sm.live;
+	CHECK_EQ(slab_alloc_rpc(&a, MACNV_FLAG_NOREPLY, 4096, &r, &fd), 0);
+	fq.handle = ra2.handle;
+	CHECK_EQ(rpc_op(&a, MACNV_OP_SLAB_FREE, MACNV_FLAG_NOREPLY, &fq, sizeof(fq), NULL, 0, NULL,
+			0, NULL),
+		 0);
+	CHECK_EQ(rpc_op(&a, MACNV_OP_SLAB_INFO, MACNV_FLAG_NOREPLY, NULL, 0, NULL, 0, NULL, 0,
+			NULL),
+		 0);
+	CHECK_EQ(g_sm.live, live);
+	CHECK_EQ(g_sm.frees, 0);
+	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_SYNC, 0), EINVAL_);
+	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_SYNC, 0), 0);
+
+	/* Handles resolve only in the owning client. */
+	CHECK_EQ(c_slab_free(&b, ra.handle), EINVAL_);
+
+	/* A failing free still consumes the handle: a retry is refused, never a double free. */
+	g_sm.fail_free = 1;
+	CHECK_EQ(c_slab_free(&a, ra2.handle), -MACNV_LX_EIO);
+	CHECK_EQ(c_slab_free(&a, ra2.handle), EINVAL_);
+	CHECK_EQ(g_sm.frees, 1);
+	CHECK_EQ(g_sm.live, live - 1);
+
+	/* A reply lost to a dead peer is rolled back, so the next allocation re-sends the fd. */
+	{
+		struct macnv_slab_alloc_req q = { .nbytes = 4096 };
+		struct macnv_msg_hdr hdr;
+		int dead[2];
+
+		CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, dead), 0);
+		close(dead[1]);
+		live = g_sm.live;
+		slab_alloc_hdr(&hdr, 0, &q);
+		macnvd_cuda_handle(g_dev, dead[0], &c, &hdr, (const uint8_t *)&q);
+		close(dead[0]);
+		CHECK(c != NULL);
+		CHECK_EQ(g_sm.live, live);
+		CHECK_EQ(slab_alloc_rpc(&c, 0, 4096, &r, &fd), 0);
+		CHECK(fd >= 0 && r.slab_id != ra.slab_id && r.slab_id != rb.slab_id);
+		if (fd >= 0)
+			close(fd);
+	}
+	const uint32_t c_slab = r.slab_id;
+
+	/* Oversized requests and an exhausted pool both answer -ENOMEM. */
+	CHECK_EQ(slab_alloc_rpc(&c, 0, MACNV_SLAB_MAX_ALLOC_BYTES + 1u, &r, &fd), -MACNV_LX_ENOMEM);
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &r, &fd), -MACNV_LX_ENOMEM);
+	CHECK(fd == -1);
+
+	/* Disconnect frees every remaining allocation exactly once and unbinds emptied slabs; the
+	 * quarantined allocation keeps its slab bound. */
+	macnvd_cuda_client_destroy(a);
+	macnvd_cuda_client_destroy(b);
+	macnvd_cuda_client_destroy(c);
+	macnvd_cuda_client_destroy(d);
+	CHECK_EQ(g_sm.live, 0);
+	CHECK(g_sm.owner[ra.slab_id] != 0);
+	CHECK_EQ(g_sm.owner[rb.slab_id], 0);
+	CHECK_EQ(g_sm.owner[c_slab], 0);
+	CHECK(!socket_readable());
+
+	macnvd_cuda_destroy(g_dev);
+	g_dev = NULL;
+	CHECK_EQ(live_total(), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		close(g_sm.fd[i]);
+}
+
 int main(void)
 {
 	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv), 0);
@@ -1637,6 +1912,8 @@ int main(void)
 	CHECK_EQ(g_m.shutdown_calls, 1);
 	macnvd_cuda_destroy(NULL);
 	CHECK(!socket_readable());
+
+	test_slabs();
 
 	close(g_sv[0]);
 	close(g_sv[1]);

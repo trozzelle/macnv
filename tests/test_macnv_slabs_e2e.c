@@ -78,6 +78,7 @@ struct e2e_drv {
 	struct macnv_slab_pool *pool;
 	uint64_t next_va;
 	void *last_slab_cpu;
+	uint32_t last_slab_id;
 	size_t slab_alloc_calls;
 	size_t slab_free_calls;
 	uint32_t power_limit_mw;
@@ -300,13 +301,13 @@ static int drv_event_sync(void *ctx, void *ev)
 	return 0;
 }
 
-static int drv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
+static int drv_slab_alloc(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
                           struct macnv_driver_slab_alloc *out)
 {
 	struct e2e_drv *d = (struct e2e_drv *)ctx;
 	(void)flags;
 	struct macnv_slab_alloc_info info;
-	if (macnv_slab_pool_alloc(d->pool, nbytes, &info) != 0)
+	if (macnv_slab_pool_alloc_owned(d->pool, owner_id, nbytes, &info) != 0)
 		return -MACNV_LX_ENOMEM;
 	struct e2e_slab_rec *rec = (struct e2e_slab_rec *)calloc(1, sizeof(*rec));
 	if (!rec) {
@@ -318,6 +319,7 @@ static int drv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
 	rec->devptr = d->next_va;
 	d->next_va += (info.alloc_size + 0xffffu) & ~(uint64_t)0xffffu;
 	d->last_slab_cpu = info.cpu_addr;
+	d->last_slab_id = info.slab_id;
 	d->slab_alloc_calls++;
 
 	out->drv_handle = rec;
@@ -338,6 +340,12 @@ static int drv_slab_free(void *ctx, void *drv_handle)
 	(void)macnv_slab_pool_free(d->pool, rec->cpu_addr);
 	free(rec);
 	return 0;
+}
+
+static void drv_slab_release_owner(void *ctx, uint64_t owner_id)
+{
+	struct e2e_drv *d = (struct e2e_drv *)ctx;
+	macnv_slab_pool_release_owner(d->pool, owner_id);
 }
 
 static int drv_slab_info(void *ctx, uint64_t *pool_b, uint64_t *used_b, uint32_t *nslabs)
@@ -436,6 +444,7 @@ int main(void)
 		.event_sync = drv_event_sync,
 		.slab_alloc = drv_slab_alloc,
 		.slab_free = drv_slab_free,
+		.slab_release_owner = drv_slab_release_owner,
 		.slab_info = drv_slab_info,
 	};
 
@@ -478,6 +487,7 @@ int main(void)
 	assert(cuMemHostAlloc(&h1, 32768u, CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS);
 	assert(h1 != NULL && (((uintptr_t)h1) & 16383u) == 0);
 	void *srv_h1 = drv.last_slab_cpu;
+	const uint32_t h1_slab = drv.last_slab_id;
 
 	/* Zero-copy check: client writes are immediately visible in server's slab mapping! */
 	uint32_t *w1 = (uint32_t *)h1;
@@ -517,13 +527,15 @@ int main(void)
 	assert(sinfo.pool_bytes == 256u * 1024u && sinfo.used_bytes == 49152u &&
 	       sinfo.nslabs == 1u);
 
-	/* Allocate on raw_fd and drop the connection without freeing -> daemon must reclaim it! */
+	/* Allocate on raw_fd and drop the connection without freeing -> daemon must reclaim it!
+	 * The raw connection is a different client, so it gets its own slab and fd. */
 	struct macnv_slab_alloc_resp rresp;
 	int rfd = -1;
 	uint64_t rtotal = 0;
 	assert(macnv_wire_slab_alloc(raw_fd, 2, 65536u, 0, &rresp, &rfd, &rtotal, &st) == 0 &&
 	       st == 0);
 	assert(rfd >= 0 && rtotal == 256u * 1024u && rresp.alloc_size == 65536u);
+	assert(rresp.slab_id != h1_slab);
 	close(rfd);
 
 	/* Second alloc on raw_fd from same slab_id must NOT attach an fd! */
@@ -550,6 +562,20 @@ int main(void)
 	}
 	assert(tel.slab_used_bytes == 0);
 	assert(drv.slab_alloc_calls == 4u && drv.slab_free_calls == 4u);
+
+	/* Pool exhausted (both slabs exist, the 1 MiB request fits neither): plain host memory
+	 * falls back to pageable memory, mapped host memory reports out of memory. */
+	void *h3 = NULL, *h4 = NULL;
+	assert(cuMemHostAlloc(&h3, 1u << 20, 0) == CUDA_SUCCESS);
+	assert(h3 != NULL && (((uintptr_t)h3) & 16383u) == 0);
+	memset(h3, 0x3C, 1u << 20);
+	CUdeviceptr dp3 = 0;
+	assert(cuMemHostGetDevicePointer_v2(&dp3, h3, 0) == CUDA_ERROR_NOT_SUPPORTED);
+	assert(cuMemHostAlloc(&h4, 1u << 20, CU_MEMHOSTALLOC_DEVICEMAP) ==
+	       CUDA_ERROR_OUT_OF_MEMORY);
+	assert(h4 == NULL);
+	assert(cuMemFreeHost(h3) == CUDA_SUCCESS);
+	assert(drv.slab_alloc_calls == 4u);
 
 	/* 2. Power GET / SET over Wire v2 */
 	struct macnv_power_state_resp pstate;
