@@ -1,0 +1,97 @@
+/*
+ * macnvd: Persistent userspace NVIDIA GPU driver daemon for macOS over TinyGPU.app.
+ */
+#include "macnvd_cuda.h"
+#include "macnvd_server.h"
+#include "macnvd_tinynv.h"
+#include "macnv/wire.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef MACNV_VERSION
+#define MACNV_VERSION "0.1.0-dev"
+#endif
+
+static void usage(FILE *out)
+{
+	fprintf(out, "Usage: macnvd [--socket PATH] [--device SEL] [--firmware-dir DIR]\n"
+		     "              [--tinygpu-socket PATH] [--lock-path PATH] [--version]\n");
+}
+
+int main(int argc, char **argv)
+{
+	const char *sock_path = getenv("MACNV_SOCKET");
+	const char *dev_spec = getenv("MACNV_DEVICE");
+	const char *fw_dir = NULL;
+	const char *tg_sock = getenv("TINYNV_SOCKET");
+	const char *lock_path = NULL;
+
+	for (int i = 1; i < argc; ++i) {
+		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+			sock_path = argv[++i];
+		} else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+			dev_spec = argv[++i];
+		} else if (strcmp(argv[i], "--firmware-dir") == 0 && i + 1 < argc) {
+			fw_dir = argv[++i];
+		} else if (strcmp(argv[i], "--tinygpu-socket") == 0 && i + 1 < argc) {
+			tg_sock = argv[++i];
+		} else if (strcmp(argv[i], "--lock-path") == 0 && i + 1 < argc) {
+			lock_path = argv[++i];
+		} else if (strcmp(argv[i], "--version") == 0) {
+			printf("macnvd %s\n", MACNV_VERSION);
+			return 0;
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			usage(stdout);
+			return 0;
+		} else {
+			fprintf(stderr, "macnvd: unknown option '%s'\n", argv[i]);
+			usage(stderr);
+			return 2;
+		}
+	}
+
+	struct macnvd_cuda_config dcfg;
+	memset(&dcfg, 0, sizeof(dcfg));
+	dcfg.tinygpu_sock = tg_sock;
+	dcfg.device_spec = dev_spec;
+	dcfg.firmware_dir = fw_dir;
+	dcfg.exe_path = argv[0];
+
+	struct macnvd_cuda_device *dev = NULL;
+	int rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);
+	if (rc != 0) {
+		fprintf(stderr, "macnvd: GPU initialization failed (%s)\n", strerror(-rc));
+		return 1;
+	}
+
+	struct macnvd_server_config scfg;
+	memset(&scfg, 0, sizeof(scfg));
+	scfg.socket_path = (sock_path && sock_path[0]) ? sock_path : MACNV_DEFAULT_SOCK_PATH;
+	scfg.lock_path = lock_path;
+	scfg.install_signal_handlers = true;
+	scfg.stop_pipe_rd_fd = -1;
+
+	struct macnvd_server *srv = NULL;
+	rc = macnvd_server_create(dev, &scfg, &srv);
+	if (rc != 0) {
+		fprintf(stderr, "macnvd: server setup failed on %s (%s)\n", scfg.socket_path,
+			strerror(-rc));
+		macnvd_cuda_destroy(dev);
+		return 1;
+	}
+
+	struct macnv_cuda_info_resp info;
+	if (macnvd_cuda_get_info(dev, &info) == 0) {
+		fprintf(stderr, "macnvd: serving %s (sm_%u%u, %u SMs) on %s\n", info.name,
+			info.cc_major, info.cc_minor, info.sm_count, scfg.socket_path);
+	}
+
+	int run_rc = macnvd_server_run(srv);
+	fprintf(stderr, "macnvd: shutting down cleanly...\n");
+	macnvd_server_destroy(srv);
+	macnvd_cuda_destroy(dev);
+	return (run_rc == 0) ? 0 : 1;
+}
