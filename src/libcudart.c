@@ -2144,7 +2144,8 @@ cudaError_t cudaStreamQuery(cudaStream_t stream)
 	if (cr == CUDA_SUCCESS)
 		cr = cuEventQuery(ev);
 	(void)cuEventDestroy_v2(ev);
-	return record_err(cu_to_cuda(cr));
+	err = cu_to_cuda(cr);
+	return (err == cudaErrorNotReady) ? err : record_err(err);
 }
 
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags)
@@ -2292,7 +2293,8 @@ cudaError_t cudaEventQuery(cudaEvent_t event)
 	cudaError_t err = ensure_init();
 	if (err != cudaSuccess)
 		return record_err(err);
-	return record_err(cu_to_cuda(cuEventQuery((CUevent)event)));
+	err = cu_to_cuda(cuEventQuery((CUevent)event));
+	return (err == cudaErrorNotReady) ? err : record_err(err);
 }
 
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end)

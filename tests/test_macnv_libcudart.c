@@ -1222,8 +1222,8 @@ static void test_streams_events_graphs_device(struct mock_server *s)
 	assert(cudaEventSynchronize(ev1) == cudaSuccess);
 	assert(cudaEventQuery(ev1) == cudaSuccess);
 	assert(cudaStreamQuery(st) == cudaSuccess);
-	/* Consume sticky cudaErrorNotReady before subsequent checks */
-	assert(cudaGetLastError() == cudaErrorNotReady);
+	/* cudaErrorNotReady from cudaEventQuery/cudaStreamQuery must not poison cudaGetLastError */
+	assert(cudaGetLastError() == cudaSuccess);
 
 	/* Elapsed time: positive, negative, not-ready, disabled/invalid */
 	float ms = 0.0f;
