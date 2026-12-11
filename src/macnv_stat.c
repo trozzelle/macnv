@@ -78,8 +78,13 @@ static void print_json(const struct macnv_telemetry_resp *t)
 		printf("  \"gpu_busy_pct\": null,\n");
 		printf("  \"mem_busy_pct\": null,\n");
 	}
-	printf("  \"vram_total_bytes\": %llu,\n", (unsigned long long)t->vram_total_bytes);
-	printf("  \"vram_free_bytes\": %llu,\n", (unsigned long long)t->vram_free_bytes);
+	if (t->sensor_valid_mask & MACNV_SENSOR_VRAM_VALID) {
+		printf("  \"vram_total_bytes\": %llu,\n", (unsigned long long)t->vram_total_bytes);
+		printf("  \"vram_free_bytes\": %llu,\n", (unsigned long long)t->vram_free_bytes);
+	} else {
+		printf("  \"vram_total_bytes\": null,\n");
+		printf("  \"vram_free_bytes\": null,\n");
+	}
 	printf("  \"active_clients\": %u,\n", t->active_clients);
 	printf("  \"uptime_ms\": %llu\n", (unsigned long long)t->uptime_ms);
 	printf("}\n");
@@ -90,9 +95,13 @@ static void print_human(const struct macnv_telemetry_resp *t)
 	printf("GPU:      %s (PCI %04x:%04x rev 0x%02x, %s, %u SMs)\n",
 	       t->gpu_name[0] ? t->gpu_name : "unknown", t->pci_vendor_id, t->pci_device_id,
 	       t->pci_revision_id, t->sm_arch[0] ? t->sm_arch : "sm_00", t->sm_count);
-	printf("VRAM:     %llu / %llu MiB free\n",
-	       (unsigned long long)(t->vram_free_bytes >> 20),
-	       (unsigned long long)(t->vram_total_bytes >> 20));
+	if (t->sensor_valid_mask & MACNV_SENSOR_VRAM_VALID) {
+		printf("VRAM:     %llu / %llu MiB free\n",
+		       (unsigned long long)(t->vram_free_bytes >> 20),
+		       (unsigned long long)(t->vram_total_bytes >> 20));
+	} else {
+		printf("VRAM:     n/a\n");
+	}
 	printf("Temp:     ");
 	if (t->sensor_valid_mask & MACNV_SENSOR_TEMP_VALID)
 		printf("%.1f C", (double)t->gpu_temp_mc / 1000.0);

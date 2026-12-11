@@ -570,6 +570,17 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 		close(fd);
 		return -lx_errno(err);
 	}
+#if defined(__APPLE__)
+	{
+		uid_t peer_uid = (uid_t)-1;
+		gid_t peer_gid = (gid_t)-1;
+		if (getpeereid(fd, &peer_uid, &peer_gid) != 0 ||
+		    (peer_uid != geteuid() && peer_uid != 0)) {
+			close(fd);
+			return -MACNV_LX_EACCES;
+		}
+	}
+#endif
 	*fd_out = fd;
 	return 0;
 }

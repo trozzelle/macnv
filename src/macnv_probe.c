@@ -71,7 +71,7 @@ int main(int argc, char **argv)
 	}
 
 	char fw_root[PATH_MAX];
-	int rc = macnv_firmware_resolve(fw_dir, argv[0], fw_root, sizeof(fw_root));
+	int rc = macnv_firmware_resolve(fw_dir, NULL, fw_root, sizeof(fw_root));
 	if (rc != 0) {
 		fprintf(stderr,
 			"macnv-probe: NVIDIA GSP firmware not found (%s); "

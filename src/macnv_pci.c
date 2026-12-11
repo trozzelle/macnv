@@ -9,6 +9,7 @@
 #include "macnv_pci.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -522,12 +523,25 @@ int macnv_pci_open_tinygpu(const char *sock_path, const char *device_spec,
 		tinynv_fail("tinygpu: socket: %s", strerror(errno));
 		return rc;
 	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
 		rc = -errno;
 		tinynv_fail("tinygpu: no server on %s: %s", sock_path, strerror(errno));
 		close(fd);
 		return rc;
 	}
+#if defined(__APPLE__)
+	{
+		uid_t peer_uid = (uid_t)-1;
+		gid_t peer_gid = (gid_t)-1;
+		if (getpeereid(fd, &peer_uid, &peer_gid) != 0 ||
+		    (peer_uid != geteuid() && peer_uid != 0)) {
+			tinynv_fail("tinygpu: refusing server owned by uid %u", (unsigned)peer_uid);
+			close(fd);
+			return -EACCES;
+		}
+	}
+#endif
 #ifdef SO_NOSIGPIPE
 	{
 		int on = 1;

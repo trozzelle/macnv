@@ -156,7 +156,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #ifdef MACNV_FUZZ_STANDALONE
 int main(int argc, char **argv)
 {
+	int files_run = 0;
 	for (int i = 1; i < argc; i++) {
+		if (argv[i][0] == '-')
+			continue; /* ignore libFuzzer flags (-max_total_time, -runs, etc.) */
 		FILE *f = fopen(argv[i], "rb");
 		if (!f) {
 			perror(argv[i]);
@@ -168,6 +171,20 @@ int main(int argc, char **argv)
 		if (buf)
 			(void)LLVMFuzzerTestOneInput(buf, n);
 		free(buf);
+		files_run++;
+	}
+	if (files_run == 0) {
+		/* Built-in deterministic smoke corpus when libFuzzer is unavailable. */
+		uint32_t rng = 0x51a7f00du;
+		uint8_t  buf[256];
+		for (int iter = 0; iter < 512; iter++) {
+			size_t len = (size_t)(rng % sizeof(buf));
+			for (size_t j = 0; j < len; j++) {
+				rng = rng * 1664525u + 1013904223u;
+				buf[j] = (uint8_t)(rng >> 24);
+			}
+			(void)LLVMFuzzerTestOneInput(buf, len);
+		}
 	}
 	return 0;
 }

@@ -301,10 +301,14 @@ static int tnv_get_kernel(void *ctx, void *mod, const char *name, void **kernel_
 	if (st != TINYNV_OK)
 		return st == TINYNV_ERR_INVALID ? -MACNV_LX_ENOENT : status_to_lx(st);
 	st = tinynv_kernel_info(k, &ki);
-	if (st != TINYNV_OK)
+	if (st != TINYNV_OK) {
+		tinynv_kernel_release(k);
 		return status_to_lx(st);
-	if (ki.num_params < 0 || (uint32_t)ki.num_params > MACNV_CUDA_MAX_KERNEL_PARAMS)
+	}
+	if (ki.num_params < 0 || (uint32_t)ki.num_params > MACNV_CUDA_MAX_KERNEL_PARAMS) {
+		tinynv_kernel_release(k);
 		return -MACNV_LX_EINVAL;
+	}
 
 	memset(info_out, 0, sizeof(*info_out));
 	info_out->num_params = (uint32_t)ki.num_params;
@@ -314,13 +318,21 @@ static int tnv_get_kernel(void *ctx, void *mod, const char *name, void **kernel_
 	info_out->max_threads = (uint32_t)(ki.max_threads > 0 ? ki.max_threads : 0);
 	for (int i = 0; i < ki.num_params; i++) {
 		if (ki.params[i].offset < 0 || ki.params[i].offset > UINT16_MAX ||
-		    ki.params[i].size < 0 || ki.params[i].size > UINT16_MAX)
+		    ki.params[i].size < 0 || ki.params[i].size > UINT16_MAX) {
+			tinynv_kernel_release(k);
 			return -MACNV_LX_EINVAL;
+		}
 		info_out->params[i].offset = (uint16_t)ki.params[i].offset;
 		info_out->params[i].size = (uint16_t)ki.params[i].size;
 	}
 	*kernel_out = k;
 	return 0;
+}
+
+static void tnv_kernel_release(void *ctx, void *kernel)
+{
+	(void)ctx;
+	tinynv_kernel_release((tinynv_kernel_t)kernel);
 }
 
 static int tnv_get_global(void *ctx, void *mod, const char *name, uint64_t *devptr_out,
@@ -440,7 +452,7 @@ static int tnv_graph_begin(void *ctx, void *stream, uint32_t mode)
 static int tnv_graph_end(void *ctx, void *stream, void **graph_out)
 {
 	tinynv_graph_t g = NULL;
-	tinynv_status_t st = tinynv_graph_end((tinynv_stream_t)stream, &g);
+	tinynv_status_t st = tinynv_graph_end_noreplay((tinynv_stream_t)stream, &g);
 
 	(void)ctx;
 	if (st == TINYNV_OK)
@@ -518,7 +530,7 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.module_unload = tnv_module_unload,
 	.get_kernel = tnv_get_kernel,
 	.get_global = tnv_get_global,
-	.kernel_release = NULL,
+	.kernel_release = tnv_kernel_release,
 	.launch = tnv_launch,
 	.stream_create = tnv_stream_create,
 	.stream_destroy = tnv_stream_destroy,

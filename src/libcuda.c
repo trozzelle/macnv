@@ -73,10 +73,27 @@ struct CUgraphExec_st {
 
 static pthread_mutex_t             g_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool                        g_initialized = false;
+static bool                        g_conn_lost = false;
 static int                         g_fd = -1;
 static uint32_t                    g_next_req_id = 1u;
 static struct macnv_cuda_info_resp g_info;
-static struct CUctx_st             g_primary_ctx = {
+
+static inline bool is_default_stream(CUstream s)
+{
+	uintptr_t v = (uintptr_t)s;
+	return v == 0u || v == 1u || v == 2u;
+}
+
+static inline uint64_t stream_wire_id(CUstream s)
+{
+	return is_default_stream(s) ? 0u : s->handle;
+}
+
+static inline bool stream_is_capturing(CUstream s)
+{
+	return !is_default_stream(s) && s->capture_status == CU_STREAM_CAPTURE_STATUS_ACTIVE;
+}
+static struct CUctx_st g_primary_ctx = {
 	.dev        = 0,
 	.flags      = 0,
 	.refcount   = 0,
@@ -144,6 +161,8 @@ static void resolve_socket_path(char *out, size_t out_sz)
 /* Caller holds g_mu. */
 static CUresult ensure_connected_locked(void)
 {
+	if (g_conn_lost)
+		return CUDA_ERROR_DEINITIALIZED;
 	if (g_fd >= 0)
 		return CUDA_SUCCESS;
 	char sock_path[MACNV_DISCOVER_PATH_MAX];
@@ -170,6 +189,7 @@ static CUresult wire_call_locked(uint16_t op, const void *req, uint32_t req_len,
 	if (rc != 0) {
 		close(g_fd);
 		g_fd = -1;
+		g_conn_lost = true;
 		return lx_to_cu(rc);
 	}
 	if (status != 0) {
@@ -195,6 +215,7 @@ static CUresult wire_noreply_locked(uint16_t op, const void *req, uint32_t req_l
 	if (rc != 0) {
 		close(g_fd);
 		g_fd = -1;
+		g_conn_lost = true;
 		return lx_to_cu(rc);
 	}
 	return CUDA_SUCCESS;
@@ -365,6 +386,7 @@ CUresult cuInit(unsigned int Flags)
 		return CUDA_ERROR_INVALID_VALUE;
 
 	pthread_mutex_lock(&g_mu);
+	g_conn_lost = false;
 	uint8_t *resp     = NULL;
 	uint32_t resp_len = 0;
 	CUresult cr = wire_call_locked(MACNV_OP_CUDA_INFO, NULL, 0u, &resp, &resp_len);
@@ -465,8 +487,11 @@ CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev)
 		*pi = 65535;
 		return CUDA_SUCCESS;
 	case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:
-	case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:
 		*pi = (int)info.max_shared_per_block;
+		return CUDA_SUCCESS;
+	case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:
+		*pi = (int)(info.max_shared_per_sm ? info.max_shared_per_sm
+						   : info.max_shared_per_block);
 		return CUDA_SUCCESS;
 	case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR:
 		*pi = (int)info.max_shared_per_sm;
@@ -481,8 +506,10 @@ CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev)
 		*pi = 65536;
 		return CUDA_SUCCESS;
 	case CU_DEVICE_ATTRIBUTE_CLOCK_RATE:
-		*pi = 2000000;
-		return CUDA_SUCCESS;
+	case CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:
+	case CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:
+	case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:
+		return CUDA_ERROR_NOT_SUPPORTED;
 	case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:
 		*pi = (int)info.sm_count;
 		return CUDA_SUCCESS;
@@ -504,15 +531,6 @@ CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev)
 	case CU_DEVICE_ATTRIBUTE_PCI_BUS_ID:
 	case CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID:
 		*pi = 0;
-		return CUDA_SUCCESS;
-	case CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:
-		*pi = 9000000;
-		return CUDA_SUCCESS;
-	case CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:
-		*pi = 256;
-		return CUDA_SUCCESS;
-	case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:
-		*pi = 48 * 1024 * 1024;
 		return CUDA_SUCCESS;
 	case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR:
 		*pi = 1536;
@@ -796,12 +814,14 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
 		return cr;
+	if (stream_is_capturing(hStream))
+		return CUDA_ERROR_NOT_SUPPORTED;
 	if (ByteCount == 0)
 		return CUDA_SUCCESS;
 	if (!dstDevice || !srcHost)
 		return CUDA_ERROR_INVALID_VALUE;
 
-	uint64_t       stream_id = hStream ? hStream->handle : 0u;
+	uint64_t       stream_id = stream_wire_id(hStream);
 	const uint8_t *src       = (const uint8_t *)srcHost;
 	size_t         offset    = 0;
 
@@ -851,12 +871,14 @@ CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteC
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
 		return cr;
+	if (stream_is_capturing(hStream))
+		return CUDA_ERROR_NOT_SUPPORTED;
 	if (ByteCount == 0)
 		return CUDA_SUCCESS;
 	if (!dstHost || !srcDevice)
 		return CUDA_ERROR_INVALID_VALUE;
 
-	uint64_t stream_id = hStream ? hStream->handle : 0u;
+	uint64_t stream_id = stream_wire_id(hStream);
 	uint8_t *dst       = (uint8_t *)dstHost;
 	size_t   offset    = 0;
 
@@ -902,13 +924,15 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
 		return cr;
+	if (stream_is_capturing(hStream))
+		return CUDA_ERROR_NOT_SUPPORTED;
 	if (ByteCount == 0)
 		return CUDA_SUCCESS;
 	if (!dstDevice || !srcDevice)
 		return CUDA_ERROR_INVALID_VALUE;
 
 	struct macnv_cuda_memcpy_dtod_req req = {
-		.stream_id  = hStream ? hStream->handle : 0u,
+		.stream_id  = stream_wire_id(hStream),
 		.dst_devptr = dstDevice,
 		.src_devptr = srcDevice,
 		.nbytes     = (uint64_t)ByteCount,
@@ -929,13 +953,15 @@ CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUst
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
 		return cr;
+	if (stream_is_capturing(hStream))
+		return CUDA_ERROR_NOT_SUPPORTED;
 	if (N == 0)
 		return CUDA_SUCCESS;
 	if (!dstDevice)
 		return CUDA_ERROR_INVALID_VALUE;
 
 	struct macnv_cuda_memset_req req = {
-		.stream_id  = hStream ? hStream->handle : 0u,
+		.stream_id  = stream_wire_id(hStream),
 		.dst_devptr = dstDevice,
 		.nbytes     = (uint64_t)N,
 		.value      = (uint32_t)uc,
@@ -1351,7 +1377,9 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 		}
 		if (params_len > 0 && !extra_buf)
 			return CUDA_ERROR_INVALID_VALUE;
-	} else if (kernelParams && f->meta.num_params > 0) {
+	} else if (f->meta.num_params > 0) {
+		if (!kernelParams)
+			return CUDA_ERROR_INVALID_VALUE;
 		for (uint32_t i = 0; i < f->meta.num_params; ++i) {
 			size_t end = (size_t)f->meta.params[i].offset +
 				     (size_t)f->meta.params[i].size;
@@ -1362,14 +1390,13 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 
 	if (params_len > 65536u)
 		return CUDA_ERROR_INVALID_VALUE;
-
 	size_t   req_len = sizeof(struct macnv_cuda_launch_req) + params_len;
 	uint8_t *req_buf = (uint8_t *)calloc(1, req_len);
 	if (!req_buf)
 		return CUDA_ERROR_OUT_OF_MEMORY;
 
 	struct macnv_cuda_launch_req hdr = {
-		.stream_id  = hStream ? hStream->handle : 0u,
+		.stream_id  = stream_wire_id(hStream),
 		.kernel_id  = f->kernel_id,
 		.gx         = gridDimX,
 		.gy         = gridDimY,
@@ -1409,11 +1436,12 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f, void **ker
 {
 	if (!config)
 		return CUDA_ERROR_INVALID_VALUE;
+	if (config->numAttrs > 0 && config->attrs != NULL)
+		return CUDA_ERROR_NOT_SUPPORTED;
 	return cuLaunchKernel(f, config->gridDimX, config->gridDimY, config->gridDimZ,
 			      config->blockDimX, config->blockDimY, config->blockDimZ,
 			      config->sharedMemBytes, config->hStream, kernelParams, extra);
 }
-
 CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
 				   unsigned int gridDimZ, unsigned int blockDimX,
 				   unsigned int blockDimY, unsigned int blockDimZ,
@@ -1474,7 +1502,7 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags)
 
 CUresult cuStreamDestroy_v2(CUstream hStream)
 {
-	if (!hStream)
+	if (is_default_stream(hStream))
 		return CUDA_ERROR_INVALID_HANDLE;
 	CUresult cr = require_init();
 	if (cr != CUDA_SUCCESS)
@@ -1495,7 +1523,7 @@ CUresult cuStreamSynchronize(CUstream hStream)
 	if (cr != CUDA_SUCCESS)
 		return cr;
 
-	struct macnv_cuda_handle_req req = {.handle = hStream ? hStream->handle : 0u};
+	struct macnv_cuda_handle_req req = {.handle = stream_wire_id(hStream)};
 	pthread_mutex_lock(&g_mu);
 	cr = wire_call_locked(MACNV_OP_CUDA_STREAM_SYNC, &req, (uint32_t)sizeof(req), NULL, NULL);
 	pthread_mutex_unlock(&g_mu);
@@ -1512,7 +1540,7 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
 		return cr;
 
 	struct macnv_cuda_stream_wait_event_req req = {
-		.stream_id = hStream ? hStream->handle : 0u,
+		.stream_id = stream_wire_id(hStream),
 		.event_id  = hEvent->handle,
 	};
 	pthread_mutex_lock(&g_mu);

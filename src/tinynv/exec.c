@@ -1824,7 +1824,7 @@ int tinynv_exec_graph_launch(tinynv_exec_t *ex, tinynv_graph_rec_t *r) {
   return 0;
 }
 
-int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out) {
+int tinynv_exec_graph_end_seal(tinynv_exec_t *ex, tinynv_graph_rec_t **out) {
   tinynv_graph_rec_t *r = ex->rec;
   *out = NULL;
   if (!r) return tinynv_fail("no token is being recorded");
@@ -1843,7 +1843,12 @@ int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out) {
   r->sealed = 1;
   ex->graph_records++;
   *out = r;
-  if (tinynv_exec_graph_launch(ex, r)) { *out = NULL; tinynv_exec_graph_free(ex, r); return -1; }
+  return 0;
+}
+
+int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out) {
+  if (tinynv_exec_graph_end_seal(ex, out)) return -1;
+  if (tinynv_exec_graph_launch(ex, *out)) { tinynv_exec_graph_free(ex, *out); *out = NULL; return -1; }
   return 0;
 }
 

@@ -119,7 +119,7 @@ $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUIL
 
 $(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
 	@mkdir -p $(@D)
-	$(CC) $(BIN_RPATH) $^ -lpthread -o $@
+	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -lpthread -o $@
 
 $(BIN_STAT): $(BUILD_DIR)/src/macnv_stat.o $(LIBWIRE)
 	@mkdir -p $(@D)
@@ -135,15 +135,15 @@ $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libti
 
 $(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $^ -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(ASAN_DIR)/test_macnv_firmware: tests/test_macnv_firmware.c $(ASAN_DIR)/src/macnv_firmware.o $(ASAN_DIR)/src/tinynv/sha256.o
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $^ -o $@
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -o $@
 
 $(ASAN_DIR)/test_macnv_wire: tests/test_macnv_wire.c $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $^ -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(ASAN_DIR)/test_macnv_discover: tests/test_macnv_discover.c include/macnv/discover.h
 	@mkdir -p $(@D)
@@ -151,32 +151,28 @@ $(ASAN_DIR)/test_macnv_discover: tests/test_macnv_discover.c include/macnv/disco
 
 $(ASAN_DIR)/test_macnvd_cuda: tests/test_macnvd_cuda.c $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $^ -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(ASAN_DIR)/test_macnv_libcuda: tests/test_macnv_libcuda.c $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $^ -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $^ -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(FUZZ_DIR)/fuzz_wire: tests/fuzz/fuzz_wire.c src/macnv_wire.c
 	@mkdir -p $(@D)
-	@if $(CC) $(CFLAGS_STRICT) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -O1 -g $^ -o $@ 2>/dev/null; then \
+	@if $(CC) $(CFLAGS_STRICT) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -O1 -g $(filter %.c,$^) -o $@ 2>/dev/null; then \
 		echo "built libFuzzer target $@"; \
 	else \
-		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $^ -o $@; \
+		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $(filter %.c,$^) -o $@; \
 		echo "built standalone ASan fuzz target $@"; \
 	fi
-
 fuzz: $(FUZZ_DIR)/fuzz_wire
-
 test-asan: $(BIN_STAT) $(ASAN_TESTS)
-	@for t in $(ASAN_TESTS); do echo "=== $$t ==="; ./"$$t"; done
+	@for t in $(ASAN_TESTS); do echo "=== $$t ==="; ./"$$t" || exit 1; done
 	bash tests/test_macnv_nvcc.sh
-
-test: test-asan
 
 lint:
 	@if command -v shellcheck >/dev/null 2>&1; then find scripts tests -name '*.sh' -exec shellcheck {} +; fi

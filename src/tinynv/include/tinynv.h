@@ -50,6 +50,7 @@ tinynv_status_t tinynv_device_props(tinynv_device_t, tinynv_device_props_t* out)
 tinynv_status_t tinynv_module_load(tinynv_device_t, const void* cubin, size_t len, tinynv_module_t* out);
 tinynv_status_t tinynv_module_unload(tinynv_module_t);
 tinynv_status_t tinynv_get_kernel(tinynv_module_t, const char* name, tinynv_kernel_t* out);
+void            tinynv_kernel_release(tinynv_kernel_t);
 // param layout the shim needs to marshal args correctly (from the cubin's EIATTR_KPARAM_INFO 0x17 / PARAM_CBANK 0x0a)
 // max_threads: the most threads one block can have - __launch_bounds__ capped by what the registers allow, NVIDIA's
 // rule (libtinynv/src/cubin.c tinynv_kernel_thread_limit). A driver's CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK comes
@@ -147,6 +148,7 @@ tinynv_status_t tinynv_set_keepalive_kernel(tinynv_device_t, tinynv_kernel_t);
 typedef struct tinynv_graph *tinynv_graph_t;
 tinynv_status_t tinynv_graph_begin(tinynv_stream_t);
 tinynv_status_t tinynv_graph_end(tinynv_stream_t, tinynv_graph_t *out);
+tinynv_status_t tinynv_graph_end_noreplay(tinynv_stream_t, tinynv_graph_t *out);
 tinynv_status_t tinynv_graph_launch(tinynv_stream_t, tinynv_graph_t);
 void tinynv_graph_free(tinynv_stream_t, tinynv_graph_t);
 tinynv_status_t tinynv_event_create(tinynv_device_t, tinynv_event_t* out);

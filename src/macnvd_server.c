@@ -37,18 +37,19 @@ struct macnvd_server {
 	struct macnvd_peer_slot peers[MACNVD_MAX_CLIENTS];
 	uint32_t npeers;
 };
-
 static volatile sig_atomic_t g_sig_write_fd = -1;
 
 static void macnvd_sig_handler(int sig)
 {
 	(void)sig;
+	int saved_errno = errno;
 	int fd = (int)g_sig_write_fd;
 	if (fd >= 0) {
 		uint8_t b = 1;
 		ssize_t ignored = write(fd, &b, 1);
 		(void)ignored;
 	}
+	errno = saved_errno;
 }
 
 static uint64_t now_mono_ms(void)
@@ -239,9 +240,10 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 	snprintf(srv->sock_path, sizeof(srv->sock_path), "%s", sock_path);
 	for (uint32_t i = 0; i < MACNVD_MAX_CLIENTS; ++i)
 		srv->peers[i].fd = -1;
-
-	/* Lockfile: NULL uses default; "" skips lockfile (offline tests). */
-	if (cfg->lock_path == NULL || cfg->lock_path[0] != '\0') {
+	/* Lockfile: preacquired_lock_fd >= 0 takes ownership; NULL uses default; "" skips (tests). */
+	if (cfg->preacquired_lock_fd >= 0) {
+		srv->lock_fd = cfg->preacquired_lock_fd;
+	} else if (cfg->lock_path == NULL || cfg->lock_path[0] != '\0') {
 		char lock_buf[PATH_MAX];
 		const char *lp = cfg->lock_path;
 		if (!lp) {
@@ -258,7 +260,6 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 			return rc;
 		}
 	}
-
 	int lfd = bind_listen_socket(srv->sock_path);
 	if (lfd < 0) {
 		macnvd_lock_release(srv->lock_fd);
@@ -386,6 +387,9 @@ int macnvd_server_run(struct macnvd_server *srv)
 			int cfd = accept(srv->listen_fd, NULL, NULL);
 			if (cfd >= 0) {
 				(void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+				struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
+				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 				if (!peer_uid_allowed(cfd) || srv->npeers >= MACNVD_MAX_CLIENTS) {
 					close(cfd);
 				} else {
@@ -395,8 +399,6 @@ int macnvd_server_run(struct macnvd_server *srv)
 				}
 			}
 		}
-
-		/* Service ready peers (iterate backwards so drop_peer swap is safe) */
 		for (int i = (int)srv->npeers - 1; i >= 0; --i) {
 			uint32_t pidx = (uint32_t)i;
 			uint32_t fidx = peer_base + pidx;

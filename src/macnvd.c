@@ -53,24 +53,44 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* Acquire the single-GPU lock BEFORE touching TinyGPU.app or booting/resetting the GPU. */
+	char lock_buf[1024];
+	const char *effective_lock = lock_path;
+	if (!effective_lock || !effective_lock[0]) {
+		if (macnvd_default_lock_path(lock_buf, sizeof(lock_buf)) != 0) {
+			fprintf(stderr, "macnvd: failed to resolve lockfile path\n");
+			return 1;
+		}
+		effective_lock = lock_buf;
+	}
+	int lock_fd = -1;
+	int rc = macnvd_lock_acquire(effective_lock, &lock_fd);
+	if (rc != 0) {
+		fprintf(stderr, "macnvd: failed to acquire GPU lock %s (%s)\n", effective_lock,
+			strerror(-rc));
+		return 1;
+	}
+
 	struct macnvd_cuda_config dcfg;
 	memset(&dcfg, 0, sizeof(dcfg));
 	dcfg.tinygpu_sock = tg_sock;
 	dcfg.device_spec = dev_spec;
 	dcfg.firmware_dir = fw_dir;
-	dcfg.exe_path = argv[0];
+	dcfg.exe_path = NULL;
 
 	struct macnvd_cuda_device *dev = NULL;
-	int rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);
+	rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);
 	if (rc != 0) {
-		fprintf(stderr, "macnvd: GPU initialization failed (%s)\n", strerror(-rc));
+		fprintf(stderr, "macnvd: GPU initialization failed (status %d)\n", rc);
+		macnvd_lock_release(lock_fd);
 		return 1;
 	}
 
 	struct macnvd_server_config scfg;
 	memset(&scfg, 0, sizeof(scfg));
 	scfg.socket_path = (sock_path && sock_path[0]) ? sock_path : MACNV_DEFAULT_SOCK_PATH;
-	scfg.lock_path = lock_path;
+	scfg.lock_path = "";
+	scfg.preacquired_lock_fd = lock_fd;
 	scfg.install_signal_handlers = true;
 	scfg.stop_pipe_rd_fd = -1;
 
@@ -79,10 +99,10 @@ int main(int argc, char **argv)
 	if (rc != 0) {
 		fprintf(stderr, "macnvd: server setup failed on %s (%s)\n", scfg.socket_path,
 			strerror(-rc));
+		macnvd_lock_release(lock_fd);
 		macnvd_cuda_destroy(dev);
 		return 1;
 	}
-
 	struct macnv_cuda_info_resp info;
 	if (macnvd_cuda_get_info(dev, &info) == 0) {
 		fprintf(stderr, "macnvd: serving %s (sm_%u%u, %u SMs) on %s\n", info.name,

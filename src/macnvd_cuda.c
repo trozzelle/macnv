@@ -65,6 +65,8 @@ struct macnvd_cuda_device {
 	struct macnv_cuda_info_resp info;
 	char chip_name[64];
 	void *internal_stream; /* owns graph teardown when a graph's stream is gone */
+	struct macnv_client *capture_client;
+	uint64_t capture_stream_id;
 	uint64_t next_id;      /* device-wide: ids never repeat across clients */
 	uint32_t nclients;
 	uint64_t start_ms;
@@ -376,6 +378,22 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 
 	pthread_mutex_lock(&dev->lock);
 
+	/* Abort any active capture owned by this client so the device is never wedged in rec mode. */
+	if (dev->capture_client == c) {
+		struct hrec *csr = dev->capture_stream_id
+					   ? tab_find(&c->streams, dev->capture_stream_id)
+					   : NULL;
+		void *cst = csr ? csr->drv
+				: (c->default_stream ? c->default_stream : dev->internal_stream);
+		if (ops->graph_end && ops->graph_destroy && cst) {
+			void *dropped = NULL;
+			if (ops->graph_end(ops->ctx, cst, &dropped) == 0 && dropped)
+				(void)ops->graph_destroy(ops->ctx, cst, dropped);
+		}
+		dev->capture_client = NULL;
+		dev->capture_stream_id = 0;
+	}
+
 	/* Drain: nothing may still be executing when its resources go away. */
 	if (c->default_stream)
 		(void)ops->stream_sync(ops->ctx, c->default_stream);
@@ -501,6 +519,8 @@ static int op_memcpy_htod(struct req *r)
 		return rc;
 	if (q.nbytes > MACNV_CUDA_MAX_CHUNK_BYTES || data_len != q.nbytes)
 		return -MACNV_LX_EINVAL;
+	if (r->dev->capture_client == r->c && r->dev->capture_stream_id == q.stream_id)
+		return -MACNV_LX_EOPNOTSUPP;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc == 0 && !client_owns_span(r->c, q.dst_devptr, q.nbytes))
 		rc = -MACNV_LX_EINVAL;
@@ -521,6 +541,8 @@ static int op_memcpy_dtoh(struct req *r)
 	if (q.nbytes > MACNV_CUDA_MAX_CHUNK_BYTES)
 		return -MACNV_LX_EINVAL;
 	rc = resolve_stream(r, q.stream_id, &stream);
+	if (r->dev->capture_client == r->c && r->dev->capture_stream_id == q.stream_id)
+		return -MACNV_LX_EOPNOTSUPP;
 	if (rc == 0 && !client_owns_span(r->c, q.src_devptr, q.nbytes))
 		rc = -MACNV_LX_EINVAL;
 	if (rc == 0 && q.nbytes > 0) {
@@ -549,6 +571,8 @@ static int op_memcpy_dtod(struct req *r)
 
 	if (rc != 0)
 		return rc;
+	if (r->dev->capture_client == r->c && r->dev->capture_stream_id == q.stream_id)
+		return -MACNV_LX_EOPNOTSUPP;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc == 0 && (!client_owns_span(r->c, q.dst_devptr, q.nbytes) ||
 			!client_owns_span(r->c, q.src_devptr, q.nbytes)))
@@ -567,6 +591,8 @@ static int op_memset(struct req *r)
 
 	if (rc != 0)
 		return rc;
+	if (r->dev->capture_client == r->c && r->dev->capture_stream_id == q.stream_id)
+		return -MACNV_LX_EOPNOTSUPP;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc == 0 && !client_owns_span(r->c, q.dst_devptr, q.nbytes))
 		rc = -MACNV_LX_EINVAL;
@@ -720,6 +746,9 @@ static int op_launch(struct req *r)
 	k = tab_find(&r->c->kernels, q.kernel_id);
 	if (!k)
 		return -MACNV_LX_EINVAL;
+	if (r->dev->capture_client != NULL &&
+	    (r->dev->capture_client != r->c || r->dev->capture_stream_id != q.stream_id))
+		return -MACNV_LX_EBUSY;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc != 0)
 		return rc;
@@ -758,6 +787,15 @@ static int op_stream_destroy(struct req *r)
 	s = tab_find(&r->c->streams, q.handle);
 	if (!s)
 		return -MACNV_LX_EINVAL;
+	if (r->dev->capture_client == r->c && r->dev->capture_stream_id == q.handle) {
+		if (r->ops->graph_end && r->ops->graph_destroy) {
+			void *dropped = NULL;
+			if (r->ops->graph_end(r->ops->ctx, s->drv, &dropped) == 0 && dropped)
+				(void)r->ops->graph_destroy(r->ops->ctx, s->drv, dropped);
+		}
+		r->dev->capture_client = NULL;
+		r->dev->capture_stream_id = 0;
+	}
 	(void)r->ops->stream_sync(r->ops->ctx, s->drv);
 	rc = r->ops->stream_destroy(r->ops->ctx, s->drv);
 	if (rc == 0)
@@ -926,10 +964,17 @@ static int op_graph_begin(struct req *r)
 		return rc;
 	if (!graphs_supported(r->ops))
 		return -MACNV_LX_EOPNOTSUPP;
+	if (r->dev->capture_client != NULL)
+		return -MACNV_LX_EBUSY;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc != 0)
 		return rc;
-	return r->ops->graph_begin(r->ops->ctx, stream, q.mode);
+	rc = r->ops->graph_begin(r->ops->ctx, stream, q.mode);
+	if (rc == 0) {
+		r->dev->capture_client = r->c;
+		r->dev->capture_stream_id = q.stream_id;
+	}
+	return rc;
 }
 
 /* GRAPH_END carries the capture stream id as its single handle. */
@@ -944,6 +989,8 @@ static int op_graph_end(struct req *r)
 		return rc;
 	if (!graphs_supported(r->ops))
 		return -MACNV_LX_EOPNOTSUPP;
+	if (r->dev->capture_client != r->c || r->dev->capture_stream_id != q.handle)
+		return -MACNV_LX_EINVAL;
 	rc = resolve_stream(r, q.handle, &stream);
 	if (rc == 0)
 		rc = tab_reserve(&r->c->graphs);
@@ -951,6 +998,8 @@ static int op_graph_end(struct req *r)
 		return rc;
 
 	rc = r->ops->graph_end(r->ops->ctx, stream, &drv);
+	r->dev->capture_client = NULL;
+	r->dev->capture_stream_id = 0;
 	latched = take_latch(r, 0);
 	if (rc != 0)
 		return latched != 0 ? latched : rc;
@@ -974,6 +1023,8 @@ static int op_graph_launch(struct req *r)
 
 	if (rc != 0)
 		return rc;
+	if (r->dev->capture_client != NULL)
+		return -MACNV_LX_EBUSY;
 	g = tab_find(&r->c->graphs, q.graph_id);
 	if (!g)
 		return -MACNV_LX_EINVAL;

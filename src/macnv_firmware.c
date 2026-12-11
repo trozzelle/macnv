@@ -454,6 +454,7 @@ int macnv_firmware_resolve(const char *explicit_dir, const char *exe_path, char 
 		if (rc == 0 || rc == -ENAMETOOLONG) {
 			return rc;
 		}
+		return -ENOENT;
 	}
 
 	env_val = getenv("XDG_DATA_HOME");

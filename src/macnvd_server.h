@@ -19,14 +19,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
 #define MACNVD_MAX_CLIENTS 128u
-
 struct macnvd_server_config {
 	const char *socket_path;
-	const char *lock_path; /* NULL -> default lockfile; "" -> skip lockfile (tests) */
+	const char *lock_path;     /* NULL -> default lockfile; "" -> skip lockfile (tests) */
+	int preacquired_lock_fd;   /* >= 0 transfers an already-locked fd; -1 acquires lock_path */
 	bool install_signal_handlers;
-	int stop_pipe_rd_fd; /* optional caller-owned wakeup pipe (-1 if unused) */
+	int stop_pipe_rd_fd;       /* optional caller-owned wakeup pipe (-1 if unused) */
 };
 
 struct macnvd_server;

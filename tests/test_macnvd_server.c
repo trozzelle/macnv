@@ -310,6 +310,7 @@ int main(void)
 	struct macnvd_server_config scfg = {
 		.socket_path             = sockp,
 		.lock_path               = lockp,
+		.preacquired_lock_fd     = -1,
 		.install_signal_handlers = false,
 		.stop_pipe_rd_fd         = stop_pipe[0],
 	};

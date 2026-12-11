@@ -516,6 +516,7 @@ int tinynv_exec_graph_resident(const char *e);
 // once, run it again, let it go.
 int tinynv_exec_graph_begin(tinynv_exec_t *ex);
 int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out);
+int tinynv_exec_graph_end_seal(tinynv_exec_t *ex, tinynv_graph_rec_t **out);
 int tinynv_exec_graph_launch(tinynv_exec_t *ex, tinynv_graph_rec_t *r);
 void tinynv_exec_graph_free(tinynv_exec_t *ex, tinynv_graph_rec_t *r);
 int tinynv_exec_keepalive(const char *e);

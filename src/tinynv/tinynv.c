@@ -416,7 +416,7 @@ tinynv_status_t tinynv_init_with_pci(const tinynv_pci_t *pci) {
   if (!pci || !pci->cfg_read || !pci->bar_info || !pci->bar_map || !pci->dma_alloc)
     return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
-  if (g_inited) { pthread_mutex_unlock(&g_lock); return TINYNV_OK; }
+  if (g_inited) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_INVALID; }
   memset(&g_dev, 0, sizeof(g_dev));
   g_dev.pci = *pci;
   g_dev.has_pci = 1;
@@ -430,12 +430,17 @@ void tinynv_shutdown(void) {
   if (!g_inited) { pthread_mutex_unlock(&g_lock); return; }
   if (g_dev.booted) {
     put_the_card_down();
-  } else if (g_dev.has_pci && g_dev.pci.close) {
+  }
+  if (g_dev.has_pci && g_dev.pci.close) {
     g_dev.pci.close(&g_dev.pci);
     g_dev.has_pci = 0;
   }
   g_inited = 0;
   pthread_mutex_unlock(&g_lock);
+}
+
+void tinynv_kernel_release(tinynv_kernel_t k) {
+  free(k);
 }
 
 int tinynv_device_count(void) { return 1; } // one device, real or null
@@ -851,6 +856,14 @@ tinynv_status_t tinynv_graph_end(tinynv_stream_t s, tinynv_graph_t *out) {
   if (!ON_GPU(s) || !out) return TINYNV_ERR_UNSUPPORTED;
   tinynv_graph_rec_t *r = NULL;
   int rc = WITH_LOCK(tinynv_exec_graph_end(&s->dev->exec, &r));
+  *out = (tinynv_graph_t)r;
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+tinynv_status_t tinynv_graph_end_noreplay(tinynv_stream_t s, tinynv_graph_t *out) {
+  if (out) *out = NULL;
+  if (!ON_GPU(s) || !out) return TINYNV_ERR_UNSUPPORTED;
+  tinynv_graph_rec_t *r = NULL;
+  int rc = WITH_LOCK(tinynv_exec_graph_end_seal(&s->dev->exec, &r));
   *out = (tinynv_graph_t)r;
   return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
