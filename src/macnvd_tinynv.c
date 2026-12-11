@@ -11,6 +11,7 @@
 #include "fw.h"
 #include "macnv_firmware.h"
 #include "macnv_pci.h"
+#include "macnv_slab_pool.h"
 #include "tinynv.h"
 
 #include <errno.h>
@@ -22,7 +23,9 @@
 /* libtinynv drives one process-wide device, so adapter state is a singleton. */
 static struct {
 	tinynv_device_t dev;
-	char fw_root[PATH_MAX]; /* tinynv_fw_set_root() keeps the pointer: must outlive the device */
+	char fw_root
+		[PATH_MAX]; /* tinynv_fw_set_root() keeps the pointer: must outlive the device */
+	struct macnv_slab_pool *slab_pool;
 } g_tnv;
 
 /* ------------------------------------------------------------------------- */
@@ -108,7 +111,7 @@ static void default_tinygpu_sock(char *buf, size_t sz)
 }
 
 static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
-		    struct macnv_cuda_info_resp *info_out, char *chip_name_out, size_t chip_sz)
+                    struct macnv_cuda_info_resp *info_out, char *chip_name_out, size_t chip_sz)
 {
 	struct macnv_tinygpu_selected sel;
 	tinynv_device_props_t props;
@@ -124,11 +127,12 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	memset(&pci, 0, sizeof(pci));
 
 	rc = macnv_firmware_resolve(cfg ? cfg->firmware_dir : NULL, cfg ? cfg->exe_path : NULL,
-				    g_tnv.fw_root, sizeof(g_tnv.fw_root));
+	                            g_tnv.fw_root, sizeof(g_tnv.fw_root));
 	if (rc != 0) {
-		fprintf(stderr, "[macnvd] NVIDIA GSP firmware not found (%s); set MACNV_FW_DIR or "
-				"pass --firmware-dir\n",
-			strerror(-rc));
+		fprintf(stderr,
+		        "[macnvd] NVIDIA GSP firmware not found (%s); set MACNV_FW_DIR or "
+		        "pass --firmware-dir\n",
+		        strerror(-rc));
 		return host_errno_to_lx(rc);
 	}
 	tinynv_fw_set_root(g_tnv.fw_root);
@@ -141,16 +145,30 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		default_tinygpu_sock(sock, sizeof(sock));
 		sock_path = sock;
 	}
-	rc = macnv_pci_open_tinygpu(sock_path, cfg ? cfg->device_spec : NULL, &sel, &pci);
+	struct macnv_slab_pool_config scfg;
+	memset(&scfg, 0, sizeof(scfg));
+	scfg.initial_slabs = (cfg && cfg->slab_initial_slabs) ? cfg->slab_initial_slabs : 8u;
+	scfg.max_slabs = (cfg && cfg->slab_max_slabs) ? cfg->slab_max_slabs : 16u;
+	if (scfg.max_slabs < scfg.initial_slabs)
+		scfg.max_slabs = scfg.initial_slabs;
+	scfg.slab_size_bytes =
+		(cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64u * 1024u * 1024u);
+	scfg.page_size = MACNV_SLAB_PAGE_SIZE;
+	scfg.verbose = true;
+
+	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &scfg,
+	                                       &sel, &pci);
 	if (rc != 0) {
 		fprintf(stderr, "[macnvd] TinyGPU open failed on %s: %s\n", sock_path,
-			tinynv_last_error());
+		        tinynv_last_error());
 		return host_errno_to_lx(rc);
 	}
+	g_tnv.slab_pool = macnv_pci_get_slab_pool(&pci);
 
 	st = tinynv_init_with_pci(&pci);
 	if (st != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] tinynv_init_with_pci failed: %s\n", tinynv_last_error());
+		g_tnv.slab_pool = NULL;
 		if (pci.close)
 			pci.close(&pci);
 		return status_to_lx(st);
@@ -189,6 +207,7 @@ static void tnv_shutdown(void *ctx)
 {
 	(void)ctx;
 	g_tnv.dev = NULL;
+	g_tnv.slab_pool = NULL;
 	tinynv_shutdown();
 }
 
@@ -262,7 +281,7 @@ static int tnv_memcpy_dtod(void *ctx, void *stream, uint64_t dst, uint64_t src, 
 {
 	(void)ctx;
 	return status_to_lx(tinynv_memcpy_dtod((tinynv_stream_t)stream, (tinynv_devptr_t)dst,
-					       (tinynv_devptr_t)src, nbytes));
+	                                       (tinynv_devptr_t)src, nbytes));
 }
 
 static int tnv_memset_dev(void *ctx, void *stream, uint64_t dst, uint32_t value, size_t nbytes)
@@ -294,7 +313,7 @@ static int tnv_module_unload(void *ctx, void *mod)
 }
 
 static int tnv_get_kernel(void *ctx, void *mod, const char *name, void **kernel_out,
-			  struct macnv_cuda_get_kernel_resp *info_out)
+                          struct macnv_cuda_get_kernel_resp *info_out)
 {
 	tinynv_kernel_t k = NULL;
 	tinynv_kernel_info_t ki;
@@ -339,7 +358,7 @@ static void tnv_kernel_release(void *ctx, void *kernel)
 }
 
 static int tnv_get_global(void *ctx, void *mod, const char *name, uint64_t *devptr_out,
-			  uint64_t *nbytes_out)
+                          uint64_t *nbytes_out)
 {
 	tinynv_devptr_t addr = 0;
 	size_t size = 0;
@@ -354,12 +373,12 @@ static int tnv_get_global(void *ctx, void *mod, const char *name, uint64_t *devp
 }
 
 static int tnv_launch(void *ctx, void *stream, void *kernel, uint32_t gx, uint32_t gy, uint32_t gz,
-		      uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem, const void *params,
-		      size_t params_len)
+                      uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem, const void *params,
+                      size_t params_len)
 {
 	(void)ctx;
 	return status_to_lx(tinynv_launch((tinynv_stream_t)stream, (tinynv_kernel_t)kernel, gx, gy,
-					  gz, bx, by, bz, dyn_smem, params, params_len));
+	                                  gz, bx, by, bz, dyn_smem, params, params_len));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -443,7 +462,8 @@ static int tnv_event_query(void *ctx, void *event, int *complete_out)
 static int tnv_event_elapsed(void *ctx, void *start, void *end, uint64_t *ns_out)
 {
 	int64_t ns = 0;
-	tinynv_status_t st = tinynv_event_elapsed_ns(&ns, (tinynv_event_t)start, (tinynv_event_t)end);
+	tinynv_status_t st =
+		tinynv_event_elapsed_ns(&ns, (tinynv_event_t)start, (tinynv_event_t)end);
 
 	(void)ctx;
 	if (st == TINYNV_OK) {
@@ -527,6 +547,177 @@ static int tnv_sensors(void *ctx, struct macnv_driver_sensors *out)
 	return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Pinned DART slabs                                                         */
+/* ------------------------------------------------------------------------- */
+
+struct tnv_slab_rec {
+	void *cpu_addr;
+	uint64_t devptr;
+};
+
+static int tnv_slab_alloc(void *ctx, size_t nbytes, uint32_t flags,
+                          struct macnv_driver_slab_alloc *out)
+{
+	struct macnv_slab_alloc_info info;
+	uint64_t *pages = NULL;
+	size_t npages, got = 0;
+	tinynv_devptr_t gpu_va = 0;
+	struct tnv_slab_rec *rec;
+	tinynv_status_t st;
+
+	(void)ctx;
+	(void)flags;
+	if (!g_tnv.slab_pool || !g_tnv.dev || !out)
+		return -MACNV_LX_ENODEV;
+	if (macnv_slab_pool_alloc(g_tnv.slab_pool, nbytes, &info) != 0)
+		return -MACNV_LX_ENOMEM;
+
+	npages = info.alloc_size / MACNV_SLAB_MMU_PAGE_SIZE;
+	pages = (uint64_t *)calloc(npages, sizeof(*pages));
+	if (!pages) {
+		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		return -MACNV_LX_ENOMEM;
+	}
+	if (macnv_slab_pool_expand_4k_pages(g_tnv.slab_pool, info.slab_id, info.slab_offset,
+	                                    info.alloc_size, pages, npages, &got) != 0 ||
+	    got != npages) {
+		free(pages);
+		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		return -MACNV_LX_EIO;
+	}
+
+	st = tinynv_map_host_dma(g_tnv.dev, pages, npages, &gpu_va);
+	free(pages);
+	if (st != TINYNV_OK) {
+		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		return status_to_lx(st);
+	}
+
+	rec = (struct tnv_slab_rec *)calloc(1, sizeof(*rec));
+	if (!rec) {
+		(void)tinynv_unmap_host_dma(g_tnv.dev, gpu_va);
+		(void)macnv_slab_pool_free(g_tnv.slab_pool, info.cpu_addr);
+		return -MACNV_LX_ENOMEM;
+	}
+	rec->cpu_addr = info.cpu_addr;
+	rec->devptr = (uint64_t)gpu_va;
+
+	out->drv_handle = rec;
+	out->slab_id = info.slab_id;
+	out->shm_fd = info.shm_fd;
+	out->slab_total_size = (uint64_t)info.slab_total_size;
+	out->slab_offset = info.slab_offset;
+	out->alloc_size = (uint64_t)info.alloc_size;
+	out->devptr = (uint64_t)gpu_va;
+	return 0;
+}
+
+static int tnv_slab_free(void *ctx, void *drv_handle)
+{
+	struct tnv_slab_rec *rec = (struct tnv_slab_rec *)drv_handle;
+	int rc = 0;
+
+	(void)ctx;
+	if (!rec)
+		return 0;
+	if (g_tnv.dev && rec->devptr != 0) {
+		tinynv_status_t st = tinynv_unmap_host_dma(g_tnv.dev, (tinynv_devptr_t)rec->devptr);
+		if (st != TINYNV_OK)
+			rc = status_to_lx(st);
+	}
+	if (g_tnv.slab_pool && rec->cpu_addr)
+		(void)macnv_slab_pool_free(g_tnv.slab_pool, rec->cpu_addr);
+	free(rec);
+	return rc;
+}
+
+static int tnv_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
+{
+	struct macnv_slab_pool_stats st;
+
+	(void)ctx;
+	if (!g_tnv.slab_pool)
+		return -MACNV_LX_EOPNOTSUPP;
+	macnv_slab_pool_get_stats(g_tnv.slab_pool, &st);
+	if (pool_bytes)
+		*pool_bytes = st.pool_bytes;
+	if (used_bytes)
+		*used_bytes = st.used_bytes;
+	if (nslabs)
+		*nslabs = (uint32_t)st.slab_count;
+	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Power hardware backend (RUSD read-only on GSP-RM 570.144 MIT headers)     */
+/* ------------------------------------------------------------------------- */
+
+static int tnv_pwr_get_now(void *ctx, uint32_t *mw_out)
+{
+	tinynv_sensors_t s;
+	tinynv_status_t st;
+
+	(void)ctx;
+	if (!g_tnv.dev || !mw_out)
+		return -MACNV_LX_ENODEV;
+	st = tinynv_sensors(g_tnv.dev, &s);
+	if (st != TINYNV_OK)
+		return status_to_lx(st);
+	if (!s.power_ok)
+		return -MACNV_LX_EOPNOTSUPP;
+	*mw_out = s.gpu_power_mw;
+	return 0;
+}
+
+static int tnv_pwr_get_limits(void *ctx, struct macnv_power_limits_hw *out)
+{
+	tinynv_power_limits_t lim;
+	tinynv_status_t st;
+
+	(void)ctx;
+	if (!g_tnv.dev || !out)
+		return -MACNV_LX_ENODEV;
+	memset(out, 0, sizeof(*out));
+	st = tinynv_power_limits_get(g_tnv.dev, &lim);
+	if (st != TINYNV_OK)
+		return status_to_lx(st);
+	out->readable = lim.readable != 0;
+	out->writable = lim.writable != 0;
+	out->current_mw = lim.current_mw;
+	out->default_mw = lim.default_mw;
+	out->min_mw = lim.min_mw;
+	out->max_mw = lim.max_mw;
+	return 0;
+}
+
+static int tnv_pwr_get_fan(void *ctx, bool *rpm_ok, uint32_t *rpm, bool *pwm_ok, uint32_t *pwm_pct)
+{
+	(void)ctx;
+	if (rpm_ok)
+		*rpm_ok = false;
+	if (rpm)
+		*rpm = 0;
+	if (pwm_ok)
+		*pwm_ok = false;
+	if (pwm_pct)
+		*pwm_pct = 0;
+	return 0;
+}
+
+static const struct macnv_power_hw_ops g_tinynv_power_hw_ops = {
+	.get_power_now = tnv_pwr_get_now,
+	.get_power_limits = tnv_pwr_get_limits,
+	.set_power_limit = NULL,
+	.get_fan = tnv_pwr_get_fan,
+	.set_fan_pwm = NULL,
+};
+
+const struct macnv_power_hw_ops *macnvd_tinynv_power_hw_ops(void)
+{
+	return &g_tinynv_power_hw_ops;
+}
+
 /* Event timing uses libtinynv's hardware GPU semaphore timestamp pool. */
 static const struct macnvd_ops g_tinynv_ops = {
 	.ctx = &g_tnv,
@@ -561,6 +752,9 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.graph_launch = tnv_graph_launch,
 	.graph_destroy = tnv_graph_destroy,
 	.sensors = tnv_sensors,
+	.slab_alloc = tnv_slab_alloc,
+	.slab_free = tnv_slab_free,
+	.slab_info = tnv_slab_info,
 };
 
 const struct macnvd_ops *macnvd_tinynv_ops(void)

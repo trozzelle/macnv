@@ -1,0 +1,250 @@
+/*
+ * test_macnv_pci_slab.c — Offline ASan/UBSan test for TinyGPU slab-pooled DMA in
+ * macnv_pci.c and argument validation for tinynv_map_host_dma / power limits.
+ */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include "macnv_pci.h"
+#include "macnv_slab_pool.h"
+#include "tinynv.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define PAGE_BYTES 4096u
+
+struct mock_tgpu {
+	int fd;
+	uint32_t map_calls;
+	int open_fds[16];
+	size_t nopen_fds;
+};
+
+static int xfer_all(int fd, void *buf, size_t n, int sending)
+{
+	uint8_t *p = (uint8_t *)buf;
+	for (size_t off = 0; off < n;) {
+		ssize_t r = sending ? send(fd, p + off, n - off, 0) : recv(fd, p + off, n - off, 0);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return -1;
+		off += (size_t)r;
+	}
+	return 0;
+}
+
+static int send_resp_with_fd(int sock, const tgpu_resp_t *rp, int send_fd)
+{
+	struct iovec iov = {.iov_base = (void *)(uintptr_t)rp, .iov_len = sizeof(*rp)};
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+
+	union {
+		struct cmsghdr align;
+		uint8_t buf[CMSG_SPACE(sizeof(int))];
+	} cbuf;
+	memset(&cbuf, 0, sizeof(cbuf));
+	if (send_fd >= 0) {
+		msg.msg_control = cbuf.buf;
+		msg.msg_controllen = sizeof(cbuf.buf);
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		cm->cmsg_level = SOL_SOCKET;
+		cm->cmsg_type = SCM_RIGHTS;
+		cm->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+	}
+	for (;;) {
+		ssize_t r = sendmsg(sock, &msg, 0);
+		if (r < 0 && errno == EINTR)
+			continue;
+		return r == (ssize_t)sizeof(*rp) ? 0 : -1;
+	}
+}
+
+static int make_mock_shm(size_t size, uint64_t base_iova)
+{
+	char name[64];
+	static uint32_t seq = 0;
+	snprintf(name, sizeof(name), "/macnv_pci_slab_%d_%u", (int)getpid(), ++seq);
+	int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+	assert(fd >= 0);
+	assert(shm_unlink(name) == 0);
+	assert(ftruncate(fd, (off_t)size) == 0);
+
+	void *va = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	assert(va != MAP_FAILED);
+	memset(va, 0, size);
+
+	/* Split into two non-contiguous DART segments to test cross-segment 4 KiB expansion. */
+	size_t half = size / 2u;
+	uint64_t *seg = (uint64_t *)va;
+	seg[0] = base_iova;
+	seg[1] = half;
+	seg[2] = base_iova + 0x10000000ull;
+	seg[3] = size - half;
+	seg[4] = 0;
+	seg[5] = 0;
+	assert(munmap(va, size) == 0);
+	return fd;
+}
+
+static void *mock_tgpu_thread(void *arg)
+{
+	struct mock_tgpu *m = (struct mock_tgpu *)arg;
+	for (;;) {
+		tgpu_req_t rq;
+		if (xfer_all(m->fd, &rq, sizeof(rq), 0) != 0)
+			break;
+		tgpu_resp_t rp;
+		memset(&rp, 0, sizeof(rp));
+		switch (rq.cmd) {
+		case CMD_PROBE:
+			rp.resp0 = 1;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_CFG_READ:
+			if (rq.arg0 == 0x00)
+				rp.resp0 = 0x220410deu; /* NVIDIA RTX 3090 */
+			else if (rq.arg0 == 0x08)
+				rp.resp0 = 0x030000a1u; /* VGA display controller rev 0xa1 */
+			else
+				rp.resp0 = 0;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_MAP_SYSMEM_FD: {
+			size_t sz = (size_t)rq.arg0;
+			if (sz < 16384u)
+				sz = 16384u;
+			sz = (sz + 16383u) & ~(size_t)16383u;
+			uint64_t base = 0x80000000ull + (uint64_t)m->map_calls * 0x20000000ull;
+			int shm_fd = make_mock_shm(sz, base);
+			m->map_calls++;
+			rp.resp0 = sz;
+			assert(send_resp_with_fd(m->fd, &rp, shm_fd) == 0);
+			close(shm_fd);
+			break;
+		}
+		default:
+			rp.status = 1;
+			rp.resp0 = 0;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		}
+	}
+	close(m->fd);
+	return NULL;
+}
+
+static void test_pci_slab_pooling(void)
+{
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+	struct mock_tgpu srv;
+	memset(&srv, 0, sizeof(srv));
+	srv.fd = sv[1];
+	pthread_t tid;
+	assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+	struct macnv_slab_pool_config scfg;
+	memset(&scfg, 0, sizeof(scfg));
+	scfg.initial_slabs = 1;
+	scfg.max_slabs = 4;
+	scfg.slab_size_bytes = 256u * 1024u;
+	scfg.page_size = MACNV_SLAB_PAGE_SIZE;
+
+	struct macnv_tinygpu_selected sel;
+	tinynv_pci_t pci;
+	memset(&sel, 0, sizeof(sel));
+	memset(&pci, 0, sizeof(pci));
+
+	assert(macnv_pci_open_tinygpu_fd_with_slabs(sv[0], "auto", &scfg, &sel, &pci) == 0);
+	assert(sel.vendor_id == 0x10deu && sel.device_id == 0x2204u);
+
+	struct macnv_slab_pool *pool = macnv_pci_get_slab_pool(&pci);
+	assert(pool != NULL);
+	size_t slab_sz = 0;
+	int slab_fd = macnv_slab_pool_slab_fd(pool, 0, &slab_sz);
+	assert(slab_fd >= 0 && slab_sz == 256u * 1024u);
+	assert(fcntl(slab_fd, F_GETFD) >= 0);
+
+	/* 200 alloc/free cycles of 160 KiB (crossing the 128 KiB segment boundary!) must reuse
+	 * the single pre-allocated slab and never issue another CMD_MAP_SYSMEM_FD RPC. */
+	for (int i = 0; i < 200; ++i) {
+		tinynv_dma_t dma;
+		memset(&dma, 0, sizeof(dma));
+		assert(pci.dma_alloc(&pci, 160u * 1024u, &dma) == 0);
+		assert(dma.va != NULL);
+		assert(dma.size == 160u * 1024u);
+		assert(dma.npages == (160u * 1024u) / PAGE_BYTES);
+		/* First 32 pages (128 KiB) come from segment 0, remaining 8 pages from segment 1. */
+		assert(dma.pages[0] == 0x80000000ull);
+		assert(dma.pages[31] == 0x80000000ull + 31ull * PAGE_BYTES);
+		assert(dma.pages[32] == 0x90000000ull);
+		assert(dma.pages[39] == 0x90000000ull + 7ull * PAGE_BYTES);
+		memset(dma.va, (int)(i & 0xff), dma.size);
+		pci.dma_free(&pci, &dma);
+	}
+
+	struct macnv_slab_pool_stats st;
+	macnv_slab_pool_get_stats(pool, &st);
+	assert(st.slab_count == 1u);
+	assert(st.used_bytes == 0u);
+	assert(st.alloc_count == 200u && st.free_count == 200u);
+
+	pci.close(&pci);
+	assert(pthread_join(tid, NULL) == 0);
+	assert(srv.map_calls == 1u);
+}
+
+static void test_tinynv_host_dma_and_power_validation(void)
+{
+	assert(tinynv_init() == TINYNV_OK);
+	tinynv_device_t dev = NULL;
+	assert(tinynv_device_get(&dev, 0) == TINYNV_OK && dev != NULL);
+
+	uint64_t bad_pages[1] = {0x1001ull};
+	uint64_t good_pages[2] = {0x10000ull, 0x11000ull};
+	tinynv_devptr_t va = 0;
+
+	assert(tinynv_map_host_dma(NULL, good_pages, 2, &va) == TINYNV_ERR_INVALID);
+	assert(tinynv_map_host_dma(dev, NULL, 2, &va) == TINYNV_ERR_INVALID);
+	assert(tinynv_map_host_dma(dev, good_pages, 0, &va) == TINYNV_ERR_INVALID);
+	assert(tinynv_map_host_dma(dev, good_pages, 2, NULL) == TINYNV_ERR_INVALID);
+	assert(tinynv_map_host_dma(dev, bad_pages, 1, &va) == TINYNV_ERR_INVALID);
+	/* Null device refuses GPU MMU mapping cleanly. */
+	assert(tinynv_map_host_dma(dev, good_pages, 2, &va) == TINYNV_ERR_UNSUPPORTED);
+	assert(tinynv_unmap_host_dma(dev, 0) == TINYNV_ERR_INVALID);
+	assert(tinynv_unmap_host_dma(dev, 0x1000000000ull) == TINYNV_ERR_UNSUPPORTED);
+
+	tinynv_power_limits_t lim;
+	assert(tinynv_power_limits_get(NULL, &lim) == TINYNV_ERR_INVALID);
+	assert(tinynv_power_limits_get(dev, NULL) == TINYNV_ERR_INVALID);
+	assert(tinynv_power_limits_get(dev, &lim) == TINYNV_ERR_NODEV);
+	assert(tinynv_power_limit_set(dev, 0) == TINYNV_ERR_INVALID);
+	assert(tinynv_power_limit_set(dev, 250000u) == TINYNV_ERR_NODEV);
+
+	tinynv_shutdown();
+}
+
+int main(void)
+{
+	test_pci_slab_pooling();
+	test_tinynv_host_dma_and_power_validation();
+	printf("test_macnv_pci_slab: PASS\n");
+	return 0;
+}

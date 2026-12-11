@@ -1593,7 +1593,7 @@ static void test_telemetry_and_power(void)
 		struct macnv_power_set_req ps = { .set_mask = MACNV_POWER_FIELD_POWER_LIMIT,
 						  .power_limit_mw = 100000 };
 		struct macnv_slab_alloc_req sa = { .nbytes = 4096 };
-		struct macnv_slab_free_req sf = { .slab_id = 0 };
+		struct macnv_slab_free_req sf = { .handle = 0 };
 		int before = g_m.live[K_ALLOC];
 
 		CHECK_EQ(rpc(&probe, MACNV_OP_POWER_SET, &ps, sizeof(ps), NULL, 0, NULL, 0, NULL),

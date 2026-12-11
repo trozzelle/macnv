@@ -16,6 +16,7 @@
 #endif
 
 #include "macnvd_cuda.h"
+#include "macnvd_power.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -24,8 +25,8 @@
 #include <time.h>
 
 #define MACNV_CUDA_MAX_KERNEL_NAME_LEN 4096u
-#define MACNV_CUDA_MAX_LAUNCH_PARAMS   (64u * 1024u)
-#define MACNV_TELEMETRY_VERSION        1u
+#define MACNV_CUDA_MAX_LAUNCH_PARAMS (64u * 1024u)
+#define MACNV_TELEMETRY_VERSION 1u
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -57,6 +58,8 @@ struct macnv_client {
 	struct htab streams; /* id = stream id, drv = driver stream */
 	struct htab events;  /* id = event id, drv = driver event */
 	struct htab graphs;  /* id = graph id, drv = driver graph, aux = capture stream id */
+	struct htab slabs;   /* id = handle, drv = driver handle, aux = devptr, aux2 = alloc_size */
+	uint32_t sent_slab_mask;
 };
 
 struct macnvd_cuda_device {
@@ -67,9 +70,10 @@ struct macnvd_cuda_device {
 	void *internal_stream; /* owns graph teardown when a graph's stream is gone */
 	struct macnv_client *capture_client;
 	uint64_t capture_stream_id;
-	uint64_t next_id;      /* device-wide: ids never repeat across clients */
+	uint64_t next_id; /* device-wide: ids never repeat across clients */
 	uint32_t nclients;
 	uint64_t start_ms;
+	struct macnvd_power *power;
 };
 
 union rbuf {
@@ -122,7 +126,7 @@ static int tab_reserve(struct htab *t)
 /* Caller reserved room with tab_reserve(). */
 static void tab_push(struct htab *t, uint64_t id, void *drv, uint64_t aux, uint64_t aux2)
 {
-	t->recs[t->n++] = (struct hrec){ .id = id, .drv = drv, .aux = aux, .aux2 = aux2 };
+	t->recs[t->n++] = (struct hrec){.id = id, .drv = drv, .aux = aux, .aux2 = aux2};
 }
 
 static struct hrec *tab_find(const struct htab *t, uint64_t id)
@@ -151,12 +155,25 @@ static bool tab_span_contains(const struct htab *t, uint64_t addr, uint64_t span
 	return false;
 }
 
+static bool slab_span_contains(const struct htab *t, uint64_t addr, uint64_t span)
+{
+	for (size_t i = 0; i < t->n; i++) {
+		uint64_t base = t->recs[i].aux;
+		uint64_t len = t->recs[i].aux2;
+
+		if (base != 0 && addr >= base && addr - base <= len && span <= len - (addr - base))
+			return true;
+	}
+	return false;
+}
+
 static bool client_owns_span(const struct macnv_client *c, uint64_t addr, uint64_t span)
 {
 	if (span == 0)
 		return true;
 	return tab_span_contains(&c->allocs, addr, span) ||
-	       tab_span_contains(&c->globals, addr, span);
+	       tab_span_contains(&c->globals, addr, span) ||
+	       slab_span_contains(&c->slabs, addr, span);
 }
 
 /* Drop every kernel and global that belongs to a module. */
@@ -249,7 +266,7 @@ static int load_exact(const struct req *r, void *dst, size_t sz)
 
 /* Fixed header of `sz` bytes followed by a tail the caller length-checks. */
 static int load_prefix(const struct req *r, void *dst, size_t sz, const uint8_t **tail,
-		       uint32_t *tail_len)
+                       uint32_t *tail_len)
 {
 	if (r->in_len < sz)
 		return -MACNV_LX_EINVAL;
@@ -273,7 +290,7 @@ static uint64_t now_ms(void)
 }
 
 int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_config *cfg,
-		       struct macnvd_cuda_device **out)
+                       struct macnvd_cuda_device **out)
 {
 	static const struct macnvd_cuda_config empty_cfg;
 	struct macnvd_cuda_device *dev;
@@ -299,7 +316,7 @@ int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_co
 	pthread_mutex_init(&dev->lock, NULL);
 
 	rc = ops->init(ops->ctx, cfg ? cfg : &empty_cfg, &dev->info, dev->chip_name,
-		       sizeof(dev->chip_name));
+	               sizeof(dev->chip_name));
 	if (rc != 0)
 		goto fail_nohw;
 	dev->chip_name[sizeof(dev->chip_name) - 1] = '\0';
@@ -381,10 +398,10 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	/* Abort any active capture owned by this client so the device is never wedged in rec mode. */
 	if (dev->capture_client == c) {
 		struct hrec *csr = dev->capture_stream_id
-					   ? tab_find(&c->streams, dev->capture_stream_id)
-					   : NULL;
+		                           ? tab_find(&c->streams, dev->capture_stream_id)
+		                           : NULL;
 		void *cst = csr ? csr->drv
-				: (c->default_stream ? c->default_stream : dev->internal_stream);
+		                : (c->default_stream ? c->default_stream : dev->internal_stream);
 		if (ops->graph_end && ops->graph_destroy && cst) {
 			void *dropped = NULL;
 			if (ops->graph_end(ops->ctx, cst, &dropped) == 0 && dropped)
@@ -404,7 +421,8 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	for (size_t i = 0; i < c->graphs.n; i++) {
 		struct hrec *g = &c->graphs.recs[i];
 		struct hrec *sr = g->aux ? tab_find(&c->streams, g->aux) : NULL;
-		void *st = sr ? sr->drv : (c->default_stream ? c->default_stream : dev->internal_stream);
+		void *st = sr ? sr->drv
+		              : (c->default_stream ? c->default_stream : dev->internal_stream);
 
 		if (ops->graph_destroy && g->drv)
 			(void)ops->graph_destroy(ops->ctx, st, g->drv);
@@ -427,6 +445,10 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 		(void)ops->module_unload(ops->ctx, c->modules.recs[i].drv);
 	for (size_t i = 0; i < c->allocs.n; i++)
 		(void)ops->free_dev(ops->ctx, c->allocs.recs[i].id);
+	if (ops->slab_free) {
+		for (size_t i = 0; i < c->slabs.n; i++)
+			(void)ops->slab_free(ops->ctx, c->slabs.recs[i].drv);
+	}
 
 	dev->nclients--;
 	pthread_mutex_unlock(&dev->lock);
@@ -438,6 +460,7 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	free(c->streams.recs);
 	free(c->events.recs);
 	free(c->graphs.recs);
+	free(c->slabs.recs);
 	free(c);
 }
 
@@ -460,7 +483,7 @@ static int op_mem_info(struct req *r)
 		return -MACNV_LX_EINVAL;
 	memset(&r->buf.mem_info, 0, sizeof(r->buf.mem_info));
 	int rc = r->ops->mem_info(r->ops->ctx, &r->buf.mem_info.free_bytes,
-				  &r->buf.mem_info.total_bytes);
+	                          &r->buf.mem_info.total_bytes);
 
 	set_out(r, &r->buf.mem_info, sizeof(r->buf.mem_info));
 	return rc;
@@ -551,7 +574,7 @@ static int op_memcpy_dtoh(struct req *r)
 			rc = -MACNV_LX_ENOMEM;
 		else
 			rc = r->ops->memcpy_dtoh(r->ops->ctx, stream, tmp, q.src_devptr,
-						 (size_t)q.nbytes);
+			                         (size_t)q.nbytes);
 	}
 	rc = take_latch(r, rc);
 	if (rc != 0) {
@@ -575,11 +598,11 @@ static int op_memcpy_dtod(struct req *r)
 		return -MACNV_LX_EOPNOTSUPP;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc == 0 && (!client_owns_span(r->c, q.dst_devptr, q.nbytes) ||
-			!client_owns_span(r->c, q.src_devptr, q.nbytes)))
+	                !client_owns_span(r->c, q.src_devptr, q.nbytes)))
 		rc = -MACNV_LX_EINVAL;
 	if (rc == 0 && q.nbytes > 0)
 		rc = r->ops->memcpy_dtod(r->ops->ctx, stream, q.dst_devptr, q.src_devptr,
-					 (size_t)q.nbytes);
+		                         (size_t)q.nbytes);
 	return rc;
 }
 
@@ -598,7 +621,7 @@ static int op_memset(struct req *r)
 		rc = -MACNV_LX_EINVAL;
 	if (rc == 0 && q.nbytes > 0)
 		rc = r->ops->memset_dev(r->ops->ctx, stream, q.dst_devptr, q.value,
-					(size_t)q.nbytes);
+		                        (size_t)q.nbytes);
 	return rc;
 }
 
@@ -647,7 +670,7 @@ static int op_module_unload(struct req *r)
 
 /* A kernel or global name is `len` raw bytes on the wire; return it NUL-terminated in `out`. */
 static int copy_name(const uint8_t *src, uint32_t len, uint32_t tail_len,
-		     char out[MACNV_CUDA_MAX_KERNEL_NAME_LEN + 1u])
+                     char out[MACNV_CUDA_MAX_KERNEL_NAME_LEN + 1u])
 {
 	if (len == 0 || len > MACNV_CUDA_MAX_KERNEL_NAME_LEN || tail_len != len)
 		return -MACNV_LX_EINVAL;
@@ -753,7 +776,7 @@ static int op_launch(struct req *r)
 	if (rc != 0)
 		return rc;
 	return r->ops->launch(r->ops->ctx, stream, k->drv, q.gx, q.gy, q.gz, q.bx, q.by, q.bz,
-			      q.dyn_smem, q.params_len ? params : NULL, q.params_len);
+	                      q.dyn_smem, q.params_len ? params : NULL, q.params_len);
 }
 
 static int op_stream_create(struct req *r)
@@ -830,8 +853,8 @@ static int op_stream_wait_event(struct req *r)
 		rc = resolve_event(r, q.event_id, &event);
 	if (rc == 0)
 		rc = r->ops->stream_wait_event
-			     ? r->ops->stream_wait_event(r->ops->ctx, stream, event)
-			     : -MACNV_LX_EOPNOTSUPP;
+		             ? r->ops->stream_wait_event(r->ops->ctx, stream, event)
+		             : -MACNV_LX_EOPNOTSUPP;
 	return rc;
 }
 
@@ -1130,7 +1153,7 @@ static int32_t millicelsius(double c)
 }
 
 void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_clients,
-				uint64_t uptime_ms, struct macnv_telemetry_resp *out)
+                                uint64_t uptime_ms, struct macnv_telemetry_resp *out)
 {
 	const struct macnvd_ops *ops;
 	uint64_t free_b = 0, total_b = 0;
@@ -1151,13 +1174,13 @@ void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_
 	out->sm_count = dev->info.sm_count;
 	if (dev->info.cc_major != 0)
 		snprintf(out->sm_arch, sizeof(out->sm_arch), "sm_%u%u", dev->info.cc_major,
-			 dev->info.cc_minor);
+		         dev->info.cc_minor);
 	snprintf(out->chip_name, sizeof(out->chip_name), "%s", dev->chip_name);
 	if (dev->info.name[0])
 		snprintf(out->gpu_name, sizeof(out->gpu_name), "%s", dev->info.name);
 	else
 		snprintf(out->gpu_name, sizeof(out->gpu_name), "NVIDIA GPU (%04x:%04x)",
-			 (unsigned)dev->info.vendor_id, (unsigned)dev->info.device_id);
+		         (unsigned)dev->info.vendor_id, (unsigned)dev->info.device_id);
 
 	if (ops->sensors) {
 		struct macnv_driver_sensors s;
@@ -1211,20 +1234,44 @@ void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_
 		out->vram_free_bytes = free_b <= total_b ? free_b : total_b;
 		out->sensor_valid_mask |= MACNV_SENSOR_VRAM_VALID;
 	}
+	if (ops->slab_info) {
+		uint64_t pool_b = 0, used_b = 0;
+		uint32_t nslabs = 0;
+
+		if (ops->slab_info(ops->ctx, &pool_b, &used_b, &nslabs) == 0) {
+			out->slab_pool_bytes = pool_b;
+			out->slab_used_bytes = used_b;
+		}
+	}
 	pthread_mutex_unlock(&dev->lock);
 
 	out->active_clients = active_clients;
 	out->uptime_ms = uptime_ms;
 }
 
+void macnvd_cuda_set_power(struct macnvd_cuda_device *dev, struct macnvd_power *power)
+{
+	if (!dev)
+		return;
+	pthread_mutex_lock(&dev->lock);
+	dev->power = power;
+	pthread_mutex_unlock(&dev->lock);
+}
+
 int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power_state_resp *out)
 {
+	int32_t rc = 0;
+
 	if (!dev || !out)
 		return -MACNV_LX_EINVAL;
 	memset(out, 0, sizeof(*out));
 
 	pthread_mutex_lock(&dev->lock);
-	if (dev->ops->sensors) {
+	if (dev->power) {
+		rc = macnvd_power_get_state(dev->power, out);
+	} else if (dev->ops->power_get) {
+		rc = dev->ops->power_get(dev->ops->ctx, out);
+	} else if (dev->ops->sensors) {
 		struct macnv_driver_sensors s;
 
 		memset(&s, 0, sizeof(s));
@@ -1234,7 +1281,7 @@ int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power
 				out->caps_mask |= MACNV_POWER_CAP_POWER_NOW;
 			}
 			if (s.limit_ok) {
-				/* Read-only: the limit cannot be changed, so min = max = default = now. */
+				/* Read-only: min = max = default = now. */
 				out->power_limit_current_mw = s.power_limit_mw;
 				out->power_limit_default_mw = s.power_limit_mw;
 				out->power_limit_min_mw = s.power_limit_mw;
@@ -1245,7 +1292,25 @@ int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power
 		}
 	}
 	pthread_mutex_unlock(&dev->lock);
-	return 0;
+	return rc;
+}
+
+int32_t macnvd_cuda_power_set(struct macnvd_cuda_device *dev, const struct macnv_power_set_req *req,
+                              struct macnv_power_state_resp *out)
+{
+	int32_t rc = -MACNV_LX_EOPNOTSUPP;
+
+	if (!dev || !req || !out)
+		return -MACNV_LX_EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	pthread_mutex_lock(&dev->lock);
+	if (dev->power)
+		rc = macnvd_power_apply_set(dev->power, req, out);
+	else if (dev->ops->power_set)
+		rc = dev->ops->power_set(dev->ops->ctx, req, out);
+	pthread_mutex_unlock(&dev->lock);
+	return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1257,7 +1322,7 @@ int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power
  * next replying sync point reports it. Failed replies carry no payload.
  */
 static void finish(int peer_fd, struct macnv_client *c, const struct macnv_msg_hdr *hdr,
-		   int32_t status, const void *payload, uint32_t payload_len)
+                   int32_t status, const void *payload, uint32_t payload_len)
 {
 	struct macnv_msg_hdr rep;
 
@@ -1286,8 +1351,8 @@ static bool is_cuda_op(uint16_t op)
 }
 
 static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
-			struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-			const uint8_t *payload)
+                        struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                        const uint8_t *payload)
 {
 	struct req r;
 	struct macnv_client *c;
@@ -1324,8 +1389,8 @@ static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
 }
 
 void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
-			struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-			const uint8_t *payload)
+                        struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                        const uint8_t *payload)
 {
 	if (!dev || !client_slot || !hdr)
 		return;
@@ -1354,8 +1419,8 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 		active = dev->nclients - (*client_slot ? 1u : 0u);
 		now = now_ms();
 		pthread_mutex_unlock(&dev->lock);
-		macnvd_cuda_fill_telemetry(dev, active, now >= dev->start_ms ? now - dev->start_ms : 0,
-					   &t);
+		macnvd_cuda_fill_telemetry(dev, active,
+		                           now >= dev->start_ms ? now - dev->start_ms : 0, &t);
 		finish(peer_fd, *client_slot, hdr, 0, &t, sizeof(t));
 		return;
 	}
@@ -1373,13 +1438,169 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 		return;
 	}
 
-	case MACNV_OP_POWER_SET:
-	case MACNV_OP_SLAB_ALLOC:
-	case MACNV_OP_SLAB_FREE:
-	case MACNV_OP_SLAB_INFO:
-		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
-		return;
+	case MACNV_OP_POWER_SET: {
+		struct macnv_power_set_req q;
+		struct macnv_power_state_resp p;
+		int32_t rc;
 
+		if (hdr->payload_len != sizeof(q) || !payload) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memcpy(&q, payload, sizeof(q));
+		rc = macnvd_cuda_power_set(dev, &q, &p);
+		finish(peer_fd, *client_slot, hdr, rc, &p, sizeof(p));
+		return;
+	}
+
+	case MACNV_OP_SLAB_ALLOC: {
+		struct macnv_slab_alloc_req q;
+		struct macnv_driver_slab_alloc sa;
+		struct macnv_slab_alloc_resp resp;
+		struct macnv_client *c;
+		int32_t rc = 0;
+		bool send_fd = false;
+		int send_shm_fd = -1;
+		uint64_t send_slab_total = 0;
+
+		if (hdr->payload_len != sizeof(q) || !payload) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memcpy(&q, payload, sizeof(q));
+		if (q.nbytes == 0 || q.reserved != 0 || q.nbytes > (uint64_t)SIZE_MAX) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+
+		pthread_mutex_lock(&dev->lock);
+		if (!dev->ops->slab_alloc || !dev->ops->slab_free) {
+			pthread_mutex_unlock(&dev->lock);
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
+			return;
+		}
+		c = *client_slot;
+		if (!c) {
+			c = calloc(1, sizeof(*c));
+			if (c) {
+				c->dev = dev;
+				dev->nclients++;
+				*client_slot = c;
+			}
+		}
+		if (!c) {
+			pthread_mutex_unlock(&dev->lock);
+			finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
+			return;
+		}
+		rc = tab_reserve(&c->slabs);
+		memset(&sa, 0, sizeof(sa));
+		sa.shm_fd = -1;
+		if (rc == 0)
+			rc = dev->ops->slab_alloc(dev->ops->ctx, (size_t)q.nbytes, q.flags, &sa);
+		if (rc == 0 && (sa.slab_id >= MACNV_MAX_WIRE_SLABS || sa.alloc_size == 0 ||
+		                sa.shm_fd < 0 || sa.slab_total_size == 0)) {
+			(void)dev->ops->slab_free(dev->ops->ctx, sa.drv_handle);
+			rc = -MACNV_LX_EIO;
+		}
+		memset(&resp, 0, sizeof(resp));
+		if (rc == 0) {
+			resp.handle = dev->next_id++;
+			resp.slab_id = sa.slab_id;
+			resp.slab_offset = sa.slab_offset;
+			resp.alloc_size = sa.alloc_size;
+			resp.devptr = sa.devptr;
+			tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
+			if ((c->sent_slab_mask & (1u << sa.slab_id)) == 0) {
+				c->sent_slab_mask |= (1u << sa.slab_id);
+				send_fd = true;
+				send_shm_fd = sa.shm_fd;
+				send_slab_total = sa.slab_total_size;
+			}
+		}
+		pthread_mutex_unlock(&dev->lock);
+
+		if (rc != 0 || !send_fd) {
+			finish(peer_fd, c, hdr, rc, &resp, sizeof(resp));
+			return;
+		}
+		if (hdr->flags & MACNV_FLAG_NOREPLY)
+			return;
+		struct macnv_slab_desc desc = {
+			.slab_id = resp.slab_id,
+			.reserved = 0,
+			.slab_size = send_slab_total,
+		};
+		uint8_t *wire = NULL;
+		uint32_t wlen = 0;
+		int prc = macnv_wire_pack_slab_bundle(&desc, 1u, &resp, (uint32_t)sizeof(resp),
+		                                      &wire, &wlen);
+		if (prc != 0) {
+			finish(peer_fd, c, hdr, prc, NULL, 0);
+			return;
+		}
+		struct macnv_msg_hdr rep;
+		memset(&rep, 0, sizeof(rep));
+		rep.magic = MACNV_WIRE_MAGIC;
+		rep.version = MACNV_WIRE_VERSION;
+		rep.op = hdr->op;
+		rep.flags = MACNV_FLAG_HAS_SLAB_FDS;
+		rep.req_id = hdr->req_id;
+		rep.payload_len = wlen;
+		rep.status = 0;
+		(void)macnv_wire_send(peer_fd, &rep, wire, &send_shm_fd, 1u);
+		free(wire);
+		return;
+	}
+
+	case MACNV_OP_SLAB_FREE: {
+		struct macnv_slab_free_req q;
+		struct macnv_client *c;
+		int32_t rc;
+
+		if (hdr->payload_len != sizeof(q) || !payload) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memcpy(&q, payload, sizeof(q));
+		pthread_mutex_lock(&dev->lock);
+		if (!dev->ops->slab_free) {
+			rc = -MACNV_LX_EOPNOTSUPP;
+		} else {
+			c = *client_slot;
+			struct hrec *rec = c ? tab_find(&c->slabs, q.handle) : NULL;
+			if (!rec) {
+				rc = -MACNV_LX_EINVAL;
+			} else {
+				rc = dev->ops->slab_free(dev->ops->ctx, rec->drv);
+				if (rc == 0)
+					tab_del(&c->slabs, rec);
+			}
+		}
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, *client_slot, hdr, rc, NULL, 0);
+		return;
+	}
+
+	case MACNV_OP_SLAB_INFO: {
+		struct macnv_slab_info_resp resp;
+		int32_t rc;
+
+		if (hdr->payload_len != 0) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memset(&resp, 0, sizeof(resp));
+		pthread_mutex_lock(&dev->lock);
+		if (!dev->ops->slab_info)
+			rc = -MACNV_LX_EOPNOTSUPP;
+		else
+			rc = dev->ops->slab_info(dev->ops->ctx, &resp.pool_bytes, &resp.used_bytes,
+			                         &resp.nslabs);
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, *client_slot, hdr, rc, &resp, sizeof(resp));
+		return;
+	}
 	default:
 		finish(peer_fd, *client_slot, hdr, -MACNV_LX_ENOTTY, NULL, 0);
 		return;

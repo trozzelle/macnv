@@ -64,6 +64,8 @@ struct tinynv_device {
 
   tinynv_alloc_t *allocs;
   int nallocs, cap_allocs;
+  tinynv_alloc_t *host_maps;
+  int nhost_maps, cap_host_maps;
 };
 
 struct tinynv_module {
@@ -439,6 +441,10 @@ void tinynv_shutdown(void) {
   if (g_dev.booted) {
     put_the_card_down();
   }
+  for (int i = 0; i < g_dev.nhost_maps; i++) free(g_dev.host_maps[i].map.ranges);
+  free(g_dev.host_maps);
+  g_dev.host_maps = NULL;
+  g_dev.nhost_maps = g_dev.cap_host_maps = 0;
   if (g_dev.has_pci && g_dev.pci.close) {
     g_dev.pci.close(&g_dev.pci);
     g_dev.has_pci = 0;
@@ -721,6 +727,138 @@ tinynv_status_t tinynv_free(tinynv_device_t d, tinynv_devptr_t p) {
     return TINYNV_OK;
   }
   free((void *)(uintptr_t)p);
+  return TINYNV_OK;
+}
+
+static tinynv_alloc_t *find_host_map(tinynv_device_t d, uint64_t va) {
+  for (int i = 0; i < d->nhost_maps; i++) if (d->host_maps[i].va == va) return &d->host_maps[i];
+  return NULL;
+}
+
+tinynv_status_t tinynv_map_host_dma(tinynv_device_t d, const uint64_t *pages_4k, size_t npages, tinynv_devptr_t *va_out) {
+  if (!d || !pages_4k || npages == 0 || !va_out) return TINYNV_ERR_INVALID;
+  if (npages > (size_t)0x7fffffffu || npages > (SIZE_MAX / TINYNV_MAP_PAGE)) return TINYNV_ERR_INVALID;
+  for (size_t i = 0; i < npages; i++) {
+    if (pages_4k[i] & (TINYNV_MAP_PAGE - 1u))
+      return tinynv_fail("map_host_dma: page %zu address %#llx is not 4 KiB aligned", i,
+                         (unsigned long long)pages_4k[i]),
+             TINYNV_ERR_INVALID;
+  }
+  if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
+  if (booted(d)) return TINYNV_ERR_DRIVER;
+
+  pthread_mutex_lock(&g_lock);
+  if (d->torn_down) {
+    pthread_mutex_unlock(&g_lock);
+    return TINYNV_ERR_DRIVER;
+  }
+
+  // Coalesce consecutive 4 KiB IOVAs into contiguous physical ranges so the page-table mapper
+  // keeps tables shallow and uses big pages where alignment allows.
+  size_t nruns = 1;
+  for (size_t i = 1; i < npages; i++) {
+    if (pages_4k[i] != pages_4k[i - 1] + TINYNV_MAP_PAGE) nruns++;
+  }
+  tinynv_paddr_range_t *ranges = calloc(nruns, sizeof(*ranges));
+  if (!ranges) {
+    pthread_mutex_unlock(&g_lock);
+    return TINYNV_ERR_OOM;
+  }
+  size_t r = 0;
+  ranges[0].paddr = pages_4k[0];
+  ranges[0].size = TINYNV_MAP_PAGE;
+  for (size_t i = 1; i < npages; i++) {
+    if (pages_4k[i] == ranges[r].paddr + ranges[r].size) {
+      ranges[r].size += TINYNV_MAP_PAGE;
+    } else {
+      r++;
+      ranges[r].paddr = pages_4k[i];
+      ranges[r].size = TINYNV_MAP_PAGE;
+    }
+  }
+
+  if (d->nhost_maps == d->cap_host_maps) {
+    int cap = d->cap_host_maps ? d->cap_host_maps * 2 : 16;
+    tinynv_alloc_t *grown = realloc(d->host_maps, (size_t)cap * sizeof(*grown));
+    if (!grown) {
+      free(ranges);
+      pthread_mutex_unlock(&g_lock);
+      return TINYNV_ERR_OOM;
+    }
+    d->host_maps = grown;
+    d->cap_host_maps = cap;
+  }
+
+  uint64_t size = (uint64_t)npages * TINYNV_MAP_PAGE;
+  char tg[56];
+  snprintf(tg, sizeof(tg), "hostDMA %llu bytes", (unsigned long long)size);
+  tinynv_va_tag_set(tg);
+  uint64_t va = tinynv_mm_alloc_va(&d->gpu.mm, size, TINYNV_MAP_PAGE);
+  tinynv_va_tag_set(NULL);
+  if (va == TINYNV_BAD_ADDR) {
+    free(ranges);
+    pthread_mutex_unlock(&g_lock);
+    return TINYNV_ERR_OOM;
+  }
+
+  if (tinynv_mm_map_range(&d->gpu.mm, d->gpu.mm.root_page_table, va, size, ranges, (int)nruns,
+                          TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED)) {
+    // Clear any partial PTEs left behind before recycling the VA.
+    if (tinynv_mm_unmap_range(&d->gpu.mm, d->gpu.mm.root_page_table, va, size)) {
+      d->gpu.mm.wedged = 1;
+      d->gpu.mm.leaked_bytes += size;
+      d->gpu.mm.leaked_n++;
+    } else {
+      tinynv_va_ledger_free(va, size);
+      tinynv_tlsf_release(d->gpu.mm.va, va);
+    }
+    free(ranges);
+    pthread_mutex_unlock(&g_lock);
+    return TINYNV_ERR_DRIVER;
+  }
+
+  tinynv_alloc_t *slot = &d->host_maps[d->nhost_maps++];
+  memset(slot, 0, sizeof(*slot));
+  slot->va = va;
+  slot->map.va = va;
+  slot->map.size = size;
+  slot->map.nranges = (int)nruns;
+  slot->map.ranges = ranges;
+  slot->map.in_sysmem = 1;
+  *va_out = (tinynv_devptr_t)va;
+  pthread_mutex_unlock(&g_lock);
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_unmap_host_dma(tinynv_device_t d, tinynv_devptr_t va) {
+  if (!d || !va) return TINYNV_ERR_INVALID;
+  if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
+  pthread_mutex_lock(&g_lock);
+  tinynv_alloc_t *a = find_host_map(d, (uint64_t)va);
+  if (!a) {
+    pthread_mutex_unlock(&g_lock);
+    return tinynv_fail("unmap_host_dma: %#llx is not a mapped host DMA region", (unsigned long long)va),
+           TINYNV_ERR_INVALID;
+  }
+  if (!d->torn_down) {
+    if (d->booted && d->exec_ready && tinynv_exec_idle(&d->exec)) {
+      pthread_mutex_unlock(&g_lock);
+      return TINYNV_ERR_DRIVER;
+    }
+    if (tinynv_mm_unmap_range(&d->gpu.mm, d->gpu.mm.root_page_table, a->map.va, a->map.size)) {
+      d->gpu.mm.wedged = 1;
+      d->gpu.mm.leaked_bytes += a->map.size;
+      d->gpu.mm.leaked_n++;
+      tinynv_fail("unmap_host_dma: failed to invalidate MMU for %#llx (%#llx bytes leaked)",
+                  (unsigned long long)a->map.va, (unsigned long long)a->map.size);
+    } else {
+      tinynv_va_ledger_free(a->map.va, a->map.size);
+      tinynv_tlsf_release(d->gpu.mm.va, a->map.va);
+    }
+  }
+  free(a->map.ranges);
+  *a = d->host_maps[--d->nhost_maps];
+  pthread_mutex_unlock(&g_lock);
   return TINYNV_OK;
 }
 
@@ -1068,6 +1206,30 @@ tinynv_status_t tinynv_sensors(tinynv_device_t d, tinynv_sensors_t *out) {
   if ((out->pstate_ok = SENSOR_OK(r.perfCurrentPstate))) out->pstate = r.perfCurrentPstate.currentPstate;
   if ((out->throttle_ok = SENSOR_OK(r.clkThrottleReason))) out->throttle = r.clkThrottleReason.reasonMask;
   return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_power_limits_get(tinynv_device_t d, tinynv_power_limits_t *out) {
+  if (!d || !out) return TINYNV_ERR_INVALID;
+  memset(out, 0, sizeof(*out));
+  if (!d->has_pci) return TINYNV_ERR_NODEV;
+  tinynv_sensors_t s;
+  tinynv_status_t st = tinynv_sensors(d, &s);
+  if (st != TINYNV_OK) return st;
+  if (s.limit_ok && s.power_limit_mw > 0) {
+    out->readable = 1;
+    out->writable = 0;
+    out->current_mw = s.power_limit_mw;
+    out->default_mw = s.power_limit_mw;
+    out->min_mw = s.power_limit_mw;
+    out->max_mw = s.power_limit_mw;
+  }
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_power_limit_set(tinynv_device_t d, uint32_t limit_mw) {
+  if (!d || limit_mw == 0) return TINYNV_ERR_INVALID;
+  if (!d->has_pci) return TINYNV_ERR_NODEV;
+  return TINYNV_ERR_UNSUPPORTED;
 }
 
 int tinynv_throttle_str(unsigned mask, const char **out, int max) {

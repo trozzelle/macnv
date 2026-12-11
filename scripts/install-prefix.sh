@@ -108,6 +108,21 @@ Cflags: -I\${includedir}
 Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcublas
 EOF
 
+if [[ -f "$PREFIX/lib/libmacnv_metal.${DYLIB_EXT}" ]]; then
+  cat > "$PREFIX/lib/pkgconfig/macnv-metal.pc" <<EOF
+prefix=\${pcfiledir}/../..
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: macnv-metal
+Description: macnv zero-copy Apple Silicon Metal and cross-GPU ring fabric
+Version: $VERSION
+Cflags: -I\${includedir}
+Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lmacnv_metal
+EOF
+fi
+
 # Relocatable CMake config (symlink-safe REALPATH resolution)
 cat > "$PREFIX/lib/cmake/macnv/macnvConfig.cmake" <<'EOF'
 get_filename_component(_macnv_cfg_file "${CMAKE_CURRENT_LIST_FILE}" REALPATH)
@@ -165,6 +180,14 @@ if(NOT TARGET macnv::cublas AND EXISTS "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}
     set_property(TARGET macnv::cublas APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
   endif()
 endif()
+
+if(NOT TARGET macnv::metal AND EXISTS "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}")
+  add_library(macnv::metal SHARED IMPORTED)
+  set_target_properties(macnv::metal PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+  )
+endif()
 EOF
 sed -i.bak "s/@VERSION@/$VERSION/g" "$PREFIX/lib/cmake/macnv/macnvConfig.cmake"
 rm -f "$PREFIX/lib/cmake/macnv/macnvConfig.cmake.bak"
@@ -186,7 +209,8 @@ if [[ "$REGISTER_SDK" == "1" ]]; then
     "wire": "$ABS_PREFIX/lib/libmacnv_wire.${DYLIB_EXT}",
     "cuda": "$ABS_PREFIX/lib/libcuda.${DYLIB_EXT}",
     "cudart": "$ABS_PREFIX/lib/libcudart.${DYLIB_EXT}",
-    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}"
+    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}",
+    "metal": "$ABS_PREFIX/lib/libmacnv_metal.${DYLIB_EXT}"
   }
 }
 EOF

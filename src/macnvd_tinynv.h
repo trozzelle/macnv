@@ -8,6 +8,7 @@
 #define MACNVD_TINYNV_H
 
 #include "macnvd_cuda.h"
+#include "macnvd_power.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,9 @@ extern "C" {
  * it at a time.
  */
 const struct macnvd_ops *macnvd_tinynv_ops(void);
+
+/* Read-only RUSD power hardware backend for macnvd_power. */
+const struct macnv_power_hw_ops *macnvd_tinynv_power_hw_ops(void);
 
 #ifdef __cplusplus
 }

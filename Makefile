@@ -79,6 +79,11 @@ LIBWIRE := $(BUILD_DIR)/libmacnv_wire.$(DYLIB_EXT)
 LIBCUDA := $(BUILD_DIR)/libcuda.$(DYLIB_EXT)
 LIBCUDART := $(BUILD_DIR)/libcudart.$(DYLIB_EXT)
 LIBCUBLAS := $(BUILD_DIR)/libcublas.$(DYLIB_EXT)
+ifeq ($(UNAME_S),Darwin)
+LIBMETAL := $(BUILD_DIR)/libmacnv_metal.$(DYLIB_EXT)
+else
+LIBMETAL :=
+endif
 BIN_MACNVD := $(BUILD_DIR)/macnvd
 BIN_PROBE := $(BUILD_DIR)/macnv-probe
 BIN_STAT := $(BUILD_DIR)/macnv-stat
@@ -89,15 +94,23 @@ ASAN_TESTS := \
 	$(ASAN_DIR)/test_macnv_firmware \
 	$(ASAN_DIR)/test_macnv_wire \
 	$(ASAN_DIR)/test_macnv_discover \
+	$(ASAN_DIR)/test_macnv_slab_pool \
+	$(ASAN_DIR)/test_macnv_metal_ring \
+	$(ASAN_DIR)/test_macnv_power \
 	$(ASAN_DIR)/test_macnvd_cuda \
 	$(ASAN_DIR)/test_macnv_libcuda \
 	$(ASAN_DIR)/test_macnv_libcudart \
 	$(ASAN_DIR)/test_macnv_libcublas \
+	$(ASAN_DIR)/test_macnv_pci_slab \
+	$(ASAN_DIR)/test_macnv_slabs_e2e \
 	$(ASAN_DIR)/test_macnvd_server
+ifeq ($(UNAME_S),Darwin)
+ASAN_TESTS += $(ASAN_DIR)/test_macnv_metal_offline
+endif
 
 .PHONY: all test test-asan fuzz lint format-check install-prefix clean
 
-all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(LIBCUDART) $(LIBCUBLAS) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
+all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(LIBCUDART) $(LIBCUBLAS) $(LIBMETAL) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
 $(BUILD_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
 $(ASAN_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
 
@@ -125,6 +138,14 @@ $(ASAN_DIR)/src/%.o: src/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS_STRICT) $(DEMANGLE_CXXFLAGS) $(ASAN_FLAGS) -c $< -o $@
 
+$(BUILD_DIR)/src/%.o: src/%.mm
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_STRICT) -fno-objc-arc -x objective-c++ -c $< -o $@
+
+$(ASAN_DIR)/src/%.o: src/%.mm
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_STRICT) -fno-objc-arc -x objective-c++ $(ASAN_FLAGS) -c $< -o $@
+
 $(BUILD_DIR)/libtinynv.a: $(TINYNV_OBJS)
 	@mkdir -p $(@D)
 	ar rcs $@ $^
@@ -149,11 +170,17 @@ $(LIBCUBLAS): $(BUILD_DIR)/src/libcublas.o $(LIBCUDA)
 	@mkdir -p $(@D)
 	$(CC) $(call DYLIB_FLAG,libcublas.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcublas.o -L$(BUILD_DIR) -lcuda -lpthread -o $@
 
-$(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
+ifeq ($(UNAME_S),Darwin)
+$(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
-	$(CC) $(BIN_RPATH) $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+	$(CXX) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(BIN_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
+endif
 
-$(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
+$(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
+	@mkdir -p $(@D)
+	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+
+$(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -lpthread -o $@
 
@@ -169,11 +196,17 @@ $(BUILD_DIR)/test_macnv_phase2_live: tests/test_macnv_phase2_live.c $(LIBCUDART)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lcudart -lcublas -lcuda -lmacnv_wire -lm -o $@
 
+ifeq ($(UNAME_S),Darwin)
+$(BUILD_DIR)/test_macnv_phase3_live: tests/test_macnv_phase3_live.c $(LIBMETAL) $(LIBCUDART) $(LIBCUBLAS) $(LIBCUDA) $(LIBWIRE)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lmacnv_metal -lcudart -lcublas -lcuda -lmacnv_wire -lm -o $@
+endif
+
 $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
 
-$(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/libtinynv.a
+$(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
@@ -189,7 +222,25 @@ $(ASAN_DIR)/test_macnv_discover: tests/test_macnv_discover.c include/macnv/disco
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_DIR)/test_macnvd_cuda: tests/test_macnvd_cuda.c $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnv_wire.o
+$(ASAN_DIR)/test_macnv_slab_pool: tests/test_macnv_slab_pool.c $(ASAN_DIR)/src/macnv_slab_pool.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+$(ASAN_DIR)/test_macnv_metal_ring: tests/test_macnv_metal_ring.c $(ASAN_DIR)/src/macnv_metal_ring.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+ifeq ($(UNAME_S),Darwin)
+$(ASAN_DIR)/test_macnv_metal_offline: tests/test_macnv_metal_offline.c $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) tests/test_macnv_metal_offline.c $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o -framework Metal -framework Foundation -lpthread $(CXX_STDLIB) -o $@
+endif
+
+$(ASAN_DIR)/test_macnv_power: tests/test_macnv_power.c $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnvd_power.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+$(ASAN_DIR)/test_macnvd_cuda: tests/test_macnvd_cuda.c $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
@@ -205,9 +256,17 @@ $(ASAN_DIR)/test_macnv_libcublas: tests/test_macnv_libcublas.c $(ASAN_DIR)/src/l
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
-$(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnv_wire.o
+$(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+$(ASAN_DIR)/test_macnv_pci_slab: tests/test_macnv_pci_slab.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+$(ASAN_DIR)/test_macnv_slabs_e2e: tests/test_macnv_slabs_e2e.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/src/libcudart.o $(ASAN_DIR)/src/cudart_fatbin.o $(ASAN_DIR)/src/cudart_demangle.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) $(DEMANGLE_LIBS) -lpthread $(CXX_STDLIB) -o $@
 
 $(FUZZ_DIR)/fuzz_wire: tests/fuzz/fuzz_wire.c src/macnv_wire.c
 	@mkdir -p $(@D)
@@ -217,7 +276,26 @@ $(FUZZ_DIR)/fuzz_wire: tests/fuzz/fuzz_wire.c src/macnv_wire.c
 		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $(filter %.c,$^) -o $@; \
 		echo "built standalone ASan fuzz target $@"; \
 	fi
-fuzz: $(FUZZ_DIR)/fuzz_wire
+
+$(FUZZ_DIR)/fuzz_slab_pool: tests/fuzz/fuzz_slab_pool.c src/macnv_slab_pool.c
+	@mkdir -p $(@D)
+	@if $(CC) $(CFLAGS_STRICT) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -O1 -g $(filter %.c,$^) -lpthread -o $@ 2>/dev/null; then \
+		echo "built libFuzzer target $@"; \
+	else \
+		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $(filter %.c,$^) -lpthread -o $@; \
+		echo "built standalone ASan fuzz target $@"; \
+	fi
+
+$(FUZZ_DIR)/fuzz_power_config: tests/fuzz/fuzz_power_config.c src/macnv_power_config.c
+	@mkdir -p $(@D)
+	@if $(CC) $(CFLAGS_STRICT) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -O1 -g $(filter %.c,$^) -o $@ 2>/dev/null; then \
+		echo "built libFuzzer target $@"; \
+	else \
+		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $(filter %.c,$^) -o $@; \
+		echo "built standalone ASan fuzz target $@"; \
+	fi
+
+fuzz: $(FUZZ_DIR)/fuzz_wire $(FUZZ_DIR)/fuzz_slab_pool $(FUZZ_DIR)/fuzz_power_config
 test-asan: $(BIN_STAT) $(ASAN_TESTS)
 	@for t in $(ASAN_TESTS); do echo "=== $$t ==="; ./"$$t" || exit 1; done
 	bash tests/test_macnv_nvcc.sh

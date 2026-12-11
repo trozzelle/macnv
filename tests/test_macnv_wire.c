@@ -365,7 +365,7 @@ static void test_slab_bundle_fds(void)
 	for (int i = 0; i < N; i++)
 		fds[i] = make_slab_file((uint32_t)i, descs[i].slab_size);
 
-	struct macnv_slab_alloc_resp op = { .slab_id = 4, .slab_size = 4096, .devptr = 0x1000 };
+	struct macnv_slab_alloc_resp op = { .handle = 42, .slab_id = 4, .slab_offset = 0, .alloc_size = 4096, .devptr = 0x1000 };
 	uint8_t                     *wire = NULL;
 	uint32_t                     wlen = 0;
 	CHECK_RC(macnv_wire_pack_slab_bundle(descs, N, &op, sizeof(op), &wire, &wlen), 0);
@@ -393,7 +393,7 @@ static void test_slab_bundle_fds(void)
 	CHECK(oplen == sizeof(op) && opp == p + 8 + N * 16);
 	struct macnv_slab_alloc_resp got;
 	memcpy(&got, opp, sizeof(got));
-	CHECK(got.slab_id == 4 && got.slab_size == 4096 && got.devptr == 0x1000);
+	CHECK(got.handle == 42 && got.slab_id == 4 && got.alloc_size == 4096 && got.devptr == 0x1000);
 	for (int i = 0; i < N; i++) {
 		CHECK(out[i].slab_id == descs[i].slab_id && out[i].slab_size == descs[i].slab_size);
 		check_slab_fd(rfds[i], (uint32_t)i, out[i].slab_size);

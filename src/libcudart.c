@@ -1599,10 +1599,17 @@ cudaError_t cudaHostUnregister(void *ptr)
 
 cudaError_t cudaHostGetDevicePointer(void **pDevice, void *pHost, unsigned int flags)
 {
-	(void)pDevice;
-	(void)pHost;
-	(void)flags;
-	return record_err(cudaErrorNotSupported);
+	if (!pDevice || !pHost || flags != 0u)
+		return record_err(cudaErrorInvalidValue);
+	cudaError_t err = ensure_init();
+	if (err != cudaSuccess)
+		return record_err(err);
+	CUdeviceptr dptr = 0;
+	CUresult cr = cuMemHostGetDevicePointer_v2(&dptr, pHost, flags);
+	if (cr != CUDA_SUCCESS)
+		return record_err(cu_to_cuda(cr));
+	*pDevice = (void *)(uintptr_t)dptr;
+	return cudaSuccess;
 }
 
 cudaError_t cudaMallocManaged(void **devPtr, size_t size, unsigned int flags)

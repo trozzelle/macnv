@@ -148,6 +148,10 @@ typedef struct CUlaunchConfig_st {
 #define CU_EVENT_BLOCKING_SYNC  0x1u
 #define CU_EVENT_DISABLE_TIMING 0x2u
 
+#define CU_MEMHOSTALLOC_PORTABLE      0x01u
+#define CU_MEMHOSTALLOC_DEVICEMAP     0x02u
+#define CU_MEMHOSTALLOC_WRITECOMBINED 0x04u
+
 /* Initialization & Device Management */
 CUresult cuInit(unsigned int Flags);
 CUresult cuDriverGetVersion(int *driverVersion);

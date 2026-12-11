@@ -694,8 +694,13 @@ static void test_streams_events_graphs(struct mock_server *s)
 static void test_not_supported_and_errors(void)
 {
 	CUdeviceptr dp = 0;
-	assert(cuMemHostGetDevicePointer_v2(&dp, NULL, 0) == CUDA_ERROR_NOT_SUPPORTED);
-
+	assert(cuMemHostGetDevicePointer_v2(&dp, NULL, 0) == CUDA_ERROR_INVALID_VALUE);
+	void *fallback_hp = NULL;
+	assert(cuMemHostAlloc(&fallback_hp, 4096u, 0u) == CUDA_SUCCESS && fallback_hp != NULL);
+	assert(cuMemHostGetDevicePointer_v2(&dp, fallback_hp, 0) == CUDA_ERROR_NOT_SUPPORTED);
+	assert(cuMemFreeHost(fallback_hp) == CUDA_SUCCESS);
+	assert(cuMemHostAlloc(&fallback_hp, 4096u, CU_MEMHOSTALLOC_DEVICEMAP) ==
+	       CUDA_ERROR_NOT_SUPPORTED);
 	float ms = 0.0f;
 	assert(cuEventElapsedTime(&ms, NULL, NULL) == CUDA_ERROR_INVALID_HANDLE);
 	assert(cuLaunchCooperativeKernel(NULL, 1, 1, 1, 1, 1, 1, 0, NULL, NULL) ==

@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 struct macnvd_cuda_device;
+struct macnvd_power;
 struct macnv_client;
 
 /* Live GPU sensors. Mirrors tinynv_sensors_t: a field whose *_ok flag is false was not reported. */
@@ -51,10 +52,23 @@ struct macnv_driver_sensors {
 };
 
 struct macnvd_cuda_config {
-	const char *tinygpu_sock; /* TinyGPU.app socket path; NULL/"" selects the default */
-	const char *device_spec;  /* NULL/"auto", "index:N" or "pci:10de:XXXX" */
-	const char *firmware_dir; /* explicit firmware root, or NULL for the standard search */
-	const char *exe_path;     /* daemon executable path for firmware discovery, or NULL */
+	const char *tinygpu_sock;  /* TinyGPU.app socket path; NULL/"" selects the default */
+	const char *device_spec;   /* NULL/"auto", "index:N" or "pci:10de:XXXX" */
+	const char *firmware_dir;  /* explicit firmware root, or NULL for the standard search */
+	const char *exe_path;      /* daemon executable path for firmware discovery, or NULL */
+	size_t slab_initial_slabs; /* 0 => default (8) */
+	size_t slab_max_slabs;     /* 0 => default (16) */
+	size_t slab_size_bytes;    /* 0 => default (64 MiB) */
+};
+
+struct macnv_driver_slab_alloc {
+	void *drv_handle;
+	uint32_t slab_id;
+	int shm_fd;
+	uint64_t slab_total_size;
+	uint64_t slab_offset;
+	uint64_t alloc_size;
+	uint64_t devptr;
 };
 
 /*
@@ -74,7 +88,7 @@ struct macnvd_ops {
 	 * overwritten by get_props) and the NUL-terminated silicon name in chip_name_out.
 	 */
 	int (*init)(void *ctx, const struct macnvd_cuda_config *cfg,
-		    struct macnv_cuda_info_resp *info_out, char *chip_name_out, size_t chip_sz);
+	            struct macnv_cuda_info_resp *info_out, char *chip_name_out, size_t chip_sz);
 	void (*shutdown)(void *ctx);
 	int (*get_props)(void *ctx, struct macnv_cuda_info_resp *out);
 	int (*mem_info)(void *ctx, uint64_t *free_bytes, uint64_t *total_bytes);
@@ -87,13 +101,13 @@ struct macnvd_ops {
 	int (*module_load)(void *ctx, const void *image, size_t len, void **mod_out);
 	int (*module_unload)(void *ctx, void *mod);
 	int (*get_kernel)(void *ctx, void *mod, const char *name, void **kernel_out,
-			  struct macnv_cuda_get_kernel_resp *info_out);
+	                  struct macnv_cuda_get_kernel_resp *info_out);
 	int (*get_global)(void *ctx, void *mod, const char *name, uint64_t *devptr_out,
-			  uint64_t *nbytes_out);
+	                  uint64_t *nbytes_out);
 	void (*kernel_release)(void *ctx, void *kernel);
 	int (*launch)(void *ctx, void *stream, void *kernel, uint32_t gx, uint32_t gy, uint32_t gz,
-		      uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem, const void *params,
-		      size_t params_len);
+	              uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem, const void *params,
+	              size_t params_len);
 	int (*stream_create)(void *ctx, uint32_t flags, void **stream_out);
 	int (*stream_destroy)(void *ctx, void *stream);
 	int (*stream_sync)(void *ctx, void *stream);
@@ -109,6 +123,13 @@ struct macnvd_ops {
 	int (*graph_launch)(void *ctx, void *stream, void *graph);
 	int (*graph_destroy)(void *ctx, void *stream, void *graph);
 	int (*sensors)(void *ctx, struct macnv_driver_sensors *out);
+	int (*slab_alloc)(void *ctx, size_t nbytes, uint32_t flags,
+	                  struct macnv_driver_slab_alloc *out);
+	int (*slab_free)(void *ctx, void *drv_handle);
+	int (*slab_info)(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs);
+	int32_t (*power_get)(void *ctx, struct macnv_power_state_resp *out);
+	int32_t (*power_set)(void *ctx, const struct macnv_power_set_req *req,
+	                     struct macnv_power_state_resp *out);
 };
 
 /*
@@ -116,7 +137,7 @@ struct macnvd_ops {
  * returned device. Returns 0 or a negated Linux errno.
  */
 int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_config *cfg,
-		       struct macnvd_cuda_device **out);
+                       struct macnvd_cuda_device **out);
 
 /* Shut the driver down. Every client must already have been destroyed. */
 void macnvd_cuda_destroy(struct macnvd_cuda_device *dev);
@@ -130,16 +151,22 @@ int macnvd_cuda_get_info(struct macnvd_cuda_device *dev, struct macnv_cuda_info_
  * macnvd_cuda_client_destroy() when the peer disconnects.
  */
 void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
-			struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-			const uint8_t *payload);
+                        struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                        const uint8_t *payload);
 
 /* Drain and release every resource a client still owns (crash-safe disconnect cleanup). */
 void macnvd_cuda_client_destroy(struct macnv_client *client);
 
 void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_clients,
-				uint64_t uptime_ms, struct macnv_telemetry_resp *out);
+                                uint64_t uptime_ms, struct macnv_telemetry_resp *out);
 
 int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power_state_resp *out);
+
+int32_t macnvd_cuda_power_set(struct macnvd_cuda_device *dev, const struct macnv_power_set_req *req,
+                              struct macnv_power_state_resp *out);
+
+/* Attach an optional power manager (caller owns its lifetime, must outlive dev). */
+void macnvd_cuda_set_power(struct macnvd_cuda_device *dev, struct macnvd_power *power);
 
 #ifdef __cplusplus
 }

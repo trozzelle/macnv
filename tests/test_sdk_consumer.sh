@@ -88,22 +88,28 @@ fi
 
 # 4. macOS Homebrew-style install_name_tool headerpad & zero-Homebrew-dylib check
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  for lib in libcuda libcudart libcublas libmacnv_wire; do
+  for lib in libcuda libcudart libcublas libmacnv_wire libmacnv_metal; do
     LONG_ID="/opt/homebrew/Cellar/macnv/0.1.0-relocation-check-long-path-padding/libexec/lib/${lib}.dylib"
     cp "$PREFIX_B/lib/${lib}.dylib" "$TMP/${lib}_pad.dylib"
     install_name_tool -id "$LONG_ID" "$TMP/${lib}_pad.dylib"
     DEPS="$(otool -L "$PREFIX_B/lib/${lib}.dylib" | tail -n +2)"
-    if echo "$DEPS" | grep -E '/opt/homebrew|/usr/local/opt|'"$ROOT" >/dev/null; then
+    if grep -E '/opt/homebrew|/usr/local/opt|'"$ROOT" <<< "$DEPS" >/dev/null; then
       echo "FAIL: non-relocatable dependency in ${lib}.dylib:" >&2
       echo "$DEPS" >&2
       exit 1
     fi
   done
+  if command -v pkg-config >/dev/null 2>&1; then
+    PKG_CONFIG_PATH="$PREFIX_B/lib/pkgconfig" pkg-config --exists macnv-metal || {
+      echo "FAIL: pkg-config macnv-metal missing" >&2
+      exit 1
+    }
+  fi
   # Verify libcudart and libcublas depend on @rpath/libcuda.dylib and NOT libmacnv_wire.dylib
   for lib in libcudart libcublas; do
     DEPS="$(otool -L "$PREFIX_B/lib/${lib}.dylib" | tail -n +2)"
-    echo "$DEPS" | grep -q '@rpath/libcuda.dylib' || { echo "FAIL: ${lib}.dylib missing @rpath/libcuda.dylib" >&2; exit 1; }
-    if echo "$DEPS" | grep -q 'libmacnv_wire'; then
+    grep -q '@rpath/libcuda.dylib' <<< "$DEPS" || { echo "FAIL: ${lib}.dylib missing @rpath/libcuda.dylib" >&2; exit 1; }
+    if grep -q 'libmacnv_wire' <<< "$DEPS"; then
       echo "FAIL: ${lib}.dylib must not link libmacnv_wire directly" >&2
       exit 1
     fi

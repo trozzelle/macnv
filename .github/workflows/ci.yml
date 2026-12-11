@@ -29,5 +29,7 @@ jobs:
         run: |
           make fuzz
           ./build/fuzz/fuzz_wire -max_total_time=10 -runs=50000
+          ./build/fuzz/fuzz_slab_pool -max_total_time=10 -runs=50000
+          ./build/fuzz/fuzz_power_config -max_total_time=10 -runs=50000
       - name: SDK relocation and consumer test
         run: bash tests/test_sdk_consumer.sh

@@ -7,6 +7,7 @@
  * are posted and carry no reply; reads are round trips.
  */
 #include "macnv_pci.h"
+#include "macnv_slab_pool.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -25,13 +26,13 @@ int tinynv_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define MSG_NOSIGNAL 0
 #endif
 
-#define PCI_COMMAND	   0x04
+#define PCI_COMMAND 0x04
 #define PCI_COMMAND_MASTER 0x4
-#define PAGE_BYTES	   0x1000u
+#define PAGE_BYTES 0x1000u
 /* The server keeps at most this many mappings per session and frees none of them. */
-#define MAX_DMA		   128
+#define MAX_DMA 128
 /* Longest error message a server may attach to a failed reply. */
-#define MAX_ERROR_LEN	   4096u
+#define MAX_ERROR_LEN 4096u
 
 typedef struct {
 	int fd;
@@ -49,25 +50,26 @@ typedef struct {
 		size_t size;
 	} dma[MAX_DMA];
 	uint64_t bar_size[TINYNV_MAX_BARS];
+	struct macnv_slab_pool *slab_pool;
 } tg_t;
 
 static int xfer_all(int fd, void *buf, size_t len, int sending)
 {
 	for (size_t off = 0; off < len;) {
 		ssize_t n = sending ? send(fd, (char *)buf + off, len - off, MSG_NOSIGNAL)
-				    : recv(fd, (char *)buf + off, len - off, 0);
+		                    : recv(fd, (char *)buf + off, len - off, 0);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
 			return tinynv_fail("tinygpu: connection closed after %zu of %zu bytes", off,
-					   len);
+			                   len);
 		off += (size_t)n;
 	}
 	return 0;
 }
 
 static void tg_request(const tg_t *tg, tgpu_req_t *rq, uint8_t cmd, uint32_t bar, uint64_t a0,
-		       uint64_t a1, uint64_t a2)
+                       uint64_t a1, uint64_t a2)
 {
 	*rq = (tgpu_req_t){
 		.cmd = cmd,
@@ -91,7 +93,7 @@ static int tg_take_error(tg_t *tg, uint64_t len, char *msg, size_t cap)
 	msg[0] = '\0';
 	if (len > MAX_ERROR_LEN)
 		return tinynv_fail("tinygpu: oversized error message (%llu bytes)",
-				   (unsigned long long)len);
+		                   (unsigned long long)len);
 	keep = (size_t)len < cap - 1u ? (size_t)len : cap - 1u;
 	if (keep && xfer_all(tg->fd, msg, keep, 0))
 		return -1;
@@ -134,8 +136,8 @@ static uint32_t tg_take_pending(tg_t *tg)
  * that follows the reply; fd_out receives the descriptor the reply carries, if asked for.
  */
 static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0, uint64_t a1,
-	       uint64_t a2, const void *payload, size_t payload_len, void *readout,
-	       size_t readout_len, int *fd_out)
+               uint64_t a2, const void *payload, size_t payload_len, void *readout,
+               size_t readout_len, int *fd_out)
 {
 	tgpu_req_t rq;
 
@@ -151,7 +153,7 @@ static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0
 
 	if (fd_out) { /* the reply carries a descriptor for the shared memory the server created */
 		char cbuf[CMSG_SPACE(sizeof(int))];
-		struct iovec iov = { .iov_base = rp, .iov_len = sizeof(*rp) };
+		struct iovec iov = {.iov_base = rp, .iov_len = sizeof(*rp)};
 		struct msghdr msg = {
 			.msg_iov = &iov,
 			.msg_iovlen = 1,
@@ -190,7 +192,7 @@ static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0
 		if (tg_take_error(tg, rp->resp0, msg, sizeof(msg)))
 			return -1;
 		return tinynv_fail("tinygpu: command %u failed on device %u: %s", cmd, tg->dev_id,
-				   msg[0] ? msg : "unknown error");
+		                   msg[0] ? msg : "unknown error");
 	}
 	if (readout_len && xfer_all(tg->fd, readout, readout_len, 0))
 		return -1;
@@ -236,8 +238,7 @@ static uint32_t tg_rd32(tinynv_mmio_t *m, uint64_t off)
 	uint32_t v = 0xffffffffu;
 	tgpu_resp_t rp;
 
-	rpc(m->ctx, &rp, CMD_MMIO_READ, (uint32_t)m->bar, m->off + off, 4, 0, NULL, 0, &v, 4,
-	    NULL);
+	rpc(m->ctx, &rp, CMD_MMIO_READ, (uint32_t)m->bar, m->off + off, 4, 0, NULL, 0, &v, 4, NULL);
 	return v;
 }
 
@@ -290,7 +291,7 @@ static void tg_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_t n)
 	tgpu_resp_t rp;
 
 	if (rpc(m->ctx, &rp, CMD_MMIO_READ, (uint32_t)m->bar, m->off + off, n, 0, NULL, 0, dst, n,
-		NULL))
+	        NULL))
 		memset(dst, 0xff, n);
 }
 
@@ -313,13 +314,13 @@ static int tg_bar_map(tinynv_pci_t *p, int bar, uint64_t off, uint64_t size, tin
 		return -1;
 	if (off > bar_size)
 		return tinynv_fail("tinygpu: offset %#llx is outside bar %d of %#llx bytes",
-				   (unsigned long long)off, bar, (unsigned long long)bar_size);
+		                   (unsigned long long)off, bar, (unsigned long long)bar_size);
 	if (!size)
 		size = bar_size - off;
 	if (size > bar_size - off)
 		return tinynv_fail("tinygpu: window [%#llx,%#llx) is outside bar %d of %#llx bytes",
-				   (unsigned long long)off, (unsigned long long)(off + size), bar,
-				   (unsigned long long)bar_size);
+		                   (unsigned long long)off, (unsigned long long)(off + size), bar,
+		                   (unsigned long long)bar_size);
 	*out = (tinynv_mmio_t){
 		.ptr = NULL,
 		.ctx = tg,
@@ -342,6 +343,123 @@ static void tg_bar_unmap(tinynv_pci_t *p, tinynv_mmio_t *m)
 	memset(m, 0, sizeof(*m));
 }
 
+static int tg_slab_alloc_cb(void *ctx, size_t requested_bytes, struct macnv_slab_backing *out)
+{
+	tg_t *tg = (tg_t *)ctx;
+	tgpu_resp_t rp;
+	uint64_t *seg;
+	size_t mapped, nseg_max, nseg = 0;
+	uint64_t total = 0;
+	void *va;
+	int fd = -1;
+
+	if (!tg || !out || requested_bytes == 0)
+		return -1;
+	if (tg->ndma >= MAX_DMA) {
+		(void)tinynv_fail("tinygpu: the server allows %d dma mappings per session",
+		                  MAX_DMA);
+		return -1;
+	}
+	if (rpc(tg, &rp, CMD_MAP_SYSMEM_FD, 0, requested_bytes, 0, 0, NULL, 0, NULL, 0, &fd))
+		return -1;
+	if (fd < 0) {
+		(void)tinynv_fail("tinygpu: dma reply carried no descriptor");
+		return -1;
+	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+	mapped = (size_t)rp.resp0;
+	if (mapped < PAGE_BYTES || mapped % PAGE_BYTES) {
+		close(fd);
+		(void)tinynv_fail("tinygpu: dma mapping of %zu bytes is not page-sized", mapped);
+		return -1;
+	}
+	va = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (va == MAP_FAILED) {
+		int err = errno;
+		close(fd);
+		(void)tinynv_fail("tinygpu: mmap of %zu dma bytes failed: %s", mapped,
+		                  strerror(err));
+		return -1;
+	}
+
+	nseg_max = mapped / (2 * sizeof(uint64_t));
+	seg = (uint64_t *)va;
+	memset(out, 0, sizeof(*out));
+	out->cpu_base = (uint8_t *)va;
+	out->size = mapped;
+	out->shm_fd = fd;
+
+	for (size_t i = 0; i < nseg_max && nseg < MACNV_SLAB_MAX_SEGMENTS && seg[2 * i + 1]; i++) {
+		uint64_t iova = seg[2 * i];
+		uint64_t len = seg[2 * i + 1];
+		if ((iova & (PAGE_BYTES - 1u)) != 0 || (len & (PAGE_BYTES - 1u)) != 0 ||
+		    len > (uint64_t)mapped - total) {
+			munmap(va, mapped);
+			close(fd);
+			(void)tinynv_fail("tinygpu: malformed dma segment %zu", i);
+			return -1;
+		}
+		out->segments[nseg].iova = iova;
+		out->segments[nseg].len = len;
+		nseg++;
+		total += len;
+	}
+	if (nseg == 0 || total < (uint64_t)mapped) {
+		munmap(va, mapped);
+		close(fd);
+		(void)tinynv_fail("tinygpu: dma slab describes %llu of %zu bytes (dext truncates "
+		                  "past 32 segments)",
+		                  (unsigned long long)total, mapped);
+		return -1;
+	}
+
+	out->nsegments = nseg;
+	tg->ndma++;
+	if (mapped >= (1u << 20)) {
+		fprintf(stderr,
+		        "macnv: slab mapping %d: %zu bytes, iova %#llx..%#llx in %zu segment(s)\n",
+		        tg->ndma - 1, mapped, (unsigned long long)out->segments[0].iova,
+		        (unsigned long long)(out->segments[nseg - 1].iova +
+		                             out->segments[nseg - 1].len - 1u),
+		        nseg);
+	}
+	return 0;
+}
+
+static int tg_dma_alloc_pooled(tg_t *tg, size_t size, tinynv_dma_t *out)
+{
+	struct macnv_slab_alloc_info info;
+	size_t npages, got = 0;
+	uint64_t *pages;
+
+	if (macnv_slab_pool_alloc(tg->slab_pool, size, &info) != 0)
+		return tinynv_fail("tinygpu: slab pool exhausted for %zu byte dma allocation",
+		                   size);
+	npages = info.alloc_size / PAGE_BYTES;
+	pages = calloc(npages, sizeof(*pages));
+	if (!pages) {
+		(void)macnv_slab_pool_free(tg->slab_pool, info.cpu_addr);
+		return tinynv_fail("tinygpu: out of memory for %zu dma pages", npages);
+	}
+	if (macnv_slab_pool_expand_4k_pages(tg->slab_pool, info.slab_id, info.slab_offset,
+	                                    info.alloc_size, pages, npages, &got) != 0 ||
+	    got != npages) {
+		free(pages);
+		(void)macnv_slab_pool_free(tg->slab_pool, info.cpu_addr);
+		return tinynv_fail("tinygpu: failed to expand %zu slab dma pages", npages);
+	}
+	*out = (tinynv_dma_t){
+		.va = info.cpu_addr,
+		.size = info.alloc_size,
+		.pages = pages,
+		.npages = npages,
+		.ctx = tg,
+	};
+	tinynv_dma_bind_host(out);
+	return 0;
+}
+
 static int tg_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
 {
 	tg_t *tg = p->ctx;
@@ -353,9 +471,11 @@ static int tg_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
 
 	if (size == 0)
 		return tinynv_fail("tinygpu: zero-sized dma mapping");
+	if (tg->slab_pool)
+		return tg_dma_alloc_pooled(tg, size, out);
 	if (tg->ndma >= MAX_DMA)
 		return tinynv_fail("tinygpu: the server allows %d dma mappings per session",
-				   MAX_DMA);
+		                   MAX_DMA);
 	if (rpc(tg, &rp, CMD_MAP_SYSMEM_FD, 0, size, 0, 0, NULL, 0, NULL, 0, &fd))
 		return -1;
 	if (fd < 0)
@@ -370,7 +490,7 @@ static int tg_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
 	close(fd);
 	if (va == MAP_FAILED)
 		return tinynv_fail("tinygpu: mmap of %zu dma bytes failed: %s", mapped,
-				   strerror(errno));
+		                   strerror(errno));
 
 	/*
 	 * The server leaves the mapping described at its own head: (address, length) pairs,
@@ -391,37 +511,42 @@ static int tg_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
 		free(pages);
 		munmap(va, mapped);
 		return tinynv_fail("tinygpu: dma mapping describes %zu of %zu pages (the dext "
-				   "truncates past 32 segments)",
-				   n, npages);
+		                   "truncates past 32 segments)",
+		                   n, npages);
 	}
 
 	tg->dma[tg->ndma].va = va;
 	tg->dma[tg->ndma].size = mapped;
 	tg->ndma++;
-	/*
-	 * Where large host mappings sit on the bus: a DART fault is latched as an IOVA and
-	 * nothing else, so one line per mapping of 1 MiB or more says which buffer it was.
-	 */
 	if (mapped >= (1u << 20)) {
 		size_t nseg = 0;
 
 		while (nseg < nseg_max && seg[2 * nseg + 1])
 			nseg++;
-		fprintf(stderr, "macnv: dma mapping %d: %zu bytes, iova %#llx..%#llx in %zu segment(s)\n",
-			tg->ndma - 1, mapped, (unsigned long long)pages[0],
-			(unsigned long long)(pages[npages - 1] + (PAGE_BYTES - 1)), nseg);
+		fprintf(stderr,
+		        "macnv: dma mapping %d: %zu bytes, iova %#llx..%#llx in %zu segment(s)\n",
+		        tg->ndma - 1, mapped, (unsigned long long)pages[0],
+		        (unsigned long long)(pages[npages - 1] + (PAGE_BYTES - 1)), nseg);
 	}
-	*out = (tinynv_dma_t){ .va = va, .size = mapped, .pages = pages, .npages = npages, .ctx = tg };
+	*out = (tinynv_dma_t){
+		.va = va, .size = mapped, .pages = pages, .npages = npages, .ctx = tg};
 	tinynv_dma_bind_host(out);
 	return 0;
 }
 
 static void tg_dma_free(tinynv_pci_t *p, tinynv_dma_t *dma)
 {
-	(void)p; /* the server owns the pages until the connection drops: only the page list is ours */
+	tg_t *tg = p ? (tg_t *)p->ctx : NULL;
+
+	if (!dma)
+		return;
+	if (tg && tg->slab_pool && dma->va)
+		(void)macnv_slab_pool_free(tg->slab_pool, dma->va);
 	free(dma->pages);
 	dma->pages = NULL;
 	dma->npages = 0;
+	dma->va = NULL;
+	dma->size = 0;
 }
 
 static int tg_reset(tinynv_pci_t *p)
@@ -447,16 +572,32 @@ static void tg_close(tinynv_pci_t *p)
 
 	if (!tg)
 		return;
-	for (int i = 0; i < tg->ndma; i++)
-		munmap(tg->dma[i].va, tg->dma[i].size);
+	if (tg->slab_pool) {
+		macnv_slab_pool_destroy(tg->slab_pool);
+		tg->slab_pool = NULL;
+	}
+	for (int i = 0; i < tg->ndma; i++) {
+		if (tg->dma[i].va && tg->dma[i].size)
+			munmap(tg->dma[i].va, tg->dma[i].size);
+	}
 	if (tg->fd >= 0)
 		close(tg->fd);
 	free(tg);
 	p->ctx = NULL;
 }
 
-int macnv_pci_open_tinygpu_fd(int sock_fd, const char *device_spec,
-			      struct macnv_tinygpu_selected *selected_out, tinynv_pci_t *pci_out)
+struct macnv_slab_pool *macnv_pci_get_slab_pool(const tinynv_pci_t *pci)
+{
+	if (!pci || !pci->ctx || pci->close != tg_close)
+		return NULL;
+	const tg_t *tg = (const tg_t *)pci->ctx;
+	return tg->slab_pool;
+}
+
+int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
+                                         const struct macnv_slab_pool_config *slab_cfg,
+                                         struct macnv_tinygpu_selected *selected_out,
+                                         tinynv_pci_t *pci_out)
 {
 	struct macnv_device_selector sel;
 	struct macnv_tinygpu_selected local;
@@ -484,6 +625,19 @@ int macnv_pci_open_tinygpu_fd(int sock_fd, const char *device_spec,
 	}
 	tg->fd = sock_fd;
 	tg->dev_id = selected->dev_id;
+
+	if (slab_cfg) {
+		struct macnv_slab_allocator_ops ops = {
+			.ctx = tg,
+			.alloc_slab = tg_slab_alloc_cb,
+			.release_slab = NULL,
+		};
+		if (macnv_slab_pool_create(slab_cfg, &ops, &tg->slab_pool) != 0) {
+			free(tg);
+			return -ENOMEM;
+		}
+	}
+
 	*pci_out = (tinynv_pci_t){
 		.ctx = tg,
 		.live = 1,
@@ -502,10 +656,19 @@ int macnv_pci_open_tinygpu_fd(int sock_fd, const char *device_spec,
 	return 0;
 }
 
-int macnv_pci_open_tinygpu(const char *sock_path, const char *device_spec,
-			   struct macnv_tinygpu_selected *selected_out, tinynv_pci_t *pci_out)
+int macnv_pci_open_tinygpu_fd(int sock_fd, const char *device_spec,
+                              struct macnv_tinygpu_selected *selected_out, tinynv_pci_t *pci_out)
 {
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	return macnv_pci_open_tinygpu_fd_with_slabs(sock_fd, device_spec, NULL, selected_out,
+	                                            pci_out);
+}
+
+int macnv_pci_open_tinygpu_with_slabs(const char *sock_path, const char *device_spec,
+                                      const struct macnv_slab_pool_config *slab_cfg,
+                                      struct macnv_tinygpu_selected *selected_out,
+                                      tinynv_pci_t *pci_out)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
 	int buf = 64 << 20;
 	int fd, rc;
 
@@ -552,8 +715,15 @@ int macnv_pci_open_tinygpu(const char *sock_path, const char *device_spec,
 	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
 
-	rc = macnv_pci_open_tinygpu_fd(fd, device_spec, selected_out, pci_out);
+	rc = macnv_pci_open_tinygpu_fd_with_slabs(fd, device_spec, slab_cfg, selected_out, pci_out);
 	if (rc != 0)
 		close(fd);
 	return rc;
+}
+
+int macnv_pci_open_tinygpu(const char *sock_path, const char *device_spec,
+                           struct macnv_tinygpu_selected *selected_out, tinynv_pci_t *pci_out)
+{
+	return macnv_pci_open_tinygpu_with_slabs(sock_path, device_spec, NULL, selected_out,
+	                                         pci_out);
 }
