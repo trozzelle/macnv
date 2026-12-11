@@ -362,7 +362,7 @@ out_base="$(basename "$out_abs")"
 
 if [[ -n "${MACNV_NVCC_SSH:-}" ]]; then
   nvcc_remote="${MACNV_NVCC_REMOTE_BIN:-nvcc}"
-  ctl_dir="${TMPDIR:-/tmp}/macnv-nvcc-$(id -u)"
+  ctl_dir="/tmp/macnv-nvcc-$(id -u)"
   if (( ! dry_run )); then
     mkdir -p "$ctl_dir"
     chmod 0700 "$ctl_dir"
@@ -370,7 +370,7 @@ if [[ -n "${MACNV_NVCC_SSH:-}" ]]; then
   ssh_opts=(
     -o ControlMaster=auto
     -o ControlPersist=60
-    -o "ControlPath=${ctl_dir}/ctl-%C"
+    -o "ControlPath=${ctl_dir}/c-%C"
   )
   quoted_args=""
   for a in "${cmd_args[@]}"; do

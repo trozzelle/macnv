@@ -2,13 +2,19 @@
  * Live RTX 3090 end-to-end verification gate for macnv Phase 1:
  *   1. cuInit + device info + cuMemGetInfo_v2
  *   2. cuMemAlloc + HtoD + .cubin load + 64x NOREPLY pipelined launches + DtoH exact check
- *   3. CUDA Graph capture + 10x graph replay exact check
+ *   3. CUDA Graph capture (verifying seal-without-run) + 10x graph replay exact check
  *   4. Abrupt child process exit (_exit without freeing 64 MiB) -> macnvd reclaims VRAM
+ *
+ * Modes:
+ *   test_macnv_cuda_live <vec_add.cubin>             (runs vec_add_f32)
+ *   test_macnv_cuda_live --copy1d <copy1d.cubin>     (runs tinycudart_copy1d)
  */
 #include "macnv/cuda_driver.h"
 
 #include <assert.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,11 +46,18 @@ int main(int argc, char **argv)
 		CHECK_CU(cuMemAlloc_v2(&leaked, 64ull << 20));
 		_exit(0);
 	}
-	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <vec_add.cubin>\n", argv[0]);
+
+	bool copy1d_mode = false;
+	const char *cubin_path = NULL;
+	if (argc >= 3 && strcmp(argv[1], "--copy1d") == 0) {
+		copy1d_mode = true;
+		cubin_path = argv[2];
+	} else if (argc >= 2) {
+		cubin_path = argv[1];
+	} else {
+		fprintf(stderr, "Usage: %s [--copy1d] <kernel.cubin>\n", argv[0]);
 		return 2;
 	}
-	const char *cubin_path = argv[1];
 
 	CHECK_CU(cuInit(0));
 	int ndev = 0;
@@ -70,7 +83,6 @@ int main(int argc, char **argv)
 	       free_b >> 20, total_b >> 20);
 	assert(maj >= 8 && sms > 0 && total_b > 0);
 
-	/* 2. Vector add (1M floats) + 64x NOREPLY pipelined launches */
 	const unsigned int N = 1u << 20;
 	const size_t bytes = (size_t)N * sizeof(float);
 	float *ha = malloc(bytes);
@@ -78,8 +90,8 @@ int main(int argc, char **argv)
 	float *ho = calloc(N, sizeof(float));
 	assert(ha && hb && ho);
 	for (unsigned int i = 0; i < N; ++i) {
-		ha[i] = (float)(i % 1024) * 0.25f;
-		hb[i] = (float)((i * 7u) % 512) * 0.5f;
+		ha[i] = (float)(i % 1024) * 0.25f + 1.0f;
+		hb[i] = (float)((i * 7u) % 512) * 0.5f + 2.0f;
 	}
 
 	CUdeviceptr da = 0, db = 0, dout = 0;
@@ -93,15 +105,19 @@ int main(int argc, char **argv)
 	CUmodule mod = NULL;
 	CUfunction fn = NULL;
 	CHECK_CU(cuModuleLoad(&mod, cubin_path));
-	CHECK_CU(cuModuleGetFunction(&fn, mod, "vec_add_f32"));
+	CHECK_CU(cuModuleGetFunction(&fn, mod, copy1d_mode ? "tinycudart_copy1d" : "vec_add_f32"));
 
 	CUstream stream = NULL;
 	CHECK_CU(cuStreamCreate(&stream, 0));
 
 	unsigned int n_arg = N;
-	void *kparams[] = {&da, &db, &dout, &n_arg};
-	unsigned int grid_x = (N + 255u) / 256u;
+	unsigned long long nbytes_arg = (unsigned long long)bytes;
+	void *kparams_add[] = {&da, &db, &dout, &n_arg};
+	void *kparams_c1d[] = {&dout, &da, &nbytes_arg};
+	void **kparams = copy1d_mode ? kparams_c1d : kparams_add;
+	unsigned int grid_x = copy1d_mode ? 256u : ((N + 255u) / 256u);
 
+	/* 2. 64x NOREPLY pipelined launches */
 	for (int iter = 0; iter < 64; ++iter) {
 		CHECK_CU(cuLaunchKernel(fn, grid_x, 1, 1, 256, 1, 1, 0, stream, kparams, NULL));
 	}
@@ -109,21 +125,31 @@ int main(int argc, char **argv)
 	CHECK_CU(cuMemcpyDtoH_v2(ho, dout, bytes));
 
 	for (unsigned int i = 0; i < N; ++i) {
-		float want = ha[i] + hb[i];
+		float want = copy1d_mode ? ha[i] : (ha[i] + hb[i]);
 		if (fabsf(ho[i] - want) > 1e-5f) {
 			fprintf(stderr, "FAIL mismatch at %u: got %f want %f\n", i, ho[i], want);
 			return 1;
 		}
 	}
-	printf("live: 64x NOREPLY pipelined vec_add_f32 (%u elems) EXACT PASS\n", N);
+	printf("live: 64x NOREPLY pipelined %s (%u elems) EXACT PASS\n",
+	       copy1d_mode ? "tinycudart_copy1d" : "vec_add_f32", N);
 
-	/* 3. CUDA Graph capture + 10x replay */
+	/* 3. CUDA Graph capture (verify seal-without-run!) + 10x replay */
 	CHECK_CU(cuMemsetD8_v2(dout, 0, bytes));
 	memset(ho, 0, bytes);
 	CHECK_CU(cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
+	/* Verify M2: copies on capturing stream are refused cleanly */
+	assert(cuMemcpyHtoDAsync_v2(da, ha, 64, stream) == CUDA_ERROR_NOT_SUPPORTED);
 	CHECK_CU(cuLaunchKernel(fn, grid_x, 1, 1, 256, 1, 1, 0, stream, kparams, NULL));
 	CUgraph graph = NULL;
 	CHECK_CU(cuStreamEndCapture(stream, &graph));
+
+	/* Verify M1: cuStreamEndCapture did NOT prematurely run the captured kernel */
+	CHECK_CU(cuStreamSynchronize(stream));
+	CHECK_CU(cuMemcpyDtoH_v2(ho, dout, bytes));
+	assert(ho[0] == 0.0f && ho[N - 1u] == 0.0f);
+	printf("live: cuStreamEndCapture seal-without-run PASS\n");
+
 	CUgraphExec gexec = NULL;
 	CHECK_CU(cuGraphInstantiate(&gexec, graph, NULL, NULL, 0));
 	for (int iter = 0; iter < 10; ++iter) {
@@ -132,7 +158,7 @@ int main(int argc, char **argv)
 	CHECK_CU(cuStreamSynchronize(stream));
 	CHECK_CU(cuMemcpyDtoH_v2(ho, dout, bytes));
 	for (unsigned int i = 0; i < N; ++i) {
-		float want = ha[i] + hb[i];
+		float want = copy1d_mode ? ha[i] : (ha[i] + hb[i]);
 		if (fabsf(ho[i] - want) > 1e-5f) {
 			fprintf(stderr, "FAIL graph mismatch at %u: got %f want %f\n", i, ho[i],
 				want);

@@ -131,6 +131,7 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	}
 	tinynv_fw_set_root(g_tnv.fw_root);
 	fprintf(stderr, "[macnvd] firmware root: %s\n", g_tnv.fw_root);
+	(void)setenv("TINYNV_GRAPH_RESIDENT", "1", 0);
 
 	if (cfg && cfg->tinygpu_sock && cfg->tinygpu_sock[0])
 		sock_path = cfg->tinygpu_sock;

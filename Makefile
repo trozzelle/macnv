@@ -19,12 +19,12 @@ ifeq ($(UNAME_S),Darwin)
 LDFLAGS_HEADERPAD := -Wl,-headerpad_max_install_names
 DYLIB_EXT := dylib
 DYLIB_FLAG = -dynamiclib -install_name @rpath/$(1) $(LDFLAGS_HEADERPAD)
-BIN_RPATH := -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@loader_path/../lib -Wl,-rpath,@loader_path $(LDFLAGS_HEADERPAD)
+BIN_RPATH := -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/../../lib -Wl,-rpath,@loader_path/../lib -Wl,-rpath,@loader_path $(LDFLAGS_HEADERPAD)
 else
 LDFLAGS_HEADERPAD :=
 DYLIB_EXT := so
 DYLIB_FLAG = -shared -Wl,-soname,$(1)
-BIN_RPATH := -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN'
+BIN_RPATH := -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib' -Wl,-rpath,'$$ORIGIN'
 endif
 
 BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
