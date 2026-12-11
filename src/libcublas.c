@@ -330,12 +330,11 @@ static CUfunction resolve_kernel(const char *name)
 	}
 
 	CUfunction fn = NULL;
-	if (cuModuleGetFunction(&fn, g_mod, name) != CUDA_SUCCESS || !fn) {
-		pthread_mutex_unlock(&g_mod_mu);
-		return NULL;
-	}
+	CUresult cr = cuModuleGetFunction(&fn, g_mod, name);
+	if (cr != CUDA_SUCCESS)
+		fn = NULL;
 
-	if (free_slot < KERNEL_CACHE_CAP) {
+	if (free_slot < KERNEL_CACHE_CAP && (cr == CUDA_SUCCESS || cr == CUDA_ERROR_NOT_FOUND)) {
 		snprintf(g_kernel_cache[free_slot].name, sizeof(g_kernel_cache[free_slot].name),
 		         "%s", name);
 		g_kernel_cache[free_slot].func = fn;
@@ -684,17 +683,11 @@ static cublasStatus_t launch_gemm_tc(struct cublasContext *h, int oa, int ob, in
 		                      (long long)batch;
 		int small = (blocks128 < 2LL * (long long)sm_count);
 		size_t ws_cap = h->ws ? h->ws_bytes : SPLITK_WS_BYTES;
+		int dt_idx = (in_dtype == 2) ? 1 : 0;
 		int S = (small && splitk_enabled()) ? splitk_plan(m, n, k, batch, sm_count, ws_cap)
 		                                    : 1;
-		if (S > 1 && splitk_workspace(h) != 0)
-			S = 1;
-
-		int dt_idx = (in_dtype == 2) ? 1 : 0;
-		if (S > 1) {
-			CUfunction kk = resolve_kernel(tc2k_names[dt_idx][oa * 2 + ob]);
-			if (!kk)
-				return CUBLAS_STATUS_NOT_INITIALIZED;
-
+		CUfunction kk = (S > 1) ? resolve_kernel(tc2k_names[dt_idx][oa * 2 + ob]) : NULL;
+		if (S > 1 && kk != NULL && splitk_workspace(h) == 0) {
 			struct gemm_tc2k_params q2;
 			memset(&q2, 0, sizeof(q2));
 			q2.A = (uint64_t)(uintptr_t)A;
@@ -724,44 +717,43 @@ static cublasStatus_t launch_gemm_tc(struct cublasContext *h, int oa, int ob, in
 		}
 
 		CUfunction kern = resolve_kernel(tc2_names[dt_idx][(small ? 4 : 0) + oa * 2 + ob]);
-		if (!kern)
-			return CUBLAS_STATUS_NOT_INITIALIZED;
+		if (kern) {
+			int tile = small ? 64 : 128;
+			unsigned int nthreads = small ? 128u : 256u;
+			unsigned int gx = (unsigned int)((m + tile - 1) / tile);
+			unsigned int gy = (unsigned int)((n + tile - 1) / tile);
+			size_t osz = out_dtype == 0 ? 4u : 2u;
 
-		int tile = small ? 64 : 128;
-		unsigned int nthreads = small ? 128u : 256u;
-		unsigned int gx = (unsigned int)((m + tile - 1) / tile);
-		unsigned int gy = (unsigned int)((n + tile - 1) / tile);
-		size_t osz = out_dtype == 0 ? 4u : 2u;
+			struct gemm_tc2_params q;
+			memset(&q, 0, sizeof(q));
+			q.sA = sA;
+			q.sB = sB;
+			q.sC = sC;
+			q.m = m;
+			q.n = n;
+			q.k = k;
+			q.lda = lda;
+			q.ldb = ldb;
+			q.ldc = ldc;
+			q.alpha = alpha;
+			q.beta = beta;
+			q.out_dtype = out_dtype;
 
-		struct gemm_tc2_params q;
-		memset(&q, 0, sizeof(q));
-		q.sA = sA;
-		q.sB = sB;
-		q.sC = sC;
-		q.m = m;
-		q.n = n;
-		q.k = k;
-		q.lda = lda;
-		q.ldb = ldb;
-		q.ldc = ldc;
-		q.alpha = alpha;
-		q.beta = beta;
-		q.out_dtype = out_dtype;
+			for (int b0 = 0; b0 < batch; b0 += 65535) {
+				int nb = (batch - b0 < 65535) ? (batch - b0) : 65535;
+				q.A = (uint64_t)((uintptr_t)A + (size_t)((long long)b0 * sA * 2LL));
+				q.B = (uint64_t)((uintptr_t)B + (size_t)((long long)b0 * sB * 2LL));
+				q.C = (uint64_t)((uintptr_t)C +
+				                 (size_t)((long long)b0 * sC * (long long)osz));
 
-		for (int b0 = 0; b0 < batch; b0 += 65535) {
-			int nb = (batch - b0 < 65535) ? (batch - b0) : 65535;
-			q.A = (uint64_t)((uintptr_t)A + (size_t)((long long)b0 * sA * 2LL));
-			q.B = (uint64_t)((uintptr_t)B + (size_t)((long long)b0 * sB * 2LL));
-			q.C = (uint64_t)((uintptr_t)C +
-			                 (size_t)((long long)b0 * sC * (long long)osz));
-
-			cublasStatus_t st =
-				launch_kernel_params(kern, gx, gy, (unsigned int)nb, nthreads, 1u,
-			                             1u, h->stream, &q, sizeof(q));
-			if (st != CUBLAS_STATUS_SUCCESS)
-				return st;
+				cublasStatus_t st = launch_kernel_params(
+					kern, gx, gy, (unsigned int)nb, nthreads, 1u, 1u, h->stream,
+					&q, sizeof(q));
+				if (st != CUBLAS_STATUS_SUCCESS)
+					return st;
+			}
+			return CUBLAS_STATUS_SUCCESS;
 		}
-		return CUBLAS_STATUS_SUCCESS;
 	}
 
 	/* BF16 falls back to scalar GEMM when misaligned or when TC2 is disabled. */

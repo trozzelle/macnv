@@ -165,6 +165,10 @@ $(BUILD_DIR)/test_macnv_cuda_live: tests/test_macnv_cuda_live.c $(LIBCUDA) $(LIB
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lcuda -lmacnv_wire -lm -o $@
 
+$(BUILD_DIR)/test_macnv_phase2_live: tests/test_macnv_phase2_live.c $(LIBCUDART) $(LIBCUBLAS) $(LIBCUDA) $(LIBWIRE)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lcudart -lcublas -lcuda -lmacnv_wire -lm -o $@
+
 $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
