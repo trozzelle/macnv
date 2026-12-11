@@ -1,0 +1,10 @@
+build/
+third_party/
+*.o
+*.d
+*.a
+*.dylib
+*.cubin
+*.profraw
+*.profdata
+.DS_Store
