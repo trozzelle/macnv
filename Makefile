@@ -58,9 +58,18 @@ endif
 TINYNV_OBJS := $(TINYNV_SRCS:%.c=$(BUILD_DIR)/%.o)
 TINYNV_ASAN_OBJS := $(TINYNV_SRCS:%.c=$(ASAN_DIR)/%.o)
 
+LIBWIRE := $(BUILD_DIR)/libmacnv_wire.$(DYLIB_EXT)
+
+ASAN_TESTS := \
+	$(ASAN_DIR)/test_tinynv_init_pci \
+	$(ASAN_DIR)/test_tinygpu_select \
+	$(ASAN_DIR)/test_macnv_firmware \
+	$(ASAN_DIR)/test_macnv_wire \
+	$(ASAN_DIR)/test_macnv_discover
+
 .PHONY: all test test-asan fuzz lint format-check install-prefix clean
 
-all: $(BUILD_DIR)/libtinynv.a
+all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
 
 $(BUILD_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
 $(ASAN_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
@@ -73,6 +82,14 @@ $(ASAN_DIR)/src/tinynv/%.o: src/tinynv/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_TINYNV) $(ASAN_FLAGS) -c $< -o $@
 
+$(BUILD_DIR)/src/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) -c $< -o $@
+
+$(ASAN_DIR)/src/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) -c $< -o $@
+
 $(BUILD_DIR)/libtinynv.a: $(TINYNV_OBJS)
 	@mkdir -p $(@D)
 	ar rcs $@ $^
@@ -81,17 +98,46 @@ $(ASAN_DIR)/libtinynv.a: $(TINYNV_ASAN_OBJS)
 	@mkdir -p $(@D)
 	ar rcs $@ $^
 
+$(LIBWIRE): $(BUILD_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(call DYLIB_FLAG,libmacnv_wire.$(DYLIB_EXT)) $< -o $@
+
 $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
 
-test-asan: $(ASAN_DIR)/test_tinynv_init_pci
-	./$(ASAN_DIR)/test_tinynv_init_pci
+$(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_macnv_firmware: tests/test_macnv_firmware.c $(ASAN_DIR)/src/macnv_firmware.o $(ASAN_DIR)/src/tinynv/sha256.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $^ -o $@
+
+$(ASAN_DIR)/test_macnv_wire: tests/test_macnv_wire.c $(ASAN_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_macnv_discover: tests/test_macnv_discover.c include/macnv/discover.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $< -o $@
+
+$(FUZZ_DIR)/fuzz_wire: tests/fuzz/fuzz_wire.c src/macnv_wire.c
+	@mkdir -p $(@D)
+	@if $(CC) $(CFLAGS_STRICT) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -O1 -g $^ -o $@ 2>/dev/null; then \
+		echo "built libFuzzer target $@"; \
+	else \
+		$(CC) $(CFLAGS_STRICT) -DMACNV_FUZZ_STANDALONE $(ASAN_FLAGS) $^ -o $@; \
+		echo "built standalone ASan fuzz target $@"; \
+	fi
+
+fuzz: $(FUZZ_DIR)/fuzz_wire
+
+test-asan: $(ASAN_TESTS)
+	@for t in $(ASAN_TESTS); do echo "=== $$t ==="; ./"$$t"; done
+	bash tests/test_macnv_nvcc.sh
 
 test: test-asan
-
-fuzz:
-	@echo "fuzz targets wired in Task 5"
 
 lint:
 	@if command -v shellcheck >/dev/null 2>&1; then find scripts tests -name '*.sh' -exec shellcheck {} +; fi
@@ -102,6 +148,9 @@ format-check:
 		files="$$(find src include tests -maxdepth 2 -name '*.[ch]' -not -path 'src/tinynv/*' 2>/dev/null)"; \
 		if [ -n "$$files" ]; then clang-format --dry-run --Werror $$files; fi; \
 	fi
+
+install-prefix: all
+	VERSION="$(VERSION)" BUILD_DIR="$(BUILD_DIR)" bash scripts/install-prefix.sh "$(PREFIX)"
 
 clean:
 	rm -rf $(BUILD_DIR)

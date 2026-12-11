@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install lint tools
+        run: brew install shellcheck ruff clang-format pkg-config cmake
+      - name: Lint and format check
+        run: |
+          make lint
+          make format-check
+      - name: Build and run ASan/UBSan suite
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" all
+          make -j"$(sysctl -n hw.ncpu)" test-asan
+      - name: Fuzz smoke test (10s)
+        run: |
+          make fuzz
+          ./build/fuzz/fuzz_wire -max_total_time=10 -runs=50000
+      - name: SDK relocation and consumer test
+        run: bash tests/test_sdk_consumer.sh
