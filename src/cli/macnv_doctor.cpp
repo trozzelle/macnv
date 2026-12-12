@@ -9,6 +9,7 @@
 #include "cli/macnv_service.h"
 
 #include <cctype>
+#include <climits>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <iomanip>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace macnv::cli
 {
@@ -31,13 +33,14 @@ constexpr const char *kVerifiedNvidiaDevice = "2204"; /* GA102 GeForce RTX 3090 
 
 void print_doctor_usage()
 {
-	std::printf("Usage: macnv doctor [--json] [--socket PATH]\n"
-	            "\n"
-	            "Checks the host (Apple Silicon, macOS 15+, SIP), TinyGPU.app (%s),\n"
-	            "the NVIDIA GPU on PCIe/Thunderbolt, the SHA-256-pinned GSP firmware,\n"
-	            "the CUDA header sysroot, the SDK prefix, macnvd, and sdk.json.\n"
-	            "Exits 1 when a check fails.\n",
-	            kTinyGpuTeamId);
+	std::printf(
+		"Usage: macnv doctor [--json] [--socket PATH]\n"
+		"\n"
+		"Checks the host (Apple Silicon, macOS 15+, SIP), TinyGPU.app (%s),\n"
+		"the NVIDIA GPU on PCIe/Thunderbolt, the SHA-256-pinned GSP firmware,\n"
+		"the CUDA header sysroot, the SDK prefix, macnvd, sdk.json and Vulkan discovery.\n"
+		"Exits 1 when a check fails.\n",
+		kTinyGpuTeamId);
 }
 
 const char *status_tag(CheckStatus st)
@@ -528,11 +531,68 @@ DoctorCheck check_sdk_discovery(const InstallPaths &paths, const DoctorProbes &p
 	return c;
 }
 
+void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
+                  std::vector<DoctorCheck> &checks)
+{
+	const auto lib = vulkan_root(paths) + "/" + kVulkanLibrary;
+	const auto icd = vulkan_root(paths) + "/" + kVulkanIcd;
+	auto matches = [&](const std::string &file) {
+		const auto target = vulkan_icd_target(file);
+		struct stat a = {}, b = {};
+		return is_regular_file(lib) && ::access(lib.c_str(), R_OK) == 0 &&
+		       ::stat(lib.c_str(), &a) == 0 && ::stat(target.c_str(), &b) == 0 &&
+		       a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+	};
+	const bool staged = matches(icd);
+	const char *install = !staged && is_homebrew_install(paths)
+	                              ? "Run 'brew reinstall macnv'"
+	                              : "Run 'macnv runtime install nvk'";
+	if (staged)
+		checks.push_back({"vulkan_icd", CheckStatus::Pass, icd, {}});
+	else
+		checks.push_back({"vulkan_icd", CheckStatus::Warn,
+		                  "Optional NVK driver or ICD missing or broken: " + icd, install});
+	std::string registered;
+	bool duplicate = false;
+	auto inspect = [&](const std::string &path) {
+		struct stat st = {};
+		if (::lstat(path.c_str(), &st) != 0)
+			return;
+		if (!registered.empty())
+			duplicate = true;
+		registered = path;
+	};
+	inspect(user_vulkan_icd_path(env.home_dir));
+	for (const auto &brew : env.homebrew_icds)
+		inspect(brew);
+	DoctorCheck check{"vulkan_discovery",
+	                  CheckStatus::Warn,
+	                  {},
+	                  staged ? "Run 'macnv sdk register'" : install};
+	if (duplicate) {
+		check.detail = "Duplicate Vulkan ICD registrations";
+		check.fix = "Keep only one macnv_nouveau_icd.json";
+	} else if (registered.empty())
+		check.detail = "No Vulkan loader registration";
+	else {
+		// Homebrew links its share directory into the loader search path.
+		char resolved[PATH_MAX];
+		if (::realpath(registered.c_str(), resolved) && matches(resolved)) {
+			check.status = CheckStatus::Pass;
+			check.detail = registered;
+			check.fix.clear();
+		} else
+			check.detail = "Stale or broken Vulkan ICD: " + registered;
+	}
+	checks.push_back(std::move(check));
+}
+
 } /* namespace */
 
 DoctorProbes make_default_doctor_probes()
 {
 	DoctorProbes p;
+	p.sdk_env = make_default_sdk_registration_env();
 	p.run_cmd = [](const std::vector<std::string> &argv, std::string &out) {
 		return run_cmd_capture(argv, out);
 	};
@@ -620,6 +680,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths, const std:
 	checks.push_back(check_prefix(paths, probes));
 	checks.push_back(check_macnvd(sock_path, probes));
 	checks.push_back(check_sdk_discovery(paths, probes));
+	check_vulkan(paths, probes.sdk_env, checks);
 	return checks;
 }
 

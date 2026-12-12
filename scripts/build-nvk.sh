@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$root/build/nvk
 patches=$root/patches/mesa
-prefix=$build/install
+sdk=
 tag=mesa-26.2.4
 pin=96cb43121031992b85767f9c1be8f3f48e22b1d2
 mode=release
@@ -16,6 +16,8 @@ while (($#)); do
         --debug) mode=debug ;;
         --reconfigure) setup=(--reconfigure) ;;
         --source) (($# >= 2)) || fail 'missing Mesa checkout'; source_dir=$(cd "$2" && pwd); shift ;;
+        --sdk-prefix) (($# >= 2)) || fail 'missing SDK prefix'; sdk=$(cd "$2" && pwd); shift ;;
+        --build-dir) (($# >= 2)) || fail 'missing build directory'; build=$2; shift ;;
         --help|-h)
             echo 'Usage: scripts/build-nvk.sh [--source MESA_CHECKOUT] [--debug] [--reconfigure]'
             echo 'Build the headless Vulkan ICD under build/nvk/install. Source checkouts are never modified.'
@@ -29,6 +31,8 @@ for tool in git make python3 rustc cargo bindgen cbindgen meson ninja pkg-config
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || fail 'requires Python 3.10+'
+[[ $build == /* ]] || fail 'build directory must be absolute'
+prefix=$build/install
 mkdir -p "$build/pkgconfig" "$prefix/lib" "$prefix/share/vulkan/icd.d"
 cd "$root"
 python3 - "$patches" "$pin" "$tag" <<'PY'
@@ -75,11 +79,16 @@ if [[ ! -x $build/venv/bin/python3 ]]; then
 fi
 export PATH="$build/venv/bin:$PATH"
 python3 -m pip install --disable-pip-version-check Mako==1.3.10 MarkupSafe==3.0.2 PyYAML==6.0.3 packaging==25.0
-make build/libmacnv_wire.dylib
+if [[ -z $sdk ]]; then
+    make build/libmacnv_wire.dylib
+    sdk=$root
+    wire=$root/build/libmacnv_wire.dylib
+else
+    wire=$sdk/lib/libmacnv_wire.dylib
+fi
 {
-    printf 'prefix=%s\n' "$root"
+    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "${wire%/*}"
     cat <<'PC'
-libdir=${prefix}/build
 includedir=${prefix}/include
 Name: macnv-wire
 Description: macnv Wire v3
@@ -111,7 +120,7 @@ meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" --prefix="$pr
 ninja -C "$out" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.aarch64.json
 meson install -C "$out" --no-rebuild --tags runtime
 lib=$prefix/lib/libvulkan_nouveau.dylib
-cp build/libmacnv_wire.dylib "$prefix/lib/"
+cp "$wire" "$prefix/lib/"
 install_name_tool -id @rpath/libvulkan_nouveau.dylib "$lib"
 codesign -f -s - "$lib"
 "$root/scripts/verify-nvk.sh" "$lib"

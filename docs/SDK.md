@@ -14,10 +14,12 @@ The macnv SDK is the installed prefix (`~/.local/macnv` for `install.sh`, `/opt/
 │   ├── libcudart.dylib         CUDA Runtime API over libcuda
 │   ├── libcublas.dylib         cuBLAS v2 over libcuda
 │   ├── libmacnv_metal.dylib    zero-copy Metal <-> NVIDIA fabric and cross-GPU ring
+│   ├── libvulkan_nouveau.dylib optional NVK Vulkan driver
 │   ├── pkgconfig/              macnv-wire.pc · macnv-cuda.pc · macnv-cudart.pc · macnv-cublas.pc · macnv-metal.pc
 │   └── cmake/macnv/macnvConfig.cmake
 ├── include/macnv/              wire.h · discover.h · cuda_driver.h · cuda_runtime.h · cublas_v2.h · metal.h · metal_ring.h · metal_cuda.h
 ├── apps/<app>/bin/             opt-in recipe binaries (llama, sd)
+├── share/vulkan/icd.d/         nouveau_icd.json (when NVK is installed)
 └── share/macnv/                VERSION · licenses/ · python/ · kernels/ · cuda-sysroot/ (after `macnv runtime install cuda-headers`)
 ```
 
@@ -32,6 +34,8 @@ eval "$(macnv sdk env)"
 ```
 
 exports `MACNV_HOME` (for an installed prefix; never for a source checkout), `MACNV_SOCKET`, `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, and the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, and `MACNV_METAL_LIB` when installed) for the current prefix. `macnv sdk prefix` prints just the prefix, and `macnv sdk info [--json]` reports resolved paths, discovery registrations, and live daemon status.
+
+For Vulkan, `macnv sdk env` exports `MACNV_VULKAN_LIB` (NVK driver) and `MACNV_VULKAN_ICD` (staged ICD manifest) when available. It leaves `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` alone so other drivers remain visible. To select just NVK for one command, use `macnv exec vulkan -- <command>`.
 
 ## pkg-config
 
@@ -167,21 +171,34 @@ Third-party C/C++, Rust, and Python engines can locate an active macnv installat
     "cuda": "/opt/macnv/lib/libcuda.dylib",
     "cudart": "/opt/macnv/lib/libcudart.dylib",
     "cublas": "/opt/macnv/lib/libcublas.dylib",
-    "metal": "/opt/macnv/lib/libmacnv_metal.dylib"
-  }
+    "metal": "/opt/macnv/lib/libmacnv_metal.dylib",
+    "vulkan": "/opt/macnv/lib/libvulkan_nouveau.dylib"
+  },
+  "libraries": {
+    "vulkan": "/opt/macnv/lib/libvulkan_nouveau.dylib"
+  },
+  "vulkan_icd": "/opt/macnv/share/vulkan/icd.d/nouveau_icd.json"
 }
 ```
 
-`libs.metal` is omitted when the Metal fabric is not installed.
+`libs.metal` is omitted when the Metal fabric is not installed. `libraries.vulkan` and `libs.vulkan` name the same NVK driver. `vulkan_icd` names the manifest in the prefix, not the loader's per-user copy. The Vulkan paths are optional. With older `sdk.json` files, discovery looks for the driver and manifest in the prefix layout above.
+
+`macnv sdk register [--no-vulkan] [--force]` also makes NVK available to the Vulkan loader through `$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json` (default `~/.local/share/vulkan/icd.d/macnv_nouveau_icd.json`). If you register before installing NVK, `macnv runtime install nvk` fills in the SDK paths and registers the driver when it becomes available.
+
+- `--no-vulkan` sets `"vulkan_icd_disabled": true` in the user `sdk.json`. SDK discovery still works, but registration and subsequent NVK installs skip writing the loader file. Run `macnv sdk register` without the flag to clear the opt-out.
+- Homebrew already provides a shared loader manifest. Registration skips the user copy and warns if the shared manifest points elsewhere. `--force` allows a user copy even with a shared manifest and also permits registration from a source checkout.
+- `macnv sdk unregister` removes the matching user SDK pointer and loader file. `--system` operates on the system SDK pointer only.
 
 ### C / C++ / Rust FFI dynamic discovery (`<macnv/discover.h>`)
 
 `<macnv/discover.h>` is a zero-dependency MIT-licensed C11/C++ header that resolves, in order:
 
-1. Environment overrides (`MACNV_HOME`, `MACNV_SOCKET`, `MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`)
+1. Environment overrides (`MACNV_HOME`, `MACNV_SOCKET`, `MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`, `MACNV_VULKAN_LIB`, `MACNV_VULKAN_ICD`)
 2. `~/.config/macnv/sdk.json`
 3. `/Library/Application Support/macnv/sdk.json`
 4. Well-known prefixes (`/opt/macnv`, `/opt/homebrew/opt/macnv/libexec`, `/usr/local/opt/macnv/libexec`, `~/.local/macnv`)
+
+`struct macnv_discovery` exposes the NVK driver as `vulkan_lib` and the staged manifest as `vulkan_icd`. Each is an empty string if unavailable. Set `MACNV_VULKAN_LIB` and `MACNV_VULKAN_ICD` to absolute file paths to override them independently.
 
 ```c
 #include <dlfcn.h>
@@ -213,6 +230,8 @@ inst = macnv_discover.discover()
 if inst and macnv_discover.is_daemon_online(inst.socket_path):
     cuda = macnv_discover.load_cuda(inst)
 ```
+
+`MacnvInstall.vulkan_lib` and `MacnvInstall.vulkan_icd` expose the same paths and honor the same overrides as the C header. Each is `None` if unavailable.
 
 It can also be invoked as a CLI (`python3 <prefix>/share/macnv/python/macnv_discover.py --json`).
 

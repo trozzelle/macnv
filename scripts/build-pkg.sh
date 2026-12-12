@@ -267,6 +267,10 @@ mkdir -p "$PAYLOAD_ROOT/Library/Application Support/macnv"
   if [[ -d "$PKG_OPT/lib/cmake/macnv" ]]; then
     printf '  "cmake_dir": "/opt/macnv/lib/cmake/macnv",\n'
   fi
+  if [[ -f "$PKG_OPT/lib/libvulkan_nouveau.dylib" && -f "$PKG_OPT/share/vulkan/icd.d/nouveau_icd.json" ]]; then
+    printf '  "libraries": {"vulkan": "/opt/macnv/lib/libvulkan_nouveau.dylib"},\n'
+    printf '  "vulkan_icd": "/opt/macnv/share/vulkan/icd.d/nouveau_icd.json",\n'
+  fi
   printf '  "libs": {'
   lib_entries=()
   [[ -f "$PKG_OPT/lib/libmacnv_wire.dylib" ]]  && lib_entries+=('"wire": "/opt/macnv/lib/libmacnv_wire.dylib"')
@@ -274,6 +278,7 @@ mkdir -p "$PAYLOAD_ROOT/Library/Application Support/macnv"
   [[ -f "$PKG_OPT/lib/libcudart.dylib" ]]      && lib_entries+=('"cudart": "/opt/macnv/lib/libcudart.dylib"')
   [[ -f "$PKG_OPT/lib/libcublas.dylib" ]]      && lib_entries+=('"cublas": "/opt/macnv/lib/libcublas.dylib"')
   [[ -f "$PKG_OPT/lib/libmacnv_metal.dylib" ]] && lib_entries+=('"metal": "/opt/macnv/lib/libmacnv_metal.dylib"')
+  [[ -f "$PKG_OPT/lib/libvulkan_nouveau.dylib" ]] && lib_entries+=('"vulkan": "/opt/macnv/lib/libvulkan_nouveau.dylib"')
   if (( ${#lib_entries[@]} > 0 )); then
     printf '\n'
     for ((i = 0; i < ${#lib_entries[@]}; i++)); do

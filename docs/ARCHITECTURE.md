@@ -9,7 +9,7 @@ Terminology follows [CONTEXT.md](../CONTEXT.md).
 | Component | Role |
 | --- | --- |
 | `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) | Stock Apple-signed PCIDriverKit host (`TeamIdentifier=9YG3G8543N`). Maps BARs, provides DMA-able system memory, config-space access, and reset over a local socket. Never modified or re-signed. |
-| `macnvd` | Persistent daemon. Owns the selected NVIDIA GPU, boots NVIDIA GSP-RM firmware through the vendored driver core, and serves CUDA clients over Wire v3 on a Unix socket. |
+| `macnvd` | Persistent daemon. Owns the selected NVIDIA GPU, boots NVIDIA GSP-RM firmware through the vendored driver core, and serves CUDA and Vulkan clients over Wire v3 on a Unix socket. |
 | `src/tinynv/` (`libtinynv`) | Vendored MIT-licensed C userspace NVIDIA driver (GSP boot, RPC, MMU, QMD compute submission, copy engines) derived from `Davinchy/macuda` and `tinygrad`. Linked only into `macnvd` and `macnv-probe`. |
 | `macnv-probe` | One-shot bring-up diagnostic: opens the GPU through the same host layer and reports probe and boot readiness. |
 | `libmacnv_wire` | Wire v3 client transport: framing, `SCM_RIGHTS` slab bundles, `NOREPLY` pipelining, telemetry and power helpers. |
@@ -17,7 +17,14 @@ Terminology follows [CONTEXT.md](../CONTEXT.md).
 | `libcudart` | CUDA Runtime API (`cuda*`) over `libcuda`: fat-binary/ELF64 extraction and kernel registration, streams, events, graphs, `cudaHostAlloc`, and `cudaMemcpy2D*` through a staged `copy2d.sm_<XY>.cubin`. |
 | `libcublas` | cuBLAS v2 over `libcuda`: FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, using a staged `gemm.sm_<XY>.cubin`. |
 | `libmacnv_metal` | Zero-copy bridge between Apple Silicon Metal buffers and NVIDIA-visible pinned host memory, with an N-slot single-producer/single-consumer cross-GPU handoff ring. |
+| `libvulkan_nouveau` | Mesa 26.2.4 NVK for headless Vulkan 1.4 compute and offscreen graphics. The macOS backend shares `libmacnv_wire` and `macnvd` with CUDA. |
 | `macnv`, `macnv-stat`, `macnv-nvcc` | Unified CLI, telemetry client, and CUDA compiler driver (`.cu` to `.cubin` or split host+device `.o`). |
+
+## Vulkan driver discovery
+
+The release archive and macOS package pair `lib/libvulkan_nouveau.dylib` with `share/vulkan/icd.d/nouveau_icd.json`. Its relative library path lets the prefix move as a unit. The driver resolves `libmacnv_wire` beside itself via `@loader_path`; LLVM and the SPIR-V translator are build tools, not runtime dependencies.
+
+`macnv sdk register` preserves the staged API version and publishes an absolute library path in a per-user `macnv_nouveau_icd.json`. Homebrew publishes the same filename under its shared Vulkan directory using the stable `opt` path. Neither registration replaces other drivers. Without a running daemon NVK reports zero devices, leaving other ICDs available. `macnv exec vulkan` instead selects the staged manifest for one process.
 
 ## Request path
 

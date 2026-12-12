@@ -66,6 +66,9 @@ InstallPaths resolve_install_paths_from_prefix(const std::string &prefix,
  */
 InstallPaths resolve_current_install_paths();
 
+/* Homebrew owns the keg even when $MACNV_HOME names its opt symlink. */
+bool is_homebrew_install(const InstallPaths &paths);
+
 /*
  * Rewrite a Homebrew Cellar-rooted Installed layout onto its version-stable
  * <prefix>/opt/<formula>[/libexec] symlink so LaunchAgents survive
@@ -87,6 +90,14 @@ std::string find_cuda_library(const InstallPaths &p);
 std::string find_cudart_library(const InstallPaths &p);
 std::string find_cublas_library(const InstallPaths &p);
 std::string find_metal_library(const InstallPaths &p);
+/* Staging and removal always use prefix-relative paths, never environment overrides. */
+inline constexpr const char *kVulkanLibrary = "lib/libvulkan_nouveau.dylib";
+inline constexpr const char *kVulkanIcd = "share/vulkan/icd.d/nouveau_icd.json";
+std::string vulkan_root(const InstallPaths &p);
+std::string find_vulkan_library(const InstallPaths &p);
+std::string find_vulkan_icd(const InstallPaths &p);
+std::string user_vulkan_icd_path(const std::string &home);
+std::vector<std::string> homebrew_vulkan_icd_paths();
 /* <bin_dir>/macnv-nvcc (Installed) or <repo>/scripts/macnv-nvcc.sh (InTree); "" if absent. */
 std::string find_nvcc_binary(const InstallPaths &p);
 /* $MACNV_CUDA_SYSROOT, else p.cuda_sysroot when it is a directory; "" otherwise. */

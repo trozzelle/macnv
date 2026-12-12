@@ -172,13 +172,22 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the toolchain and the live RTX 3090 t
 
 ### Headless Vulkan 1.4
 
+Release archives, the macOS package and Homebrew include Mesa NVK. Run `macnv setup` or `macnv sdk register`, then start `macnvd`. The Vulkan loader can find the NVIDIA GPU alongside MoltenVK and macrdna without setting any Vulkan environment variables. Homebrew installs a shared registration; macnv skips a duplicate user registration unless you pass `--force`.
+
+```sh
+vulkaninfo --summary                     # all available drivers
+macnv exec vulkan -- vulkaninfo --summary # only NVK for this command
+macnv doctor                             # check the driver and loader registration
+```
+
+Use `macnv sdk register --no-vulkan` for SDK paths only. `macnv sdk unregister` removes this prefix's user registration. To build or remove the driver in a writable prefix, see [optional runtimes](docs/CLI.md).
+
 On Apple Silicon, install Rust and Cargo, `bindgen-cli`, `cbindgen`, Meson, Ninja, Python 3.10+, pkg-config, glslang, LLVM, spirv-llvm-translator, spirv-tools, vulkan-headers, vulkan-loader and vulkan-tools. LLVM and the translator must have matching versions. The build downloads Mesa 26.2.4, its Rust dependencies and a private Python environment. To use an existing pinned checkout, run `scripts/build-nvk.sh --source PATH` instead of `make nvk`.
 
 ```sh
 make nvk
 make test-nvk-offline
-export VK_DRIVER_FILES="$PWD/build/nvk/install/share/vulkan/icd.d/nouveau_icd.json"
-vulkaninfo --summary     # with macnvd running
+build/macnv exec vulkan -- vulkaninfo --summary  # with macnvd running
 make test-nvk-live       # RTX 3090: compute, offscreen rendering, timelines and CUDA
 ```
 

@@ -36,7 +36,8 @@ void print_setup_usage(FILE *out)
 	             "  2. Install the stock TinyGPU.app and activate its DriverKit extension\n"
 	             "  3. Check that the Thunderbolt NVIDIA GPU is visible on PCIe\n"
 	             "  4. Fetch and SHA-256 verify the pinned NVIDIA GSP firmware\n"
-	             "  5. Register sdk.json and install the com.macnv.macnvd LaunchAgent\n"
+	             "  5. Register the SDK and available Vulkan ICD and install the "
+	             "com.macnv.macnvd LaunchAgent\n"
 	             "\n"
 	             "Options:\n"
 	             "  -y, --yes              Accept every default prompt\n"
@@ -46,7 +47,7 @@ void print_setup_usage(FILE *out)
 	             "                         Do not install the LaunchAgent\n"
 	             "  --skip-firmware        Do not fetch the GSP firmware\n"
 	             "  --skip-tinygpu         Do not install or activate TinyGPU.app\n"
-	             "  --no-register          Do not write ~/.config/macnv/sdk.json\n"
+	             "  --no-register          Skip SDK and Vulkan registration\n"
 	             "  --no-wait              Do not wait for DriverKit approval\n"
 	             "  --wait-secs N          Approval wait in seconds (default: 120, max 3600)\n"
 	             "  --device SEL           LaunchAgent GPU: auto, index:N, or pci:10de:XXXX\n"
@@ -580,9 +581,9 @@ SetupHooks make_default_setup_hooks()
 		return cmd_runtime(paths, {"install", "firmware-all"});
 	};
 	h.register_sdk = [](const InstallPaths &paths) {
-		return register_sdk(paths, SdkRegisterOptions{},
-		                    make_default_sdk_registration_env())
-		        .exit_code;
+		const auto result = register_sdk(paths, {}, make_default_sdk_registration_env());
+		std::fprintf(result.exit_code ? stderr : stdout, "  %s\n", result.message.c_str());
+		return result.exit_code;
 	};
 	h.install_service = [](const InstallPaths &paths, const std::string &sock,
 	                       const std::string &device) {

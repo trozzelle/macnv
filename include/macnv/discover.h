@@ -61,6 +61,8 @@ struct macnv_discovery {
 	char cudart_lib[MACNV_DISCOVER_PATH_MAX];
 	char cublas_lib[MACNV_DISCOVER_PATH_MAX];
 	char metal_lib[MACNV_DISCOVER_PATH_MAX];
+	char vulkan_lib[MACNV_DISCOVER_PATH_MAX];
+	char vulkan_icd[MACNV_DISCOVER_PATH_MAX];
 };
 
 struct macnv_discover_opts {
@@ -213,7 +215,8 @@ static inline bool macnv_discover__json_get_str(const char *json, const char *ke
 
 static inline bool macnv_discover__read_sdk_json(const char *path, char *prefix_out,
                                                  size_t prefix_sz, char *sock_out, size_t sock_sz,
-                                                 char *ver_out, size_t ver_sz)
+                                                 char *ver_out, size_t ver_sz,
+                                                 struct macnv_discovery *out)
 {
 	if (!macnv_discover__is_safe_abs_path(path))
 		return false;
@@ -257,6 +260,15 @@ static inline bool macnv_discover__read_sdk_json(const char *path, char *prefix_
 		if (macnv_discover__json_get_str(buf, "version", tmp, sizeof(tmp)))
 			macnv_discover__copy_str(ver_out, ver_sz, tmp);
 	}
+	if (ok) {
+		char tmp[MACNV_DISCOVER_PATH_MAX];
+		if (macnv_discover__json_get_str(buf, "vulkan", tmp, sizeof(tmp)) &&
+		    macnv_discover__exists(tmp, false))
+			macnv_discover__copy_str(out->vulkan_lib, sizeof(out->vulkan_lib), tmp);
+		if (macnv_discover__json_get_str(buf, "vulkan_icd", tmp, sizeof(tmp)) &&
+		    macnv_discover__exists(tmp, false))
+			macnv_discover__copy_str(out->vulkan_icd, sizeof(out->vulkan_icd), tmp);
+	}
 	free(buf);
 	return ok;
 }
@@ -299,6 +311,15 @@ static inline void macnv_discover__populate_prefix(struct macnv_discovery *out)
 	if (macnv_discover__join(cand, sizeof(cand), out->prefix, rel) &&
 	    macnv_discover__exists(cand, false))
 		macnv_discover__copy_str(out->metal_lib, sizeof(out->metal_lib), cand);
+	if (!out->vulkan_lib[0] &&
+	    macnv_discover__join(cand, sizeof(cand), out->prefix, "lib/libvulkan_nouveau.dylib") &&
+	    macnv_discover__exists(cand, false))
+		macnv_discover__copy_str(out->vulkan_lib, sizeof(out->vulkan_lib), cand);
+	if (!out->vulkan_icd[0] &&
+	    macnv_discover__join(cand, sizeof(cand), out->prefix,
+	                         "share/vulkan/icd.d/nouveau_icd.json") &&
+	    macnv_discover__exists(cand, false))
+		macnv_discover__copy_str(out->vulkan_icd, sizeof(out->vulkan_icd), cand);
 
 	if (out->version[0] == '\0' &&
 	    macnv_discover__join(cand, sizeof(cand), out->prefix, "share/macnv/VERSION")) {
@@ -357,7 +378,7 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 		if (user_cfg[0] &&
 		    macnv_discover__read_sdk_json(user_cfg, out->prefix, sizeof(out->prefix),
 		                                  out->socket_path, sizeof(out->socket_path),
-		                                  out->version, sizeof(out->version))) {
+		                                  out->version, sizeof(out->version), out)) {
 			out->source = MACNV_DISCOVER_USER_CONFIG;
 		}
 	}
@@ -370,7 +391,7 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 		if (sys_cfg[0] &&
 		    macnv_discover__read_sdk_json(sys_cfg, out->prefix, sizeof(out->prefix),
 		                                  out->socket_path, sizeof(out->socket_path),
-		                                  out->version, sizeof(out->version))) {
+		                                  out->version, sizeof(out->version), out)) {
 			out->source = MACNV_DISCOVER_SYSTEM_CONFIG;
 		}
 	}
@@ -442,6 +463,16 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 		}
 		if ((v = getenv("MACNV_METAL_LIB")) != NULL && macnv_discover__exists(v, false)) {
 			macnv_discover__copy_str(out->metal_lib, sizeof(out->metal_lib), v);
+			if (out->source == MACNV_DISCOVER_NONE)
+				out->source = MACNV_DISCOVER_ENV;
+		}
+		if ((v = getenv("MACNV_VULKAN_LIB")) != NULL && macnv_discover__exists(v, false)) {
+			macnv_discover__copy_str(out->vulkan_lib, sizeof(out->vulkan_lib), v);
+			if (out->source == MACNV_DISCOVER_NONE)
+				out->source = MACNV_DISCOVER_ENV;
+		}
+		if ((v = getenv("MACNV_VULKAN_ICD")) != NULL && macnv_discover__exists(v, false)) {
+			macnv_discover__copy_str(out->vulkan_icd, sizeof(out->vulkan_icd), v);
 			if (out->source == MACNV_DISCOVER_NONE)
 				out->source = MACNV_DISCOVER_ENV;
 		}

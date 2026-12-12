@@ -45,6 +45,7 @@ struct DoctorProbes {
 	std::function<int(const std::string &fw_root, const std::string &chip, std::string &err)>
 		verify_firmware;
 	std::function<SdkDiscoveryStatus(const InstallPaths &paths)> inspect_discovery;
+	SdkRegistrationEnv sdk_env;
 };
 
 DoctorProbes make_default_doctor_probes();

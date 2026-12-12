@@ -5,14 +5,17 @@
 #include "cli/macnv_runtime.h"
 #include "cli/json.h"
 #include "cli/macnv_service.h"
+#include "cli/macnv_sdk.h"
 
 #include <CommonCrypto/CommonDigest.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <copyfile.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
@@ -27,6 +30,7 @@ namespace
 {
 
 constexpr const char *kFirmwareVersion = "570.144";
+constexpr const char *kNvkVersion = "26.2.4";
 constexpr const char *kFirmwareBaseUrl = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/"
 					 "0a6871b19abf5d6e024b5d208b101ae53e7fa0de";
 constexpr const char *kTinyGpuReleasesUrl = "https://github.com/tinygrad/tinygpu_releases/raw/";
@@ -594,6 +598,101 @@ int install_cuda_headers_runtime(const InstallPaths &paths, bool force, std::str
 	return 0;
 }
 
+int stage_nvk_file(const std::string &from, const std::string &to, std::string &err)
+{
+	const int rc = mkdir_p(parent_dir(to));
+	if (rc != 0) {
+		err = "cannot create " + parent_dir(to) + ": " + std::strerror(-rc);
+		return rc;
+	}
+	// Publish by rename so a mapped copy of the old driver remains usable.
+	std::string tmp = to + ".XXXXXX";
+	const int fd = ::mkstemp(tmp.data());
+	if (fd < 0) {
+		err = "cannot stage " + to + ": " + std::strerror(errno);
+		return -errno;
+	}
+	::close(fd);
+	const int copied = ::copyfile(from.c_str(), tmp.c_str(), nullptr,
+	                              COPYFILE_DATA | COPYFILE_STAT | COPYFILE_NOFOLLOW);
+	if (copied == 0 && ::rename(tmp.c_str(), to.c_str()) == 0)
+		return 0;
+	const int e = errno;
+	::unlink(tmp.c_str());
+	err = "cannot stage " + to + ": " + std::strerror(e);
+	return -e;
+}
+
+int build_nvk(const InstallPaths &paths, const std::vector<std::string> &options, std::string &err)
+{
+	const bool installed = paths.mode == LayoutMode::Installed;
+	const std::string tools = installed ? paths.libexec_dir + "/nvk" : paths.root;
+	const std::string build =
+		installed ? user_home_dir() + "/.cache/macnv/nvk" : paths.root + "/build/nvk";
+	std::vector<std::string> argv = {tools + "/scripts/build-nvk.sh"};
+	if (installed)
+		argv.insert(argv.end(), {"--sdk-prefix", paths.root, "--build-dir", build});
+	argv.insert(argv.end(), options.begin(), options.end());
+	if (run_cmd_inherit(argv) != 0) {
+		err = "NVK build failed: " + argv.front();
+		return -EIO;
+	}
+	const auto src = build + "/install/";
+	if (!is_regular_file(src + kVulkanLibrary) || vulkan_icd_target(src + kVulkanIcd).empty()) {
+		err = "missing or invalid NVK build outputs in " + src;
+		return -EINVAL;
+	}
+	if (installed) {
+		for (const char *file : {kVulkanLibrary, kVulkanIcd}) {
+			const int rc = stage_nvk_file(src + file, paths.root + "/" + file, err);
+			if (rc != 0)
+				return rc;
+		}
+	}
+	return 0;
+}
+
+int update_nvk(const InstallPaths &paths, bool install, const std::vector<std::string> &options,
+               std::string &err)
+{
+	InstallManifest manifest;
+	if (is_regular_file(paths.manifest_path)) {
+		const int rc = load_install_manifest(paths.manifest_path, manifest, &err);
+		if (rc != 0)
+			return rc;
+	} else
+		manifest.version = read_macnv_version(paths);
+	auto &records = manifest.runtimes;
+	records.erase(std::remove_if(records.begin(), records.end(),
+	                             [](const RuntimeRecord &r) { return r.name == "nvk"; }),
+	              records.end());
+	const auto env = make_default_sdk_registration_env();
+	if (install) {
+		const int rc = build_nvk(paths, options, err);
+		if (rc != 0)
+			return rc;
+		const std::string rel =
+			paths.mode == LayoutMode::Installed ? "" : "build/nvk/install/";
+		records.push_back({"nvk", kNvkVersion, {rel + kVulkanLibrary, rel + kVulkanIcd}});
+	} else {
+		for (const char *file : {kVulkanIcd, kVulkanLibrary}) {
+			const auto path = vulkan_root(paths) + "/" + file;
+			if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+				const int e = errno;
+				err = "cannot remove " + path + ": " + std::strerror(e);
+				return -e;
+			}
+		}
+		const int rc = remove_user_vulkan_icd(paths, env, err);
+		if (rc < 0)
+			return rc;
+	}
+	const int saved = save_install_manifest(paths.manifest_path, manifest, &err);
+	if (saved != 0)
+		return saved;
+	return refresh_vulkan_registration(paths, env, err);
+}
+
 const char *runtime_description(const std::string &name)
 {
 	for (const auto &e : known_optional_runtimes()) {
@@ -646,6 +745,14 @@ std::vector<RuntimeStatus> collect_runtime_status(const InstallPaths &paths)
 		              expected_device_kernels().size();
 		out.push_back(std::move(s));
 	}
+	RuntimeStatus nvk;
+	nvk.name = "nvk";
+	const auto root = vulkan_root(paths) + "/";
+	nvk.location = root + kVulkanLibrary;
+	nvk.installed = is_regular_file(nvk.location) && is_regular_file(root + kVulkanIcd);
+	if (nvk.installed)
+		nvk.version = kNvkVersion;
+	out.push_back(std::move(nvk));
 	return out;
 }
 
@@ -656,6 +763,7 @@ void print_runtime_usage(FILE *out)
 	                  "Commands:\n"
 	                  "  list [--json]                  Show optional runtime components\n"
 	                  "  install <name...> [--force] [--source PATH]\n"
+	                  "  install nvk [--source MESA_CHECKOUT] [--debug] [--reconfigure]\n"
 	                  "                                 Install or verify component(s)\n"
 	                  "  remove <name...>               Remove installed component(s)\n"
 	                  "\n"
@@ -717,6 +825,7 @@ const std::vector<RuntimeCatalogEntry> &known_optional_runtimes()
 		{"firmware-all", "Pinned NVIDIA GSP 570.144 firmware (Ampere, Ada, Blackwell)"},
 		{"cuda-headers", "NVIDIA CUDA Toolkit headers in share/macnv/cuda-sysroot"},
 		{"cublas", "Prebuilt cuBLAS/cudart device kernels in share/macnv/kernels"},
+		{"nvk", "Mesa 26.2.4 NVK Vulkan ICD (libvulkan_nouveau.dylib)"},
 	};
 	return kCatalog;
 }
@@ -1105,9 +1214,21 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 
+	// Reject the whole request before a mixed command can change any components.
+	auto refuses_homebrew_nvk = [&](const std::vector<std::string> &names) {
+		if (std::find(names.begin(), names.end(), "nvk") == names.end() ||
+		    !is_homebrew_install(paths))
+			return false;
+		std::fprintf(stderr, "macnv runtime %s: Homebrew manages NVK; run '%s' instead.\n",
+		             sub.c_str(),
+		             sub == "install" ? "brew reinstall macnv" : "brew uninstall macnv");
+		return true;
+	};
+
 	if (sub == "install") {
 		std::vector<std::string> names;
 		std::string source;
+		std::vector<std::string> nvk_options;
 		bool force = false;
 		auto usage_error = [](const std::string &msg) {
 			std::fprintf(stderr, "macnv runtime install: %s\n", msg.c_str());
@@ -1120,8 +1241,11 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 				return 0;
 			} else if (a == "--force") {
 				force = true;
+			} else if (a == "--debug" || a == "--reconfigure") {
+				nvk_options.push_back(a);
 			} else if (a == "--source") {
-				if (i + 1u >= args.size() || args[i + 1u].empty())
+				if (i + 1u >= args.size() || args[i + 1u].empty() ||
+				    args[i + 1u][0] == '-')
 					return usage_error("--source needs a path");
 				source = args[++i];
 			} else if (!a.empty() && a[0] == '-') {
@@ -1134,6 +1258,13 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 		if (names.empty())
 			return usage_error("name a component (see 'macnv runtime list')");
+		if (!nvk_options.empty() &&
+		    std::find(names.begin(), names.end(), "nvk") == names.end())
+			return usage_error("--debug and --reconfigure require nvk");
+		if (refuses_homebrew_nvk(names))
+			return 1;
+		if (!source.empty())
+			nvk_options.insert(nvk_options.end(), {"--source", source});
 		for (const auto &name : names) {
 			std::string err;
 			int rc = 0;
@@ -1143,6 +1274,8 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 				rc = install_firmware_all_runtime(paths, err);
 			else if (name == "cuda-headers")
 				rc = install_cuda_headers_runtime(paths, force, err);
+			else if (name == "nvk")
+				rc = update_nvk(paths, true, nvk_options, err);
 			else
 				rc = install_cublas_runtime(paths, source, err);
 			if (rc != 0) {
@@ -1182,9 +1315,12 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 				return rc == -EINVAL ? 2 : 1;
 			}
 		}
+		if (refuses_homebrew_nvk(names))
+			return 1;
 		for (const auto &name : names) {
 			std::string err;
-			const int rc = (name == "firmware-all")
+			const int rc = name == "nvk" ? update_nvk(paths, false, {}, err)
+			               : (name == "firmware-all")
 			                       ? remove_firmware_all_runtime(err)
 			                       : remove_cuda_headers_runtime(paths, err);
 			if (rc != 0) {

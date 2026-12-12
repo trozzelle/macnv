@@ -68,7 +68,7 @@ int read_small_regular_file(const std::string &path, std::string &out)
 	out.clear();
 	if (!is_safe_abs_path(path))
 		return -EINVAL;
-	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0)
 		return -errno;
 	struct stat st = {};
@@ -178,20 +178,22 @@ std::string pci_id_string(const struct macnv_telemetry_resp &t)
 
 void print_sdk_usage(FILE *out)
 {
-	std::fprintf(out,
-	             "Usage: macnv sdk <prefix|env|info|register|unregister> [options]\n"
-	             "\n"
-	             "Subcommands:\n"
-	             "  prefix                         Print the resolved macnv prefix\n"
-	             "  env [--shell sh|fish]          Print shell exports: MACNV_HOME,\n"
-	             "                                 MACNV_SOCKET, PKG_CONFIG_PATH,\n"
-	             "                                 CMAKE_PREFIX_PATH, library paths\n"
-	             "  info [--json] [--socket PATH]  SDK assets, discovery, daemon status\n"
-	             "  register [--force] [--system]  Write ~/.config/macnv/sdk.json\n"
-	             "  unregister [--all] [--system]  Remove this prefix's sdk.json\n"
-	             "\n"
-	             "--system uses /Library/Application Support/macnv/sdk.json instead.\n"
-	             "--force registers a source checkout; --all removes any macnv sdk.json.\n");
+	std::fprintf(
+		out,
+		"Usage: macnv sdk <prefix|env|info|register|unregister> [options]\n"
+		"\n"
+		"Subcommands:\n"
+		"  prefix                         Print the resolved macnv prefix\n"
+		"  env [--shell sh|fish]          Print shell exports: MACNV_HOME,\n"
+		"                                 MACNV_SOCKET, PKG_CONFIG_PATH,\n"
+		"                                 CMAKE_PREFIX_PATH, library paths\n"
+		"  info [--json] [--socket PATH]  SDK assets, discovery, daemon status\n"
+		"  register [--no-vulkan] [--force] [--system]  Write ~/.config/macnv/sdk.json\n"
+		"  unregister [--all] [--system]  Remove this prefix's sdk.json\n"
+		"\n"
+		"--system uses /Library/Application Support/macnv/sdk.json instead.\n"
+		"--no-vulkan skips user ICD registration. --force permits a source checkout\n"
+		"or duplicate Homebrew ICD. --all removes any macnv sdk.json.\n");
 }
 
 int print_register_result(const char *verb, const SdkRegisterResult &res)
@@ -213,7 +215,7 @@ int parse_register_flags(const std::vector<std::string> &args, const char *verb,
 		if (a == "-h" || a == "--help") {
 			help = true;
 			std::printf("Usage: macnv sdk %s\n",
-			            is_register ? "register [--force] [--system]"
+			            is_register ? "register [--no-vulkan] [--force] [--system]"
 			                        : "unregister [--all] [--system]");
 			return 0;
 		}
@@ -221,6 +223,8 @@ int parse_register_flags(const std::vector<std::string> &args, const char *verb,
 			opts.system = true;
 		} else if (is_register && a == "--force") {
 			opts.force = true;
+		} else if (is_register && a == "--no-vulkan") {
+			opts.no_vulkan = true;
 		} else if (!is_register && a == "--all") {
 			opts.all = true;
 		} else {
@@ -235,15 +239,118 @@ int parse_register_flags(const std::vector<std::string> &args, const char *verb,
 void print_exec_usage(FILE *out)
 {
 	std::fprintf(out,
-	             "Usage: macnv exec <cuda|nv|metal> [--] <command> [args...]\n"
+	             "Usage: macnv exec <cuda|nv|metal|vulkan> [--] <command> [args...]\n"
 	             "\n"
 	             "Run a command with the macnv runtime environment: MACNV_HOME, MACNV_SOCKET,\n"
 	             "MACNV_CUDA_LIB, MACNV_CUDART_LIB, MACNV_CUBLAS_LIB, MACNV_WIRE_LIB,\n"
 	             "MACNV_METAL_LIB (when installed), and DYLD_LIBRARY_PATH (prefixes).\n"
-	             "Variables you already set are kept.\n");
+	             "Vulkan sets VK_DRIVER_FILES and VK_ICD_FILENAMES for the child only.\n");
+}
+
+bool read_vulkan_icd(const std::string &path, JsonValue &doc)
+{
+	std::string raw;
+	if (read_small_regular_file(path, raw) != 0 || json_parse(raw, doc) != 0)
+		return false;
+	const auto *icd = doc.find("ICD");
+	if (!icd)
+		return false;
+	const auto *api = icd->find("api_version");
+	const auto *lib = icd->find("library_path");
+	return api && !api->as_string().empty() && lib && !lib->as_string().empty() &&
+	       lib->as_string().find('\0') == std::string::npos;
+}
+
+void sync_vulkan_paths(JsonValue &sdk, const InstallPaths &paths)
+{
+	const auto root = vulkan_root(paths);
+	const auto lib = root + "/" + kVulkanLibrary;
+	if (is_regular_file(lib)) {
+		sdk["libs"]["vulkan"] = lib;
+		sdk["libraries"]["vulkan"] = lib;
+	} else {
+		for (const char *name : {"libs", "libraries"}) {
+			if (sdk.find(name))
+				sdk[name].as_object().erase("vulkan");
+		}
+	}
+	const auto icd = root + "/" + kVulkanIcd;
+	if (is_regular_file(icd))
+		sdk["vulkan_icd"] = icd;
+	else
+		sdk.as_object().erase("vulkan_icd");
+}
+
+int register_vulkan(const JsonValue &sdk, const SdkRegistrationEnv &env, bool force,
+                    std::string &message)
+{
+	const auto *icd = sdk.find("vulkan_icd");
+	const auto *libs = sdk.find("libraries");
+	const auto *lib = libs ? libs->find("vulkan") : nullptr;
+	if (!icd || !lib)
+		return 0;
+	if (!force) {
+		for (const auto &brew : env.homebrew_icds) {
+			if (!is_regular_file(brew))
+				continue;
+			// Homebrew links the keg's manifest into the loader search path.
+			if (paths_match(vulkan_icd_target(canonical_or_norm(brew)),
+			                lib->as_string()))
+				message += "; Vulkan discovery provided by Homebrew: " + brew;
+			else
+				message += "; warning: Homebrew already provides " + brew +
+				           "; skipping user Vulkan ICD (use --force to override)";
+			return 0;
+		}
+	}
+	JsonValue doc;
+	if (!read_vulkan_icd(icd->as_string(), doc)) {
+		message = "invalid Vulkan ICD: " + icd->as_string();
+		return -EINVAL;
+	}
+	doc["ICD"]["library_path"] = lib->as_string();
+	std::string err;
+	const auto path = user_vulkan_icd_path(env.home_dir);
+	const int rc = write_file_atomic_nofollow(path, json_stringify(doc) + "\n", err);
+	if (rc != 0)
+		message = err;
+	else
+		message += "; registered " + path;
+	return rc;
 }
 
 } /* namespace */
+
+std::string vulkan_icd_target(const std::string &path)
+{
+	JsonValue doc;
+	if (!read_vulkan_icd(path, doc))
+		return {};
+	const auto &lib = doc["ICD"]["library_path"].as_string();
+	return lib[0] == '/' ? lib : canonical_or_norm(parent_dir(path) + "/" + lib);
+}
+
+bool user_icd_matches_prefix(const InstallPaths &paths, const SdkRegistrationEnv &env)
+{
+	const auto target = vulkan_icd_target(user_vulkan_icd_path(env.home_dir));
+	return paths_match(target,
+	                   vulkan_root(resolve_stable_service_paths(paths)) + "/" + kVulkanLibrary);
+}
+
+int remove_user_vulkan_icd(const InstallPaths &paths, const SdkRegistrationEnv &env,
+                           std::string &err)
+{
+	if (!user_icd_matches_prefix(paths, env))
+		return 0;
+	const auto path = user_vulkan_icd_path(env.home_dir);
+	if (::unlink(path.c_str()) == 0)
+		return 1;
+	const int e = errno;
+	if (e == ENOENT)
+		return 0;
+	err = "cannot remove " + path + ": " + std::strerror(e);
+	return -e;
+}
 
 SdkRegistrationEnv make_default_sdk_registration_env()
 {
@@ -251,6 +358,7 @@ SdkRegistrationEnv make_default_sdk_registration_env()
 	if (const char *home = env_nonempty("HOME"))
 		env.home_dir = strip_trailing_slashes(home);
 	env.system_sdk_json = kSystemSdkJson;
+	env.homebrew_icds = homebrew_vulkan_icd_paths();
 	return env;
 }
 
@@ -286,6 +394,7 @@ JsonValue build_sdk_json(const InstallPaths &paths)
 			libs[lib[0]] = path;
 	}
 	root["libs"] = std::move(libs);
+	sync_vulkan_paths(root, p);
 	return root;
 }
 
@@ -317,6 +426,43 @@ SdkDiscoveryStatus inspect_sdk_discovery(const InstallPaths &paths, const SdkReg
 	return st;
 }
 
+int refresh_vulkan_registration(const InstallPaths &paths, const SdkRegistrationEnv &env,
+                                std::string &err)
+{
+	const auto status = inspect_sdk_discovery(paths, env);
+	if (!status.sdk_json_matches_prefix)
+		return 0;
+	JsonValue sdk = JsonValue::make_object();
+	if (status.user_sdk_matches_prefix) {
+		std::string raw;
+		if (read_small_regular_file(status.user_sdk_json, raw) != 0 ||
+		    json_parse(raw, sdk) != 0 || !sdk.find("prefix") ||
+		    !paths_match(sdk.find("prefix")->as_string(), paths.root)) {
+			err = "cannot refresh registration: " + status.user_sdk_json;
+			return -EINVAL;
+		}
+	}
+	sync_vulkan_paths(sdk, resolve_stable_service_paths(paths));
+	if (status.user_sdk_matches_prefix) {
+		JsonDumpsOptions dump;
+		dump.indent = 2;
+		const int rc = write_file_atomic_nofollow(status.user_sdk_json,
+		                                          json_dumps_python(sdk, dump) + "\n", err);
+		if (rc != 0)
+			return rc;
+		if (const auto *disabled = sdk.find("vulkan_icd_disabled");
+		    disabled && disabled->as_bool())
+			return 0;
+	}
+	std::string message = "Vulkan discovery";
+	const int rc = register_vulkan(sdk, env, false, message);
+	if (rc != 0)
+		err = message;
+	else if (sdk.find("vulkan_icd"))
+		std::printf("%s\n", message.c_str());
+	return rc;
+}
+
 SdkRegisterResult register_sdk(const InstallPaths &paths, const SdkRegisterOptions &opts,
                                const SdkRegistrationEnv &env)
 {
@@ -335,7 +481,10 @@ SdkRegisterResult register_sdk(const InstallPaths &paths, const SdkRegisterOptio
 	}
 	JsonDumpsOptions dump;
 	dump.indent = 2;
-	const std::string text = json_dumps_python(build_sdk_json(paths), dump) + "\n";
+	auto sdk = build_sdk_json(paths);
+	if (!opts.system && opts.no_vulkan)
+		sdk["vulkan_icd_disabled"] = true;
+	const std::string text = json_dumps_python(sdk, dump) + "\n";
 	std::string err;
 	const int rc = write_file_atomic_nofollow(res.sdk_json_path, text, err);
 	if (rc != 0) {
@@ -348,6 +497,9 @@ SdkRegisterResult register_sdk(const InstallPaths &paths, const SdkRegisterOptio
 	res.sdk_json_written = true;
 	res.message = "registered " + res.sdk_json_path + " -> " +
 	              strip_trailing_slashes(resolve_stable_service_paths(paths).root);
+	if (!opts.system && !opts.no_vulkan &&
+	    register_vulkan(sdk, env, opts.force, res.message) != 0)
+		res.exit_code = 1;
 	return res;
 }
 
@@ -381,9 +533,19 @@ SdkRegisterResult unregister_sdk(const InstallPaths &paths, const SdkRegisterOpt
 			}
 		}
 	}
+	if (!opts.system) {
+		const int rc = remove_user_vulkan_icd(paths, env, res.message);
+		if (rc < 0) {
+			res.exit_code = 1;
+			return res;
+		}
+		res.vulkan_icd_removed = rc > 0;
+	}
 	res.message = res.sdk_json_removed
 	                      ? "removed " + res.sdk_json_path
 	                      : "no sdk.json registration for " + pref + " at " + res.sdk_json_path;
+	if (res.vulkan_icd_removed)
+		res.message += "; removed user Vulkan ICD";
 	return res;
 }
 
@@ -455,6 +617,8 @@ std::string format_sdk_info_human(const InstallPaths &paths, const SdkRegistrati
 		for (const std::string *k : libs->ordered_keys())
 			oss << "    " << *k << ": " << libs->find(*k)->as_string() << "\n";
 	}
+	if (const auto *icd = sdk.find("vulkan_icd"))
+		oss << "  vulkan_icd: " << icd->as_string() << "\n";
 	const SdkDiscoveryStatus ds = inspect_sdk_discovery(paths, env);
 	auto pointer_line = [](const std::string &path, bool matches) {
 		if (path.empty())
@@ -514,6 +678,8 @@ std::string format_sdk_env(const InstallPaths &paths, SdkShell shell)
 		{"MACNV_CUDART_LIB", find_cudart_library(p)},
 		{"MACNV_CUBLAS_LIB", find_cublas_library(p)},
 		{"MACNV_METAL_LIB", find_metal_library(p)},
+		{"MACNV_VULKAN_LIB", find_vulkan_library(p)},
+		{"MACNV_VULKAN_ICD", find_vulkan_icd(p)},
 	};
 	for (const auto &lib : libs) {
 		if (!lib.second.empty())
@@ -527,9 +693,24 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 {
 	out.clear();
 	err.clear();
+	if (runtime == "vulkan") {
+		const auto icd = find_vulkan_icd(paths);
+		if (!is_regular_file(icd) || ::access(icd.c_str(), R_OK) != 0 ||
+		    (!env_nonempty("MACNV_VULKAN_ICD") &&
+		     !is_regular_file(vulkan_icd_target(icd)))) {
+			err = "Vulkan ICD or driver not found; run 'macnv runtime install nvk' or "
+			      "set "
+			      "MACNV_VULKAN_ICD";
+			return -ENOENT;
+		}
+		out.emplace_back("VK_DRIVER_FILES", icd);
+		out.emplace_back("VK_ICD_FILENAMES", icd);
+		out.emplace_back("MACNV_SOCKET", default_socket_path());
+		return 0;
+	}
 	const bool cuda = runtime == "cuda" || runtime == "nv";
 	if (!cuda && runtime != "metal") {
-		err = "unknown runtime '" + runtime + "' (expected cuda, nv, or metal)";
+		err = "unknown runtime '" + runtime + "' (expected cuda, nv, metal, or vulkan)";
 		return -EINVAL;
 	}
 	const std::string cuda_lib = find_cuda_library(paths);
@@ -682,10 +863,11 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 	const std::string &rt = args[0];
-	if (rt != "cuda" && rt != "nv" && rt != "metal") {
-		std::fprintf(stderr,
-		             "macnv exec: unknown runtime '%s' (expected cuda, nv, or metal)\n",
-		             rt.c_str());
+	if (rt != "cuda" && rt != "nv" && rt != "metal" && rt != "vulkan") {
+		std::fprintf(
+			stderr,
+			"macnv exec: unknown runtime '%s' (expected cuda, nv, metal, or vulkan)\n",
+			rt.c_str());
 		return 2;
 	}
 	size_t cmd_idx = 1u;

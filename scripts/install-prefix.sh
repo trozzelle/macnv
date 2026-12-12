@@ -17,6 +17,7 @@ PREFIX_SET=0
 BIN_DIR="$HOME/.local/bin"
 CREATE_SYMLINK=1
 STAGE_EXISTING=0
+REQUIRE_NVK=0
 REGISTER=0
 DIST_DIR=""
 VERSION="${VERSION:-0.1.0-dev}"
@@ -37,6 +38,7 @@ Options:
   --no-symlink        Do not create <bin-dir>/macnv
   --no-deps           Accepted for installer compatibility (this script installs no dependencies)
   --stage-existing    Stage already-built artifacts from build/ without rebuilding
+  --require-nvk       Require the Vulkan driver and ICD produced by make nvk
   --version VER       Version string (default: \$VERSION or 0.1.0-dev)
   --dist-dir DIR      Stage into a clean macnv-<VER>-macos-arm64 tree and write
                       DIR/macnv-<VER>-macos-arm64.tar.gz, its .sha256, and SHA256SUMS
@@ -69,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --no-symlink) CREATE_SYMLINK=0; shift ;;
     --no-deps) shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
+    --require-nvk) REQUIRE_NVK=1; shift ;;
     --version)
       require_arg "$1" $#
       VERSION="$2"
@@ -147,6 +150,12 @@ for required in macnv macnvd macnv-probe macnv-stat "libmacnv_wire.$DYLIB_EXT" "
   "libcudart.$DYLIB_EXT" "libcublas.$DYLIB_EXT"; do
   [[ -f "$BUILD_DIR/$required" ]] || die "missing build/$required (run: make all macnv)"
 done
+NVK_DIR="$BUILD_DIR/nvk/install"
+NVK_LIB=lib/libvulkan_nouveau.dylib
+NVK_ICD=share/vulkan/icd.d/nouveau_icd.json
+if ((REQUIRE_NVK)) || [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
+  [[ -s "$NVK_DIR/$NVK_LIB" && -s "$NVK_DIR/$NVK_ICD" ]] || die "missing NVK driver or ICD (run: make nvk)"
+fi
 
 # ---------------------------------------------------------------------------
 # Stage
@@ -173,6 +182,21 @@ stage_exec "$ROOT/scripts/fetch-cuda-headers.sh" "bin/macnv-fetch-cuda-headers"
 stage_exec "$BUILD_DIR/macnvd" "libexec/macnv/macnvd"
 stage_exec "$BUILD_DIR/macnv-probe" "libexec/macnv/macnv-probe"
 stage_exec "$ROOT/scripts/fetch-firmware.sh" "libexec/macnv/macnv-fetch-firmware"
+# Installed runtime builds use the SDK's wire headers and library, not a source checkout.
+NVK_TOOLS=libexec/macnv/nvk
+rm -rf "${PREFIX:?}/${NVK_TOOLS:?}"
+mkdir -p "$PREFIX/$NVK_TOOLS/scripts" "$PREFIX/$NVK_TOOLS/patches/mesa"
+for tool in scripts/build-nvk.sh scripts/verify-nvk.sh; do
+  stage_exec "$ROOT/$tool" "$NVK_TOOLS/$tool"
+done
+for patch in "$ROOT"/patches/mesa/{manifest.json,*.patch}; do
+  stage_file "$patch" "$NVK_TOOLS/patches/mesa/$(basename "$patch")"
+done
+if [[ -f "$NVK_DIR/$NVK_LIB" ]]; then
+  mkdir -p "$PREFIX/share/vulkan/icd.d"
+  stage_exec "$NVK_DIR/$NVK_LIB" "$NVK_LIB"
+  stage_file "$NVK_DIR/$NVK_ICD" "$NVK_ICD"
+fi
 
 # Opt-in app recipes (never built by the core; replaced wholesale to drop stale files)
 rm -rf "$PREFIX/libexec/macnv/recipes"
@@ -339,6 +363,9 @@ if [[ "$DYLIB_EXT" == "dylib" ]]; then
     file -b "$f" | grep -q 'Mach-O' || continue
     verify_macho "$f"
   done < <(find "$PREFIX/bin" "$PREFIX/libexec/macnv" "$PREFIX/lib" -maxdepth 1 -type f -print0)
+  if [[ -f "$PREFIX/$NVK_LIB" ]]; then
+    "$ROOT/scripts/verify-nvk.sh" "$PREFIX/$NVK_LIB"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
