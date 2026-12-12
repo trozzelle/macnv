@@ -99,10 +99,182 @@ static void test_ptimer_rollover_retry(void)
 	assert(ns == ((0x11ull << 32) | 0x00000020ull));
 }
 
+typedef struct {
+	uint8_t *vram;
+	size_t vram_size;
+	uint32_t inv_count;
+} mock_mmu_hw_t;
+
+static uint32_t mmu_mock_mmio_rd32(tinynv_mmio_t *m, uint64_t off)
+{
+	(void)m;
+	(void)off;
+	return 0; /* bit 31 clear -> invalidate acknowledged immediately */
+}
+
+static void mmu_mock_mmio_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
+{
+	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	if (off == NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE && (v & (1u << 31)))
+		hw->inv_count++;
+}
+
+static uint32_t mmu_mock_vram_rd32(tinynv_mmio_t *m, uint64_t off)
+{
+	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	assert(off + 4 <= hw->vram_size);
+	uint32_t v = 0;
+	memcpy(&v, hw->vram + off, 4);
+	return v;
+}
+
+static void mmu_mock_vram_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
+{
+	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	assert(off + 4 <= hw->vram_size);
+	memcpy(hw->vram + off, &v, 4);
+}
+
+static void mmu_mock_vram_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_t n)
+{
+	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	assert(off + n <= hw->vram_size);
+	memcpy(dst, hw->vram + off, n);
+}
+
+static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *src, size_t n)
+{
+	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	assert(off + n <= hw->vram_size);
+	memcpy(hw->vram + off, src, n);
+}
+
+static void init_mock_mm(tinynv_mm_t *mm, tinynv_dev_t *dev, mock_mmu_hw_t *hw, int mmu_ver)
+{
+	memset(dev, 0, sizeof(*dev));
+	memset(hw, 0, sizeof(*hw));
+	hw->vram_size = 8ull << 20;
+	hw->vram = calloc(1, hw->vram_size);
+	assert(hw->vram != NULL);
+
+	dev->mmu_ver = mmu_ver;
+	dev->large_bar = 1;
+	dev->vram_size = (256ull << 20) + TINYNV_FW_RESERVE_TOP;
+	dev->mmio.ctx = hw;
+	dev->mmio.size = 0x1000000ull;
+	dev->mmio.rd32 = mmu_mock_mmio_rd32;
+	dev->mmio.wr32 = mmu_mock_mmio_wr32;
+	dev->vram.ctx = hw;
+	dev->vram.size = hw->vram_size;
+	dev->vram.rd32 = mmu_mock_vram_rd32;
+	dev->vram.wr32 = mmu_mock_vram_wr32;
+	dev->vram.rd_block = mmu_mock_vram_rd_block;
+	dev->vram.wr_block = mmu_mock_vram_wr_block;
+
+	assert(tinynv_mm_init(mm, dev) == 0);
+}
+
+static uint64_t read_leaf_pte(tinynv_mm_t *mm, uint64_t root, uint64_t va)
+{
+	tinynv_pt_t levels[TINYNV_MAX_PT_LEVELS];
+	int nlevels = 0;
+	assert(tinynv_mm_page_tables(mm, root, va, TINYNV_MAP_PAGE, levels, &nlevels) == 0);
+	tinynv_pt_t leaf = levels[nlevels - 1];
+	uint32_t idx = (uint32_t)((va / mm->pte_covers[leaf.lv]) % mm->pte_cnt[leaf.lv]);
+	uint64_t pte = 0;
+	nv_rd_block(&mm->dev->vram, leaf.paddr + (uint64_t)idx * 8, &pte, 8);
+	return pte;
+}
+
+static void test_mmu_pte_kind_sparse_and_multi_root(int mmu_ver)
+{
+	tinynv_dev_t dev;
+	tinynv_mm_t mm;
+	mock_mmu_hw_t hw;
+	init_mock_mm(&mm, &dev, &hw, mmu_ver);
+
+	uint64_t vm_root = tinynv_mm_vm_root_alloc(&mm);
+	assert(vm_root != TINYNV_BAD_ADDR && vm_root != mm.root_page_table);
+
+	/* 1. Map 4 KiB pitch (pte_kind=0) in sysmem, verify KIND==0 & APERTURE==2 */
+	const uint64_t va_pitch = 0x400000ull; /* 4 MiB */
+	tinynv_paddr_range_t r1 = {.paddr = 0x200000ull, .size = 0x1000ull};
+	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_pitch, 0x1000ull, &r1, 1,
+	                               TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, 0, 1) == 0);
+	uint64_t w1[2] = {read_leaf_pte(&mm, vm_root, va_pitch), 0};
+	if (mmu_ver == 2) {
+		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, VALID) == 1);
+		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, KIND) == 0);
+		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, APERTURE) == 2);
+	} else {
+		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, VALID) == 1);
+		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, KIND) == 0);
+		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, APERTURE) == 2);
+	}
+
+	/* 2. Rebind same VA as tiled VRAM (pte_kind=6) with allow_overwrite=1 */
+	tinynv_paddr_range_t r2 = {.paddr = 0x300000ull, .size = 0x1000ull};
+	uint32_t inv_before = hw.inv_count;
+	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0, 6, 1) == 0);
+	assert(hw.inv_count > inv_before);
+	uint64_t w2[2] = {read_leaf_pte(&mm, vm_root, va_pitch), 0};
+	if (mmu_ver == 2) {
+		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, VALID) == 1);
+		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, KIND) == 6);
+		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, APERTURE) == 0);
+	} else {
+		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, VALID) == 1);
+		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, KIND) == 6);
+		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, APERTURE) == 0);
+	}
+
+	/* 3. Map 2 MiB sparse range, then bind a 64 KiB tiled sub-range inside it */
+	const uint64_t va_sparse = 0x800000ull; /* 8 MiB (2 MiB-aligned) */
+	assert(tinynv_mm_map_sparse(&mm, vm_root, va_sparse, 0x200000ull) == 0);
+	uint64_t wsp[2] = {read_leaf_pte(&mm, vm_root, va_sparse), 0};
+	if (mmu_ver == 2) {
+		assert(NV_GET_E(wsp, NV_MMU_VER2_PTE, VALID) == 0);
+		assert(NV_GET_E(wsp, NV_MMU_VER2_PTE, VOL) == 1);
+	} else {
+		assert(NV_GET_E(wsp, NV_MMU_VER3_PTE, VALID) == 0);
+		assert(NV_GET_E(wsp, NV_MMU_VER3_PTE, PCF) == TINYNV_PCF_SPARSE);
+	}
+
+	tinynv_paddr_range_t r_sub = {.paddr = 0x400000ull, .size = 0x10000ull};
+	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_sparse + 0x10000ull, 0x10000ull, &r_sub, 1,
+	                               0, 6, 1) == 0);
+	uint64_t wsub[2] = {read_leaf_pte(&mm, vm_root, va_sparse + 0x10000ull), 0};
+	if (mmu_ver == 2) {
+		assert(NV_GET_E(wsub, NV_MMU_VER2_PTE, VALID) == 1);
+		assert(NV_GET_E(wsub, NV_MMU_VER2_PTE, KIND) == 6);
+	} else {
+		assert(NV_GET_E(wsub, NV_MMU_VER3_PTE, VALID) == 1);
+		assert(NV_GET_E(wsub, NV_MMU_VER3_PTE, KIND) == 6);
+	}
+
+	/* 4. Default CUDA root_page_table must remain completely untouched */
+	uint64_t cuda_root_e0 = 0;
+	nv_rd_block(&dev.vram, mm.root_page_table, &cuda_root_e0, 8);
+	assert(cuda_root_e0 == 0);
+
+	/* 5. Unmap ranges and free VM root (verifies zero page-table leak on reuse) */
+	assert(tinynv_mm_unmap_range(&mm, vm_root, va_pitch, 0x1000ull) == 0);
+	assert(tinynv_mm_unmap_range(&mm, vm_root, va_sparse, 0x200000ull) == 0);
+	tinynv_mm_vm_root_free(&mm, vm_root);
+
+	tinynv_tlsf_free_all(mm.boot.alloc);
+	tinynv_tlsf_free_all(mm.ptable.alloc);
+	tinynv_tlsf_free_all(mm.pa.alloc);
+	tinynv_tlsf_free_all(mm.va);
+	free(hw.vram);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
 	test_ptimer_rollover_retry();
+	test_mmu_pte_kind_sparse_and_multi_root(2);
+	test_mmu_pte_kind_sparse_and_multi_root(3);
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

@@ -83,9 +83,12 @@ int tinynv_pt_walk_next(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint
 // that produces a silent swap, in the one path where a swap means a guest gets permissions it did not ask for.
 #define TINYNV_PTE_SYSMEM   0x1u
 #define TINYNV_PTE_UNCACHED 0x2u
+#define TINYNV_PTE_SPARSE   0x4u
 
 void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr, int table,
                          uint32_t flags, int valid);
+void tinynv_pt_set_entry_kind(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr,
+                              int table, uint32_t flags, uint8_t pte_kind, int valid);
 int tinynv_pt_is_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
 int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
 
@@ -120,6 +123,12 @@ int tinynv_mm_reserve_cpu_region(tinynv_mm_t *mm, uint64_t size);
 
 int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs, int npaddrs,
                         uint32_t flags);
+int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                            const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
+                            uint8_t pte_kind, int allow_overwrite);
+int tinynv_mm_map_sparse(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size);
+uint64_t tinynv_mm_vm_root_alloc(tinynv_mm_t *mm);
+void tinynv_mm_vm_root_free(tinynv_mm_t *mm, uint64_t root);
 int tinynv_mm_valloc(tinynv_mm_t *mm, uint64_t size, uint64_t align, int contiguous, int uncached, tinynv_vmap_t *out);
 
 // A block of memory the firmware reads while booting, wherever it had to be put.

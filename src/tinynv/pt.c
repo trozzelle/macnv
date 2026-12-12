@@ -101,19 +101,22 @@ static int supports_huge_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint64_t p
   return pt->lv >= mm->levels - 3 && paddr % pte_covers(mm, pt->lv) == 0;
 }
 
-void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr, int table,
-                         uint32_t flags, int valid) {
+void tinynv_pt_set_entry_kind(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr,
+                              int table, uint32_t flags, uint8_t pte_kind, int valid) {
   uint64_t w[2] = {0, 0};
   // The second generation, which is what an Ampere card's tree is made of. Same shape - a leaf, a plain table pointer,
   // and a dual one at the level above the leaves - but three differences that matter: cacheability is a VOL bit rather
   // than a page control field, a table pointer is spelled ADDRESS..._SYS, and a table entry carries NO_ATS where the
   // third generation carries a page control field.
   if (mm->dev->mmu_ver == 2) {
-    if (!table) {
+    if (!table && (flags & TINYNV_PTE_SPARSE)) {
+      NV_PUT(w, NV_MMU_VER2_PTE, VALID, 0);
+      NV_PUT(w, NV_MMU_VER2_PTE, VOL, 1);
+    } else if (!table) {
       NV_PUT(w, NV_MMU_VER2_PTE, VALID, valid);
       NV_PUT(w, NV_MMU_VER2_PTE, ADDRESS_SYS, paddr >> 12);
       NV_PUT(w, NV_MMU_VER2_PTE, APERTURE, (flags & TINYNV_PTE_SYSMEM) ? 2 : 0);
-      NV_PUT(w, NV_MMU_VER2_PTE, KIND, 6);
+      NV_PUT(w, NV_MMU_VER2_PTE, KIND, pte_kind);
       NV_PUT(w, NV_MMU_VER2_PTE, VOL, (flags & TINYNV_PTE_UNCACHED) ? 1 : 0);
     } else if (is_dual(mm, pt->lv)) {
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, IS_PTE, 0);
@@ -129,12 +132,15 @@ void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, u
     entry_write(mm, pt, idx, w);
     return;
   }
-  if (!table) {
+  if (!table && (flags & TINYNV_PTE_SPARSE)) {
+    NV_PUT(w, NV_MMU_VER3_PTE, VALID, 0);
+    NV_PUT(w, NV_MMU_VER3_PTE, PCF, TINYNV_PCF_SPARSE);
+  } else if (!table) {
     uint32_t pcf = (flags & TINYNV_PTE_UNCACHED) ? TINYNV_PCF_RW_UNCACHED : TINYNV_PCF_RW_CACHED;
     NV_PUT(w, NV_MMU_VER3_PTE, VALID, valid);
     NV_PUT(w, NV_MMU_VER3_PTE, ADDRESS_SYS, paddr >> 12);
     NV_PUT(w, NV_MMU_VER3_PTE, APERTURE, (flags & TINYNV_PTE_SYSMEM) ? 2 : 0);
-    NV_PUT(w, NV_MMU_VER3_PTE, KIND, 6);
+    NV_PUT(w, NV_MMU_VER3_PTE, KIND, pte_kind);
     NV_PUT(w, NV_MMU_VER3_PTE, PCF, pcf);
   } else if (is_dual(mm, pt->lv)) {
     NV_PUT(w, NV_MMU_VER3_DUAL_PDE, IS_PTE, 0);
@@ -148,6 +154,11 @@ void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, u
     NV_PUT(w, NV_MMU_VER3_PDE, PCF, 0b10);
   }
   entry_write(mm, pt, idx, w);
+}
+
+void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr, int table,
+                         uint32_t flags, int valid) {
+  tinynv_pt_set_entry_kind(mm, pt, idx, paddr, table, flags, 6, valid);
 }
 
 // `root` rather than mm->root_page_table, because a guest's tree is not the driver's. C4b gives a guest its own
@@ -349,20 +360,78 @@ static int mmu_invalidate(tinynv_mm_t *mm, uint64_t root) {
   }
 }
 
-int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs, int npaddrs,
-                        uint32_t flags) {
-  uint64_t total = 0;
-  for (int i = 0; i < npaddrs; i++) total += paddrs[i].size;
-  if (total != size) return tinynv_fail("mapping %#llx bytes from ranges totalling %#llx", (unsigned long long)size,
-                                        (unsigned long long)total);
+static int pt_walk_next_ext(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint64_t paddr,
+                            int force_4k, tinynv_pt_run_t *out) {
+  tinynv_mm_t *mm = c->mm;
+  if (!*size) return 0;
 
-  uint64_t clash = 0;
-  int busy = range_is_mapped(mm, root, vaddr, size, &clash);
-  if (busy < 0) return -1;
-  if (busy)
-    return tinynv_fail("mapping %#llx+%#llx: %#llx is already mapped by level %d entry %d = %#llx (of %d levels)",
-                       (unsigned long long)vaddr, (unsigned long long)size, (unsigned long long)clash,
-                       clash_lv, clash_idx, (unsigned long long)clash_entry, mm->levels);
+  tinynv_pt_frame_t *f = &c->stack[c->depth - 1];
+  while (f->pt.lv < mm->levels - 1) {
+    int existing_table = !tinynv_pt_is_page(mm, &f->pt, f->idx) && tinynv_pt_valid(mm, &f->pt, f->idx);
+    int must_descend = force_4k || existing_table || f->covers > *size ||
+                       !supports_huge_page(mm, &f->pt, paddr + *off) ||
+                       (c->vaddr & (f->covers - 1)) != 0;
+    if (!must_descend) break;
+    if (level_down(c)) return -1;
+    f = &c->stack[c->depth - 1];
+  }
+
+  uint64_t want = *size / f->covers, room = pte_count(mm, f->pt.lv) - f->idx;
+  uint32_t entries = (uint32_t)(want < room ? want : room);
+  if (!entries)
+    return tinynv_fail("a page table level covering %#llx cannot describe %#llx bytes",
+                       (unsigned long long)f->covers, (unsigned long long)*size);
+  /* At upper levels, stop before any existing child table so we never clobber a table pointer. */
+  if (f->pt.lv < mm->levels - 1) {
+    for (uint32_t e = 0; e < entries; e++) {
+      if (!tinynv_pt_is_page(mm, &f->pt, f->idx + e) && tinynv_pt_valid(mm, &f->pt, f->idx + e)) {
+        entries = e;
+        break;
+      }
+    }
+    if (!entries) {
+      if (level_down(c)) return -1;
+      return pt_walk_next_ext(c, size, off, paddr, force_4k, out);
+    }
+  }
+
+  *out = (tinynv_pt_run_t){.pt = f->pt, .idx = f->idx, .entries = entries, .covers = f->covers, .off = *off};
+  uint64_t step = (uint64_t)entries * f->covers;
+  *size = step >= *size ? 0 : *size - step;
+  *off += step;
+  c->vaddr += step;
+  f->idx += entries;
+  level_up(c);
+  return 1;
+}
+
+int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                            const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
+                            uint8_t pte_kind, int allow_overwrite) {
+  if (!size || (vaddr & (PAGE - 1)) || (size & (PAGE - 1)))
+    return tinynv_fail("mapping %#llx+%#llx must be non-zero and 4 KiB aligned",
+                       (unsigned long long)vaddr, (unsigned long long)size);
+  uint64_t total = 0;
+  for (int i = 0; i < npaddrs; i++) {
+    if ((paddrs[i].paddr & (PAGE - 1)) || (paddrs[i].size & (PAGE - 1)))
+      return tinynv_fail("mapping physical range %#llx+%#llx must be 4 KiB aligned",
+                         (unsigned long long)paddrs[i].paddr, (unsigned long long)paddrs[i].size);
+    total += paddrs[i].size;
+  }
+  if (total != size)
+    return tinynv_fail("mapping %#llx bytes from ranges totalling %#llx", (unsigned long long)size,
+                       (unsigned long long)total);
+
+  if (!allow_overwrite) {
+    uint64_t clash = 0;
+    int busy = range_is_mapped(mm, root, vaddr, size, &clash);
+    if (busy < 0) return -1;
+    if (busy)
+      return tinynv_fail("mapping %#llx+%#llx: %#llx is already mapped by level %d entry %d = %#llx (of %d levels)",
+                         (unsigned long long)vaddr, (unsigned long long)size, (unsigned long long)clash,
+                         clash_lv, clash_idx, (unsigned long long)clash_entry, mm->levels);
+  }
+
   int rc;
   tinynv_pt_run_t run;
   uint64_t left, off;
@@ -372,21 +441,41 @@ int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t
   for (int i = 0; i < npaddrs; i++) {
     left = paddrs[i].size;
     off = 0;
-    while ((rc = tinynv_pt_walk_next(&build, &left, &off, paddrs[i].paddr, &run)) > 0)
+    while ((rc = (allow_overwrite
+                      ? pt_walk_next_ext(&build, &left, &off, paddrs[i].paddr, 0, &run)
+                      : tinynv_pt_walk_next(&build, &left, &off, paddrs[i].paddr, &run))) > 0)
       for (uint32_t e = 0; e < run.entries; e++)
-        tinynv_pt_set_entry(mm, &run.pt, run.idx + e, paddrs[i].paddr + run.off + (uint64_t)e * run.covers, 0,
-                            flags, 1);
+        tinynv_pt_set_entry_kind(mm, &run.pt, run.idx + e,
+                                 paddrs[i].paddr + run.off + (uint64_t)e * run.covers, 0,
+                                 flags, pte_kind, 1);
     if (rc < 0) return -1;
   }
 
-  // Mapping stays fire-and-forget on purpose, and the asymmetry is the point. If this invalidate runs ahead of the
-  // entries it publishes, the gpu re-caches an absent translation and the next access FAULTS - loud, attributable, and
-  // something this driver reports. Unmapping has the opposite failure and it is silent, so that is where the cost of
-  // fencing and waiting is worth paying. Keeping this one as it was also keeps the recorded boot valid as an oracle:
-  // the boot maps constantly and unmaps nothing, so a read added here would diverge from a recording of a driver that
-  // never took it.
+  if (allow_overwrite) return mmu_invalidate(mm, root);
   tinynv_wr32(mm->dev, NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE, (1u << 0) | (1u << 1) | (1u << 6) | (1u << 31));
   return 0;
+}
+
+int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                        const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags) {
+  return tinynv_mm_map_range_ext(mm, root, vaddr, size, paddrs, npaddrs, flags, 6, 0);
+}
+
+int tinynv_mm_map_sparse(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size) {
+  if (!size || (vaddr & (PAGE - 1)) || (size & (PAGE - 1)))
+    return tinynv_fail("sparse range %#llx+%#llx must be non-zero and 4 KiB aligned",
+                       (unsigned long long)vaddr, (unsigned long long)size);
+  tinynv_pt_walk_t build;
+  tinynv_pt_walk_begin(&build, mm, root, vaddr, 1);
+  uint64_t left = size, off = 0;
+  tinynv_pt_run_t run;
+  int rc;
+  /* Use 4 KiB leaf entries so arbitrary 4 KiB / 64 KiB sparse tile binds never hit huge-page PDEs. */
+  while ((rc = pt_walk_next_ext(&build, &left, &off, 0, 1, &run)) > 0)
+    for (uint32_t e = 0; e < run.entries; e++)
+      tinynv_pt_set_entry_kind(mm, &run.pt, run.idx + e, 0, 0, TINYNV_PTE_SPARSE, 0, 0);
+  if (rc < 0) return -1;
+  return mmu_invalidate(mm, root);
 }
 
 // Take a range out of the page tables. The entries are cleared before the memory behind them is handed back, in that
@@ -410,6 +499,29 @@ static tinynv_region_t *region_of(tinynv_mm_t *mm, uint64_t paddr) {
   for (int i = 0; i < 3; i++)
     if (r[i]->alloc && paddr >= r[i]->base && paddr < r[i]->base + r[i]->size) return r[i];
   return NULL;
+}
+
+uint64_t tinynv_mm_vm_root_alloc(tinynv_mm_t *mm) {
+  return tinynv_mm_palloc(mm, PAGE, PAGE, 1, TINYNV_REGION_PTABLE);
+}
+
+static void vm_root_free_subtree(tinynv_mm_t *mm, uint64_t table_paddr, int lv) {
+  if (lv < mm->levels - 1) {
+    tinynv_pt_t pt = {.paddr = table_paddr, .lv = lv};
+    uint32_t cnt = pte_count(mm, lv);
+    for (uint32_t i = 0; i < cnt; i++) {
+      if (!tinynv_pt_valid(mm, &pt, i) || tinynv_pt_is_page(mm, &pt, i)) continue;
+      uint64_t child = entry_target(mm, &pt, i);
+      vm_root_free_subtree(mm, child, lv + 1);
+    }
+  }
+  tinynv_region_t *r = region_of(mm, table_paddr);
+  if (r && r->alloc) tinynv_tlsf_release(r->alloc, table_paddr);
+}
+
+void tinynv_mm_vm_root_free(tinynv_mm_t *mm, uint64_t root) {
+  if (!mm || root == TINYNV_BAD_ADDR || root == mm->root_page_table) return;
+  vm_root_free_subtree(mm, root, 0);
 }
 
 // Give a buffer back: the mapping, the addresses, and the memory itself.
