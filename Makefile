@@ -259,10 +259,11 @@ $(BUILD_DIR)/test_tinynv_vk_live: tests/test_tinynv_vk_live.c $(BUILD_DIR)/src/t
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(BIN_RPATH) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
-# Live Vulkan daemon gate: a Wire v3 client of a running macnvd (see the test's header).
-$(BUILD_DIR)/test_macnvd_vk_live: tests/test_macnvd_vk_live.c $(LIBWIRE)
+# Live Vulkan daemon gate: a Wire v3 client of a running macnvd (see the test's header). It builds
+# its pushbuffers with libtinynv's command encoders.
+$(BUILD_DIR)/test_macnvd_vk_live: tests/test_macnvd_vk_live.c $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(BIN_RPATH) $< $(BUILD_DIR)/libtinynv.a -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
 $(BIN_STAT): $(BUILD_DIR)/src/macnv_stat.o $(LIBWIRE)
 	@mkdir -p $(@D)
