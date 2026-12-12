@@ -170,6 +170,22 @@ make install-prefix PREFIX="$HOME/.local/macnv"
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the toolchain and the live RTX 3090 tests.
 
+### Headless Vulkan 1.4
+
+On Apple Silicon, install Rust and Cargo, `bindgen-cli`, `cbindgen`, Meson, Ninja, Python 3.10+, pkg-config, glslang, LLVM, spirv-llvm-translator, spirv-tools, vulkan-headers, vulkan-loader and vulkan-tools. LLVM and the translator must have matching versions. The build downloads Mesa 26.2.4, its Rust dependencies and a private Python environment. To use an existing pinned checkout, run `scripts/build-nvk.sh --source PATH` instead of `make nvk`.
+
+```sh
+make nvk
+make test-nvk-offline
+export VK_DRIVER_FILES="$PWD/build/nvk/install/share/vulkan/icd.d/nouveau_icd.json"
+vulkaninfo --summary     # with macnvd running
+make test-nvk-live       # RTX 3090: compute, offscreen rendering, timelines and CUDA
+```
+
+Set `MACNV_SOCKET` when using a non-default daemon socket. The driver supports compute and offscreen rendering, not window presentation. Move the entire `build/nvk/install` tree together so the ICD can find its libraries.
+
+Without `macnvd`, the ICD reports success and zero devices. The Khronos Vulkan loader can return `VK_ERROR_INITIALIZATION_FAILED` when none of its drivers finds a GPU. `make test-nvk-offline` checks the ICD count directly and times both paths. The macOS backend has not been certified for Vulkan conformance.
+
 ## License
 
 MIT License ([LICENSE](LICENSE)), including the vendored userspace driver in `src/tinynv/`. NVIDIA GSP firmware and CUDA Toolkit headers are fetched under their own terms and never bundled. See [LICENSES/THIRD_PARTY_LICENSES.md](LICENSES/THIRD_PARTY_LICENSES.md).

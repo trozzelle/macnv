@@ -85,10 +85,14 @@ int tinynv_pt_walk_next(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint
 #define TINYNV_PTE_UNCACHED 0x2u
 #define TINYNV_PTE_SPARSE   0x4u
 
-// The page kinds a mapping may carry: pitch, and the generic non-compressible kind everything else in this driver
-// uses. Anything else is refused - see tinynv_mm_map_range_ext.
+// Uncompressed PTE kinds. MMU v2 uses 1..5 for Z16, S8, S8Z24, ZF32_X24S8 and Z24S8;
+// MMU v3 uses generic for those surfaces. Never truncate a compressible or unknown kind.
 #define TINYNV_PTE_KIND_PITCH   0x00u
 #define TINYNV_PTE_KIND_GENERIC 0x06u
+static inline int tinynv_pte_kind_valid(int mmu_ver, uint8_t kind) {
+  return kind == TINYNV_PTE_KIND_PITCH || kind == TINYNV_PTE_KIND_GENERIC ||
+         (mmu_ver == 2 && kind >= 1 && kind <= 5);
+}
 
 // What one entry is (tinynv_pt_lookup): nothing, a pointer to a table, a page (at any level), or sparse - absent, but
 // reading as zero rather than faulting.
@@ -152,8 +156,7 @@ int tinynv_mm_reserve_cpu_region(tinynv_mm_t *mm, uint64_t size);
 int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs, int npaddrs,
                         uint32_t flags);
 // allow_overwrite: replace whatever is there (splitting huge pages and sparse entries the range only partly covers) and
-// wait for the invalidate, rather than refusing a range that is already mapped. Only TINYNV_PTE_KIND_PITCH and
-// TINYNV_PTE_KIND_GENERIC are accepted.
+// wait for the invalidate, rather than refusing a range that is already mapped. See tinynv_pte_kind_valid.
 int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
                             const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
                             uint8_t pte_kind, int allow_overwrite, tinynv_pt_budget_t *budget);

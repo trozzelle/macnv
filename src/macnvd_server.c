@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,8 @@
 
 struct macnvd_peer_slot {
 	int fd;
+	int32_t pid;
+	bool deferred;
 	struct macnv_client *client;
 	struct macnvd_vk_client *vk;
 };
@@ -367,10 +370,81 @@ static void handle_telemetry(struct macnvd_server *srv, int peer_fd,
 	(void)macnv_wire_send(peer_fd, &rep, &t, NULL, 0);
 }
 
-int macnvd_server_run(struct macnvd_server *srv)
+/*
+ * One worker, at most one request in flight. It owns the entire driver and
+ * the request's connection until the completion byte. The poll thread can
+ * still accept connections and answer stateless discovery from a snapshot;
+ * it must not touch the driver, run Vulkan ticks or tear down clients.
+ */
+struct cuda_worker {
+	pthread_mutex_t lock;
+	pthread_cond_t ready;
+	int done[2];
+	bool stop;
+	struct macnvd_cuda_device *dev;
+	struct macnv_client *client;
+	int fd;
+	struct macnv_msg_hdr hdr;
+	uint8_t *payload;
+};
+
+static void *run_cuda(void *arg)
 {
-	if (!srv || srv->listen_fd < 0)
-		return -EINVAL;
+	struct cuda_worker *w = arg;
+	pthread_mutex_lock(&w->lock);
+	for (;;) {
+		while (w->fd < 0 && !w->stop)
+			pthread_cond_wait(&w->ready, &w->lock);
+		if (w->fd < 0)
+			break;
+		macnvd_cuda_handle(w->dev, w->fd, &w->client, &w->hdr, w->payload);
+		free(w->payload);
+		w->fd = -1;
+		while (write(w->done[1], "x", 1) < 0 && errno == EINTR) {}
+	}
+	pthread_mutex_unlock(&w->lock);
+	return NULL;
+}
+
+static bool cuda_may_wait(uint16_t op)
+{
+	return op == MACNV_OP_CUDA_STREAM_SYNC || op == MACNV_OP_CUDA_STREAM_WAIT_EVENT ||
+	       op == MACNV_OP_CUDA_EVENT_SYNC || op == MACNV_OP_CUDA_MEMCPY_DTOH ||
+	       op == MACNV_OP_CUDA_MEMCPY_HTOD || op == MACNV_OP_CUDA_MEMCPY_DTOD;
+}
+
+/* Leave other requests in the socket, in order, until the driver is free.
+ * Never wait for a payload or consume a partial frame on the discovery path. */
+static void serve_discovery(struct macnvd_server *srv, uint32_t idx,
+                            const struct macnv_vk_info_resp *info)
+{
+	struct macnvd_peer_slot *peer = &srv->peers[idx];
+	struct macnv_msg_hdr hdr;
+	ssize_t n = recv(peer->fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+	if (n == 0 && !peer->client) {
+		drop_peer(srv, idx);
+		return;
+	}
+	if (n != sizeof(hdr) || hdr.op != MACNV_OP_VK_INFO || hdr.payload_len || hdr.flags) {
+		peer->deferred = true;
+		return;
+	}
+	uint8_t *payload;
+	if (macnv_wire_recv(peer->fd, &hdr, &payload, NULL, NULL, 0) == 0) {
+		hdr.status = 0;
+		hdr.payload_len = sizeof(*info);
+		if (macnv_wire_send(peer->fd, &hdr, info, NULL, 0) == 0)
+			return;
+	}
+	/* A failed frame cannot be reused. Defer any driver teardown. */
+	shutdown(peer->fd, SHUT_RDWR);
+	peer->deferred = true;
+}
+
+static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
+{
+	const struct macnv_vk_info_resp *busy_info = NULL;
+	uint32_t resume_before = MACNVD_MAX_CLIENTS;
 
 	for (;;) {
 		struct pollfd pfds[MACNVD_MAX_CLIENTS + 4u];
@@ -400,9 +474,10 @@ int macnvd_server_run(struct macnvd_server *srv)
 			nfds++;
 		}
 
-		/* Readable when a peer process holding retained slabs has exited. */
+		/* Reaping retained slabs also needs the driver. Watch for CUDA completion instead
+		 * while the worker owns it; peer exit notifications stay queued. */
 		int watch_idx = -1;
-		int watch_fd = macnvd_cuda_peer_watch_fd(srv->dev);
+		int watch_fd = busy_info ? worker->done[0] : macnvd_cuda_peer_watch_fd(srv->dev);
 		if (watch_fd >= 0) {
 			watch_idx = (int)nfds;
 			pfds[nfds].fd = watch_fd;
@@ -413,27 +488,55 @@ int macnvd_server_run(struct macnvd_server *srv)
 
 		uint32_t peer_base = (uint32_t)nfds;
 		for (uint32_t i = 0; i < srv->npeers; ++i) {
-			pfds[nfds].fd = srv->peers[i].fd;
+			pfds[nfds].fd = srv->peers[i].deferred ? -1 : srv->peers[i].fd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			nfds++;
 		}
 
-		/* With Vulkan work pending the loop wakes up to poll the semaphores it waits on. */
-		int prc = poll(pfds, nfds, srv->vk ? macnvd_vk_poll_timeout_ms(srv->vk) : -1);
+		/* Resume the interrupted sweep before taking more CUDA work from the same
+		 * peer. Poll again because discovery may have consumed readable frames. */
+		uint32_t limit = busy_info ? MACNVD_MAX_CLIENTS : resume_before;
+		int timeout = -1;
+		if (!busy_info) {
+			if (limit != MACNVD_MAX_CLIENTS)
+				timeout = 0;
+			else if (srv->vk)
+				timeout = macnvd_vk_poll_timeout_ms(srv->vk);
+		}
+		int prc = poll(pfds, nfds, timeout);
 		if (prc < 0) {
 			if (errno == EINTR)
 				continue;
 			return -errno;
 		}
+		if (!busy_info)
+			resume_before = MACNVD_MAX_CLIENTS;
 
 		if ((sig_idx >= 0 && (pfds[sig_idx].revents & (POLLIN | POLLHUP))) ||
 		    (stop_idx >= 0 && (pfds[stop_idx].revents & (POLLIN | POLLHUP)))) {
 			break;
 		}
 
-		if (watch_idx >= 0 && (pfds[watch_idx].revents & POLLIN))
-			(void)macnvd_cuda_reap_exited_peers(srv->dev);
+		if (watch_idx >= 0 && (pfds[watch_idx].revents & POLLIN)) {
+			if (busy_info) {
+				char b;
+				if (read(worker->done[0], &b, 1) < 0) {
+					if (errno == EINTR)
+						continue;
+					return -errno;
+				}
+				/* Acquire the worker's writes before touching any client state. */
+				pthread_mutex_lock(&worker->lock);
+				pthread_mutex_unlock(&worker->lock);
+				busy_info = NULL;
+				limit = 0;
+				for (uint32_t i = 0; i < srv->npeers; i++)
+					srv->peers[i].deferred = false;
+			} else {
+				(void)macnvd_cuda_reap_exited_peers(srv->dev);
+			}
+		}
 
 		/* Accept new clients */
 		if (pfds[listen_idx].revents & POLLIN) {
@@ -443,18 +546,15 @@ int macnvd_server_run(struct macnvd_server *srv)
 				struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
 				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-				struct macnv_client *client = NULL;
 				int32_t pid = 0;
 				/* A peer whose process cannot be identified could never have its
 				 * slabs safely reclaimed: refuse it. */
 				if (!peer_uid_allowed(cfd) || srv->npeers >= MACNVD_MAX_CLIENTS ||
-				    (pid = peer_pid_of(cfd)) <= 0 ||
-				    macnvd_cuda_client_create(srv->dev, pid, &client) != 0) {
+				    (pid = peer_pid_of(cfd)) <= 0) {
 					close(cfd);
 				} else {
-					srv->peers[srv->npeers].fd = cfd;
-					srv->peers[srv->npeers].client = client;
-					srv->npeers++;
+					srv->peers[srv->npeers++] =
+						(struct macnvd_peer_slot){.fd = cfd, .pid = pid};
 				}
 			}
 		}
@@ -466,32 +566,54 @@ int macnvd_server_run(struct macnvd_server *srv)
 			short rev = pfds[fidx].revents;
 			if (!(rev & (POLLIN | POLLHUP | POLLERR)))
 				continue;
+			if (pidx >= limit)
+				continue;
+			if (busy_info) {
+				serve_discovery(srv, pidx, busy_info);
+				continue;
+			}
+			struct macnvd_peer_slot *peer = &srv->peers[pidx];
+			if (!peer->client &&
+			    macnvd_cuda_client_create(srv->dev, peer->pid, &peer->client) != 0) {
+				drop_peer(srv, pidx);
+				continue;
+			}
 
 			struct macnv_msg_hdr hdr;
 			uint8_t *payload = NULL;
-			int rrc =
-				macnv_wire_recv(srv->peers[pidx].fd, &hdr, &payload, NULL, NULL, 0);
+			int rrc = macnv_wire_recv(peer->fd, &hdr, &payload, NULL, NULL, 0);
 			if (rrc != 0) {
 				drop_peer(srv, pidx);
 				continue;
 			}
 
 			if (hdr.op == MACNV_OP_TELEMETRY && !(hdr.flags & MACNV_FLAG_NOREPLY)) {
-				handle_telemetry(srv, srv->peers[pidx].fd, &hdr);
+				handle_telemetry(srv, peer->fd, &hdr);
 			} else if (srv->vk && is_vk_op(hdr.op)) {
-				macnvd_vk_handle(srv->vk, srv->peers[pidx].fd,
-				                 &srv->peers[pidx].client, &srv->peers[pidx].vk,
-				                 &hdr, payload);
+				macnvd_vk_handle(srv->vk, peer->fd, &peer->client, &peer->vk, &hdr,
+				                 payload);
+			} else if (srv->vk && cuda_may_wait(hdr.op)) {
+				busy_info = macnvd_vk_snapshot(srv->vk);
+				resume_before = pidx ? pidx : MACNVD_MAX_CLIENTS;
+				peer->deferred = true;
+				pthread_mutex_lock(&worker->lock);
+				worker->fd = peer->fd;
+				worker->client = peer->client;
+				worker->hdr = hdr;
+				worker->payload = payload;
+				pthread_cond_signal(&worker->ready);
+				pthread_mutex_unlock(&worker->lock);
+				continue;
 			} else {
-				macnvd_cuda_handle(srv->dev, srv->peers[pidx].fd,
-				                   &srv->peers[pidx].client, &hdr, payload);
+				macnvd_cuda_handle(srv->dev, peer->fd, &peer->client, &hdr,
+				                   payload);
 			}
 			free(payload);
 		}
 
 		/* Deferred Vulkan work that is due finishes - queued binds and execs, waits, channels
 		 * draining - and a peer one of its replies could not reach is dropped. */
-		if (srv->vk) {
+		if (srv->vk && !busy_info) {
 			macnvd_vk_tick(srv->vk, macnvd_vk_now_ns());
 			for (int i = (int)srv->npeers - 1; i >= 0; --i) {
 				if (macnvd_vk_client_broken(srv->peers[i].vk))
@@ -501,6 +623,39 @@ int macnvd_server_run(struct macnvd_server *srv)
 	}
 
 	return 0;
+}
+
+int macnvd_server_run(struct macnvd_server *srv)
+{
+	if (!srv || srv->listen_fd < 0)
+		return -EINVAL;
+	if (!srv->vk)
+		return poll_clients(srv, NULL);
+
+	struct cuda_worker worker = {.lock = PTHREAD_MUTEX_INITIALIZER,
+	                             .ready = PTHREAD_COND_INITIALIZER,
+	                             .fd = -1,
+	                             .dev = srv->dev};
+	if (pipe(worker.done) != 0)
+		return -errno;
+	for (int i = 0; i < 2; i++)
+		(void)fcntl(worker.done[i], F_SETFD, FD_CLOEXEC);
+	pthread_t thread;
+	int rc = -pthread_create(&thread, NULL, run_cuda, &worker);
+	if (!rc) {
+		rc = poll_clients(srv, &worker);
+		/* Even on SIGTERM, finish an accepted request before releasing its client. */
+		pthread_mutex_lock(&worker.lock);
+		worker.stop = true;
+		pthread_cond_signal(&worker.ready);
+		pthread_mutex_unlock(&worker.lock);
+		pthread_join(thread, NULL);
+	}
+	close(worker.done[0]);
+	close(worker.done[1]);
+	pthread_cond_destroy(&worker.ready);
+	pthread_mutex_destroy(&worker.lock);
+	return rc;
 }
 
 void macnvd_server_destroy(struct macnvd_server *srv)

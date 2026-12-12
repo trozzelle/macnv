@@ -163,6 +163,34 @@ macnvd: $(BIN_MACNVD)
 macnv-probe: $(BIN_PROBE)
 macnv-stat: $(BIN_STAT)
 
+.PHONY: nvk test-nvk-offline test-nvk-live
+nvk:
+	scripts/build-nvk.sh
+
+NVK_ICD = $(abspath $(BUILD_DIR)/nvk/install/share/vulkan/icd.d/nouveau_icd.json)
+NVK_ENV = VK_DRIVER_FILES="$(NVK_ICD)" VK_ICD_FILENAMES="$(NVK_ICD)"
+
+test-nvk-offline: $(BUILD_DIR)/test_macnv_nvk_offline
+	scripts/verify-nvk.sh $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
+	$(NVK_ENV) MACNV_SOCKET="/tmp/macnv-offline-$$$$.sock" $< $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
+
+test-nvk-live: $(BUILD_DIR)/test_macnv_nvk_live
+	$(NVK_ENV) vulkaninfo --summary
+	$(NVK_ENV) $<
+
+$(BUILD_DIR)/nvk.%.spv: tests/nvk.%
+	@mkdir -p $(@D)
+	glslangValidator -V -o $@ $<
+
+NVK_TEST_SERVER := $(addprefix $(BUILD_DIR)/src/,macnvd_server.o macnvd_cuda.o macnvd_vk.o macnvd_power.o macnv_power_config.o)
+$(BUILD_DIR)/test_macnv_nvk_offline: tests/test_macnv_nvk_offline.c $(LIBWIRE) $(NVK_TEST_SERVER)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $(NVK_TEST_SERVER) $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+
+$(BUILD_DIR)/test_macnv_nvk_live: tests/test_macnv_nvk_live.c $(LIBCUDA) $(LIBWIRE) $(addprefix $(BUILD_DIR)/nvk.,comp.spv vert.spv frag.spv)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lcuda -lmacnv_wire -lpthread -o $@
+
 # Rebuild version-stamped objects whenever VERSION or BUILD_ID changes.
 $(VERSION_STAMP): FORCE
 	@mkdir -p $(@D)
@@ -589,4 +617,4 @@ format-check:
 clean:
 	rm -rf $(BUILD_DIR)
 
--include $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+-include $(shell find $(BUILD_DIR) -path '$(BUILD_DIR)/nvk' -prune -o -type f -name '*.d' -print 2>/dev/null)

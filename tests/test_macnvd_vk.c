@@ -503,6 +503,11 @@ static void test_vm_bind_sync(void)
 	CHECK(mvk_find("map_sparse", VA(64)) > mvk_find("map_gart", VA(32)));
 	CHECK(mvk_find("unmap", VA(128)) > mvk_find("map_sparse", VA(64)));
 	CHECK_EQ(sync_query(&a, sig), 7u);
+	for (uint8_t kind = 1; kind <= 5; kind++) {
+		ops[0].pte_kind = kind;
+		CHECK_EQ(vm_bind(&a, vm, ops, 1, NULL, 0, NULL, 0), 0);
+		CHECK_EQ(g_mvk.last_vram_kind, kind);
+	}
 
 	/* mapped BOs cannot be freed; a partial unmap keeps the rest mapped */
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, vram), EBUSY_);
@@ -908,13 +913,15 @@ static void test_malformed(void)
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_VM_BIND, &bh, sizeof(bh), NULL, 0), EINVAL_);
 	bh.nops = 0xffffffffu;
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_VM_BIND, &bh, sizeof(bh), NULL, 0), EINVAL_);
-	/* a bad page kind */
+	/* Compressible ZF32/X24S8 is invalid even with an otherwise valid BO range. */
 	uint8_t buf[16 + 40];
 	struct macnv_vk_vm_bind_req one = {.vm_id = vm, .nops = 1};
-	struct macnv_vk_bind_op op = op_map(1, VA(16), 0x1000, 0, 0x16);
+	uint32_t depth_bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x10000);
+	struct macnv_vk_bind_op op = op_map(depth_bo, VA(16), 0x1000, 0, 0x0d);
 	memcpy(buf, &one, sizeof(one));
 	memcpy(buf + 16, &op, sizeof(op));
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_VM_BIND, buf, sizeof(buf), NULL, 0), EINVAL_);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, depth_bo), 0);
 	CHECK_EQ(g_mvk.live_vram + g_mvk.live_gart, 0);
 	cl_close(&a);
 	CHECK_EQ(mvk_live_total(), 0);

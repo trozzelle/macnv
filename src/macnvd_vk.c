@@ -161,7 +161,9 @@ struct macnvd_vk_client {
 struct macnvd_vk_device {
 	const struct macnvd_vk_ops *ops;
 	struct macnvd_cuda_device *cuda;
+	struct macnv_vk_info_resp snapshot;
 	uint64_t va_start, va_end, sem_va;
+	bool depth_kinds;
 	struct macnvd_vk_client *clients;  /* connected */
 	struct macnvd_vk_client *retiring; /* disconnected, with channels still retiring */
 	/* pending waits, queued binds and execs, and closing channels, over every client */
@@ -741,6 +743,9 @@ static int bind_check(const struct vk_req *r, struct vk_vm *v,
 		if (op->op == MACNV_VK_BIND_MAP) {
 			const struct vk_bo *bo = idmap_get(&r->c->bos, op->bo_id);
 
+			if (!vk->depth_kinds && op->pte_kind != MACNV_VK_PTE_KIND_PITCH &&
+			    op->pte_kind != MACNV_VK_PTE_KIND_GENERIC)
+				return -MACNV_LX_EINVAL;
 			if (!bo || bo->vm != v || op->bo_offset > bo->size ||
 			    op->range > bo->size - op->bo_offset)
 				return -MACNV_LX_EINVAL;
@@ -1162,6 +1167,14 @@ static int take_latch(struct vk_req *r)
 		return 0;
 	r->c->latched_err = 0;
 	return err;
+}
+
+const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
+{
+	struct macnv_vk_info_resp info = {0};
+	if (vk->ops->get_info(vk->ops->ctx, &info) == 0)
+		vk->snapshot = info;
+	return &vk->snapshot;
 }
 
 static int op_info(struct vk_req *r)
@@ -1686,9 +1699,12 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 		return -MACNV_LX_ENOMEM;
 	vk->ops = ops;
 	vk->cuda = cuda;
+	vk->snapshot = info;
 	vk->va_start = info.va_start;
 	vk->va_end = info.va_end;
 	vk->sem_va = info.sem_va;
+	/* Blackwell (0xce97) switched to generic depth/stencil mappings. */
+	vk->depth_kinds = info.class_3d >= 0xc597 && info.class_3d < 0xce97;
 	*out = vk;
 	return 0;
 }

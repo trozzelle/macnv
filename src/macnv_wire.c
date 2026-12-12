@@ -15,6 +15,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <mach/vm_inherit.h>
+#endif
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -132,11 +137,18 @@ static void suppress_sigpipe(int fd)
 #endif
 }
 
+static int64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * INT64_C(1000) + ts.tv_nsec / 1000000;
+}
+
 /*
  * Called after EAGAIN. A non-blocking descriptor is waited on with poll(); a blocking one only
  * gets EAGAIN when SO_RCVTIMEO/SO_SNDTIMEO expired.
  */
-static int wait_ready(int fd, short events)
+static int wait_ready(int fd, short events, int64_t deadline)
 {
 	int fl = fcntl(fd, F_GETFL, 0);
 	if (fl < 0)
@@ -146,7 +158,12 @@ static int wait_ready(int fd, short events)
 
 	struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
 	for (;;) {
-		int pr = poll(&pfd, 1, -1);
+		int64_t left = deadline ? deadline - monotonic_ms() : -1;
+		if (deadline && left <= 0)
+			return -MACNV_LX_ETIMEDOUT;
+		int pr = poll(&pfd, 1, (int)left);
+		if (!pr)
+			return -MACNV_LX_ETIMEDOUT;
 		if (pr < 0) {
 			if (errno == EINTR)
 				continue;
@@ -162,12 +179,15 @@ static int wait_ready(int fd, short events)
  * Send every iovec byte. `ctrl`/`ctrllen` (SCM_RIGHTS) ride only on the first sendmsg() and are
  * dropped once any byte has been accepted.
  */
-static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_t ctrllen)
+static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_t ctrllen,
+                        int64_t deadline)
 {
 	int idx = 0;
 
 	suppress_sigpipe(fd);
 	while (idx < iovcnt) {
+		if (deadline && monotonic_ms() >= deadline)
+			return -MACNV_LX_ETIMEDOUT;
 		if (iov[idx].iov_len == 0) {
 			idx++;
 			continue;
@@ -186,7 +206,7 @@ static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_
 			if (errno == EINTR)
 				continue;
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				int rc = wait_ready(fd, POLLOUT);
+				int rc = wait_ready(fd, POLLOUT, deadline);
 				if (rc != 0)
 					return rc;
 				continue;
@@ -212,16 +232,18 @@ static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_
 	return 0;
 }
 
-static int recv_all(int fd, void *buf, size_t len)
+static int recv_all(int fd, void *buf, size_t len, int64_t deadline)
 {
 	uint8_t *p = (uint8_t *)buf;
 	while (len > 0) {
+		if (deadline && monotonic_ms() >= deadline)
+			return -MACNV_LX_ETIMEDOUT;
 		ssize_t n = recv(fd, p, len, 0);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				int rc = wait_ready(fd, POLLIN);
+				int rc = wait_ready(fd, POLLIN, deadline);
 				if (rc != 0)
 					return rc;
 				continue;
@@ -240,7 +262,8 @@ static int recv_all(int fd, void *buf, size_t len)
  * Read exactly sizeof(*hdr) bytes with recvmsg(), collecting any SCM_RIGHTS fds (at most
  * MACNV_MAX_WIRE_SLABS; `fds` must have that capacity). On failure every fd is closed.
  */
-static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32_t *nfds_out)
+static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32_t *nfds_out,
+                             int64_t deadline)
 {
 	uint8_t *dst = (uint8_t *)hdr;
 	size_t got = 0;
@@ -248,6 +271,10 @@ static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32
 	bool proto = false;
 
 	while (got < sizeof(*hdr) && !proto) {
+		if (deadline && monotonic_ms() >= deadline) {
+			close_fds(fds, nf);
+			return -MACNV_LX_ETIMEDOUT;
+		}
 		struct iovec iov = {
 			.iov_base = dst + got,
 			.iov_len = sizeof(*hdr) - got,
@@ -271,7 +298,7 @@ static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32
 				continue;
 			int rc;
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				rc = wait_ready(fd, POLLIN);
+				rc = wait_ready(fd, POLLIN, deadline);
 				if (rc == 0)
 					continue;
 			} else {
@@ -357,7 +384,7 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 	};
 
 	if (nfds == 0)
-		return send_iov_all(fd, iov, 2, NULL, 0);
+		return send_iov_all(fd, iov, 2, NULL, 0, 0);
 
 	/* fds ride only on the header sendmsg(); the payload follows separately */
 	union {
@@ -377,10 +404,10 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 	cm->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
 	memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
 
-	int rc = send_iov_all(fd, &iov[0], 1, cbuf.buf, ctrllen);
+	int rc = send_iov_all(fd, &iov[0], 1, cbuf.buf, ctrllen, 0);
 	if (rc != 0)
 		return rc;
-	return send_iov_all(fd, &iov[1], 1, NULL, 0);
+	return send_iov_all(fd, &iov[1], 1, NULL, 0, 0);
 }
 
 int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out, int *fds_out,
@@ -394,7 +421,7 @@ int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out
 
 	int local[MACNV_MAX_WIRE_SLABS];
 	uint32_t nf = 0;
-	int rc = recv_hdr_with_fds(fd, hdr_out, local, &nf);
+	int rc = recv_hdr_with_fds(fd, hdr_out, local, &nf, 0);
 	if (rc != 0)
 		return rc;
 
@@ -423,7 +450,7 @@ int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out
 			close_fds(local, nf);
 			return -MACNV_LX_ENOMEM;
 		}
-		rc = recv_all(fd, payload, h->payload_len);
+		rc = recv_all(fd, payload, h->payload_len, 0);
 		if (rc != 0) {
 			free(payload);
 			close_fds(local, nf);
@@ -535,7 +562,20 @@ int macnv_wire_unpack_slab_bundle(const uint8_t *buf, uint32_t len, uint32_t nfd
 /* Client helpers                                                             */
 /* ------------------------------------------------------------------------- */
 
-int macnv_wire_connect(const char *sock_path, int *fd_out)
+void *macnv_wire_map_slab(int fd, size_t size)
+{
+	void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#ifdef __APPLE__
+	/* The daemon tracks only the original peer PID when reassigning slabs. */
+	if (map != MAP_FAILED && minherit(map, size, VM_INHERIT_NONE)) {
+		munmap(map, size);
+		return MAP_FAILED;
+	}
+#endif
+	return map;
+}
+
+static int connect_until(const char *sock_path, int *fd_out, int64_t deadline)
 {
 	if (!fd_out)
 		return -MACNV_LX_EINVAL;
@@ -556,9 +596,25 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 		return -lx_errno(errno);
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 	suppress_sigpipe(fd);
+	if (deadline && fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+		int err = errno;
+		close(fd);
+		return -lx_errno(err);
+	}
 
 	bool retried = false;
 	while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		if (deadline && (errno == EINPROGRESS || errno == EINTR)) {
+			int rc = wait_ready(fd, POLLOUT, deadline);
+			int err = 0;
+			socklen_t size = sizeof(err);
+			if (!rc && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &size))
+				err = errno;
+			if (!rc && !err)
+				break;
+			close(fd);
+			return rc ? rc : -lx_errno(err);
+		}
 		if (errno == EINTR) {
 			retried = true;
 			continue;
@@ -582,6 +638,42 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 #endif
 	*fd_out = fd;
 	return 0;
+}
+
+int macnv_wire_connect(const char *sock_path, int *fd_out)
+{
+	return connect_until(sock_path, fd_out, 0);
+}
+
+int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info)
+{
+	const int64_t deadline = monotonic_ms() + 300;
+	int fd;
+	int rc = connect_until(sock_path, &fd, deadline);
+	if (rc)
+		return rc;
+	struct macnv_msg_hdr h = {.magic = MACNV_WIRE_MAGIC,
+	                          .version = MACNV_WIRE_VERSION,
+	                          .op = MACNV_OP_VK_INFO,
+	                          .req_id = 1};
+	struct iovec iov = {.iov_base = &h, .iov_len = sizeof(h)};
+	rc = send_iov_all(fd, &iov, 1, NULL, 0, deadline);
+	if (!rc) {
+		int fds[MACNV_MAX_WIRE_SLABS];
+		uint32_t nfds = 0;
+		rc = recv_hdr_with_fds(fd, &h, fds, &nfds, deadline);
+		if (!rc) {
+			close_fds(fds, nfds);
+			if (nfds || h.magic != MACNV_WIRE_MAGIC ||
+			    h.version != MACNV_WIRE_VERSION || h.op != MACNV_OP_VK_INFO ||
+			    h.req_id != 1 || h.flags || h.status || h.payload_len != sizeof(*info))
+				rc = -MACNV_LX_EPROTO;
+			else
+				rc = recv_all(fd, info, sizeof(*info), deadline);
+		}
+	}
+	close(fd);
+	return rc;
 }
 
 int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const void *req,
@@ -918,8 +1010,7 @@ static bool vk_bind_op_ok(const struct macnv_vk_bind_op *op)
 	case MACNV_VK_BIND_MAP:
 		return op->bo_id != 0 && (op->bo_offset & mask) == 0 &&
 		       op->bo_offset <= UINT64_MAX - op->range &&
-		       (op->pte_kind == MACNV_VK_PTE_KIND_PITCH ||
-		        op->pte_kind == MACNV_VK_PTE_KIND_GENERIC);
+		       op->pte_kind <= MACNV_VK_PTE_KIND_GENERIC;
 	case MACNV_VK_BIND_UNMAP:
 	case MACNV_VK_BIND_MAP_SPARSE:
 		return op->bo_id == 0 && op->bo_offset == 0 && op->pte_kind == 0;

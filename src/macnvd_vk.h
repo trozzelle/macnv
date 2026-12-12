@@ -139,6 +139,10 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
  */
 void macnvd_vk_destroy(struct macnvd_vk_device *vk);
 
+/* Sample on the poll thread before handing the driver to CUDA. The snapshot
+ * remains valid until the next sample, even if a refresh fails. */
+const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk);
+
 /*
  * Serve one Vulkan request (0x001..0x00F) from the connection peer_fd. *cuda_slot is the
  * connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan

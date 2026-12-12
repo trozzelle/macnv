@@ -1274,7 +1274,8 @@ static void test_vk_vm_bind(void)
 		{2, UINT64_MAX & ~0xfffull}, /* va + range wraps */
 		{4, 0x4800},                 /* unaligned BO offset */
 		{4, UINT64_MAX & ~0xfffull}, /* BO offset + range wraps */
-		{5, 1},                      /* compressible kind */
+		{5, 7},                      /* reserved kind */
+		{5, 8},                      /* compressible generic */
 		{5, 0x10},                   /* kind wider than four bits */
 		{6, 1},                      /* reserved */
 	};
@@ -1344,9 +1345,16 @@ static void test_vk_vm_bind(void)
 	memcpy(hdr_only, &wrap, sizeof(wrap));
 	CHECK_RC(macnv_wire_vk_parse_vm_bind(hdr_only, 16, &v), -MACNV_LX_EINVAL);
 
+	for (uint8_t kind = 1; kind <= 5; kind++) {
+		ops[0].pte_kind = kind;
+		CHECK_RC(macnv_wire_vk_pack_vm_bind(&h, ops, waits, sigs, &buf, &len), 0);
+		CHECK_RC(macnv_wire_vk_parse_vm_bind(buf, len, &v), 0);
+		CHECK(v.ops && v.ops[0].pte_kind == kind);
+		free(buf);
+	}
 	/* packing never produces what the parser refuses */
 	struct macnv_vk_bind_op badop = ops[0];
-	badop.pte_kind = 3;
+	badop.pte_kind = 0x0b;
 	struct macnv_vk_vm_bind_req one = {.vm_id = 1, .nops = 1};
 	CHECK_RC(macnv_wire_vk_pack_vm_bind(&one, &badop, NULL, NULL, &buf, &len),
 	         -MACNV_LX_EINVAL);
