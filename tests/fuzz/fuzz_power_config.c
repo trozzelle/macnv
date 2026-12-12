@@ -59,10 +59,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 }
 
 #ifdef MACNV_FUZZ_STANDALONE
+static const char k_seed_full[] =
+	"{\"schema_version\":1,\"power_limit_mw\":250000,\"allow_over_default\":true,"
+	"\"fan_pwm_pct\":60}";
 static const char *const k_seeds[] = {
 	"{\"schema_version\":1}",
-	("{\"schema_version\":1,\"power_limit_mw\":250000,\"allow_over_default\":true,"
-         "\"fan_pwm_pct\":60}"),
+	k_seed_full,
 	" { \"fan_pwm_pct\" : 100 , \"schema_version\" : 1 } ",
 	"{\"allow_over_default\":false,\"schema_version\":1,\"power_limit_mw\":4294967295}",
 	"{\"schema_version\":1,\"power_limit_mw\":0}",

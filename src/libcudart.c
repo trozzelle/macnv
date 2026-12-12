@@ -1782,9 +1782,10 @@ static cudaError_t memcpy2d_async_resolved(void *dst, size_t dpitch, const void 
 	}
 
 	if (kind == cudaMemcpyDeviceToDevice) {
+		CUdeviceptr ddst = (CUdeviceptr)(uintptr_t)dst;
+		CUdeviceptr dsrc = (CUdeviceptr)(uintptr_t)src;
 		CUresult kcr =
-			launch_copy2d_kernel(hstream, (CUdeviceptr)(uintptr_t)dst, dpitch,
-		                             (CUdeviceptr)(uintptr_t)src, spitch, width, height);
+			launch_copy2d_kernel(hstream, ddst, dpitch, dsrc, spitch, width, height);
 		if (kcr == CUDA_SUCCESS)
 			return cudaSuccess;
 		if (kcr != CUDA_ERROR_NOT_FOUND)

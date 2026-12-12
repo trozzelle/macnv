@@ -545,10 +545,10 @@ static int gemm_contract(cudaDataType At, cudaDataType Bt, cudaDataType Ct, cubl
 	int c16 = (ct == CUBLAS_COMPUTE_16F || ct == CUBLAS_COMPUTE_16F_PEDANTIC);
 
 	if (*in_dtype == 0) {
-		return (c32 || ct == CUBLAS_COMPUTE_32F_FAST_TF32 ||
-		        ct == CUBLAS_COMPUTE_32F_FAST_16F || ct == CUBLAS_COMPUTE_32F_FAST_16BF)
-		               ? 0
-		               : -1;
+		int fast32 = ct == CUBLAS_COMPUTE_32F_FAST_TF32 ||
+		             ct == CUBLAS_COMPUTE_32F_FAST_16F ||
+		             ct == CUBLAS_COMPUTE_32F_FAST_16BF;
+		return (c32 || fast32) ? 0 : -1;
 	}
 	if (*in_dtype == 1)
 		return (c32 || (c16 && *out_dtype == 1)) ? 0 : -1;
