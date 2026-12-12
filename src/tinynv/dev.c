@@ -260,17 +260,8 @@ int tinynv_dev_early_init(tinynv_dev_t *d, tinynv_pci_t *pci) {
   d->fmc_boot = d->architecture >= 0x1a;
   d->mmu_ver = d->fmc_boot ? 3 : 2;
 
-  // The channel, compute and copy classes the engines answer to. Ampere's are the base set, because that is how the
-  // oracle spells it: Ada keeps Ampere's channel and copy classes and moves only compute, Blackwell moves all three.
-  d->class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
-  d->class_compute = TINYNV_CLASS_COMPUTE_AMPERE;
-  d->class_dma_copy = TINYNV_CLASS_DMA_COPY_AMPERE;
-  if (d->architecture == 0x19) d->class_compute = TINYNV_CLASS_COMPUTE_ADA;
-  else if (d->architecture >= 0x1b) {
-    d->class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;
-    d->class_compute = TINYNV_CLASS_COMPUTE_BLACKWELL;
-    d->class_dma_copy = TINYNV_CLASS_DMA_COPY_BLACKWELL;
-  }
+  // The channel, 3D, compute, 2D, I2M and copy classes the engines answer to.
+  tinynv_dev_select_classes(d);
 
   // The firmware that runs at power-on signals it has finished; until then the chip is not ready to be driven. Where it
   // signals differs by architecture, which is the whole of the difference here.
@@ -382,4 +373,34 @@ int tinynv_dev_mmu_init(tinynv_dev_t *d) {
 
 void tinynv_dev_quiesce(tinynv_dev_t *d) {
   if (d->pci && d->pci->quiesce) d->pci->quiesce(d->pci);
+}
+
+void tinynv_dev_select_classes(tinynv_dev_t *d) {
+  d->class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+  d->class_3d = TINYNV_CLASS_3D_AMPERE;
+  d->class_compute = TINYNV_CLASS_COMPUTE_AMPERE;
+  d->class_dma_copy = TINYNV_CLASS_DMA_COPY_AMPERE;
+  d->class_2d = TINYNV_CLASS_2D_FERMI;
+  d->class_i2m = TINYNV_CLASS_I2M_KEPLER;
+  if (d->architecture == 0x19) {
+    d->class_3d = TINYNV_CLASS_3D_ADA;
+    d->class_compute = TINYNV_CLASS_COMPUTE_ADA;
+  } else if (d->architecture >= 0x1b) {
+    d->class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;
+    d->class_3d = TINYNV_CLASS_3D_BLACKWELL;
+    d->class_compute = TINYNV_CLASS_COMPUTE_BLACKWELL;
+    d->class_dma_copy = TINYNV_CLASS_DMA_COPY_BLACKWELL;
+  }
+}
+
+uint64_t tinynv_dev_ptimer_ns(tinynv_dev_t *d) {
+  for (int i = 0; i < 8; i++) {
+    uint32_t hi1 = tinynv_rd32(d, NV_VIRTUAL_FUNCTION_TIME_1);
+    uint32_t lo = tinynv_rd32(d, NV_VIRTUAL_FUNCTION_TIME_0);
+    uint32_t hi2 = tinynv_rd32(d, NV_VIRTUAL_FUNCTION_TIME_1);
+    if (hi1 == hi2) return ((uint64_t)hi2 << 32) | (uint64_t)lo;
+  }
+  uint32_t hi = tinynv_rd32(d, NV_VIRTUAL_FUNCTION_TIME_1);
+  uint32_t lo = tinynv_rd32(d, NV_VIRTUAL_FUNCTION_TIME_0);
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
 }

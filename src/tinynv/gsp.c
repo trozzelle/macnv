@@ -538,6 +538,7 @@ static int rm_alloc_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32
   // returning one and working anyway; making it fatal today would break a boot that currently comes up, and finding
   // that out costs a card window. So this reports and carries on, and the caller's own failure - if there is one - is
   // still the thing that stops the run.
+  gsp->last_alloc_status = head.status;
   if (head.status)
     fprintf(stderr, "tinynv: gsp-rm returned status %#x allocating class %#x under parent %#x\n", head.status, cls, parent);
   uint32_t made = cls == TINYNV_CLASS_ROOT ? client : head.hObject;
@@ -566,6 +567,82 @@ static int rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, uint
 
 static int rm_control(tinynv_gpu_t *g, uint32_t object, uint32_t cmd, void *params, size_t params_len) {
   return rm_control_as(g, TINYNV_RM_PRIV_ROOT, object, cmd, params, params_len);
+}
+
+uint32_t tinynv_gsp_next_handle(tinynv_gpu_t *g) {
+  return next_handle(&g->gsp);
+}
+
+int tinynv_gsp_rm_alloc_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t handle,
+                           uint32_t cls, void *params, size_t params_len, uint32_t *out) {
+  return rm_alloc_as(g, client, parent, handle, cls, params, params_len, out);
+}
+
+int tinynv_gsp_rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, uint32_t cmd,
+                             void *params, size_t params_len) {
+  return rm_control_as(g, client, object, cmd, params, params_len);
+}
+
+int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t object) {
+  if (!object) return 0;
+  tinynv_rm_free_t req;
+  memset(&req, 0, sizeof(req));
+  req.hRoot = client;
+  req.hObjectParent = parent;
+  req.hObjectOld = object;
+  if (rpc_call(g, TINYNV_MSG_FUNCTION_FREE, &req, sizeof(req), NULL, 0, "object free")) return -1;
+  g->gsp.last_free_status = req.status;
+  if (req.status)
+    return tinynv_fail("GSP-RM free(%#x/%#x/%#x) failed with status %#x", client, parent, object,
+                       req.status);
+  return 0;
+}
+
+int tinynv_gsp_set_page_directory(tinynv_gpu_t *g, uint32_t client, uint32_t device,
+                                  uint32_t vaspace, uint64_t root_page_table) {
+  tinynv_set_page_directory_t pd;
+  memset(&pd, 0, sizeof(pd));
+  pd.hClient = client;
+  pd.hDevice = device;
+  pd.pasid = 0xffffffffu;
+  pd.params.physAddress = root_page_table;
+  pd.params.numEntries = g->mm.pte_cnt[0];
+  pd.params.flags = 0x8u; /* every channel in the VASpace */
+  pd.params.hVASpace = vaspace;
+  pd.params.subDeviceId = 1;
+  pd.params.pasid = 0xffffffffu;
+  return rpc_call(g, TINYNV_MSG_FUNCTION_SET_PAGE_DIRECTORY, &pd, sizeof(pd), NULL, 0,
+                  "setting Vulkan VM page directory");
+}
+
+int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevice, uint32_t channel,
+                             const uint16_t *ids, const uint64_t *vas, const uint64_t *paddrs,
+                             const uint64_t *sizes, int n, int by_phys) {
+  if (n <= 0 || n > TINYNV_MAX_PROMOTE_ENTRIES)
+    return tinynv_fail("a context promotion carries 1 to %d buffers, not %d", TINYNV_MAX_PROMOTE_ENTRIES, n);
+  tinynv_promote_ctx_t *prom = calloc(1, sizeof(*prom));
+  if (!prom) return tinynv_fail("out of memory for Vulkan context promotion");
+  prom->engineType = 1;
+  prom->hChanClient = client;
+  prom->hObject = channel;
+  prom->entryCount = (uint32_t)n;
+  for (int i = 0; i < n; i++) {
+    prom->promoteEntry[i].bufferId = ids[i];
+    prom->promoteEntry[i].gpuVirtAddr = by_phys ? 0 : vas[i];
+    prom->promoteEntry[i].bInitialize = (uint8_t)by_phys;
+    prom->promoteEntry[i].gpuPhysAddr = by_phys ? paddrs[i] : 0;
+    prom->promoteEntry[i].size = by_phys ? sizes[i] : 0;
+    prom->promoteEntry[i].physAttr = by_phys ? 4 : 0;
+    prom->promoteEntry[i].bNonmapped = (uint8_t)by_phys;
+  }
+  int rc = rm_control_as(g, client, subdevice, TINYNV_CTRL_CMD_GPU_PROMOTE_CTX, prom, sizeof(*prom));
+  free(prom);
+  if (rc) return -1;
+  /* Match promote() in gsp.c: the virtual promotion pass echoes 0x57 on already-promoted
+   * sub-entries even while succeeding; enforce strict status==0 on the physical init pass. */
+  if (by_phys && g->gsp.last_ctrl_status)
+    return tinynv_fail("GSP-RM promote_ctx(phys) failed with status %#x", g->gsp.last_ctrl_status);
+  return 0;
 }
 
 // A field is valid when its timestamp is neither zero (not reported here) nor an odd sequence in the high range (a
@@ -1145,6 +1222,7 @@ int tinynv_gsp_open_client(tinynv_gpu_t *g) {
   gsp->max_sm_per_tpc = il[TINYNV_GR_INFO_NUM_SM_PER_TPC].data;
   gsp->max_warps_per_sm = il[TINYNV_GR_INFO_MAX_WARPS_PER_SM].data;
   gsp->sm_version = il[TINYNV_GR_INFO_SM_VERSION].data;
+  gsp->tpc_count = il[TINYNV_GR_INFO_SHADER_PIPE_SUB_COUNT].data;   // the enabled count, unlike the maxima above
   free(info);
 
   // A page of device memory with no processor mapping, allocated before anything else this client does. What it holds is

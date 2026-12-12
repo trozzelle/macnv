@@ -83,9 +83,33 @@ int tinynv_pt_walk_next(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint
 // that produces a silent swap, in the one path where a swap means a guest gets permissions it did not ask for.
 #define TINYNV_PTE_SYSMEM   0x1u
 #define TINYNV_PTE_UNCACHED 0x2u
+#define TINYNV_PTE_SPARSE   0x4u
+
+// The page kinds a mapping may carry: pitch, and the generic non-compressible kind everything else in this driver
+// uses. Anything else is refused - see tinynv_mm_map_range_ext.
+#define TINYNV_PTE_KIND_PITCH   0x00u
+#define TINYNV_PTE_KIND_GENERIC 0x06u
+
+// What one entry is (tinynv_pt_lookup): nothing, a pointer to a table, a page (at any level), or sparse - absent, but
+// reading as zero rather than faulting.
+#define TINYNV_PT_EMPTY  0
+#define TINYNV_PT_TABLE  1
+#define TINYNV_PT_PAGE   2
+#define TINYNV_PT_SPARSE 3
+
+// Failures of the range calls below beyond the plain -1 (the MMU not acknowledging an invalidate): an argument the
+// call refuses, and a page table there was no room for - out of memory, or past the tree's budget.
+#define TINYNV_MM_EINVAL (-2)
+#define TINYNV_MM_ENOMEM (-3)
+
+// A cap on the page tables one tree may hold, for a tree whose shape someone else chooses. `tables` counts the tables
+// under the root that the range calls made and have not yet given back.
+typedef struct { uint64_t tables, limit; } tinynv_pt_budget_t;
 
 void tinynv_pt_set_entry(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr, int table,
                          uint32_t flags, int valid);
+void tinynv_pt_set_entry_kind(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, uint64_t paddr,
+                              int table, uint32_t flags, uint8_t pte_kind, int valid);
 int tinynv_pt_is_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
 int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
 
@@ -106,7 +130,14 @@ typedef struct {
 } tinynv_vmap_t;
 
 void tinynv_vmap_free(tinynv_mm_t *mm, tinynv_vmap_t *m);
-int tinynv_mm_unmap_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size);
+// Exactly [vaddr, vaddr+size), whatever shape the mappings under it have: a huge page or sparse entry only partly
+// covered is split so the rest of it survives. In a tree other than the driver's own, tables left describing nothing are
+// released after the invalidate. `budget` may be NULL.
+int tinynv_mm_unmap_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, tinynv_pt_budget_t *budget);
+// The whole of a tree, for a tree about to be freed.
+int tinynv_mm_unmap_all(tinynv_mm_t *mm, uint64_t root, tinynv_pt_budget_t *budget);
+// What translates `vaddr` now, without creating anything: the kind of the entry the walk ended at, its level and words.
+int tinynv_pt_lookup(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, int *lv_out, uint64_t w_out[2]);
 
 // A buffer, allocated the way the oracle's allocator does: host memory or video memory depending on what the caller needs
 // to be able to reach, out of the processor-visible reserve when it must be both video memory and writable from here.
@@ -120,6 +151,17 @@ int tinynv_mm_reserve_cpu_region(tinynv_mm_t *mm, uint64_t size);
 
 int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs, int npaddrs,
                         uint32_t flags);
+// allow_overwrite: replace whatever is there (splitting huge pages and sparse entries the range only partly covers) and
+// wait for the invalidate, rather than refusing a range that is already mapped. Only TINYNV_PTE_KIND_PITCH and
+// TINYNV_PTE_KIND_GENERIC are accepted.
+int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                            const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
+                            uint8_t pte_kind, int allow_overwrite, tinynv_pt_budget_t *budget);
+// Sparse at the highest level each aligned part of the range allows, replacing what is there.
+int tinynv_mm_map_sparse(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, tinynv_pt_budget_t *budget);
+uint64_t tinynv_mm_vm_root_alloc(tinynv_mm_t *mm);
+void tinynv_mm_vm_root_free(tinynv_mm_t *mm, uint64_t root);
+void tinynv_mm_pfree(tinynv_mm_t *mm, uint64_t paddr);
 int tinynv_mm_valloc(tinynv_mm_t *mm, uint64_t size, uint64_t align, int contiguous, int uncached, tinynv_vmap_t *out);
 
 // A block of memory the firmware reads while booting, wherever it had to be put.

@@ -96,6 +96,7 @@ TINYNV_SRCS := \
 	src/tinynv/flcn.c \
 	src/tinynv/vbios.c \
 	src/tinynv/submit.c \
+	src/tinynv/vk.c \
 	src/tinynv/tinynv.c \
 	src/tinynv/pci_replay.c \
 	src/tinynv/pci_tinygpu.c
@@ -129,6 +130,7 @@ BIN_MACNV := $(BUILD_DIR)/macnv
 
 ASAN_TESTS := \
 	$(ASAN_DIR)/test_tinynv_init_pci \
+	$(ASAN_DIR)/test_tinynv_vk \
 	$(ASAN_DIR)/test_tinygpu_select \
 	$(ASAN_DIR)/test_macnv_firmware \
 	$(ASAN_DIR)/test_macnv_wire \
@@ -252,6 +254,10 @@ $(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -lpthread -o $@
 
+$(BUILD_DIR)/test_tinynv_vk_live: tests/test_tinynv_vk_live.c $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(BIN_RPATH) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
 $(BIN_STAT): $(BUILD_DIR)/src/macnv_stat.o $(LIBWIRE)
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(BUILD_DIR)/src/macnv_stat.o -L$(BUILD_DIR) -lmacnv_wire -o $@
@@ -283,6 +289,10 @@ endif
 $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
+
+$(ASAN_DIR)/test_tinynv_vk: tests/test_tinynv_vk.c $(ASAN_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -lpthread -o $@
 
 $(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)

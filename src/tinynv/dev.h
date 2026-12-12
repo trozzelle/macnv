@@ -12,7 +12,7 @@ typedef struct {
   char fw_name[16];     // the firmware directory the boot images come from
   int fmc_boot;         // Blackwell and later: boot through the FSP chain of trust rather than the VBIOS
   int mmu_ver;          // page table generation, 2 or 3
-  uint32_t class_gpfifo, class_compute, class_dma_copy; // the engine classes this architecture answers to
+  uint32_t class_gpfifo, class_3d, class_compute, class_dma_copy, class_2d, class_i2m; // engine classes for this arch
   int wpr2_was_up;      // firmware was already resident when we arrived, so the chip was reset
   int start_reset;      // the chip was reset on arrival: firmware resident, or (by default) any genuine zero read
   uint32_t wpr2_hi_now; // the region register as last read before the falcon boot: on arrival, or again after the reset
@@ -43,5 +43,8 @@ int tinynv_dev_reset_cold(tinynv_dev_t *d);
 // The link as config space reports it: generation (1..5, 0 when unknown) and lane count. Cheap, and the one number
 // that says whether the card is on the link it was enumerated on or on the one it fell back to.
 void tinynv_dev_link(tinynv_dev_t *d, unsigned *gen, unsigned *width);
+
+void tinynv_dev_select_classes(tinynv_dev_t *d);
+uint64_t tinynv_dev_ptimer_ns(tinynv_dev_t *d);
 
 #endif

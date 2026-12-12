@@ -232,6 +232,104 @@ int tinynv_throttle_str(unsigned mask, const char** out, int max);
 
 const char* tinynv_status_str(tinynv_status_t);
 
+// Vulkan hardware primitives (isolated per-client VMs, shared 64-bit semaphore page,
+// multi-engine GSP-RM channels, VRAM BOs, and raw GPFIFO pushbuffer submission).
+//
+// Errors: TINYNV_ERR_INVALID for a bad argument or a handle in the wrong state, TINYNV_ERR_OOM when memory, page
+// tables, semaphore slots or channels ran out, TINYNV_ERR_DRIVER when GSP-RM, the MMU or the engine failed.
+//
+// Lifetimes - every rule is enforced, a call that would break one is refused with TINYNV_ERR_INVALID:
+//   - A VM outlives its channels: tinynv_vk_vm_close refuses while any channel opened on it is still open - or was
+//     closed with TINYNV_ERR_DRIVER, which means GSP-RM would not free it, so it may still run and keeps the VM.
+//   - A BO outlives its mappings: tinynv_vk_vram_free refuses while any VM range maps it. A range stops mapping a BO
+//     when it is unmapped, remapped (BO, sysmem or sparse) or its VM is closed; a partial unmap keeps the rest.
+//     A BO a failed tinynv_vk_vm_map_bo could not take back out of the page tables is leaked: its memory is counted
+//     as leaked and the device refuses new allocations, and once no range maps it tinynv_vk_vram_free returns
+//     TINYNV_ERR_DRIVER, consuming the handle without releasing the memory.
+//   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit,
+//     and once tinynv_vk_chan_close has begun, submit, sync and close on that channel are refused until it returns.
+//   - Semaphore slots: only slots returned by tinynv_vk_sem_create and not yet destroyed may be read, written,
+//     destroyed, waited on or signalled. The page's last 64 slots are the channels' own fences and are never handed out.
+// New VRAM BOs read as zero.
+#define TINYNV_VK_ENGINE_COPY    (1u << 0)
+#define TINYNV_VK_ENGINE_2D      (1u << 1)
+#define TINYNV_VK_ENGINE_3D      (1u << 2)
+#define TINYNV_VK_ENGINE_M2MF    (1u << 3)
+#define TINYNV_VK_ENGINE_COMPUTE (1u << 4)
+#define TINYNV_VK_ENGINE_ALL                                                                       \
+  (TINYNV_VK_ENGINE_COPY | TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_M2MF |     \
+   TINYNV_VK_ENGINE_COMPUTE)
+
+#define TINYNV_VK_PUSH_NO_PREFETCH (1u << 0)
+
+typedef struct tinynv_vk_vm *tinynv_vk_vm_handle_t;
+typedef struct tinynv_vk_bo *tinynv_vk_bo_handle_t;
+typedef struct tinynv_vk_chan *tinynv_vk_chan_handle_t;
+
+typedef struct {
+  uint32_t struct_size;  // sizeof(tinynv_vk_info_t) of the library that filled it; fields may only be appended
+  uint32_t architecture, implementation, chipset;
+  uint16_t pci_vendor_id, pci_device_id;
+  uint8_t pci_revision_id;
+  char chip_name[16];
+  uint32_t class_gpfifo, class_3d, class_compute, class_dma_copy, class_2d, class_i2m;
+  uint32_t gpc_count;
+  uint32_t tpc_count;  // enabled TPCs, after floorsweeping
+  uint32_t mp_per_tpc, max_warps_per_sm, sm_version;
+  uint64_t vram_total_bytes, vram_free_bytes;
+  uint64_t va_start, va_end;  // the client's range of every VM
+  uint32_t max_push;
+  uint32_t sem_slots;  // client semaphore slots per VM
+  uint64_t sem_va;     // GPU address of slot 0 in every VM; slot i is at sem_va + 8 * i
+} tinynv_vk_info_t;
+
+typedef struct {
+  uint32_t sem_slot;
+  uint32_t reserved;
+  uint64_t value;
+} tinynv_vk_sem_op_t;
+
+typedef struct {
+  uint64_t va;
+  uint32_t size_bytes;
+  uint32_t flags;
+} tinynv_vk_push_t;
+
+tinynv_status_t tinynv_vk_get_info(tinynv_device_t, tinynv_vk_info_t *out);
+uint64_t tinynv_vk_ptimer_ns(tinynv_device_t);
+
+tinynv_status_t tinynv_vk_vm_open(tinynv_device_t, tinynv_vk_vm_handle_t *out);
+tinynv_status_t tinynv_vk_vm_close(tinynv_vk_vm_handle_t vm);
+tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, size_t *bytes_out,
+                                     uint32_t *slots_out);
+
+tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t, uint64_t size, uint64_t align,
+                                    tinynv_vk_bo_handle_t *out);
+tinynv_status_t tinynv_vk_vram_free(tinynv_vk_bo_handle_t bo);
+
+tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                   tinynv_vk_bo_handle_t bo, uint64_t bo_offset, uint8_t pte_kind);
+tinynv_status_t tinynv_vk_vm_map_sysmem(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                       const uint64_t *iova_pages_4k, size_t npages,
+                                       uint8_t pte_kind);
+tinynv_status_t tinynv_vk_vm_map_sparse(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
+tinynv_status_t tinynv_vk_vm_unmap(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
+
+tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_mask,
+                                   tinynv_vk_chan_handle_t *out);
+tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan);
+
+tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
+                                    uint32_t *slot_out);
+tinynv_status_t tinynv_vk_sem_destroy(tinynv_vk_vm_handle_t vm, uint32_t slot);
+tinynv_status_t tinynv_vk_sem_read(tinynv_vk_vm_handle_t vm, uint32_t slot, uint64_t *val_out);
+tinynv_status_t tinynv_vk_sem_write(tinynv_vk_vm_handle_t vm, uint32_t slot, uint64_t val);
+
+tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
+tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif
