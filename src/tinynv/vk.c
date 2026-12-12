@@ -93,7 +93,7 @@ static int vk_validate_kind(uint8_t pte_kind) {
 int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *slot_out) {
   if (!vm || !vm->sem_cpu || !slot_out)
     return VK_ERR(TINYNV_ERR_INVALID, "invalid VM semaphore alloc arguments");
-  for (uint32_t w = 0; w < TINYNV_VK_USER_SEM_SLOTS / 64u; w++) {
+  for (uint32_t w = 0; w < TINYNV_VK_SEM_SLOTS / 64u; w++) {
     uint64_t free_bits = ~vm->sem_used[w];
     if (!free_bits) continue;
     uint32_t bit = (uint32_t)__builtin_ctzll(free_bits);
@@ -103,15 +103,14 @@ int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *s
     *slot_out = slot;
     return TINYNV_OK;
   }
-  return VK_ERR(TINYNV_ERR_OOM, "Vulkan VM semaphore page exhausted (%u client slots)",
-                TINYNV_VK_USER_SEM_SLOTS);
+  return VK_ERR(TINYNV_ERR_OOM, "Vulkan VM semaphore page exhausted (%u client slots)", TINYNV_VK_SEM_SLOTS);
 }
 
 int tinynv_vk_vm_sem_check(const tinynv_vk_vm_t *vm, uint32_t slot) {
   if (!vm || !vm->sem_cpu) return VK_ERR(TINYNV_ERR_INVALID, "invalid VM for a semaphore");
-  if (slot >= TINYNV_VK_USER_SEM_SLOTS)
+  if (slot >= TINYNV_VK_SEM_SLOTS)
     return VK_ERR(TINYNV_ERR_INVALID, "semaphore slot %u is not a client slot (0..%u)", slot,
-                  TINYNV_VK_USER_SEM_SLOTS - 1u);
+                  TINYNV_VK_SEM_SLOTS - 1u);
   if (!(vm->sem_used[slot / 64u] & (1ull << (slot % 64u))))
     return VK_ERR(TINYNV_ERR_INVALID, "semaphore slot %u is not allocated", slot);
   return TINYNV_OK;
@@ -141,19 +140,82 @@ void tinynv_vk_vm_sem_write(const tinynv_vk_vm_t *vm, uint32_t slot, uint64_t va
   vk_barrier_oshst();
 }
 
+uint64_t tinynv_vk_vm_fence_va(uint32_t chan_slot) {
+  return TINYNV_VK_FENCE_VA + (uint64_t)chan_slot * 8ull;
+}
+
+uint64_t tinynv_vk_vm_fence_read(const tinynv_vk_vm_t *vm, uint32_t chan_slot) {
+  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_MAX_CHANS) return 0;
+  vk_barrier_oshld();
+  return __atomic_load_n(&vm->fence_cpu[chan_slot], __ATOMIC_ACQUIRE);
+}
+
+void tinynv_vk_vm_fence_write(const tinynv_vk_vm_t *vm, uint32_t chan_slot, uint64_t val) {
+  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_MAX_CHANS) return;
+  __atomic_store_n(&vm->fence_cpu[chan_slot], val, __ATOMIC_RELEASE);
+  vk_barrier_oshst();
+}
+
 /* --- Per-client isolated VM --------------------------------------------------------------------- */
 
-static int vk_map_dma_at(tinynv_vk_vm_t *vm, uint64_t va, const tinynv_dma_t *dma) {
-  if (!dma || !dma->npages) return VK_ERR(TINYNV_ERR_INVALID, "empty host DMA allocation");
-  tinynv_paddr_range_t *ranges = calloc(dma->npages, sizeof(*ranges));
+static int vk_map_pages_at(tinynv_vk_vm_t *vm, uint64_t va, const uint64_t *pages, size_t npages) {
+  if (!pages || !npages) return VK_ERR(TINYNV_ERR_INVALID, "empty host DMA allocation");
+  tinynv_paddr_range_t *ranges = calloc(npages, sizeof(*ranges));
   if (!ranges) return VK_ERR(TINYNV_ERR_OOM, "out of memory for DMA page ranges");
-  for (size_t i = 0; i < dma->npages; i++)
-    ranges[i] = (tinynv_paddr_range_t){.paddr = dma->pages[i], .size = VK_PAGE};
-  int rc = tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, (uint64_t)dma->npages * VK_PAGE,
-                                   ranges, (int)dma->npages, TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED,
-                                   TINYNV_PTE_KIND_PITCH, 1, &vm->pt_budget);
+  for (size_t i = 0; i < npages; i++) ranges[i] = (tinynv_paddr_range_t){.paddr = pages[i], .size = VK_PAGE};
+  int rc = tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, (uint64_t)npages * VK_PAGE, ranges,
+                                   (int)npages, TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, TINYNV_PTE_KIND_PITCH, 1,
+                                   &vm->pt_budget);
   free(ranges);
   return vk_mm_status(rc);
+}
+
+static int vk_map_dma_at(tinynv_vk_vm_t *vm, uint64_t va, const tinynv_dma_t *dma) {
+  if (!dma) return VK_ERR(TINYNV_ERR_INVALID, "empty host DMA allocation");
+  return vk_map_pages_at(vm, va, dma->pages, dma->npages);
+}
+
+/* A caller-owned semaphore page: exactly TINYNV_VK_SEM_PAGE_BYTES of 4 KiB pages, 8-byte aligned in the CPU's view. */
+static int vk_check_sem_pages(const void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages) {
+  if (!sem_cpu) return TINYNV_OK;
+  if (((uintptr_t)sem_cpu & 7u) || !sem_iova_4k || n_4k_pages != TINYNV_VK_SEM_PAGE_BYTES / VK_PAGE)
+    return VK_ERR(TINYNV_ERR_INVALID, "a Vulkan semaphore page is %u bytes of 4 KiB pages (got %zu pages)",
+                  TINYNV_VK_SEM_PAGE_BYTES, n_4k_pages);
+  for (size_t i = 0; i < n_4k_pages; i++)
+    if (sem_iova_4k[i] & (VK_PAGE - 1))
+      return VK_ERR(TINYNV_ERR_INVALID, "semaphore page %zu address %#llx is not 4 KiB aligned", i,
+                    (unsigned long long)sem_iova_4k[i]);
+  return TINYNV_OK;
+}
+
+int tinynv_vk_vm_map_sem_pages(tinynv_vk_vm_t *vm, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages) {
+  if (!vm || vm->sem_cpu || vm->fence_cpu) return VK_ERR(TINYNV_ERR_INVALID, "invalid VM for its semaphore pages");
+  int rc = vk_check_sem_pages(sem_cpu, sem_iova_4k, n_4k_pages);
+  if (rc) return rc;
+  tinynv_pci_t *pci = vm->gpu->dev.pci;
+
+  /* Each page is recorded before it is mapped, so a mapping that fails part way is still torn down by destroy. */
+  if (pci->dma_alloc(pci, TINYNV_VK_FENCE_PAGE_BYTES, &vm->fence_dma)) return TINYNV_ERR_OOM;
+  if ((uint64_t)vm->fence_dma.npages * VK_PAGE > TINYNV_VK_FENCE_VA_BYTES)
+    return VK_ERR(TINYNV_ERR_OOM, "the Vulkan fence page came as %zu host pages, more than its window holds",
+                  vm->fence_dma.npages);
+  memset(vm->fence_dma.va, 0, vm->fence_dma.size);
+  vm->fence_cpu = (uint64_t *)vm->fence_dma.va;
+
+  if (sem_cpu) {
+    vm->sem_external = 1;
+    vm->sem_cpu = (uint64_t *)sem_cpu;
+  } else {
+    if (pci->dma_alloc(pci, TINYNV_VK_SEM_PAGE_BYTES, &vm->sem_dma)) return TINYNV_ERR_OOM;
+    vm->sem_cpu = (uint64_t *)vm->sem_dma.va;
+  }
+  memset(vm->sem_cpu, 0, TINYNV_VK_SEM_PAGE_BYTES);
+  vk_barrier_oshst();
+
+  if (sem_cpu) rc = vk_map_pages_at(vm, TINYNV_VK_SEM_VA, sem_iova_4k, n_4k_pages);
+  else rc = vk_map_dma_at(vm, TINYNV_VK_SEM_VA, &vm->sem_dma);
+  if (!rc) rc = vk_map_dma_at(vm, TINYNV_VK_FENCE_VA, &vm->fence_dma);
+  return rc;
 }
 
 /* The graphics engine's global context buffers - bundle CB, pagepool, attribute CB, RTV CB, the FECS event buffer and
@@ -193,13 +255,15 @@ static int vk_vm_map_global_ctx(tinynv_vk_vm_t *vm) {
   return TINYNV_OK;
 }
 
-int tinynv_vk_vm_create(tinynv_gpu_t *g, tinynv_vk_vm_t **out) {
+int tinynv_vk_vm_create(tinynv_gpu_t *g, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages,
+                        tinynv_vk_vm_t **out) {
   if (!g || !out) return VK_ERR(TINYNV_ERR_INVALID, "invalid arguments to tinynv_vk_vm_create");
+  int rc = vk_check_sem_pages(sem_cpu, sem_iova_4k, n_4k_pages);
+  if (rc) return rc;
   tinynv_vk_vm_t *vm = calloc(1, sizeof(*vm));
   if (!vm) return VK_ERR(TINYNV_ERR_OOM, "out of memory for tinynv_vk_vm_t");
   vm->gpu = g;
   vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
-  int rc;
 
   vm->root_page_table = tinynv_mm_vm_root_alloc(&g->mm);
   if (vm->root_page_table == TINYNV_BAD_ADDR) {
@@ -251,22 +315,15 @@ int tinynv_vk_vm_create(tinynv_gpu_t *g, tinynv_vk_vm_t **out) {
     goto fail;
   }
 
-  if (g->dev.pci->dma_alloc(g->dev.pci, TINYNV_VK_SEM_PAGE_BYTES, &vm->sem_dma)) {
-    rc = TINYNV_ERR_OOM;
-    goto fail;
-  }
-  memset(vm->sem_dma.va, 0, vm->sem_dma.size);
-  vk_barrier_oshst();
-  vm->sem_cpu = (uint64_t *)vm->sem_dma.va;
-
-  if ((rc = vk_map_dma_at(vm, TINYNV_VK_SEM_VA, &vm->sem_dma))) goto fail;
+  if ((rc = tinynv_vk_vm_map_sem_pages(vm, sem_cpu, sem_iova_4k, n_4k_pages))) goto fail;
   if ((rc = vk_vm_map_global_ctx(vm))) goto fail;
 
   *out = vm;
   return TINYNV_OK;
 
 fail:
-  (void)tinynv_vk_vm_destroy(vm);
+  /* A tear-down the MMU did not confirm leaves the semaphore page reachable: say so, whoever owns it. */
+  if (tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER) rc = TINYNV_ERR_DRIVER;
   return rc;
 }
 
@@ -279,19 +336,20 @@ int tinynv_vk_vm_destroy(tinynv_vk_vm_t *vm) {
   tinynv_gpu_t *g = vm->gpu;
   tinynv_mm_t *mm = &g->mm;
 
-  /* Everything this VM maps - client BOs and host pages, the semaphore page, the global context buffers - leaves the
-   * tree in one pass, and only once the MMU has confirmed that may anything behind it be released. If it does not
-   * confirm, the GPU may still reach all of it: the semaphore page and the tables are leaked, the BOs keep their
-   * mapping counts (so they can never be freed), and the device is wedged, as tinynv_vmap_free does. */
+  /* Everything this VM maps - client BOs and host pages, the semaphore and fence pages, the global context buffers -
+   * leaves the tree in one pass, and only once the MMU has confirmed that may anything behind it be released. If it
+   * does not confirm, the GPU may still reach all of it: the semaphore and fence pages and the tables are leaked (a
+   * caller-owned semaphore page included: the caller learns it from TINYNV_ERR_DRIVER), the BOs keep their mapping
+   * counts (so they can never be freed), and the device is wedged, as tinynv_vmap_free does. */
   int torn_down = 1;
   if (vm->root_page_table != TINYNV_BAD_ADDR && tinynv_mm_unmap_all(mm, vm->root_page_table, &vm->pt_budget)) {
     torn_down = 0;
     mm->wedged = 1;
-    /* the tables under the root were counted by the unmap itself; the root and the semaphore page are added here */
-    mm->leaked_bytes += VK_PAGE + (vm->sem_dma.va ? vm->sem_dma.size : 0);
+    /* the tables under the root were counted by the unmap itself; the root and both pages are added here */
+    mm->leaked_bytes += VK_PAGE + (vm->sem_cpu ? TINYNV_VK_SEM_PAGE_BYTES : 0) + (vm->fence_dma.va ? vm->fence_dma.size : 0);
     mm->leaked_n++;
-    tinynv_fail("the Vulkan VM's mappings could not be torn down, so its page tables and semaphore page are LEAKED "
-                "and every allocation after this is refused (%llu bytes leaked in %llu mappings so far)",
+    tinynv_fail("the Vulkan VM's mappings could not be torn down, so its page tables, semaphore page and fence page are "
+                "LEAKED and every allocation after this is refused (%llu bytes leaked in %llu mappings so far)",
                 (unsigned long long)mm->leaked_bytes, (unsigned long long)mm->leaked_n);
   }
   /* Freeing the client frees every RM object under it. */
@@ -299,6 +357,7 @@ int tinynv_vk_vm_destroy(tinynv_vk_vm_t *vm) {
   if (torn_down) {
     for (uint32_t i = 0; i < vm->nbinds; i++) vm->binds[i].bo->map_count--;
     if (vm->sem_dma.va) g->dev.pci->dma_free(g->dev.pci, &vm->sem_dma);
+    if (vm->fence_dma.va) g->dev.pci->dma_free(g->dev.pci, &vm->fence_dma);
     if (vm->root_page_table != TINYNV_BAD_ADDR) tinynv_mm_vm_root_free(mm, vm->root_page_table);
   }
   free(vm->binds);
@@ -656,9 +715,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
   ch->fifo_paddr = TINYNV_BAD_ADDR;
   ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
-  ch->fence_slot = TINYNV_VK_FENCE_SLOT(slot);
+  ch->fence_slot = slot;
   vm->chan_slots |= (1ull << slot);
-  tinynv_vk_vm_sem_write(vm, ch->fence_slot, 0);
+  tinynv_vk_vm_fence_write(vm, ch->fence_slot, 0);
 
   tinynv_gpu_t *g = vm->gpu;
   tinynv_gsp_t *gsp = &g->gsp;
@@ -920,7 +979,7 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, tinynv_vk_relax_fn relax, void 
 /* --- Raw GPFIFO submission & channel sync ------------------------------------------------------- */
 
 static int vk_fence_retired(const tinynv_vk_chan_t *ch, uint64_t target) {
-  return tinynv_vk_vm_sem_read(ch->vm, ch->fence_slot) >= target;
+  return tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot) >= target;
 }
 
 int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *ch, uint64_t target, int timeout_ms, tinynv_vk_relax_fn relax,
@@ -940,7 +999,7 @@ int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *ch, uint64_t target, int timeout
       uint32_t gpget = nv_rd32(&ch->vm->gpu->dev.vram, ch->gpget_paddr);
       uint32_t gpput = nv_rd32(&ch->vm->gpu->dev.vram, ch->gpput_paddr);
       rc = VK_ERR(TINYNV_ERR_DRIVER, "Vulkan channel %#x sync timed out (fence %llu/%llu, gpget=%u gpput=%u)",
-                  ch->rm_channel, (unsigned long long)tinynv_vk_vm_sem_read(ch->vm, ch->fence_slot),
+                  ch->rm_channel, (unsigned long long)tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot),
                   (unsigned long long)target, gpget, gpput);
       break;
     }
@@ -1047,7 +1106,7 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
     if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, signals[i].sem_slot), signals[i].value))
       return TINYNV_ERR_DRIVER;
   uint64_t next_seq = ch->fence_seq + 1ull;
-  if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, ch->fence_slot), next_seq)) return TINYNV_ERR_DRIVER;
+  if (tinynv_cmd_release(&scb, tinynv_vk_vm_fence_va(ch->fence_slot), next_seq)) return TINYNV_ERR_DRIVER;
   entries_buf[nent++] = tinynv_ring_entry_flags(sva, scb.n, 0);
   /* Ensure host-DMA scratch pushbuffer writes land before GPFIFO/doorbell. */
   vk_barrier_oshst();

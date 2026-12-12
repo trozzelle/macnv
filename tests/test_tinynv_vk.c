@@ -585,8 +585,9 @@ static void test_sparse_high_level_and_budget(int mmu_ver)
 	mock_gpu_fini(&m);
 }
 
-/* A VM the way tinynv_vk_vm_create leaves one, without the GSP-RM objects (rm_root 0). */
-static tinynv_vk_vm_t *fake_vm(mock_gpu_t *m)
+/* A VM the way tinynv_vk_vm_create leaves one, without the GSP-RM objects (rm_root 0): its semaphore page is its own
+ * (sem_cpu NULL) or the caller's. */
+static tinynv_vk_vm_t *fake_vm_with(mock_gpu_t *m, void *sem_cpu, const uint64_t *sem_iova)
 {
 	tinynv_vk_vm_t *vm = calloc(1, sizeof(*vm));
 	CHECK(vm != NULL);
@@ -594,18 +595,15 @@ static tinynv_vk_vm_t *fake_vm(mock_gpu_t *m)
 	vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
 	vm->root_page_table = tinynv_mm_vm_root_alloc(&m->g->mm);
 	CHECK(vm->root_page_table != TINYNV_BAD_ADDR);
-	CHECK(m->pci.dma_alloc(&m->pci, TINYNV_VK_SEM_PAGE_BYTES, &vm->sem_dma) == 0);
-	vm->sem_cpu = (uint64_t *)vm->sem_dma.va;
-	tinynv_paddr_range_t *r = calloc(vm->sem_dma.npages, sizeof(*r));
-	CHECK(r != NULL);
-	for (size_t i = 0; i < vm->sem_dma.npages; i++)
-		r[i] = (tinynv_paddr_range_t){.paddr = vm->sem_dma.pages[i], .size = 0x1000ull};
-	CHECK(tinynv_mm_map_range_ext(&m->g->mm, vm->root_page_table, TINYNV_VK_SEM_VA,
-	                              vm->sem_dma.size, r, (int)vm->sem_dma.npages,
-	                              TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, 0, 1,
-	                              &vm->pt_budget) == 0);
-	free(r);
+	CHECK(tinynv_vk_vm_map_sem_pages(vm, sem_cpu, sem_iova,
+	                                 sem_cpu ? TINYNV_VK_SEM_PAGE_BYTES / 0x1000u : 0) ==
+	      TINYNV_OK);
 	return vm;
+}
+
+static tinynv_vk_vm_t *fake_vm(mock_gpu_t *m)
+{
+	return fake_vm_with(m, NULL, NULL);
 }
 
 /* A channel the way tinynv_vk_chan_create leaves one, without the GSP-RM objects. */
@@ -619,7 +617,7 @@ static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t s
 	ch->entries = TINYNV_VK_RING_ENTRIES;
 	ch->notifier_paddr = ch->ramfc_paddr = ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
 	ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
-	ch->fence_slot = TINYNV_VK_FENCE_SLOT(slot);
+	ch->fence_slot = slot;
 	ch->token = 0x40001234u;
 	vm->chan_slots |= 1ull << slot;
 
@@ -689,7 +687,7 @@ static void test_lifetimes(void)
 	CHECK(tinynv_vk_bo_free(bo2) == TINYNV_ERR_INVALID);
 	uint32_t frees = m.hw.dma_frees;
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
-	CHECK(m.hw.dma_frees == frees + 1); /* the semaphore page */
+	CHECK(m.hw.dma_frees == frees + 2); /* the semaphore page and the fence page */
 	CHECK(bo2->map_count == 0);
 	CHECK(tinynv_vk_bo_free(bo2) == TINYNV_OK);
 	CHECK(!m.g->mm.wedged);
@@ -705,7 +703,7 @@ static void test_teardown_wedges_on_unmap_failure(void)
 	tinynv_mm_t *mm = &m.g->mm;
 	tinynv_vk_vm_t *vm = fake_vm(&m);
 	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
-	tinynv_dma_t scratch = ch->scratch_dma, sem = vm->sem_dma;
+	tinynv_dma_t scratch = ch->scratch_dma, sem = vm->sem_dma, fence = vm->fence_dma;
 	const uint64_t fifo = ch->fifo_paddr;
 	const uint32_t frees = m.hw.dma_frees;
 
@@ -722,39 +720,40 @@ static void test_teardown_wedges_on_unmap_failure(void)
 	const uint64_t leaked_n = mm->leaked_n;
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER);
 	CHECK(mm->leaked_n > leaked_n);
-	CHECK(m.hw.dma_frees == frees); /* nor the semaphore page */
+	CHECK(m.hw.dma_frees == frees); /* nor the semaphore page, nor the fence page */
 	CHECK(tinynv_mm_palloc(mm, 0x1000ull, 0x1000ull, 0, TINYNV_REGION_VRAM) == TINYNV_BAD_ADDR);
 
 	m.hw.stall = 0;
 	mock_dma_free(&m.pci, &scratch);
 	mock_dma_free(&m.pci, &sem);
+	mock_dma_free(&m.pci, &fence);
 	mock_gpu_fini(&m);
 }
 
-/* the channels' fence slots are not client slots, and unallocated slots are refused
- * everywhere a client names one. */
+/* the channels' fences are on a page of their own, so every slot of the semaphore page is a client slot, and
+ * unallocated slots are refused everywhere a client names one. */
 static void test_sem_slot_isolation(void)
 {
 	mock_gpu_t m;
 	mock_gpu_init(&m, 2, 1);
 	tinynv_vk_vm_t *vm = fake_vm(&m);
 	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 5);
-	CHECK(ch->fence_slot == TINYNV_VK_USER_SEM_SLOTS + 5u);
-	CHECK(TINYNV_VK_USER_SEM_SLOTS == 1984u && TINYNV_VK_SEM_SLOTS == 2048u);
+	CHECK(ch->fence_slot == 5u);
+	CHECK(TINYNV_VK_SEM_SLOTS == 2048u);
 
 	uint32_t s = 0, n = 0;
 	while (tinynv_vk_vm_sem_alloc(vm, 7, &s) == TINYNV_OK) {
-		CHECK(s < TINYNV_VK_USER_SEM_SLOTS);
+		CHECK(s < TINYNV_VK_SEM_SLOTS);
 		n++;
 	}
-	CHECK(n == TINYNV_VK_USER_SEM_SLOTS);
+	CHECK(n == TINYNV_VK_SEM_SLOTS);
 	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &s) == TINYNV_ERR_OOM);
+	CHECK(tinynv_vk_vm_fence_read(vm, ch->fence_slot) == 0); /* no client slot is a fence */
 	CHECK(tinynv_vk_vm_sem_free(vm, 17) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_sem_free(vm, 17) == TINYNV_ERR_INVALID); /* twice */
 
 	uint64_t v = 0;
-	const uint32_t bad[] = {17u, ch->fence_slot, TINYNV_VK_USER_SEM_SLOTS, TINYNV_VK_SEM_SLOTS,
-	                        0xffffffffu};
+	const uint32_t bad[] = {17u, TINYNV_VK_SEM_SLOTS, TINYNV_VK_SEM_SLOTS + 5u, 0xffffffffu};
 	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
 		CHECK(tinynv_vk_sem_read(vm, bad[i], &v) == TINYNV_ERR_INVALID);
 		CHECK(tinynv_vk_sem_write(vm, bad[i], 99) == TINYNV_ERR_INVALID);
@@ -763,13 +762,91 @@ static void test_sem_slot_isolation(void)
 		CHECK(tinynv_vk_submit(ch, &op, 1, NULL, 0, NULL, 0) == TINYNV_ERR_INVALID);
 		CHECK(tinynv_vk_submit(ch, NULL, 0, NULL, 0, &op, 1) == TINYNV_ERR_INVALID);
 	}
-	CHECK(tinynv_vk_vm_sem_read(vm, ch->fence_slot) == 0); /* untouched */
+	CHECK(tinynv_vk_vm_fence_read(vm, ch->fence_slot) == 0); /* untouched */
 	CHECK(m.hw.doorbells == 0);
-	CHECK(tinynv_vk_sem_write(vm, 18, 1234) == TINYNV_OK);
-	CHECK(tinynv_vk_sem_read(vm, 18, &v) == TINYNV_OK && v == 1234);
+	CHECK(tinynv_vk_sem_write(vm, 2047, 1234) ==
+	      TINYNV_OK); /* the last slot is a client's too */
+	CHECK(tinynv_vk_sem_read(vm, 2047, &v) == TINYNV_OK && v == 1234);
+	CHECK(tinynv_vk_vm_fence_read(vm, ch->fence_slot) == 0);
+
+	/* a submit's fence release goes to the fence page, never to the semaphore page */
+	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4, .flags = 0};
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	const uint32_t *sw = (const uint32_t *)ch->scratch_dma.va;
+	CHECK(sw[1] == (uint32_t)tinynv_vk_vm_fence_va(5) &&
+	      sw[2] == (uint32_t)(tinynv_vk_vm_fence_va(5) >> 32));
+	CHECK(tinynv_vk_vm_fence_va(5) == TINYNV_VK_FENCE_VA + 40u);
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, ch->fence_seq);
 
 	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+/* A semaphore page the caller owns: mapped where its own would be, cleared, every slot handed out, never freed by the
+ * VM - and reported as still reachable (TINYNV_ERR_DRIVER) when the VM's tear-down is not confirmed. */
+static void test_external_sem_page(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	enum { NP = TINYNV_VK_SEM_PAGE_BYTES / 0x1000u };
+	uint64_t *page = aligned_alloc(0x4000u, TINYNV_VK_SEM_PAGE_BYTES);
+	CHECK(page != NULL);
+	memset(page, 0xa5, TINYNV_VK_SEM_PAGE_BYTES);
+	const uint64_t iova[NP] = {0x7000000ull, 0x7003000ull, 0x7001000ull, 0x7009000ull};
+
+	/* the shape of the page is checked before anything is asked of GSP-RM */
+	tinynv_vk_vm_t *bad = NULL;
+	const uint64_t odd[NP] = {0x7000000ull, 0x7000800ull, 0x7001000ull, 0x7002000ull};
+	CHECK(tinynv_vk_vm_create(m.g, page, iova, NP - 1, &bad) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_create(m.g, page, odd, NP, &bad) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_create(m.g, (uint8_t *)page + 4, iova, NP, &bad) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_create(m.g, page, NULL, NP, &bad) == TINYNV_ERR_INVALID);
+	CHECK(bad == NULL);
+
+	const uint32_t allocs = m.hw.dma_allocs, frees = m.hw.dma_frees;
+	tinynv_vk_vm_t *vm = fake_vm_with(&m, page, iova);
+	CHECK(m.hw.dma_allocs == allocs + 1); /* only the fence page */
+	CHECK(vm->sem_external && vm->sem_cpu == page && !vm->sem_dma.va);
+	for (uint32_t i = 0; i < TINYNV_VK_SEM_SLOTS; i++)
+		CHECK(page[i] == 0);
+	for (uint32_t i = 0; i < NP; i++)
+		expect_page(mm, vm->root_page_table, TINYNV_VK_SEM_VA + i * 0x1000ull, iova[i],
+		            leaf_lv(mm));
+	expect_page(mm, vm->root_page_table, TINYNV_VK_FENCE_VA, vm->fence_dma.pages[0],
+	            leaf_lv(mm));
+	CHECK(vm->fence_dma.npages * 0x1000ull <= TINYNV_VK_FENCE_VA_BYTES);
+
+	uint32_t s = 0, n = 0;
+	while (tinynv_vk_vm_sem_alloc(vm, 3, &s) == TINYNV_OK)
+		n++;
+	CHECK(n == TINYNV_VK_SEM_SLOTS && page[TINYNV_VK_SEM_SLOTS - 1u] == 3);
+	CHECK(tinynv_vk_sem_write(vm, 9, 77) == TINYNV_OK && page[9] == 77);
+	void *cpu = NULL;
+	size_t bytes = 0;
+	uint32_t slots = 0;
+	CHECK(tinynv_vk_vm_sem_info(vm, &cpu, &bytes, &slots) == TINYNV_OK);
+	CHECK(cpu == page && bytes == TINYNV_VK_SEM_PAGE_BYTES && slots == TINYNV_VK_SEM_SLOTS);
+
+	/* tear-down frees the fence page and leaves the caller's page alone */
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	CHECK(m.hw.dma_frees == frees + 1);
+	CHECK(page[9] == 77);
+	CHECK(!mm->wedged);
+
+	/* a tear-down the MMU does not confirm: the page may still be reached, and the caller is told */
+	vm = fake_vm_with(&m, page, iova);
+	tinynv_dma_t fence = vm->fence_dma;
+	const uint64_t leaked = mm->leaked_bytes;
+	m.hw.stall = 1;
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER);
+	m.hw.stall = 0;
+	CHECK(mm->wedged == 1);
+	CHECK(mm->leaked_bytes >= leaked + TINYNV_VK_SEM_PAGE_BYTES + fence.size);
+	CHECK(m.hw.dma_frees == frees + 1); /* the fence page is kept too */
+	mock_dma_free(&m.pci, &fence);
+	free(page);
 	mock_gpu_fini(&m);
 }
 
@@ -846,7 +923,7 @@ static void test_strict_geq_encoding(void)
 /* What a finished GPU leaves behind: every fence released, every entry consumed. */
 static void gpu_retire(mock_gpu_t *m, tinynv_vk_chan_t *ch, int advance_get)
 {
-	tinynv_vk_vm_sem_write(ch->vm, ch->fence_slot, ch->fence_seq);
+	tinynv_vk_vm_fence_write(ch->vm, ch->fence_slot, ch->fence_seq);
 	if (advance_get)
 		nv_wr32(&m->g->dev.vram, ch->gpget_paddr, (uint32_t)(ch->put % ch->entries));
 }
@@ -911,7 +988,8 @@ static void test_vk_sem_slots_and_va_layout(void)
 	assert(TINYNV_VK_VA_START == (4ull << 20));
 	assert(TINYNV_VK_VA_END == (1ull << 39));
 	assert(TINYNV_VK_SEM_VA >= TINYNV_VK_VA_END);
-	assert(TINYNV_VK_CHAN_VA_BASE >= TINYNV_VK_SEM_VA + TINYNV_VK_SEM_PAGE_BYTES);
+	assert(TINYNV_VK_FENCE_VA == TINYNV_VK_SEM_VA + TINYNV_VK_SEM_PAGE_BYTES);
+	assert(TINYNV_VK_CHAN_VA_BASE >= TINYNV_VK_FENCE_VA + TINYNV_VK_FENCE_VA_BYTES);
 	assert(TINYNV_VK_GLOBAL_CTX_VA >=
 	       TINYNV_VK_CHAN_VA_BASE + TINYNV_VK_MAX_CHANS * TINYNV_VK_CHAN_VA_STRIDE);
 	assert(TINYNV_VK_GLOBAL_CTX_VA % (2ull << 20) == 0);
@@ -1188,8 +1266,8 @@ static void test_chan_close_latch(void)
 	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_INVALID);
 	CHECK(tinynv_vk_chan_close(ch) == TINYNV_ERR_INVALID);
 	CHECK(m.hw.doorbells == doorbells && ch->fence_seq == seq);
-	tinynv_vk_vm_sem_write(vm, fence_slot,
-	                       seq); /* the work retires: the drain ends, the channel goes */
+	tinynv_vk_vm_fence_write(vm, fence_slot,
+	                         seq); /* the work retires: the drain ends, the channel goes */
 	CHECK(pthread_join(t, NULL) == 0);
 	CHECK(closer.rc == TINYNV_OK && vm->chan_slots == 0);
 
@@ -1462,6 +1540,8 @@ int main(void)
 	test_strict_geq_encoding();
 	test_lifetimes();
 	test_sem_slot_isolation();
+	test_external_sem_page(2);
+	test_external_sem_page(3);
 	test_error_codes();
 	test_gpfifo_ring_and_scratch_wrap();
 	test_teardown_wedges_on_unmap_failure();

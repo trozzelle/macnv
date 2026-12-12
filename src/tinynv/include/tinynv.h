@@ -249,7 +249,11 @@ const char* tinynv_status_str(tinynv_status_t);
 //   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit,
 //     and once tinynv_vk_chan_close has begun, submit, sync and close on that channel are refused until it returns.
 //   - Semaphore slots: only slots returned by tinynv_vk_sem_create and not yet destroyed may be read, written,
-//     destroyed, waited on or signalled. The page's last 64 slots are the channels' own fences and are never handed out.
+//     destroyed, waited on or signalled. Every slot of the 16 KiB page is a client slot; the channels' own fences live
+//     on a separate page the driver never hands out.
+//   - A semaphore page passed to tinynv_vk_vm_open_with_sem_pages stays the caller's, and the caller keeps it
+//     allocated and reachable by the GPU until tinynv_vk_vm_close returns TINYNV_OK. When the open or the close
+//     returns TINYNV_ERR_DRIVER the GPU may still reach the page: it must never be reused.
 // New VRAM BOs read as zero.
 #define TINYNV_VK_ENGINE_COPY    (1u << 0)
 #define TINYNV_VK_ENGINE_2D      (1u << 1)
@@ -299,6 +303,10 @@ tinynv_status_t tinynv_vk_get_info(tinynv_device_t, tinynv_vk_info_t *out);
 uint64_t tinynv_vk_ptimer_ns(tinynv_device_t);
 
 tinynv_status_t tinynv_vk_vm_open(tinynv_device_t, tinynv_vk_vm_handle_t *out);
+// A VM whose semaphore page is the caller's: sem_cpu (8-byte aligned) and its 16 KiB as n_4k_pages (4) 4 KiB pages at
+// the DMA addresses sem_iova_4k. The page is cleared, and its slots are what tinynv_vk_sem_create hands out.
+tinynv_status_t tinynv_vk_vm_open_with_sem_pages(tinynv_device_t, void *sem_cpu, const uint64_t *sem_iova_4k,
+                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out);
 tinynv_status_t tinynv_vk_vm_close(tinynv_vk_vm_handle_t vm);
 tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, size_t *bytes_out,
                                      uint32_t *slots_out);

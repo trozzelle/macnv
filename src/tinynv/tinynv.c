@@ -1609,7 +1609,7 @@ tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
   out->va_end = TINYNV_VK_VA_END;
   out->max_push = TINYNV_VK_RING_ENTRIES - 4u;
   out->sem_va = TINYNV_VK_SEM_VA;
-  out->sem_slots = TINYNV_VK_USER_SEM_SLOTS;
+  out->sem_slots = TINYNV_VK_SEM_SLOTS;
   pthread_mutex_unlock(&g_lock);
   uint64_t free_b = 0, total_b = 0;
   if (tinynv_mem_info(d, &free_b, &total_b) == TINYNV_OK) {
@@ -1640,11 +1640,16 @@ static void vk_relax(void *arg) {
 }
 
 tinynv_status_t tinynv_vk_vm_open(tinynv_device_t d, tinynv_vk_vm_handle_t *out) {
+  return tinynv_vk_vm_open_with_sem_pages(d, NULL, NULL, 0, out);
+}
+
+tinynv_status_t tinynv_vk_vm_open_with_sem_pages(tinynv_device_t d, void *sem_cpu, const uint64_t *sem_iova_4k,
+                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out) {
   if (!d || !out) return TINYNV_ERR_INVALID;
   if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
   if (booted(d)) return TINYNV_ERR_DRIVER;
   pthread_mutex_lock(&g_lock);
-  int rc = tinynv_vk_vm_create(&d->gpu, out);
+  int rc = tinynv_vk_vm_create(&d->gpu, sem_cpu, sem_iova_4k, n_4k_pages, out);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
@@ -1662,7 +1667,7 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
   if (!vm) return TINYNV_ERR_INVALID;
   if (cpu_out) *cpu_out = vm->sem_cpu;
   if (bytes_out) *bytes_out = TINYNV_VK_SEM_PAGE_BYTES;
-  if (slots_out) *slots_out = TINYNV_VK_USER_SEM_SLOTS;
+  if (slots_out) *slots_out = TINYNV_VK_SEM_SLOTS;
   return TINYNV_OK;
 }
 
