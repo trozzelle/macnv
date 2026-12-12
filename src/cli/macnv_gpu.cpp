@@ -166,16 +166,22 @@ std::string current_cwd()
 	return "/";
 }
 
-/* Job records persist as JSON, which only carries well-formed UTF-8 strings. */
-bool job_strings_are_utf8(const std::vector<std::string> &argv, const std::string &label)
+/*
+ * Job records persist as JSON, which only carries well-formed UTF-8 strings. Returns the first
+ * field that is not valid UTF-8, or nullptr.
+ */
+const char *non_utf8_job_field(const std::vector<std::string> &argv, const std::string &label,
+                               const std::string &cwd)
 {
-	if (!is_valid_utf8(label))
-		return false;
 	for (const auto &a : argv) {
 		if (!is_valid_utf8(a))
-			return false;
+			return "command";
 	}
-	return true;
+	if (!is_valid_utf8(label))
+		return "--label";
+	if (!is_valid_utf8(cwd))
+		return "current directory";
+	return nullptr;
 }
 
 bool parse_u32_strict(const std::string &s, uint32_t &out)
@@ -1209,9 +1215,12 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 	}
 	if (label.empty())
 		label = basename_of(cmd_argv[0]);
-	if (!job_strings_are_utf8(cmd_argv, label)) {
+	const std::string cwd = current_cwd();
+	if (const char *field = non_utf8_job_field(cmd_argv, label, cwd)) {
 		std::fprintf(stderr,
-		             "macnv gpu run: the command and --label must be valid UTF-8\n");
+		             "macnv gpu run: the %s must be valid UTF-8 (job records are stored "
+		             "as JSON)\n",
+		             field);
 		return 2;
 	}
 
@@ -1234,7 +1243,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 			job.mode = GpuJobMode::Sync;
 			job.status = GpuJobStatus::Queued;
 			job.label = label;
-			job.cwd = current_cwd();
+			job.cwd = cwd;
 			job.argv = cmd_argv;
 			job.worker_pid = my_pid;
 			job.worker_start_us = gpu_process_start_us(my_pid);
@@ -1472,9 +1481,12 @@ int cmd_gpu_submit(const InstallPaths &paths, const std::vector<std::string> &ar
 	}
 	if (label.empty())
 		label = basename_of(cmd_argv[0]);
-	if (!job_strings_are_utf8(cmd_argv, label)) {
+	const std::string cwd = current_cwd();
+	if (const char *field = non_utf8_job_field(cmd_argv, label, cwd)) {
 		std::fprintf(stderr,
-		             "macnv gpu submit: the command and --label must be valid UTF-8\n");
+		             "macnv gpu submit: the %s must be valid UTF-8 (job records are stored "
+		             "as JSON)\n",
+		             field);
 		return 2;
 	}
 
@@ -1633,7 +1645,7 @@ int cmd_gpu_submit(const InstallPaths &paths, const std::vector<std::string> &ar
 	job.mode = GpuJobMode::Async;
 	job.status = GpuJobStatus::Queued;
 	job.label = label;
-	job.cwd = current_cwd();
+	job.cwd = cwd;
 	job.argv = cmd_argv;
 	job.worker_pid = worker_pid;
 	/* The worker blocks on go_pipe until this record is saved, so it is alive here. */
@@ -2071,6 +2083,11 @@ int cmd_gpu_pause(const std::vector<std::string> &args, const GpuPlatformOps &op
 	std::string err;
 	if (parse_gpu_device_spec(device_spec, mask, err) != 0) {
 		std::fprintf(stderr, "macnv gpu pause: %s\n", err.c_str());
+		return 2;
+	}
+	if (!is_valid_utf8(reason)) {
+		std::fprintf(stderr, "macnv gpu pause: --reason must be valid UTF-8 (the scheduler "
+		                     "state is stored as JSON)\n");
 		return 2;
 	}
 

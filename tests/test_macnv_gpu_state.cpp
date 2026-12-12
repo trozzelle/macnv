@@ -624,6 +624,19 @@ void test_json_roundtrip_and_atomic_persistence()
 	assert(save_gpu_sched_state_file_atomic(retry_state, orig, err) == 0);
 	assert(load_gpu_sched_state_file(retry_state, loaded, err) == 0);
 
+	/*
+	 * A job started from a directory whose name is not UTF-8 (possible on non-APFS volumes)
+	 * is refused, so state.json never holds JSON the parser rejects.
+	 */
+	GpuSchedState bad_cwd = orig;
+	auto jc = make_queued_job(bad_cwd, kGpuDevCuda, 704, true, GpuJobMode::Sync, "latin1");
+	jc.cwd = "/Volumes/ext/caf\xe9";
+	bad_cwd.queue.push_back(jc);
+	assert(save_gpu_sched_state_file_atomic(retry_state, bad_cwd, err) == -EILSEQ);
+	assert(err.find("UTF-8") != std::string::npos);
+	assert(load_gpu_sched_state_file(retry_state, loaded, err) == 0);
+	assert(loaded.next_job_id == orig.next_job_id && loaded.queue.size() == orig.queue.size());
+
 	rm_rf(root);
 	std::printf("  [PASS] json_roundtrip_and_atomic_persistence\n");
 }
@@ -786,6 +799,11 @@ void test_cli_stale_pid_queue_and_clean()
 
 	assert(run_gpu(root, {"clean", "--keep", "51", "--state-dir", state_dir}).rc == 2);
 	assert(run_gpu(root, {"queue", "--bogus", "--state-dir", state_dir}).rc == 2);
+	/* A pause reason that is not UTF-8 is refused and leaves the state untouched. */
+	assert(run_gpu(root, {"pause", "metal", "--reason", "hot\xff", "--state-dir", state_dir})
+	               .rc == 2);
+	assert(load_gpu_sched_state_file(state_dir + "/state.json", st, err) == 0);
+	assert(!st.metal_pause.paused && st.queue.size() == 1u);
 
 	/* Cancelling the waiter empties the queue. */
 	c = run_gpu(root, {"cancel", j_wait.id, "--state-dir", state_dir});

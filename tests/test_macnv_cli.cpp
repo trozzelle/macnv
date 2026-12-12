@@ -1127,14 +1127,18 @@ void test_service_plist_and_flags()
 
 	TempDir t("plist");
 	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
-	const std::string daemon = render_macnvd_plist(p, cfg, "/logs");
+	std::string daemon;
+	CHECK(render_macnvd_plist(p, cfg, "/logs", daemon, err) == 0, "render macnvd: %s",
+	      err.c_str());
 	CHECK(contains(daemon, "<string>com.macnv.macnvd</string>") &&
 	              contains(daemon, "<string>" + p.libexec_dir + "/macnvd</string>") &&
 	              contains(daemon, "<string>/tmp/a&amp;b.sock</string>") &&
 	              contains(daemon, "<string>pci:10de:2204</string>") &&
 	              contains(daemon, "<string>/logs/macnvd.log</string>"),
 	      "macnvd plist: %s", daemon.c_str());
-	const std::string llama = render_llama_server_plist(p, cfg, "/logs");
+	std::string llama;
+	CHECK(render_llama_server_plist(p, cfg, "/logs", llama, err) == 0, "render llama: %s",
+	      err.c_str());
 	CHECK(contains(llama, "<string>com.macnv.llama-server</string>") &&
 	              contains(llama, "<string>exec</string>") &&
 	              contains(llama, "<string>cuda</string>") &&
@@ -1144,8 +1148,6 @@ void test_service_plist_and_flags()
 	      "llama-server plist: %s", llama.c_str());
 	CHECK(xml_escape("<a&'\">") == "&lt;a&amp;&apos;&quot;&gt;", "xml_escape: %s",
 	      xml_escape("<a&'\">").c_str());
-	const std::string dirty = std::string("a\x01") + "b\tc\x7f";
-	CHECK(xml_escape(dirty) == "ab\tc", "xml_escape drops XML-invalid bytes");
 
 	/* ":PORT" stays on loopback; every interface needs an explicit 0.0.0.0. */
 	ServiceInstallConfig loop;
@@ -1161,8 +1163,10 @@ void test_service_plist_and_flags()
 	CHECK(parse_service_install_args({"--model", "./models/m.gguf"}, rel, err) == 0 &&
 	              rel.model_path == std::string(cwd) + "/models/m.gguf",
 	      "relative model resolved: %s", rel.model_path.c_str());
-	CHECK(contains(render_llama_server_plist(p, rel, "/logs"),
-	               "<string>" + std::string(cwd) + "/models/m.gguf</string>"),
+	std::string rel_plist;
+	CHECK(render_llama_server_plist(p, rel, "/logs", rel_plist, err) == 0 &&
+	              contains(rel_plist,
+	                       "<string>" + std::string(cwd) + "/models/m.gguf</string>"),
 	      "plist carries the absolute model path");
 
 	/* Values XML 1.0 cannot carry never reach a plist. */
@@ -1178,6 +1182,62 @@ void test_service_plist_and_flags()
 	}
 	CHECK(is_plist_safe_text("caf\xc3\xa9\ttab") && !is_plist_safe_text("nul\x01"),
 	      "is_plist_safe_text");
+
+	/*
+	 * The renderers validate every value they embed (inherited environment, install and log
+	 * paths, and configs built without the CLI parser), naming the source and never
+	 * rewriting or dropping bytes.
+	 */
+	auto rejects = [&err](int rc, const std::string &out, const char *source) {
+		return rc == -EINVAL && out.empty() && contains(err, source) &&
+		       contains(err, "plist");
+	};
+	{
+		ScopedEnv fw("MACNV_FW_DIR", "/fw\x01"
+		                             "dir");
+		std::string out;
+		CHECK(rejects(render_macnvd_plist(p, cfg, "/logs", out, err), out, "MACNV_FW_DIR"),
+		      "control character in MACNV_FW_DIR: %s", err.c_str());
+	}
+	{
+		ScopedEnv xdg("XDG_DATA_HOME", "/data/\xc3\x28");
+		std::string out;
+		CHECK(rejects(render_macnvd_plist(p, cfg, "/logs", out, err), out, "XDG_DATA_HOME"),
+		      "invalid UTF-8 in XDG_DATA_HOME: %s", err.c_str());
+	}
+	{
+		ScopedEnv hb("HOMEBREW_PREFIX", "/opt/brew\x1b");
+		std::string out;
+		CHECK(rejects(render_llama_server_plist(p, cfg, "/logs", out, err), out, "PATH"),
+		      "control character in PATH: %s", err.c_str());
+	}
+	{
+		std::string out;
+		CHECK(rejects(render_macnvd_plist(p, cfg, "/logs\xff", out, err), out,
+		              "log directory"),
+		      "invalid UTF-8 in the log directory: %s", err.c_str());
+		const InstallPaths bad_prefix =
+			resolve_install_paths_from_prefix(t.path() + "/pre\x7f"
+		                                                     "fix",
+		                                          "");
+		CHECK(rejects(render_llama_server_plist(bad_prefix, cfg, "/logs", out, err), out,
+		              "install prefix"),
+		      "DEL in the install prefix: %s", err.c_str());
+		ServiceInstallConfig direct = cfg;
+		direct.device_spec = "pci:\x01";
+		CHECK(rejects(render_macnvd_plist(p, direct, "/logs", out, err), out, "--device"),
+		      "unparsed --device: %s", err.c_str());
+		direct = cfg;
+		direct.model_path = "/m\xed\xa0\x80.gguf";
+		CHECK(rejects(render_llama_server_plist(p, direct, "/logs", out, err), out,
+		              "--model"),
+		      "surrogate in --model: %s", err.c_str());
+		direct = cfg;
+		direct.extra_server_args = {"-c", "bad\xc0\x80"};
+		CHECK(rejects(render_llama_server_plist(p, direct, "/logs", out, err), out,
+		              "llama-server argument"),
+		      "overlong UTF-8 in a server argument: %s", err.c_str());
+	}
 	report("service_plist_and_flags");
 }
 

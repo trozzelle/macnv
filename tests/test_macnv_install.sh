@@ -20,7 +20,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/macnv_install_test.XXXXXX")"
-cleanup() { rm -rf "$TMP_ROOT"; }
+# Restore permissions first so refusal tests that lock directories never block the cleanup.
+cleanup() { chmod -R u+rwx "$TMP_ROOT" 2>/dev/null || true; rm -rf "$TMP_ROOT"; }
 trap cleanup EXIT
 
 fail() {
@@ -262,6 +263,18 @@ grep -q "Repository: trozzelle/macnv" <<<"$rel_dry_tmpl" || fail "unrendered ins
 grep -q "macnv-0.2.0-macos-arm64.tar.gz" <<<"$rel_dry_tmpl" || fail "install-release.sh --version not honored"
 grep -q "Prefix:     $TMP_ROOT/rp" <<<"$rel_dry_tmpl" || fail "install-release.sh --prefix not honored"
 grep -q "disabled (--no-symlink)" <<<"$rel_dry_tmpl" || fail "install-release.sh --no-symlink not honored"
+# Every network call in the release installer, including the latest-release lookup, is bounded.
+untimed_curl="$(grep -n '/usr/bin/curl' "$ROOT/scripts/install-release.sh" |
+  grep -vE -- '--connect-timeout [0-9]+ --max-time [0-9]+' || true)"
+[[ -z "$untimed_curl" ]] || fail "install-release.sh curl calls without timeouts: $untimed_curl"
+
+# Paths and SHA-256 digests of every entry below $1 (restricted to $2... when given).
+tree_digest() {
+  local dir="$1"
+  shift
+  (cd "$dir" && find "${@:-.}" -print | LC_ALL=C sort &&
+    find "${@:-.}" -type f -exec shasum -a 256 {} + | LC_ALL=C sort)
+}
 
 REL_BIN="$TMP_ROOT/rel_bin"
 mkdir -p "$TMP_ROOT/rel_cwd" "$REL_BIN" "$TMP_ROOT/dummy_dir"
@@ -282,12 +295,38 @@ REL_PREFIX="$TMP_ROOT/rel_cwd/rel_prefix"
 [[ ! -e "$TMP_ROOT/dummy_dir/macnv" ]] || fail "ln -sfn followed existing directory symlink"
 grep -q "$REL_VER" <<<"$("$REL_BIN/macnv")" || fail "installed release binary output mismatch"
 printf 'stale\n' > "$REL_PREFIX/share/macnv/stale-file"
+# User state inside the prefix (recipe apps, CUDA headers) survives an upgrade byte for byte.
+mkdir -p "$REL_PREFIX/apps/llama/bin" "$REL_PREFIX/share/macnv/cuda-sysroot/include"
+printf '#!/bin/sh\necho llama-server\n' > "$REL_PREFIX/apps/llama/bin/llama-server"
+chmod +x "$REL_PREFIX/apps/llama/bin/llama-server"
+printf '/* cuda_runtime.h */\n' > "$REL_PREFIX/share/macnv/cuda-sysroot/include/cuda_runtime.h"
+user_state_before="$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)"
 MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
   sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/macnv" ]] || fail "in-place upgrade lost bin/macnv"
-[[ ! -e "$REL_PREFIX/share/macnv/stale-file" ]] || fail "upgrade must replace the old macnv prefix wholesale"
+[[ ! -e "$REL_PREFIX/share/macnv/stale-file" ]] || fail "upgrade must replace the old macnv SDK files"
+[[ "$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)" == "$user_state_before" ]] ||
+  fail "upgrade must preserve apps/ and share/macnv/cuda-sysroot/ byte for byte"
+[[ -x "$REL_PREFIX/apps/llama/bin/llama-server" ]] || fail "upgrade dropped the llama-server executable bit"
 if ls -d "$REL_PREFIX".bak.* "$REL_PREFIX".tmp.* >/dev/null 2>&1; then
   fail "upgrade left a backup or staging directory behind"
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  # A failure while carrying user state (an unwritable share/macnv) restores the old prefix intact.
+  prefix_before="$(tree_digest "$REL_PREFIX")"
+  chmod 555 "$REL_PREFIX/share/macnv"
+  if carry_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+    sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --no-symlink --no-register 2>&1)"; then
+    fail "install-release.sh must fail when user state cannot be carried over: $carry_out"
+  fi
+  chmod 755 "$REL_PREFIX/share/macnv"
+  grep -q "keeping the previous installation" <<<"$carry_out" ||
+    fail "expected a carry-over failure, got: $carry_out"
+  [[ "$(tree_digest "$REL_PREFIX")" == "$prefix_before" ]] ||
+    fail "failed upgrade must restore the previous installation, including user state"
+  if ls -d "$REL_PREFIX".bak.* "$REL_PREFIX".tmp.* >/dev/null 2>&1; then
+    fail "failed upgrade left a backup or staging directory behind"
+  fi
 fi
 
 # The installer never replaces a directory that is not a macnv installation: an arbitrary
@@ -296,12 +335,12 @@ assert_refused_untouched() {
   local what="$1" dir="$2" out
   shift 2
   local before after
-  before="$(cd "$dir" && find . -print | LC_ALL=C sort && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)"
+  before="$(tree_digest "$dir")"
   if out="$("$@" 2>&1)"; then
     fail "install-release.sh replaced $what: $out"
   fi
   grep -q "refusing" <<<"$out" || fail "install-release.sh gave no refusal for $what: $out"
-  after="$(cd "$dir" && find . -print | LC_ALL=C sort && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)"
+  after="$(tree_digest "$dir")"
   [[ "$before" == "$after" ]] || fail "install-release.sh modified $what"
   if ls -d "$dir".bak.* "$dir".tmp.* >/dev/null 2>&1; then
     fail "install-release.sh left staging next to $what"
@@ -334,6 +373,28 @@ assert_refused_untouched "the home directory" "$FAKE_HOME" \
   env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/" --no-symlink --no-register
 if sh "$RENDERED_INSTALL" --prefix /usr/local --dry-run >/dev/null 2>&1; then
   fail "install-release.sh must refuse a shared system prefix"
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  # A directory the installer cannot list is never mistaken for an empty one.
+  LOCKED_PREFIX="$TMP_ROOT/locked-prefix"
+  LOCKED_TMP="$TMP_ROOT/locked_tmp"
+  mkdir -p "$LOCKED_PREFIX" "$LOCKED_TMP"
+  printf 'precious\n' > "$LOCKED_PREFIX/data"
+  chmod 000 "$LOCKED_PREFIX"
+  if locked_out="$(TMPDIR="$LOCKED_TMP" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+    sh "$RENDERED_INSTALL" --prefix "$LOCKED_PREFIX" --no-symlink --no-register 2>&1)"; then
+    chmod 755 "$LOCKED_PREFIX"
+    fail "install-release.sh replaced an unreadable directory: $locked_out"
+  fi
+  chmod 755 "$LOCKED_PREFIX"
+  grep -q "cannot read existing directory" <<<"$locked_out" ||
+    fail "expected an unreadable-directory refusal, got: $locked_out"
+  [[ "$(ls -A "$LOCKED_PREFIX")" == "data" && "$(cat "$LOCKED_PREFIX/data")" == "precious" ]] ||
+    fail "install-release.sh modified an unreadable directory"
+  [[ -z "$(ls -A "$LOCKED_TMP")" ]] || fail "install-release.sh downloaded before refusing an unreadable directory"
+  if ls -d "$LOCKED_PREFIX".bak.* "$LOCKED_PREFIX".tmp.* >/dev/null 2>&1; then
+    fail "install-release.sh left staging next to an unreadable directory"
+  fi
 fi
 EMPTY_PREFIX="$TMP_ROOT/empty-prefix"
 mkdir -p "$EMPTY_PREFIX"

@@ -72,7 +72,7 @@ macnv setup
 curl -fsSL https://github.com/trozzelle/macnv/releases/latest/download/install.sh | sh
 ```
 
-It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`, and registers `~/.config/macnv/sdk.json`. Pass `sh -s -- --prefix /path --version X.Y.Z` to customize, `--no-register` to skip discovery registration, or `--dry-run` to preview.
+It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`, and registers `~/.config/macnv/sdk.json`. Re-running it upgrades the prefix in place and keeps installed recipe apps (`apps/`) and CUDA headers (`share/macnv/cuda-sysroot/`). Pass `sh -s -- --prefix /path --version X.Y.Z` to customize, `--no-register` to skip discovery registration, or `--dry-run` to preview.
 
 **From source:**
 

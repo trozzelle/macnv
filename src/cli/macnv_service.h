@@ -46,8 +46,8 @@ struct ServiceInstallConfig {
 };
 
 /*
- * Escape XML special characters for Apple plist string values. Bytes XML 1.0 cannot carry
- * (C0 controls other than TAB/LF/CR, and DEL) are dropped.
+ * Escape XML special characters for Apple plist string values. Values are never altered
+ * otherwise: check them with is_plist_safe_text() first (the render_* functions do).
  */
 std::string xml_escape(std::string_view s);
 
@@ -65,11 +65,15 @@ bool path_is_external_volume(std::string_view path);
 int parse_service_install_args(const std::vector<std::string> &args, ServiceInstallConfig &cfg,
                                std::string &err);
 
-/* Render launchd property list XML for each managed LaunchAgent. */
-std::string render_macnvd_plist(const InstallPaths &paths, const ServiceInstallConfig &cfg,
-                                const std::string &logs_dir);
-std::string render_llama_server_plist(const InstallPaths &paths, const ServiceInstallConfig &cfg,
-                                      const std::string &logs_dir);
+/*
+ * Render launchd property list XML for each managed LaunchAgent into out. Returns 0, or -EINVAL
+ * with err naming the first value (option, inherited environment variable, install or log path)
+ * that holds control characters or invalid UTF-8 a plist cannot carry.
+ */
+int render_macnvd_plist(const InstallPaths &paths, const ServiceInstallConfig &cfg,
+                        const std::string &logs_dir, std::string &out, std::string &err);
+int render_llama_server_plist(const InstallPaths &paths, const ServiceInstallConfig &cfg,
+                              const std::string &logs_dir, std::string &out, std::string &err);
 
 /* CLI handlers: `macnv service <subcmd>` and top-level `macnv logs`. */
 int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args);

@@ -126,7 +126,13 @@ check_existing_prefix() {
   if [ ! -d "$PREFIX" ]; then
     die "--prefix '$PREFIX' exists and is not a directory; refusing to replace it"
   fi
-  if [ -z "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
+  # A directory that cannot be listed is never assumed empty.
+  if [ ! -r "$PREFIX" ] || [ ! -x "$PREFIX" ]; then
+    die "cannot read existing directory '$PREFIX'; refusing to replace it (check its permissions)"
+  fi
+  _entries="$(ls -A "$PREFIX")" ||
+    die "cannot list existing directory '$PREFIX'; refusing to replace it"
+  if [ -z "$_entries" ]; then
     return 0
   fi
   if is_source_checkout "$PREFIX"; then
@@ -179,7 +185,7 @@ if [ -z "$VERSION" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     VERSION="latest"
   else
-    _latest_url="$(/usr/bin/curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${MACNV_REPO}/releases/latest")" ||
+    _latest_url="$(/usr/bin/curl -fsSLI --connect-timeout 15 --max-time 60 -o /dev/null -w '%{url_effective}' "https://github.com/${MACNV_REPO}/releases/latest")" ||
       die "failed to resolve latest release for ${MACNV_REPO}"
     _latest_tag="${_latest_url##*/}"
     case "$_latest_url" in
@@ -226,12 +232,33 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+# User state that lives inside the prefix but never ships in the release archive: recipe apps
+# ('macnv app install') and the CUDA header sysroot ('macnv runtime install cuda-headers').
+# An upgrade carries these from the old prefix into the new one.
+PRESERVED_PATHS="apps share/macnv/cuda-sysroot"
+
 WORK_DIR=""
 STAGE_DIR=""
 BACKUP_DIR=""
+CARRIED=""
+# Move carried user state from the stage back into the backup so a rollback restores it.
+return_carried() {
+  _rc=0
+  for _rel in $CARRIED; do
+    if [ -e "${STAGE_DIR}/${_rel}" ] || [ -L "${STAGE_DIR}/${_rel}" ]; then
+      mv "${STAGE_DIR}/${_rel}" "${BACKUP_DIR}/${_rel}" || _rc=1
+    fi
+  done
+  CARRIED=""
+  return "$_rc"
+}
 cleanup() {
   if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR"
+  fi
+  if [ -n "$CARRIED" ] && [ -n "$STAGE_DIR" ] && ! return_carried; then
+    printf 'macnv-install: error: could not restore user files; they remain in %s\n' "$STAGE_DIR" >&2
+    STAGE_DIR=""
   fi
   if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR"
@@ -244,7 +271,9 @@ cleanup() {
     fi
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/macnv-install.XXXXXX")"
 ARCHIVE_PATH="${WORK_DIR}/${ARCHIVE_NAME}"
@@ -287,6 +316,11 @@ fi
 if ! is_macnv_prefix "$STAGE_DIR"; then
   die "extracted archive is missing share/macnv/VERSION and libexec/macnv/macnvd"
 fi
+for _rel in $PRESERVED_PATHS; do
+  if [ -e "${STAGE_DIR}/${_rel}" ] || [ -L "${STAGE_DIR}/${_rel}" ]; then
+    die "extracted archive unexpectedly contains ${_rel}"
+  fi
+done
 
 # Re-check after resolving the parent directory (PREFIX may now name a different path).
 check_existing_prefix
@@ -295,7 +329,20 @@ if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
   rm -rf "$BACKUP_DIR"
   mv "$PREFIX" "$BACKUP_DIR"
 fi
+# Carry user state into the new tree; any failure rolls back to the untouched old prefix.
+if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+  for _rel in $PRESERVED_PATHS; do
+    if [ -e "${BACKUP_DIR}/${_rel}" ] || [ -L "${BACKUP_DIR}/${_rel}" ]; then
+      mkdir -p "$(dirname "${STAGE_DIR}/${_rel}")" ||
+        die "failed to prepare ${_rel} in the new installation; keeping the previous installation"
+      mv "${BACKUP_DIR}/${_rel}" "${STAGE_DIR}/${_rel}" ||
+        die "failed to carry ${_rel} into the new installation; keeping the previous installation"
+      CARRIED="${CARRIED} ${_rel}"
+    fi
+  done
+fi
 mv "$STAGE_DIR" "$PREFIX"
+CARRIED=""
 STAGE_DIR=""
 if [ -n "$BACKUP_DIR" ] && { [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; }; then
   rm -rf "$BACKUP_DIR"

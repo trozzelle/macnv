@@ -16,11 +16,13 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <initializer_list>
 #include <poll.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 namespace macnv::cli
 {
@@ -212,6 +214,26 @@ int64_t monotonic_ms()
 bool is_xml_forbidden_byte(unsigned char c)
 {
 	return (c < 0x20u && c != '\t' && c != '\n' && c != '\r') || c == 0x7fu;
+}
+
+std::string plist_unsafe_error(std::string_view what)
+{
+	return std::string(what) +
+	       " contains control characters or invalid UTF-8 that a LaunchAgent plist cannot hold";
+}
+
+/* True when every named value can be carried by a plist; otherwise err names the first one. */
+bool plist_values_safe(
+	std::initializer_list<std::pair<std::string_view, std::string_view>> named_values,
+	std::string &err)
+{
+	for (const auto &[what, value] : named_values) {
+		if (!is_plist_safe_text(value)) {
+			err = plist_unsafe_error(what);
+			return false;
+		}
+	}
+	return true;
 }
 
 bool path_exists(const std::string &path)
@@ -497,8 +519,6 @@ std::string xml_escape(std::string_view s)
 	std::string out;
 	out.reserve(s.size());
 	for (char c : s) {
-		if (is_xml_forbidden_byte(static_cast<unsigned char>(c)))
-			continue;
 		switch (c) {
 		case '&':
 			out += "&amp;";
@@ -662,9 +682,7 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 
 	/* Every value lands in a LaunchAgent plist: refuse what XML 1.0 cannot represent. */
 	auto plist_unsafe = [&err](const std::string &what) {
-		err = what +
-		      " contains control characters or invalid UTF-8 that a LaunchAgent plist "
-		      "cannot hold";
+		err = plist_unsafe_error(what);
 		return -EINVAL;
 	};
 	if (!is_plist_safe_text(cfg.socket_path))
@@ -693,9 +711,10 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 	return 0;
 }
 
-std::string render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfig &cfg,
-                                const std::string &logs_dir)
+int render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfig &cfg,
+                        const std::string &logs_dir, std::string &out, std::string &err)
 {
+	err.clear();
 	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label = kMacnvdServiceLabel;
@@ -704,8 +723,18 @@ std::string render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInst
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path = logs_dir + "/macnvd.log";
+	const std::string macnvd_bin = find_libexec_binary(paths, "macnvd");
+	if (!plist_values_safe(
+		    {{"the install prefix", spec.working_dir},
+	             {"the macnvd path", macnvd_bin},
+	             {"PATH (from HOMEBREW_PREFIX or the install prefix)", spec.launch_path},
+	             {"the log directory", logs_dir},
+	             {"--socket", cfg.socket_path},
+	             {"--device", cfg.device_spec}},
+		    err))
+		return -EINVAL;
 	spec.program_args = {
-		find_libexec_binary(paths, "macnvd"),
+		macnvd_bin,
 		"--socket",
 		cfg.socket_path,
 		"--slabs",
@@ -730,15 +759,23 @@ std::string render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInst
 	for (const char *name :
 	     {"MACNV_FW_DIR", "MACNV_DEVICE", "MACNV_POWER_CONFIG", "MACNV_LOCK_PATH",
 	      "MACNV_KERNEL_DIR", "TINYNV_SOCKET", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}) {
-		if (const char *val = std::getenv(name); val && val[0] != '\0')
-			spec.env_vars.emplace_back(name, val);
+		const char *val = std::getenv(name);
+		if (val == nullptr || val[0] == '\0')
+			continue;
+		if (!is_plist_safe_text(val)) {
+			err = plist_unsafe_error(std::string("environment variable ") + name);
+			return -EINVAL;
+		}
+		spec.env_vars.emplace_back(name, val);
 	}
-	return render_plist_xml(spec);
+	out = render_plist_xml(spec);
+	return 0;
 }
 
-std::string render_llama_server_plist(const InstallPaths &raw_paths,
-                                      const ServiceInstallConfig &cfg, const std::string &logs_dir)
+int render_llama_server_plist(const InstallPaths &raw_paths, const ServiceInstallConfig &cfg,
+                              const std::string &logs_dir, std::string &out, std::string &err)
 {
+	err.clear();
 	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label = kLlamaServerServiceLabel;
@@ -747,9 +784,24 @@ std::string render_llama_server_plist(const InstallPaths &raw_paths,
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path = logs_dir + "/llama-server.log";
-	spec.env_vars.emplace_back("MACNV_SOCKET", cfg.socket_path);
-
 	const std::string macnv_bin = macnv_cli_binary_path(paths);
+	const std::string server_bin = llama_server_binary_path(paths);
+	if (!plist_values_safe(
+		    {{"the install prefix", spec.working_dir},
+	             {"the macnv path", macnv_bin},
+	             {"the llama-server path", server_bin},
+	             {"PATH (from HOMEBREW_PREFIX or the install prefix)", spec.launch_path},
+	             {"the log directory", logs_dir},
+	             {"--socket", cfg.socket_path},
+	             {"--model", cfg.model_path},
+	             {"--host", cfg.listen_host}},
+		    err))
+		return -EINVAL;
+	for (const auto &extra : cfg.extra_server_args) {
+		if (!plist_values_safe({{"a llama-server argument", extra}}, err))
+			return -EINVAL;
+	}
+	spec.env_vars.emplace_back("MACNV_SOCKET", cfg.socket_path);
 	spec.program_args = {
 		"/bin/sh",
 		"-c",
@@ -762,7 +814,7 @@ std::string render_llama_server_plist(const InstallPaths &raw_paths,
 		"exec",
 		"cuda",
 		"--",
-		llama_server_binary_path(paths),
+		server_bin,
 		"--model",
 		cfg.model_path,
 		"--host",
@@ -772,7 +824,8 @@ std::string render_llama_server_plist(const InstallPaths &raw_paths,
 	};
 	for (const auto &extra : cfg.extra_server_args)
 		spec.program_args.push_back(extra);
-	return render_plist_xml(spec);
+	out = render_plist_xml(spec);
+	return 0;
 }
 
 int cmd_logs(const InstallPaths & /*paths*/, const std::vector<std::string> &args)
@@ -922,6 +975,16 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 			}
 		}
 
+		/* Render both agents before touching launchd so a bad value leaves services as-is. */
+		std::string macnvd_plist;
+		std::string llama_plist;
+		if (render_macnvd_plist(paths, cfg, logs_dir, macnvd_plist, err) != 0 ||
+		    (cfg.server_kind == ServiceServerKind::LlamaServer &&
+		     render_llama_server_plist(paths, cfg, logs_dir, llama_plist, err) != 0)) {
+			std::fprintf(stderr, "macnv service install: %s\n", err.c_str());
+			return 1;
+		}
+
 		if (int rc = mkdir_p(agents_dir); rc != 0) {
 			std::fprintf(stderr, "macnv service install: cannot create %s: %s\n",
 			             agents_dir.c_str(), std::strerror(-rc));
@@ -936,12 +999,10 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 		for (const char *lbl : kServicesDown)
 			bootout_label(agents_dir, lbl);
 
-		if (install_agent(agents_dir, kMacnvdServiceLabel,
-		                  render_macnvd_plist(paths, cfg, logs_dir)) != 0)
+		if (install_agent(agents_dir, kMacnvdServiceLabel, macnvd_plist) != 0)
 			return 1;
 		if (cfg.server_kind == ServiceServerKind::LlamaServer) {
-			if (install_agent(agents_dir, kLlamaServerServiceLabel,
-			                  render_llama_server_plist(paths, cfg, logs_dir)) != 0)
+			if (install_agent(agents_dir, kLlamaServerServiceLabel, llama_plist) != 0)
 				return 1;
 		} else {
 			remove_label(agents_dir, kLlamaServerServiceLabel);
