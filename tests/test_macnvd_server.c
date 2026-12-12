@@ -4,18 +4,26 @@
  *   2. 0600 socket permissions + telemetry query
  *   3. macnv-stat --sm-arch / --json / offline exit code 1
  *   4. Client abrupt disconnect cleanup without leaking VRAM
+ *   5. Vulkan: a client waiting in VK_SYNC_WAIT never holds up another client, deferred and
+ *      timed-out waits answered by the loop, the semaphore page readable through its fd, and a
+ *      waiting client's abrupt disconnect releasing everything it held
  */
+#define MVK_NO_CUDA_MOCK
+#include "macnvd_vk_mock.h"
+
 #include "macnvd_cuda.h"
 #include "macnvd_server.h"
 #include "macnv/wire.h"
 
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -246,6 +254,56 @@ static int m_sensors(void *ctx, struct macnv_driver_sensors *s)
 	return 0;
 }
 
+static bool fd_readable(int fd)
+{
+	struct pollfd p = {.fd = fd, .events = POLLIN};
+
+	return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+}
+
+static void send_req(int fd, uint16_t op, uint32_t req_id, const void *p, uint32_t len)
+{
+	struct macnv_msg_hdr h = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = op,
+		.req_id = req_id,
+		.payload_len = len,
+	};
+	assert(macnv_wire_send(fd, &h, p, NULL, 0) == 0);
+}
+
+static int32_t recv_reply(int fd, uint16_t op, uint32_t req_id)
+{
+	struct macnv_msg_hdr h;
+	uint8_t *p = NULL;
+
+	assert(macnv_wire_recv(fd, &h, &p, NULL, NULL, 0) == 0);
+	free(p);
+	assert(h.op == op && h.req_id == req_id);
+	return h.status;
+}
+
+static void send_wait(int fd, uint32_t req_id, uint32_t sync, uint64_t value, uint64_t timeout)
+{
+	struct macnv_vk_sync_op e = {.sync_id = sync, .value = value};
+	struct macnv_vk_sync_wait_req w = {.count = 1, .timeout_ns = timeout};
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+
+	assert(macnv_wire_vk_pack_sync_wait(&w, &e, &buf, &len) == 0);
+	send_req(fd, MACNV_OP_VK_SYNC_WAIT, req_id, buf, len);
+	free(buf);
+}
+
+static uint64_t mono_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static void *srv_thread_fn(void *arg)
 {
 	struct macnvd_server *srv = (struct macnvd_server *)arg;
@@ -304,6 +362,9 @@ int main(void)
 	memset(&dcfg, 0, sizeof(dcfg));
 	struct macnvd_cuda_device *dev = NULL;
 	assert(macnvd_cuda_create(&ops, &dcfg, &dev) == 0);
+	mvk_init();
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&g_mvk_ops, dev, &vk) == 0);
 
 	int stop_pipe[2];
 	assert(pipe(stop_pipe) == 0);
@@ -313,6 +374,7 @@ int main(void)
 		.preacquired_lock_fd = -1,
 		.install_signal_handlers = false,
 		.stop_pipe_rd_fd = stop_pipe[0],
+		.vk = vk,
 	};
 	struct macnvd_server *srv = NULL;
 	assert(macnvd_server_create(dev, &scfg, &srv) == 0);
@@ -353,7 +415,78 @@ int main(void)
 	}
 	assert(gpu.live_allocs == 0);
 
-	/* 5. Verify build/macnv-stat if present */
+	/* 5. Vulkan: client A waits, client B is served meanwhile */
+	int va = -1, vb = -1;
+	assert(macnv_wire_connect(sockp, &va) == 0);
+	assert(macnv_wire_connect(sockp, &vb) == 0);
+	struct macnv_vk_dev_create_req dq = {0};
+	struct macnv_vk_dev_create_resp dr;
+	struct macnv_slab_desc sd;
+	int sem_fd = -1;
+	int32_t vst = -1;
+	assert(macnv_wire_call_slab(va, MACNV_OP_VK_DEV_CREATE, 1, &dq, sizeof(dq), &dr, sizeof(dr),
+	                            &sem_fd, &sd, &vst) == 0);
+	assert(vst == 0 && sem_fd >= 0 && sd.slab_id == dr.sem_slab_id);
+	struct macnv_vk_sync_create_req sq = {.vm_id = dr.vm_id};
+	uint8_t *resp = NULL;
+	uint32_t rlen = 0;
+	assert(macnv_wire_call(va, MACNV_OP_VK_SYNC_CREATE, 0, 2, &sq, sizeof(sq), &resp, &rlen,
+	                       &vst) == 0);
+	assert(vst == 0 && rlen == sizeof(struct macnv_vk_sync_create_resp));
+	struct macnv_vk_sync_create_resp sr;
+	memcpy(&sr, resp, sizeof(sr));
+	free(resp);
+	send_wait(va, 3, sr.sync_id, 1, MACNV_VK_TIMEOUT_INFINITE);
+	assert(macnv_wire_call(vb, MACNV_OP_PING, 0, 1, NULL, 0, NULL, NULL, &vst) == 0 &&
+	       vst == 0);
+	assert(macnv_wire_call(vb, MACNV_OP_CUDA_INFO, 0, 2, NULL, 0, &resp, &rlen, &vst) == 0);
+	assert(vst == 0 && rlen == sizeof(struct macnv_cuda_info_resp));
+	free(resp);
+	assert(macnv_wire_call(vb, MACNV_OP_VK_INFO, 0, 3, NULL, 0, &resp, &rlen, &vst) == 0);
+	assert(vst == 0 && rlen == sizeof(struct macnv_vk_info_resp));
+	free(resp);
+	assert(!fd_readable(va));
+	/* A's own signal, pipelined behind its wait, answers both: the signal first */
+	struct macnv_vk_sync_signal_req sg = {.sync_id = sr.sync_id, .value = 1};
+	send_req(va, MACNV_OP_VK_SYNC_SIGNAL, 4, &sg, sizeof(sg));
+	assert(recv_reply(va, MACNV_OP_VK_SYNC_SIGNAL, 4) == 0);
+	assert(recv_reply(va, MACNV_OP_VK_SYNC_WAIT, 3) == 0);
+	/* a timed wait is answered by the loop on its own */
+	const uint64_t t0 = mono_ms();
+	send_wait(va, 5, sr.sync_id, 100, 50ull * 1000000ull);
+	assert(recv_reply(va, MACNV_OP_VK_SYNC_WAIT, 5) == -MACNV_LX_ETIME);
+	const uint64_t took = mono_ms() - t0;
+	assert(took >= 40 && took < 2000);
+	/* the semaphore page reads without a request */
+	const uint8_t *map = mmap(NULL, sd.slab_size, PROT_READ, MAP_SHARED, sem_fd, 0);
+	assert(map != MAP_FAILED);
+	assert(((const volatile uint64_t *)(map + dr.sem_slab_offset))[sr.sem_slot] == 1u);
+	munmap((void *)map, sd.slab_size);
+	close(sem_fd);
+	/* A disconnects abruptly while waiting and holding a channel and BOs: all of it goes */
+	struct macnv_vk_chan_create_req cq = {.vm_id = dr.vm_id,
+	                                      .engine_mask = MACNV_VK_ENGINE_COPY};
+	assert(macnv_wire_call(va, MACNV_OP_VK_CHAN_CREATE, 0, 6, &cq, sizeof(cq), NULL, NULL,
+	                       &vst) == 0);
+	assert(vst == 0);
+	struct macnv_vk_bo_alloc_req bq = {
+		.vm_id = dr.vm_id, .flags = MACNV_VK_BO_VRAM, .size = 4096};
+	assert(macnv_wire_call(va, MACNV_OP_VK_BO_ALLOC, 0, 7, &bq, sizeof(bq), NULL, NULL, &vst) ==
+	       0);
+	assert(vst == 0);
+	send_wait(va, 8, sr.sync_id, 50, MACNV_VK_TIMEOUT_INFINITE);
+	assert(mvk_live_total() > 0);
+	close(va);
+	for (int i = 0; i < 200 && mvk_live_total() != 0; ++i) {
+		assert(macnv_wire_query_telemetry(sockp, &t) == 0);
+		usleep(10000);
+	}
+	assert(mvk_live_total() == 0);
+	assert(macnv_wire_call(vb, MACNV_OP_PING, 0, 4, NULL, 0, NULL, NULL, &vst) == 0 &&
+	       vst == 0);
+	close(vb);
+
+	/* 6. Verify build/macnv-stat if present */
 	if (access("build/macnv-stat", X_OK) == 0) {
 		char cmd[1024];
 		snprintf(cmd, sizeof(cmd), "./build/macnv-stat --socket '%s' --sm-arch", sockp);
@@ -378,7 +511,10 @@ int main(void)
 	close(stop_pipe[1]);
 
 	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
 	macnvd_cuda_destroy(dev);
+	assert(mvk_live_total() == 0);
+	mvk_fini();
 	assert(gpu.live_allocs == 0 && gpu.live_streams == 0);
 	assert(access(sockp, F_OK) != 0);
 

@@ -24,10 +24,12 @@
 struct macnvd_peer_slot {
 	int fd;
 	struct macnv_client *client;
+	struct macnvd_vk_client *vk;
 };
 
 struct macnvd_server {
 	struct macnvd_cuda_device *dev;
+	struct macnvd_vk_device *vk;
 	char sock_path[PATH_MAX];
 	int listen_fd;
 	int lock_fd;
@@ -255,6 +257,7 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 	if (!srv)
 		return -ENOMEM;
 	srv->dev = dev;
+	srv->vk = cfg->vk;
 	srv->listen_fd = -1;
 	srv->lock_fd = -1;
 	srv->stop_pipe_rd = cfg->stop_pipe_rd_fd;
@@ -323,6 +326,10 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 	if (idx >= srv->npeers)
 		return;
 	struct macnvd_peer_slot slot = srv->peers[idx];
+	/* Vulkan first: it gives its slab slices back before the CUDA client retains or releases
+	 * the connection's slabs. */
+	if (slot.vk)
+		macnvd_vk_client_destroy(slot.vk);
 	if (slot.client)
 		macnvd_cuda_client_destroy(slot.client);
 	if (slot.fd >= 0)
@@ -332,6 +339,12 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 		srv->peers[idx] = srv->peers[srv->npeers];
 	srv->peers[srv->npeers].fd = -1;
 	srv->peers[srv->npeers].client = NULL;
+	srv->peers[srv->npeers].vk = NULL;
+}
+
+static bool is_vk_op(uint16_t op)
+{
+	return op >= MACNV_OP_VK_INFO && op <= MACNV_OP_VK_TIMESTAMP;
 }
 
 static void handle_telemetry(struct macnvd_server *srv, int peer_fd,
@@ -405,7 +418,8 @@ int macnvd_server_run(struct macnvd_server *srv)
 			nfds++;
 		}
 
-		int prc = poll(pfds, nfds, -1);
+		/* With Vulkan work pending the loop wakes up to poll the semaphores it waits on. */
+		int prc = poll(pfds, nfds, srv->vk ? macnvd_vk_poll_timeout_ms(srv->vk) : -1);
 		if (prc < 0) {
 			if (errno == EINTR)
 				continue;
@@ -463,11 +477,25 @@ int macnvd_server_run(struct macnvd_server *srv)
 
 			if (hdr.op == MACNV_OP_TELEMETRY && !(hdr.flags & MACNV_FLAG_NOREPLY)) {
 				handle_telemetry(srv, srv->peers[pidx].fd, &hdr);
+			} else if (srv->vk && is_vk_op(hdr.op)) {
+				macnvd_vk_handle(srv->vk, srv->peers[pidx].fd,
+				                 &srv->peers[pidx].client, &srv->peers[pidx].vk,
+				                 &hdr, payload);
 			} else {
 				macnvd_cuda_handle(srv->dev, srv->peers[pidx].fd,
 				                   &srv->peers[pidx].client, &hdr, payload);
 			}
 			free(payload);
+		}
+
+		/* Queued binds whose waits were reached run, waits that are due are answered, and a
+		 * peer one of those answers could not reach is dropped. */
+		if (srv->vk) {
+			macnvd_vk_tick(srv->vk, macnvd_vk_now_ns());
+			for (int i = (int)srv->npeers - 1; i >= 0; --i) {
+				if (macnvd_vk_client_broken(srv->peers[i].vk))
+					drop_peer(srv, (uint32_t)i);
+			}
 		}
 	}
 

@@ -4,6 +4,7 @@
 #include "macnvd_cuda.h"
 #include "macnvd_server.h"
 #include "macnvd_tinynv.h"
+#include "macnvd_vk.h"
 #include "macnv/wire.h"
 #include "macnv_power_config.h"
 #include "macnvd_power.h"
@@ -184,6 +185,11 @@ int main(int argc, char **argv)
 		macnvd_cuda_set_power(dev, pwr);
 	}
 
+	struct macnvd_vk_device *vk = NULL;
+	rc = macnvd_vk_create(macnvd_tinynv_vk_ops(), dev, &vk);
+	if (rc != 0)
+		fprintf(stderr, "macnvd: Vulkan unavailable (status %d); serving CUDA only\n", rc);
+
 	struct macnvd_server_config scfg;
 	memset(&scfg, 0, sizeof(scfg));
 	scfg.socket_path = (sock_path && sock_path[0]) ? sock_path : MACNV_DEFAULT_SOCK_PATH;
@@ -191,6 +197,7 @@ int main(int argc, char **argv)
 	scfg.preacquired_lock_fd = lock_fd;
 	scfg.install_signal_handlers = true;
 	scfg.stop_pipe_rd_fd = -1;
+	scfg.vk = vk;
 
 	struct macnvd_server *srv = NULL;
 	rc = macnvd_server_create(dev, &scfg, &srv);
@@ -198,6 +205,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "macnvd: server setup failed on %s (%s)\n", scfg.socket_path,
 		        strerror(-rc));
 		macnvd_lock_release(lock_fd);
+		macnvd_vk_destroy(vk);
 		macnvd_cuda_set_power(dev, NULL);
 		macnvd_power_destroy(pwr);
 		macnvd_cuda_destroy(dev);
@@ -205,13 +213,15 @@ int main(int argc, char **argv)
 	}
 	struct macnv_cuda_info_resp info;
 	if (macnvd_cuda_get_info(dev, &info) == 0) {
-		fprintf(stderr, "macnvd: serving %s (sm_%u%u, %u SMs) on %s\n", info.name,
-		        info.cc_major, info.cc_minor, info.sm_count, scfg.socket_path);
+		fprintf(stderr, "macnvd: serving %s (sm_%u%u, %u SMs%s) on %s\n", info.name,
+		        info.cc_major, info.cc_minor, info.sm_count, vk ? ", Vulkan" : "",
+		        scfg.socket_path);
 	}
 
 	int run_rc = macnvd_server_run(srv);
 	fprintf(stderr, "macnvd: shutting down cleanly...\n");
 	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
 	macnvd_cuda_set_power(dev, NULL);
 	macnvd_power_destroy(pwr);
 	macnvd_cuda_destroy(dev);
