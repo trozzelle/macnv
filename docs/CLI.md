@@ -28,7 +28,7 @@ Run `macnv --help` or `macnv <command> --help` for the full option list of your 
 | `logs` | Show or follow service logs |
 | `runtime` | Install, list, or remove optional runtime components |
 | `nvcc` | Compile CUDA device code with `macnv-nvcc` |
-| `exec` | Run a command with the CUDA (`cuda`, `nv`) or Metal runtime environment configured |
+| `exec` | Run a command with the CUDA (`cuda`, `nv`) Metal, or Vulkan runtime environment configured |
 | `sdk` | Inspect SDK paths and status, and manage `sdk.json` discovery |
 | `app` | Manage opt-in applications (`llama`, `sd`) |
 | `version` | Print version and build ID (`--json` for machine output) |
@@ -91,6 +91,8 @@ macnv logs [macnvd|llama-server|all] [-n N] [-f]
 | `prefix` | `macnvd`, `macnv-stat`, `libmacnv_wire`, `libcuda`, `libcudart`, and `libcublas` are present; also reports the Metal fabric, `macnv-nvcc`, and the prebuilt device kernels (a warning when kernels are missing) |
 | `macnvd` | The daemon answers on its socket |
 | `sdk_discovery` | `sdk.json` points at this prefix |
+| `vulkan_icd` | The optional NVK library is readable and the staged ICD points to it |
+| `vulkan_discovery` | One user or Homebrew loader registration points to this prefix; warns about missing, stale, broken or duplicate files |
 
 `--json` prints `{"ok": <bool>, "checks": [{"name": ..., "status": "pass"|"warn"|"fail", "detail": ..., "fix": ...}]}`, where `fix` appears only when there is a remediation. See [HARDWARE.md](HARDWARE.md#2-supported-gpus).
 
@@ -185,10 +187,14 @@ macnv runtime install cuda-headers   # stage CUDA Toolkit headers into share/mac
 macnv runtime install cuda-headers --force    # re-stage headers that are already present
 macnv runtime install cublas         # restage the prebuilt cuBLAS/cudart device kernels
 macnv runtime install cublas --source PATH    # from a macnv checkout or a kernels directory
+macnv runtime install nvk [--source MESA_CHECKOUT] [--debug] [--reconfigure]
+macnv runtime remove nvk
 macnv runtime remove cuda-headers
 ```
 
 `tinygpu` installs to `/Applications/TinyGPU.app` (or `$MACNV_TINYGPU_APP`) and prints the DriverKit approval step if macOS asks for it. It is not removed by `runtime remove` because it is a system extension. `firmware-all` downloads every pinned file from upstream `linux-firmware`, verifies its SHA-256, and installs into `$MACNV_FW_DEST`, else `$MACNV_FW_DIR`, else `$XDG_DATA_HOME/macnv/firmware` (default `~/.local/share/macnv/firmware`), where `macnvd` finds it across package upgrades; `runtime list` and `runtime remove` use the same location (and `$MACNV_CUDA_SYSROOT` for `cuda-headers`). `cuda-headers` runs `macnv-fetch-cuda-headers`, which copies NVIDIA CUDA Toolkit headers from a local directory (`MACNV_CUDA_INCLUDE_SRC`), an SSH host (`MACNV_NVCC_SSH`), or a network-isolated CUDA container; the headers are never redistributed with macnv.
+
+`runtime list` reports Mesa 26.2.4 NVK. To rebuild in a writable prefix, install the [Vulkan build dependencies](../README.md#headless-vulkan-14) and run `macnv runtime install nvk`. `--source` uses an existing pinned Mesa checkout without modifying it. `--debug` selects a debug build and `--reconfigure` reruns Meson configuration. Installed builds cache sources and tools in `~/.cache/macnv/nvk`; source builds use `build/nvk`. Installation refreshes discovery for a registered prefix. Removal deletes the driver, staged ICD and matching user registration, not other Vulkan drivers.
 
 ### Compile and run
 
@@ -198,11 +204,14 @@ macnv nvcc -c -o kernel.o kernel.cu                        # split host+device M
 macnv nvcc --print-arch                                     # resolved SM architecture
 macnv exec cuda -- ./your-cuda-app                          # `nv` is an alias for `cuda`
 macnv exec metal -- ./your-metal-app
+macnv exec vulkan -- vulkaninfo --summary
 ```
 
 `macnv nvcc` forwards to `macnv-nvcc`. Device code is compiled by a real NVIDIA `nvcc`, reached in this order: an SSH host (`MACNV_NVCC_SSH=user@host`), an explicit container CLI (`MACNV_CONTAINER_BIN`), Apple `container`, then `docker` (image override `MACNV_CUDA_IMAGE`). In split mode (`-c`), the host pass runs locally with Clang (`--cuda-host-only`) against the CUDA header sysroot and embeds the device fat binary. The target ISA is resolved from an explicit `-arch`, then `$MACNV_CUDA_ARCH`, then the live `macnvd` (`macnv-stat --sm-arch`), then the PCI ID from `ioreg`, falling back to `sm_86`. `--dry-run` prints the runner commands without executing them.
 
-`macnv exec` locates the runtime in the prefix and exports `MACNV_HOME` (installed prefixes only), `MACNV_SOCKET`, the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`), and `DYLD_LIBRARY_PATH` (in installed prefixes) to the child without overwriting variables you already set.
+`macnv exec cuda` and `macnv exec metal` locate the runtime in the prefix and export `MACNV_HOME` (installed prefixes only), `MACNV_SOCKET`, the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`), and `DYLD_LIBRARY_PATH` (in installed prefixes) to the child without overwriting variables you already set.
+
+`macnv exec vulkan` sets `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to the staged ICD for just the child process and passes `MACNV_SOCKET`. It does not require registration.
 
 ### SDK helpers and apps
 
@@ -210,7 +219,7 @@ macnv exec metal -- ./your-metal-app
 macnv sdk prefix                         # print the resolved prefix
 macnv sdk env [--shell sh|fish]          # exports: MACNV_HOME (installed prefixes), MACNV_SOCKET, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, library paths
 macnv sdk info [--json] [--socket PATH]  # resolved SDK assets, discovery status, and live daemon telemetry
-macnv sdk register [--force] [--system]  # write ~/.config/macnv/sdk.json
+macnv sdk register [--no-vulkan] [--force] [--system]  # write ~/.config/macnv/sdk.json
 macnv sdk unregister [--all] [--system]  # remove this prefix's sdk.json
 
 macnv app list [--json]
@@ -222,6 +231,8 @@ macnv app remove <app>
 
 `--system` targets `/Library/Application Support/macnv/sdk.json` instead of the user file, `register --force` registers a source checkout, and `unregister --all` removes any macnv `sdk.json`. `sdk info --json` prints the `sdk.json` fields (`schema_version`, `version`, `prefix`, `socket`, `nvcc`, `pkgconfig_dir`, `cmake_dir`, `libs`) plus `layout`, `cuda_sysroot`, `firmware_dir`, `discovery`, and `daemon`.
 
+When NVK is installed, `macnv setup` and `macnv sdk register` publish `libraries.vulkan` (also in `libs`) and `vulkan_icd` in `sdk.json`. `sdk env` exports the paths without restricting Vulkan driver selection. User registration also writes `$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json` (default `~/.local/share/vulkan/icd.d/macnv_nouveau_icd.json`), so applications can find NVK alongside MoltenVK and macrdna. `--no-vulkan` skips writing the loader file. `--system` only writes the system SDK pointer. If Homebrew provides a shared ICD, registration warns and skips the user copy unless you pass `--force`. `sdk unregister` and prefix or package uninstall remove the matching user ICD. For Homebrew, run `macnv sdk unregister` before `brew uninstall macnv`.
+
 `macnv app run` fails fast with `macnv app install <app>` when the app is not installed. `remove` deletes only `<prefix>/apps/<app>`. From a source checkout, apps install into `$MACNV_HOME`, else `~/.local/macnv`. See [RECIPES.md](RECIPES.md) and [SDK.md](SDK.md).
 
 ## Environment variables
@@ -230,6 +241,8 @@ macnv app remove <app>
 | --- | --- | --- |
 | `MACNV_HOME` | `~/.local/macnv` (or installed prefix) | SDK prefix |
 | `MACNV_SOCKET` | `/tmp/macnvd.sock` | `macnvd` Unix socket |
+| `MACNV_VULKAN_LIB` | staged NVK library | Override the Vulkan library reported to SDK consumers |
+| `MACNV_VULKAN_ICD` | staged `nouveau_icd.json` | Override the driver manifest for `exec vulkan` and SDK consumers |
 | `MACNV_LOCK_PATH` | `~/.cache/macnv/macnvd.lock` | Single-GPU lockfile |
 | `MACNV_DEVICE` | `auto` | GPU selector (`auto`, `index:N`, `pci:10de:XXXX`) |
 | `MACNV_FW_DIR` | user firmware dir, else prefix firmware dir | GSP firmware root |

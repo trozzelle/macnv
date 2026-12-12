@@ -93,6 +93,18 @@ int main(void)
 	assert(strcmp(d.version, "0.1.0-u") == 0);
 	assert(d.cuda_lib[0] != '\0');
 	assert(d.nvcc[0] != '\0');
+	assert(!d.vulkan_lib[0] && !d.vulkan_icd[0]);
+	char lib[1024], icd[1024];
+	snprintf(lib, sizeof(lib), "%s/custom.dylib", root);
+	snprintf(icd, sizeof(icd), "%s/driver.json", root);
+	write_file(lib, "nvk");
+	write_file(icd, "{}");
+	snprintf(json, sizeof(json),
+	         "{\"prefix\":\"%s\",\"libraries\":{\"vulkan\":\"%s\"},\"vulkan_icd\":\"%s\"}", p2,
+	         lib, icd);
+	write_file(ucfg, json);
+	assert(macnv_discover_with_opts(&opts, &d) == 0);
+	assert(!strcmp(d.vulkan_lib, lib) && !strcmp(d.vulkan_icd, icd));
 
 	/* Disable user config -> traversal system config rejected -> well-known fallback */
 	opts.user_config_path = "";
@@ -103,10 +115,15 @@ int main(void)
 
 	/* Env override wins */
 	assert(setenv("MACNV_HOME", p1, 1) == 0);
+	assert(setenv("MACNV_VULKAN_LIB", lib, 1) == 0);
+	assert(setenv("MACNV_VULKAN_ICD", icd, 1) == 0);
 	opts.ignore_env = false;
 	assert(macnv_discover_with_opts(&opts, &d) == 0);
 	assert(d.source == MACNV_DISCOVER_ENV);
 	assert(strcmp(d.prefix, p1) == 0);
+	assert(!strcmp(d.vulkan_lib, lib) && !strcmp(d.vulkan_icd, icd));
+	unsetenv("MACNV_VULKAN_LIB");
+	unsetenv("MACNV_VULKAN_ICD");
 	unsetenv("MACNV_HOME");
 
 	/* Liveness probe: offline then online */

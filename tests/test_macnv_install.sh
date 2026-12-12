@@ -725,6 +725,13 @@ else
   done
   if grep -q -- "--bin-dir" <<<"$PFX_HELP"; then stage_args+=(--bin-dir "$TMP_ROOT/stage_bin"); fi
   if grep -q -- "--version" <<<"$PFX_HELP"; then stage_args+=(--version "0.1.0-test"); fi
+  if [[ -f "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" ]]; then
+    stage_args+=(--require-nvk)
+  elif bash "$ROOT/scripts/install-prefix.sh" "${stage_args[@]}" --require-nvk >"$TMP_ROOT/nvk-error" 2>&1; then
+    fail "required NVK missing"
+  else
+    grep -q 'make nvk' "$TMP_ROOT/nvk-error" || fail "no NVK build guidance"
+  fi
   bash "$ROOT/scripts/install-prefix.sh" "${stage_args[@]}" >/dev/null ||
     fail "install-prefix.sh --stage-existing failed"
 
@@ -737,6 +744,13 @@ else
   for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
     [[ -f "$STAGE_PREFIX/lib/${lib}.dylib" ]] || fail "missing staged lib/${lib}.dylib"
   done
+  for helper in scripts/build-nvk.sh scripts/verify-nvk.sh patches/mesa/manifest.json; do
+    test -s "$STAGE_PREFIX/libexec/macnv/nvk/$helper" || fail "missing NVK build input: $helper"
+  done
+  if [[ -f "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" ]]; then
+    "$ROOT/scripts/verify-nvk.sh" "$STAGE_PREFIX/lib/libvulkan_nouveau.dylib"
+    cmp "$STAGE_PREFIX/share/vulkan/icd.d/nouveau_icd.json" "$ROOT/build/nvk/install/share/vulkan/icd.d/nouveau_icd.json"
+  fi
   for lic in LICENSE THIRD_PARTY_LICENSES.md; do
     [[ -s "$STAGE_PREFIX/share/macnv/licenses/$lic" ]] || fail "missing staged license: $lic"
   done
@@ -790,9 +804,12 @@ printf '#!/bin/sh\necho "macnv 0.1.0"\n' > "$PKG_SRC/bin/macnv"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/bin/macnv-stat"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/bin/macnv-nvcc"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/libexec/macnv/macnvd"
-for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
+for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libvulkan_nouveau; do
   printf 'fake-%s\n' "$lib" > "$PKG_SRC/lib/${lib}.dylib"
 done
+mkdir -p "$PKG_SRC/share/vulkan/icd.d"
+printf '%s\n' '{"ICD":{"library_path":"../../../lib/libvulkan_nouveau.dylib","api_version":"1.4.354"}}' \
+  > "$PKG_SRC/share/vulkan/icd.d/nouveau_icd.json"
 printf 'fake-cubin\n' > "$PKG_SRC/share/macnv/kernels/gemm.sm_86.cubin"
 # shellcheck disable=SC2016
 printf 'prefix=${pcfiledir}/../..\nName: macnv-cuda\nVersion: 0.1.0\n' > "$PKG_SRC/lib/pkgconfig/macnv-cuda.pc"
@@ -832,8 +849,9 @@ grep -q '^prefix=/opt/macnv$' "$PKG_PAYLOAD/usr/local/lib/pkgconfig/macnv-cuda.p
   fail "expanded .pkg cmake symlink target mismatch"
 [[ -f "$PKG_PAYLOAD/Library/Application Support/macnv/sdk.json" ]] ||
   fail "expanded .pkg missing /Library/Application Support/macnv/sdk.json"
-if find "$PKG_PAYLOAD" -name '*vulkan*' -o -name '*icd*' | grep -q .; then
-  fail "expanded .pkg must not register any Vulkan ICD"
+if find "$PKG_PAYLOAD" -path "$PKG_PAYLOAD/opt/macnv" -prune -o \
+  \( -name '*vulkan*' -o -name '*icd*' \) -print | grep -q .; then
+  fail "expanded .pkg must not register a Vulkan ICD outside the SDK prefix"
 fi
 python3 - "$PKG_PAYLOAD" <<'PYEOF'
 import json, pathlib, sys
@@ -852,7 +870,12 @@ assert sdk["libs"] == {
     "cudart": "/opt/macnv/lib/libcudart.dylib",
     "cublas": "/opt/macnv/lib/libcublas.dylib",
     "metal": "/opt/macnv/lib/libmacnv_metal.dylib",
+    "vulkan": "/opt/macnv/lib/libvulkan_nouveau.dylib",
 }, sdk
+assert sdk["libraries"]["vulkan"] == sdk["libs"]["vulkan"]
+assert sdk["vulkan_icd"] == "/opt/macnv/share/vulkan/icd.d/nouveau_icd.json"
+assert (p / sdk["vulkan_icd"].lstrip("/")).is_file()
+assert (p / sdk["libraries"]["vulkan"].lstrip("/")).is_file()
 PYEOF
 grep -q 'macnv setup' "$PKG_EXPAND/Resources/conclusion.html" ||
   fail "conclusion.html missing macnv setup guidance"

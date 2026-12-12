@@ -6,6 +6,7 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ### Added
 - **Headless Vulkan 1.4:** `make nvk` builds a relocatable Mesa 26.2.4 NVK driver for compute and offscreen graphics. Vulkan and CUDA applications can share one running `macnvd`.
+- **Vulkan discovery:** Release archives, the macOS package and Homebrew include NVK. `macnv setup` and `macnv sdk register` enable discovery alongside other Vulkan drivers. Use `macnv exec vulkan` to select NVK for one command, `macnv doctor` to check registration, and `macnv runtime install nvk` or `remove nvk` to manage the driver.
 - **Wire v3 Vulkan operations (`0x001`–`0x00F`):** `macnvd` serves isolated GPU address spaces with a shared semaphore page in the client's own slab, video-memory and client-mappable host buffer objects, map/unmap/sparse binds (queued behind semaphore waits when asked), multi-engine channels with raw pushbuffer submission, and sync objects. No Vulkan client ever stalls the daemon for another: waits, binds queued behind semaphores, execs waiting for ring room, and channels destroyed with work in flight are all finished asynchronously, with their replies sent when they complete (so replies on one connection can arrive out of order and are matched by `req_id`). `MACNV_WIRE_VERSION` stays `3`; CUDA clients are unaffected.
 
 ## [0.1.1] - 2026-12-12

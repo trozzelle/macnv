@@ -5,6 +5,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(mktemp -d /tmp/macnv_sdk_test.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home" XDG_DATA_HOME="$TMP/data"
+unset MACNV_VULKAN_LIB MACNV_VULKAN_ICD
+mkdir -p "$HOME"
 
 PREFIX_A="$TMP/prefix-a"
 PREFIX_B="$TMP/relocated-prefix-b"
@@ -60,6 +63,38 @@ assert d["libs"]["cublas"].startswith(prefix + "/lib/libcublas."), d
 assert d["libs"]["wire"].startswith(prefix + "/lib/libmacnv_wire."), d
 assert d["nvcc"] == prefix + "/bin/macnv-nvcc", d
 PYEOF
+
+PYTHONPATH="$PREFIX_B/share/macnv/python" python3 - "$TMP" "$PREFIX_B" <<'PYEOF'
+import json, os, pathlib, sys
+from macnv_discover import discover
+root, prefix = map(pathlib.Path, sys.argv[1:])
+config = root / "sdk.json"
+config.write_text(json.dumps({"prefix":str(prefix)}))
+old = discover(user_config_path=str(config),ignore_env=True)
+assert old and old.prefix == str(prefix)
+lib, icd = root/"custom.dylib", root/"driver.json"
+lib.touch()
+icd.touch()
+config.write_text(json.dumps({"prefix":str(prefix),"libraries":{"vulkan":str(lib)},"vulkan_icd":str(icd)}))
+inst = discover(user_config_path=str(config),ignore_env=True)
+assert (inst.vulkan_lib,inst.vulkan_icd) == (str(lib),str(icd))
+os.environ.update(MACNV_VULKAN_LIB=str(icd),MACNV_VULKAN_ICD=str(lib))
+inst = discover(user_config_path=str(config))
+assert (inst.vulkan_lib,inst.vulkan_icd) == (str(icd),str(lib))
+PYEOF
+if [[ -f "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" ]]; then
+  vk_icd="$PREFIX_B_REAL/share/vulkan/icd.d/nouveau_icd.json"
+  VK_DRIVER_FILES=other VK_ICD_FILENAMES=other "${MACNV_B[@]}" exec vulkan -- \
+    python3 - "$vk_icd" "$TMP/offline.sock" <<'PYEOF'
+import os, sys
+assert os.environ["VK_DRIVER_FILES"] == os.environ["VK_ICD_FILENAMES"] == sys.argv[1]
+assert os.environ["MACNV_SOCKET"] == sys.argv[2]
+PYEOF
+  "${MACNV_B[@]}" sdk register --force
+  test -s "$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json"
+  "${MACNV_B[@]}" sdk unregister
+  test ! -e "$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json"
+fi
 
 # 1b. Prebuilt kernels and header fetcher staged in relocated prefix
 for k in copy2d.sm_86.cubin copy2d.sm_120.cubin gemm.sm_86.cubin gemm.sm_120.cubin; do

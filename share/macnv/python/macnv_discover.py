@@ -48,6 +48,8 @@ class MacnvInstall:
     cudart_lib: str | None
     cublas_lib: str | None
     metal_lib: str | None
+    vulkan_lib: str | None = None
+    vulkan_icd: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         libs: dict[str, str] = {}
@@ -61,6 +63,8 @@ class MacnvInstall:
             libs["cublas"] = self.cublas_lib
         if self.metal_lib:
             libs["metal"] = self.metal_lib
+        if self.vulkan_lib:
+            libs["vulkan"] = self.vulkan_lib
 
         out: dict[str, Any] = {
             "source": self.source,
@@ -69,6 +73,8 @@ class MacnvInstall:
             "socket": self.socket_path,
             "libs": libs,
         }
+        if self.vulkan_icd:
+            out["vulkan_icd"] = self.vulkan_icd
         if self.nvcc:
             out["nvcc"] = self.nvcc
         if self.pkgconfig_dir:
@@ -158,7 +164,9 @@ def _read_small_file(path: str) -> str | None:
         os.close(fd)
 
 
-def _parse_sdk_json(path: str) -> tuple[str, str | None, str | None] | None:
+def _parse_sdk_json(
+    path: str,
+) -> tuple[str, str | None, str | None, str | None, str | None] | None:
     text = _read_small_file(path)
     if text is None:
         return None
@@ -177,7 +185,16 @@ def _parse_sdk_json(path: str) -> tuple[str, str | None, str | None] | None:
     ver = data.get("version")
     if not isinstance(ver, str):
         ver = None
-    return (_normalize_prefix(prefix), sock, ver)
+    libraries = data.get("libraries", data.get("libs"))
+    lib = libraries.get("vulkan") if isinstance(libraries, dict) else None
+    icd = data.get("vulkan_icd")
+    return (
+        _normalize_prefix(prefix),
+        sock,
+        ver,
+        lib if _exists_file(lib) else None,
+        icd if _exists_file(icd) else None,
+    )
 
 
 def discover(
@@ -191,6 +208,7 @@ def discover(
     prefix = ""
     sock = DEFAULT_SOCKET
     version = ""
+    vulkan_lib = vulkan_icd = None
 
     if not ignore_env:
         env_home = os.environ.get("MACNV_HOME", "")
@@ -208,7 +226,7 @@ def discover(
             parsed = _parse_sdk_json(ucfg)
             if parsed is not None:
                 source = "user_config"
-                prefix, psock, pver = parsed
+                prefix, psock, pver, vulkan_lib, vulkan_icd = parsed
                 if psock:
                     sock = psock
                 if pver:
@@ -224,7 +242,7 @@ def discover(
             parsed = _parse_sdk_json(scfg)
             if parsed is not None:
                 source = "system_config"
-                prefix, psock, pver = parsed
+                prefix, psock, pver, vulkan_lib, vulkan_icd = parsed
                 if psock:
                     sock = psock
                 if pver:
@@ -274,6 +292,12 @@ def discover(
             cublas_lib = f"{prefix}/lib/libcublas.{ext}"
         if _exists_file(f"{prefix}/lib/libmacnv_metal.{ext}"):
             metal_lib = f"{prefix}/lib/libmacnv_metal.{ext}"
+        if not vulkan_lib and _exists_file(f"{prefix}/lib/libvulkan_nouveau.dylib"):
+            vulkan_lib = f"{prefix}/lib/libvulkan_nouveau.dylib"
+        if not vulkan_icd and _exists_file(
+            f"{prefix}/share/vulkan/icd.d/nouveau_icd.json"
+        ):
+            vulkan_icd = f"{prefix}/share/vulkan/icd.d/nouveau_icd.json"
         if not version:
             vtext = _read_small_file(f"{prefix}/share/macnv/VERSION")
             if vtext:
@@ -289,6 +313,8 @@ def discover(
             ("MACNV_CUDART_LIB", "cudart"),
             ("MACNV_CUBLAS_LIB", "cublas"),
             ("MACNV_METAL_LIB", "metal"),
+            ("MACNV_VULKAN_LIB", "vulkan"),
+            ("MACNV_VULKAN_ICD", "vulkan_icd"),
         ):
             val = os.environ.get(env_key, "")
             if _exists_file(val):
@@ -302,6 +328,10 @@ def discover(
                     cublas_lib = val
                 elif attr == "metal":
                     metal_lib = val
+                elif attr == "vulkan":
+                    vulkan_lib = val
+                elif attr == "vulkan_icd":
+                    vulkan_icd = val
                 if not source:
                     source = "env"
 
@@ -321,6 +351,8 @@ def discover(
         cudart_lib=cudart_lib,
         cublas_lib=cublas_lib,
         metal_lib=metal_lib,
+        vulkan_lib=vulkan_lib,
+        vulkan_icd=vulkan_icd,
     )
 
 

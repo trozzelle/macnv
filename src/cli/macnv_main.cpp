@@ -54,7 +54,7 @@ void print_usage(FILE *out)
 	             "Runtimes and SDK:\n"
 	             "  runtime   <list|install|remove>   Optional runtime components\n"
 	             "  nvcc      [args...]               Compile CUDA code with macnv-nvcc\n"
-	             "  exec      <cuda|nv|metal> -- <cmd...>\n"
+	             "  exec      <cuda|nv|metal|vulkan> -- <cmd...>\n"
 	             "                                    Run a command in the runtime env\n"
 	             "  sdk       <prefix|env|info|register|unregister>\n"
 	             "                                    SDK paths and sdk.json discovery\n"

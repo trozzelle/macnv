@@ -433,6 +433,43 @@ std::string find_metal_library(const InstallPaths &p)
 	return find_library(p, "MACNV_METAL_LIB", "libmacnv_metal");
 }
 
+std::string vulkan_root(const InstallPaths &p)
+{
+	return p.mode == LayoutMode::Installed ? p.root : p.root + "/build/nvk/install";
+}
+
+std::string find_vulkan_library(const InstallPaths &p)
+{
+	if (const char *path = env_nonempty("MACNV_VULKAN_LIB"))
+		return path;
+	const auto path = vulkan_root(p) + "/" + kVulkanLibrary;
+	return is_regular_file(path) ? path : std::string();
+}
+
+std::string find_vulkan_icd(const InstallPaths &p)
+{
+	if (const char *path = env_nonempty("MACNV_VULKAN_ICD"))
+		return path;
+	const auto path = vulkan_root(p) + "/" + kVulkanIcd;
+	return is_regular_file(path) ? path : std::string();
+}
+
+std::string user_vulkan_icd_path(const std::string &home)
+{
+	const char *xdg = env_nonempty("XDG_DATA_HOME");
+	if (xdg && xdg[0] == '/')
+		return strip_trailing_slashes(xdg) + "/vulkan/icd.d/macnv_nouveau_icd.json";
+	if (home.empty() || home[0] != '/')
+		return {};
+	return strip_trailing_slashes(home) + "/.local/share/vulkan/icd.d/macnv_nouveau_icd.json";
+}
+
+std::vector<std::string> homebrew_vulkan_icd_paths()
+{
+	return {"/opt/homebrew/share/vulkan/icd.d/macnv_nouveau_icd.json",
+	        "/usr/local/share/vulkan/icd.d/macnv_nouveau_icd.json"};
+}
+
 std::string find_nvcc_binary(const InstallPaths &p)
 {
 	const std::string cand = (p.mode == LayoutMode::Installed)

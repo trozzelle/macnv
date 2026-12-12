@@ -4,7 +4,7 @@
  * Optional runtime component manager (`macnv runtime list|install|remove`):
  * the pinned Apple-signed TinyGPU.app, the SHA-256-pinned NVIDIA GSP 570.144
  * firmware set, staged CUDA Toolkit headers, and the prebuilt cuBLAS/cudart
- * device kernels. Also exports the subprocess, hashing, and tree-removal
+ * device kernels, and Mesa NVK. Also exports the subprocess, hashing, and tree-removal
  * helpers shared by `doctor`, `setup`, `uninstall`, and `app`.
  */
 #ifndef MACNV_CLI_RUNTIME_H
@@ -34,7 +34,7 @@ struct RuntimeCatalogEntry {
 	const char *description;
 };
 
-/* tinygpu, firmware-all, cuda-headers, cublas. */
+/* tinygpu, firmware-all, cuda-headers, cublas, nvk. */
 const std::vector<RuntimeCatalogEntry> &known_optional_runtimes();
 bool is_known_runtime(const std::string &name);
 

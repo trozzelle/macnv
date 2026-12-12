@@ -103,7 +103,13 @@ jobs:
           xcrun --show-sdk-version
 
       - name: Install build dependencies
-        run: brew install cmake pkg-config
+        run: |
+          set -euo pipefail
+          brew install cmake bindgen cbindgen glslang llvm meson ninja pkg-config \
+            spirv-llvm-translator spirv-tools vulkan-headers vulkan-loader
+          if ! rustc --version || ! cargo --version; then
+            brew install rust
+          fi
 
       - name: Build release binaries
         env:
@@ -113,6 +119,7 @@ jobs:
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
           make -j"$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" all macnv
+          make nvk
 
       - name: Package release archive and verify checksums and relocatability
         env:
@@ -120,7 +127,7 @@ jobs:
           MACOS_MIN_VERSION: "15.0"
         run: |
           set -euo pipefail
-          bash scripts/install-prefix.sh --dist-dir dist --version "$VERSION" --stage-existing --no-deps
+          bash scripts/install-prefix.sh --dist-dir dist --version "$VERSION" --stage-existing --require-nvk --no-deps
 
           ARCHIVE="dist/macnv-${VERSION}-macos-arm64.tar.gz"
           test -f "$ARCHIVE"
@@ -145,8 +152,10 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           test -x "$EXTRACTED/bin/macnv-nvcc"
+          test -s "$EXTRACTED/share/vulkan/icd.d/nouveau_icd.json"
           for pc in macnv-wire macnv-cuda macnv-cudart macnv-cublas macnv-metal; do
             test -s "$EXTRACTED/lib/pkgconfig/${pc}.pc"
           done
@@ -498,6 +507,11 @@ jobs:
       PKG_SIGNED: ${{ needs.build.outputs.pkg_signed }}
       PKG_NOTARIZED: ${{ needs.build.outputs.pkg_notarized }}
     steps:
+      - name: Check out offline Vulkan verification tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -631,6 +645,16 @@ jobs:
           done
           test -s "$EXTRACTED/lib/cmake/macnv/macnvConfig.cmake"
           test -s "$EXTRACTED/share/macnv/kernels/gemm.sm_86.cubin"
+          scripts/verify-nvk.sh "$EXTRACTED/lib/libvulkan_nouveau.dylib"
+
+      - name: Verify offline Vulkan enumeration from the extracted archive
+        run: |
+          set -euo pipefail
+          brew install pkg-config vulkan-headers vulkan-loader
+          make -j"$(sysctl -n hw.ncpu)" build/test_macnv_nvk_offline
+          EXTRACTED="$PWD/verify/macnv-${VERSION}-macos-arm64"
+          MACNV_SOCKET="/tmp/macnv-offline-$$.sock" "$EXTRACTED/bin/macnv" exec vulkan -- \
+            build/test_macnv_nvk_offline "$EXTRACTED/lib/libvulkan_nouveau.dylib"
 
       - name: Smoke test installer, CLI, and dylibs on macOS 15
         run: |
@@ -644,6 +668,7 @@ jobs:
 
           INST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/macnv-rel-inst.XXXXXX")"
           trap 'rm -rf "$INST_TMP"' EXIT
+          export HOME="$INST_TMP/home" XDG_DATA_HOME="$INST_TMP/data"
           MACNV_RELEASE_BASE_URL="file://$PWD/dist" \
             sh dist/install.sh --prefix "$INST_TMP/prefix" --bin-dir "$INST_TMP/bin"
           (cd /tmp && "$INST_TMP/bin/macnv" --version | grep -qF "$VERSION")
@@ -656,6 +681,7 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           for lib in "${LIBS[@]}"; do
             python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)' "$lib"
@@ -686,6 +712,8 @@ jobs:
           test "$(cat "$PAYLOAD/etc/paths.d/macnv")" = "/opt/macnv/bin"
           test -s "$PAYLOAD/Library/Application Support/macnv/sdk.json"
           codesign --verify --strict "$PAYLOAD/opt/macnv/bin/macnv"
+          scripts/verify-nvk.sh "$PAYLOAD/opt/macnv/lib/libvulkan_nouveau.dylib"
+          test -s "$PAYLOAD/opt/macnv/share/vulkan/icd.d/nouveau_icd.json"
           if [[ "${SIGNED:-false}" == "true" ]]; then
             pkg_cs_info="$(codesign -dvv "$PAYLOAD/opt/macnv/bin/macnv" 2>&1)"
             grep -q '^Authority=Developer ID Application:' <<<"$pkg_cs_info"

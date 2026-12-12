@@ -494,6 +494,7 @@ UninstallResult run_uninstall(const InstallPaths &paths, const UninstallOptions 
 		             "Detected a Homebrew installation (%s).\n"
 		             "Uninstall macnv with Homebrew:\n"
 		             "  macnv service uninstall\n"
+		             "  macnv sdk unregister\n"
 		             "  brew uninstall macnv\n",
 		             root.c_str());
 		if (opts.purge)
@@ -555,6 +556,8 @@ UninstallResult run_uninstall(const InstallPaths &paths, const UninstallOptions 
 	if (disc.user_sdk_matches_prefix)
 		std::fprintf(out, "  - Remove %s (points at %s)\n", disc.user_sdk_json.c_str(),
 		             root.c_str());
+	if (user_icd_matches_prefix(paths, senv))
+		std::fprintf(out, "  - Remove %s\n", user_vulkan_icd_path(senv.home_dir).c_str());
 	if (res.origin == InstallOrigin::MacosPkg) {
 		std::fprintf(out, "  2. Remove %s and %s%s\n", kMacosPkgPrefix, kMacosPathsFile,
 		             needs_sudo ? " (sudo required)" : "");
@@ -603,7 +606,12 @@ UninstallResult run_uninstall(const InstallPaths &paths, const UninstallOptions 
 	}
 	if (!senv.home_dir.empty()) {
 		const SdkRegisterResult ures = unregister_sdk(paths, SdkRegisterOptions{}, senv);
-		res.registrations_removed = ures.sdk_json_removed;
+		res.registrations_removed = ures.sdk_json_removed || ures.vulkan_icd_removed;
+		if (ures.exit_code) {
+			std::fprintf(err, "macnv uninstall: %s\n", ures.message.c_str());
+			res.exit_code = 1;
+			return res;
+		}
 	}
 
 	if (res.origin == InstallOrigin::MacosPkg) {

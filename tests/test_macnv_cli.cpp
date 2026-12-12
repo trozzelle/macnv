@@ -727,6 +727,126 @@ CheckStatus status_of(const std::vector<DoctorCheck> &checks, const char *name)
 	return c ? c->status : CheckStatus::Fail;
 }
 
+void test_vulkan_registration()
+{
+	TempDir t("vulkan");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv data("XDG_DATA_HOME", (t.path() + "/data").c_str());
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string lib = p.lib_dir + "/libvulkan_nouveau.dylib";
+	const std::string icd = p.root + "/share/vulkan/icd.d/nouveau_icd.json";
+	const std::string user = t.path() + "/data/vulkan/icd.d/macnv_nouveau_icd.json";
+	const std::string brew = t.path() + "/brew/macnv_nouveau_icd.json";
+	auto env = make_default_sdk_registration_env();
+	env.homebrew_icds = {brew};
+	std::vector<std::pair<std::string, std::string>> exec_env;
+	std::string err;
+	CHECK(build_exec_env(p, "vulkan", exec_env, err) == -ENOENT,
+	      "missing NVK is not a usage error");
+	write_file(lib, "driver");
+	write_file(
+		icd,
+		R"({"file_format_version":"1.0.1","ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	fs::remove(lib);
+	CHECK(build_exec_env(p, "vulkan", exec_env, err) == -ENOENT,
+	      "staged ICD without a driver is unusable");
+	write_file(lib, "driver");
+	CHECK(build_exec_env(p, "vulkan", exec_env, err) == 0,
+	      "staged ICD can run before registration");
+	CHECK(cmd_runtime(p, {"install", "nvk", "--source"}) == 2,
+	      "missing Mesa checkout argument");
+	CHECK(cmd_runtime(p, {"install", "nvk", "--source", t.path(), "--debug",
+	                      "--reconfigure"}) == 1 &&
+	              exists(icd) && exists(lib),
+	      "a failed NVK build must preserve the installed runtime");
+	CHECK(cmd_sdk(p, {"register", "--no-vulkan"}) == 0 && !exists(user),
+	      "skip Vulkan registration");
+	auto json = parse_json(read_file(user_sdk_json_path(env)));
+	CHECK(field(field(json, "libraries"), "vulkan").as_string() == lib &&
+	              field(json, "vulkan_icd").as_string() == icd,
+	      "SDK paths with opt-out");
+	const auto exports = format_sdk_env(p);
+	CHECK(contains(exports, "MACNV_VULKAN_LIB=") && contains(exports, "MACNV_VULKAN_ICD=") &&
+	              !contains(exports, "VK_DRIVER_FILES=") &&
+	              !contains(exports, "VK_ICD_FILENAMES="),
+	      "SDK env coexists with other drivers");
+	CHECK(contains(format_sdk_info_human(p, env, nullptr, "/tmp/socket"), icd),
+	      "human SDK info");
+	write_file(brew, "{}");
+	auto result = register_sdk(p, {}, env);
+	CHECK(result.exit_code == 0 && contains(result.message, "Homebrew") && !exists(user),
+	      "avoid duplicate Homebrew ICD");
+	SdkRegisterOptions force;
+	force.force = true;
+	CHECK(register_sdk(p, force, env).exit_code == 0, "forced registration");
+	auto doc = parse_json(read_file(user));
+	CHECK(field(field(doc, "ICD"), "library_path").as_string() == lib &&
+	              field(field(doc, "ICD"), "api_version").as_string() == "1.4.321",
+	      "absolute library and staged API version");
+	FakeHost host;
+	auto probes = host.probes();
+	probes.sdk_env = env;
+	auto checks = [&] { return run_doctor_checks(p, "/tmp/none.sock", probes); };
+	CHECK(status_of(checks(), "vulkan_discovery") == CheckStatus::Warn,
+	      "duplicate registration");
+	fs::remove(brew);
+	auto good = checks();
+	CHECK(status_of(good, "vulkan_icd") == CheckStatus::Pass &&
+	              status_of(good, "vulkan_discovery") == CheckStatus::Pass,
+	      "valid Vulkan installation");
+	CHECK(contains(format_doctor_human(good), "[PASS] vulkan_discovery") &&
+	              contains(format_doctor_json(good), "vulkan_icd"),
+	      "doctor output");
+	write_file(user, "not json");
+	CHECK(status_of(checks(), "vulkan_discovery") == CheckStatus::Warn, "broken registration");
+	write_file(
+		user,
+		R"({"ICD":{"api_version":"1.4.321","library_path":"/other/lib/libvulkan_nouveau.dylib"}})");
+	CHECK(status_of(checks(), "vulkan_discovery") == CheckStatus::Warn, "stale registration");
+	CHECK(unregister_sdk(p, {}, env).exit_code == 0 && exists(user),
+	      "another prefix's registration survives");
+	CHECK(register_sdk(p, {}, env).exit_code == 0 &&
+	              unregister_sdk(p, {}, env).exit_code == 0 && !exists(user),
+	      "unregister owned ICD");
+	fs::create_symlink(icd, user);
+	CHECK(register_sdk(p, {}, env).exit_code != 0 && fs::is_symlink(user),
+	      "refuse user ICD symlink");
+	fs::remove(user);
+	CHECK(register_sdk(p, {}, env).exit_code == 0, "restore registration");
+	{
+		ScopedEnv lib_override("MACNV_VULKAN_LIB", icd.c_str());
+		ScopedEnv icd_override("MACNV_VULKAN_ICD", lib.c_str());
+		CHECK(find_vulkan_library(p) == icd && find_vulkan_icd(p) == lib,
+		      "override resolution");
+	}
+	InstallManifest m;
+	m.runtimes = {{"other", "1", {"lib/keep"}},
+	              {"nvk", "26.2.4", {"lib/libvulkan_nouveau.dylib"}}};
+	CHECK(save_install_manifest(p.manifest_path, m) == 0, "save runtime records");
+	auto registered = parse_json(read_file(user_sdk_json_path(env)));
+	registered["socket"] = "/tmp/custom-macnvd.sock";
+	write_file(user_sdk_json_path(env), json_stringify(registered));
+	CHECK(cmd_runtime(p, {"remove", "nvk"}) == 0 && !exists(user) && !exists(lib) &&
+	              !exists(icd),
+	      "remove staged runtime and registration");
+	CHECK(load_install_manifest(p.manifest_path, m) == 0 && m.runtimes.size() == 1 &&
+	              m.runtimes.front().name == "other",
+	      "preserve unrelated runtimes");
+	CHECK(!parse_json(read_file(user_sdk_json_path(env))).find("vulkan_icd"),
+	      "refresh SDK after removal");
+	CHECK(field(parse_json(read_file(user_sdk_json_path(env))), "socket").as_string() ==
+	              "/tmp/custom-macnvd.sock",
+	      "runtime removal preserves the configured socket");
+	const InstallPaths tree = resolve_install_paths_from_exe(t.path() + "/src/build/macnv");
+	const std::string root = tree.root + "/build/nvk/install";
+	write_file(root + "/lib/libvulkan_nouveau.dylib", "lib");
+	write_file(root + "/share/vulkan/icd.d/nouveau_icd.json", "{}");
+	CHECK(find_vulkan_library(tree) == root + "/lib/libvulkan_nouveau.dylib" &&
+	              find_vulkan_icd(tree) == root + "/share/vulkan/icd.d/nouveau_icd.json",
+	      "in-tree lookup");
+	report("vulkan_registration");
+}
+
 void test_doctor_checks()
 {
 	CHECK(find_pci_display_devices(kIoregNvidia, "10de") == std::vector<std::string>{"2204"},
@@ -755,9 +875,9 @@ void test_doctor_checks()
 	FakeHost host;
 	host.ioreg = std::string(kIoregNvidia) + kIoregAmd;
 	auto checks = run_doctor_checks(p, "/tmp/none.sock", host.probes());
-	const std::vector<std::string> order = {"host",     "tinygpu_app",  "nvidia_gpu",
-	                                        "firmware", "cuda_sysroot", "prefix",
-	                                        "macnvd",   "sdk_discovery"};
+	const std::vector<std::string> order = {
+		"host",   "tinygpu_app", "nvidia_gpu",    "firmware",   "cuda_sysroot",
+		"prefix", "macnvd",      "sdk_discovery", "vulkan_icd", "vulkan_discovery"};
 	CHECK(checks.size() == order.size(), "check count %zu", checks.size());
 	for (size_t i = 0u; i < checks.size() && i < order.size(); ++i)
 		CHECK(checks[i].name == order[i], "check %zu is %s", i, checks[i].name.c_str());
@@ -775,6 +895,7 @@ void test_doctor_checks()
 	CHECK(status_of(checks, "prefix") == CheckStatus::Pass, "prefix pass");
 	CHECK(status_of(checks, "macnvd") == CheckStatus::Warn, "daemon offline");
 	CHECK(status_of(checks, "sdk_discovery") == CheckStatus::Warn, "unregistered prefix");
+	CHECK(status_of(checks, "vulkan_icd") == CheckStatus::Warn, "optional NVK absent");
 	JsonValue j = parse_json(format_doctor_json(checks));
 	CHECK(field(j, "ok").as_bool() && field(j, "checks").as_array().size() == order.size(),
 	      "doctor json ok");
@@ -998,6 +1119,11 @@ void test_uninstall()
 	SdkRegistrationEnv senv;
 	senv.home_dir = home;
 	senv.system_sdk_json = t.path() + "/sys/sdk.json";
+	const std::string user_icd = home + "/.local/share/vulkan/icd.d/macnv_nouveau_icd.json";
+	write_file(p.lib_dir + "/libvulkan_nouveau.dylib", "driver");
+	write_file(
+		p.root + "/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"library_path":"../../../lib/libvulkan_nouveau.dylib","api_version":"1.4.321"}})");
 	(void)register_sdk(p, {}, senv);
 	fs::create_directories(home + "/.config/macnv");
 	fs::create_directories(home + "/Library/Logs/macnv");
@@ -1033,6 +1159,7 @@ void test_uninstall()
 	dry.purge = true;
 	UninstallResult r = run_uninstall(p, dry, hooks_for(log, false));
 	std::string text = drain(log);
+	CHECK(exists(user_icd) && contains(text, user_icd), "dry run reports and preserves ICD");
 	CHECK(r.exit_code == 0 && r.origin == InstallOrigin::Prefix && exists(p.root) &&
 	              service_calls == 0,
 	      "dry run keeps everything: %s", text.c_str());
@@ -1054,6 +1181,7 @@ void test_uninstall()
 	go.purge = true;
 	r = run_uninstall(p, go, hooks_for(log, false));
 	text = drain(log);
+	CHECK(!exists(user_icd), "uninstall removes user ICD");
 	CHECK(r.exit_code == 0 && r.prefix_removed && r.service_removed && r.user_data_purged &&
 	              r.registrations_removed,
 	      "uninstall: %s", text.c_str());
@@ -1305,11 +1433,13 @@ void test_runtime_components()
 	JsonValue list = parse_json(out);
 	CHECK(rc == 0 && field(list, "mode").as_string() == "installed", "runtime list --json");
 	const auto &rts = field(list, "runtimes").as_array();
-	CHECK(rts.size() == 4u, "four runtime components");
+	CHECK(is_known_runtime("nvk") && contains(out, "libvulkan_nouveau.dylib"),
+	      "NVK in runtime list");
 	for (const auto &rt : rts) {
 		const std::string &name = field(rt, "name").as_string();
 		CHECK(is_known_runtime(name), "known %s", name.c_str());
-		CHECK(field(rt, "installed").as_bool(), "%s installed", name.c_str());
+		CHECK(field(rt, "installed").as_bool() == (name != "nvk"), "%s installed state",
+		      name.c_str());
 		if (name == "cuda-headers")
 			CHECK(field(rt, "version").as_string() == "12.8", "CUDA 12.8 headers");
 		if (name == "firmware-all")
@@ -1586,7 +1716,7 @@ int main()
 	     {"MACNV_HOME", "MACNV_CUDA_LIB", "MACNV_CUDART_LIB", "MACNV_CUBLAS_LIB",
 	      "MACNV_WIRE_LIB", "MACNV_METAL_LIB", "MACNV_FW_DIR", "MACNV_FW_DEST",
 	      "MACNV_CUDA_SYSROOT", "MACNV_CUDA_ARCH", "MACNV_TINYGPU_APP", "XDG_DATA_HOME",
-	      "XDG_STATE_HOME", "DYLD_LIBRARY_PATH"})
+	      "MACNV_VULKAN_LIB", "MACNV_VULKAN_ICD", "XDG_STATE_HOME", "DYLD_LIBRARY_PATH"})
 		::unsetenv(name);
 
 	test_path_layouts();
@@ -1597,6 +1727,7 @@ int main()
 	test_version_json();
 	test_app_list_and_lifecycle();
 	test_doctor_checks();
+	test_vulkan_registration();
 	test_setup_flow();
 	test_uninstall();
 	test_service_plist_and_flags();
