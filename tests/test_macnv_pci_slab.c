@@ -223,9 +223,9 @@ static void test_pci_slab_pooling(void)
 
 	/* Client slabs never alias internal DMA, and exhausting them never starves libtinynv. */
 	struct macnv_slab_alloc_info c0, c1, c2;
-	assert(macnv_slab_pool_alloc_owned(cpool, 7, 256u * 1024u, &c0) == 0);
-	assert(macnv_slab_pool_alloc_owned(cpool, 8, 256u * 1024u, &c1) == 0);
-	assert(macnv_slab_pool_alloc_owned(cpool, 9, 16384u, &c2) == -1);
+	assert(macnv_slab_pool_alloc_owned(cpool, 7, 0, 256u * 1024u, &c0) == 0);
+	assert(macnv_slab_pool_alloc_owned(cpool, 8, 0, 256u * 1024u, &c1) == 0);
+	assert(macnv_slab_pool_alloc_owned(cpool, 9, 0, 16384u, &c2) == -1);
 	assert(c0.shm_fd != slab_fd && c1.shm_fd != slab_fd && c0.shm_fd != c1.shm_fd);
 	assert(macnv_slab_pool_va_to_slab(pool, c0.cpu_addr, NULL, NULL, NULL) == -1);
 	assert(macnv_slab_pool_va_to_slab(pool, c1.cpu_addr, NULL, NULL, NULL) == -1);

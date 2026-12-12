@@ -26,6 +26,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach/vm_inherit.h>
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Internal handle types & global state                                      */
 /* ------------------------------------------------------------------------- */
@@ -1214,6 +1218,17 @@ CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags)
 			if (slab_total != 0 && slab_total <= (uint64_t)SIZE_MAX)
 				base = mmap(NULL, (size_t)slab_total, PROT_READ | PROT_WRITE,
 				            MAP_SHARED, slab_fd, 0);
+#ifdef __APPLE__
+			/*
+			 * The daemon reclaims the slab once this process exits, so a fork()ed child
+			 * must never inherit the mapping: it would outlive that point.
+			 */
+			if (base != MAP_FAILED &&
+			    minherit(base, (size_t)slab_total, VM_INHERIT_NONE) != 0) {
+				munmap(base, (size_t)slab_total);
+				base = MAP_FAILED;
+			}
+#endif
 			close(slab_fd);
 			if (base == MAP_FAILED) {
 				/*

@@ -568,8 +568,8 @@ struct tnv_slab_rec {
 	uint64_t devptr;
 };
 
-static int tnv_slab_alloc(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
-                          struct macnv_driver_slab_alloc *out)
+static int tnv_slab_alloc(void *ctx, uint64_t owner_id, int32_t peer_pid, size_t nbytes,
+                          uint32_t flags, struct macnv_driver_slab_alloc *out)
 {
 	struct macnv_slab_alloc_info info;
 	uint64_t *pages = NULL;
@@ -582,7 +582,7 @@ static int tnv_slab_alloc(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t 
 	(void)flags;
 	if (!g_tnv.client_pool || !g_tnv.dev || !out)
 		return -MACNV_LX_ENODEV;
-	if (macnv_slab_pool_alloc_owned(g_tnv.client_pool, owner_id, nbytes, &info) != 0)
+	if (macnv_slab_pool_alloc_owned(g_tnv.client_pool, owner_id, peer_pid, nbytes, &info) != 0)
 		return -MACNV_LX_ENOMEM;
 
 	npages = info.alloc_size / MACNV_SLAB_MMU_PAGE_SIZE;

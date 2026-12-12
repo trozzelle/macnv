@@ -13,7 +13,9 @@
  * owner), RETAINED (its owner is gone, but a still-running process may map it) or SCRUBBING (being
  * zeroed outside dma_lock). Owned allocations never land in a slab bound to another owner, holding
  * owner-0 allocations, retained or being scrubbed, so whole-slab exports (the shm fd) never expose
- * another owner's bytes.
+ * another owner's bytes. The per-owner slab quota also covers every slab held for the owner's
+ * process (its other owners' slabs and the slabs retained for it), so one process cannot exceed it
+ * by opening several connections or by reconnecting while its old slabs are retained.
  */
 
 #include "macnv_slab_pool.h"
@@ -43,6 +45,7 @@ struct pool_slab {
 	uint64_t usable_bytes; /* [0, usable_bytes) is covered by valid segments */
 	enum macnv_slab_state state;
 	uint64_t owner_id;    /* ACTIVE / SCRUBBING: bound (or binding) owner; otherwise 0 */
+	int32_t owner_pid;    /* ACTIVE / SCRUBBING: that owner's process, or 0 when unknown */
 	int32_t retain_pid;   /* RETAINED: the process that may still map the slab; otherwise 0 */
 	size_t active_allocs; /* live allocations in this slab */
 	bool dirty;           /* usable range may hold bytes written since it was last zeroed */
@@ -355,14 +358,21 @@ static void scrub_slab(const struct macnv_slab_pool *pool, const struct pool_sla
 		memset(s->backing.cpu_base, 0, (size_t)s->usable_bytes);
 }
 
-/* Slabs bound to a non-zero owner, including those being scrubbed before it gets them. */
-static size_t owned_slabs_locked(const struct macnv_slab_pool *pool, uint64_t owner)
+/*
+ * Slabs held against the quota of owner (non-zero) and its process pid (> 0, or 0 when unknown):
+ * slabs bound to owner or to another owner of pid, including those being scrubbed before their
+ * owner gets them, and slabs RETAINED(pid).
+ */
+static size_t quota_slabs_locked(const struct macnv_slab_pool *pool, uint64_t owner, int32_t pid)
 {
 	size_t n = 0;
 	for (size_t i = 0; i < pool->slab_count; i++) {
 		const struct pool_slab *s = &pool->slabs[i];
-		if (s->owner_id == owner &&
-		    (s->state == MACNV_SLAB_STATE_ACTIVE || s->state == MACNV_SLAB_STATE_SCRUBBING))
+		bool bound = s->owner_id != 0 && (s->state == MACNV_SLAB_STATE_ACTIVE ||
+		                                  s->state == MACNV_SLAB_STATE_SCRUBBING);
+		if (bound && (s->owner_id == owner || (pid > 0 && s->owner_pid == pid)))
+			n++;
+		else if (pid > 0 && s->state == MACNV_SLAB_STATE_RETAINED && s->retain_pid == pid)
 			n++;
 	}
 	return n;
@@ -371,19 +381,20 @@ static size_t owned_slabs_locked(const struct macnv_slab_pool *pool, uint64_t ow
 #define CLAIM_QUOTA (-2)
 
 /*
- * Claims the best-fitting free block for owner and fills *out. A non-zero owner prefers its own
- * slabs and otherwise binds an empty UNOWNED slab, if its slab quota allows; a slab used since its
- * last zeroing is scrubbed first, outside dma_lock. Returns 1 if claimed, 0 if nothing fits, -1 on
- * metadata allocation failure and CLAIM_QUOTA when the owner may not bind another slab.
+ * Claims the best-fitting free block for owner (of process pid) and fills *out. A non-zero owner
+ * prefers its own slabs and otherwise binds an empty UNOWNED slab, if its slab quota allows; a
+ * slab used since its last zeroing is scrubbed first, outside dma_lock. Returns 1 if claimed, 0 if
+ * nothing fits, -1 on metadata allocation failure and CLAIM_QUOTA when the owner may not bind
+ * another slab.
  */
-static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, size_t need,
+static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, size_t need,
                      struct macnv_slab_alloc_info *out)
 {
 	pthread_mutex_lock(&pool->dma_lock);
 	struct slab_block *best = best_fit_locked(pool, need, owner, false);
 	bool bind = false;
 	if (!best && owner != 0) {
-		if (owned_slabs_locked(pool, owner) >= pool->max_per_owner) {
+		if (quota_slabs_locked(pool, owner, pid) >= pool->max_per_owner) {
 			pthread_mutex_unlock(&pool->dma_lock);
 			return CLAIM_QUOTA;
 		}
@@ -423,6 +434,7 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, size_t need,
 	if (bind) {
 		scrub = s->dirty;
 		s->owner_id = owner;
+		s->owner_pid = pid > 0 ? pid : 0;
 		s->state = scrub ? MACNV_SLAB_STATE_SCRUBBING : MACNV_SLAB_STATE_ACTIVE;
 	}
 	s->active_allocs++;
@@ -449,11 +461,11 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, size_t need,
 int macnv_slab_pool_alloc(struct macnv_slab_pool *pool, size_t size,
                           struct macnv_slab_alloc_info *out)
 {
-	return macnv_slab_pool_alloc_owned(pool, 0, size, out);
+	return macnv_slab_pool_alloc_owned(pool, 0, 0, size, out);
 }
 
-int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id, size_t size,
-                                struct macnv_slab_alloc_info *out)
+int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id, int32_t owner_pid,
+                                size_t size, struct macnv_slab_alloc_info *out)
 {
 	if (!out)
 		return -1;
@@ -461,23 +473,26 @@ int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id,
 	out->shm_fd = -1;
 	if (!pool || size == 0)
 		return -1;
+	if (owner_id == 0)
+		owner_pid = 0;
 
 	size_t need = 0;
 	if (!align_up_checked(size, pool->page_size, &need))
 		return -1;
 
 	struct macnv_slab_alloc_info info;
-	int rc = try_claim(pool, owner_id, need, &info);
+	int rc = try_claim(pool, owner_id, owner_pid, need, &info);
 	if (rc == CLAIM_QUOTA && pool->verbose)
-		fprintf(stderr, "[macnv] DART slab quota: owner %llu already holds %zu slab(s)\n",
-		        (unsigned long long)owner_id, pool->max_per_owner);
+		fprintf(stderr,
+		        "[macnv] DART slab quota: owner %llu (pid %d) already holds %zu slab(s)\n",
+		        (unsigned long long)owner_id, (int)owner_pid, pool->max_per_owner);
 	if (rc < 0)
 		return -1;
 	if (rc == 0) {
 		/* Slow path: serialize growth, re-checking for blocks freed or added meanwhile. */
 		pthread_mutex_lock(&pool->grow_lock);
 		for (;;) {
-			rc = try_claim(pool, owner_id, need, &info);
+			rc = try_claim(pool, owner_id, owner_pid, need, &info);
 			if (rc != 0)
 				break;
 
@@ -565,6 +580,7 @@ static void scrub_and_unbind(struct macnv_slab_pool *pool, const uint32_t *ids, 
 		struct pool_slab *s = &pool->slabs[ids[i]];
 		s->state = MACNV_SLAB_STATE_UNOWNED;
 		s->owner_id = 0;
+		s->owner_pid = 0;
 		s->retain_pid = 0;
 		s->dirty = false;
 	}
@@ -589,6 +605,7 @@ void macnv_slab_pool_release_owner(struct macnv_slab_pool *pool, uint64_t owner_
 		} else {
 			s->state = MACNV_SLAB_STATE_UNOWNED;
 			s->owner_id = 0;
+			s->owner_pid = 0;
 		}
 	}
 	pthread_mutex_unlock(&pool->dma_lock);
@@ -612,6 +629,7 @@ size_t macnv_slab_pool_retain_owner(struct macnv_slab_pool *pool, uint64_t owner
 			continue;
 		s->state = MACNV_SLAB_STATE_RETAINED;
 		s->owner_id = 0;
+		s->owner_pid = 0;
 		s->retain_pid = pid;
 		n++;
 	}
@@ -653,6 +671,7 @@ int macnv_slab_pool_slab_state(struct macnv_slab_pool *pool, uint32_t slab_id,
 	const struct pool_slab *s = &pool->slabs[slab_id];
 	out->state = s->state;
 	out->owner_id = s->owner_id;
+	out->owner_pid = s->owner_pid;
 	out->retain_pid = s->retain_pid;
 	out->active_allocs = s->active_allocs;
 	pthread_mutex_unlock(&pool->dma_lock);

@@ -56,6 +56,15 @@ struct htab {
 	size_t cap;
 };
 
+/* One peer process whose slabs are retained, watched until it exits. */
+struct peer_watch {
+	int32_t pid;
+	bool polled; /* not on the kqueue: checked with kill(pid, 0) (or the liveness hook) */
+	struct peer_watch *next;
+};
+
+_Static_assert(MACNV_MAX_WIRE_SLABS <= 16u, "slab masks are 16 bits wide");
+
 struct macnv_client {
 	struct macnvd_cuda_device *dev;
 	uint64_t client_id;   /* device-unique, never 0: the owner of this client's pinned slabs */
@@ -71,7 +80,10 @@ struct macnv_client {
 	struct htab events;  /* id = event id, drv = driver event */
 	struct htab graphs;  /* id = graph id, drv = driver graph, aux = capture stream id */
 	struct htab slabs;   /* id = handle, drv = driver handle, aux = devptr, aux2 = alloc_size */
-	uint32_t sent_slab_mask;
+	uint16_t sent_slab_mask;  /* slabs whose fd went out on a fully sent reply */
+	uint16_t fd_offered_mask; /* slabs whose fd went out on a reply, even one that then failed */
+	/* Exit-watch entry, allocated up front for a known peer so retention never needs memory. */
+	struct peer_watch *watch;
 };
 
 struct macnvd_cuda_device {
@@ -90,9 +102,7 @@ struct macnvd_cuda_device {
 	/* Peer processes holding retained slabs (watch_lock, never taken with lock held). */
 	pthread_mutex_t watch_lock;
 	int watch_kq; /* EVFILT_PROC watch, or -1 */
-	int32_t *watched;
-	size_t nwatched;
-	size_t watched_cap;
+	struct peer_watch *watched;
 	bool (*peer_alive)(void *ctx, int32_t pid);
 	void *peer_alive_ctx;
 };
@@ -405,7 +415,12 @@ void macnvd_cuda_destroy(struct macnvd_cuda_device *dev)
 	pthread_mutex_unlock(&dev->lock);
 	if (dev->watch_kq >= 0)
 		close(dev->watch_kq);
-	free(dev->watched);
+	while (dev->watched) {
+		struct peer_watch *w = dev->watched;
+
+		dev->watched = w->next;
+		free(w);
+	}
 	pthread_mutex_destroy(&dev->watch_lock);
 	pthread_mutex_destroy(&dev->lock);
 	free(dev);
@@ -425,26 +440,31 @@ int macnvd_cuda_get_info(struct macnvd_cuda_device *dev, struct macnv_cuda_info_
 /* Peer-process watch (retained slabs)                                       */
 /* ------------------------------------------------------------------------- */
 
-static bool watched_has_locked(const struct macnvd_cuda_device *dev, int32_t pid)
+static struct peer_watch *watched_find_locked(const struct macnvd_cuda_device *dev, int32_t pid)
 {
-	for (size_t i = 0; i < dev->nwatched; i++) {
-		if (dev->watched[i] == pid)
+	for (struct peer_watch *w = dev->watched; w; w = w->next) {
+		if (w->pid == pid)
+			return w;
+	}
+	return NULL;
+}
+
+/* Stops watching pid. Returns whether it was watched. */
+static bool watched_remove_locked(struct macnvd_cuda_device *dev, int32_t pid)
+{
+	for (struct peer_watch **pp = &dev->watched; *pp; pp = &(*pp)->next) {
+		struct peer_watch *w = *pp;
+
+		if (w->pid == pid) {
+			*pp = w->next;
+			free(w);
 			return true;
+		}
 	}
 	return false;
 }
 
-static void watched_remove_locked(struct macnvd_cuda_device *dev, int32_t pid)
-{
-	for (size_t i = 0; i < dev->nwatched; i++) {
-		if (dev->watched[i] == pid) {
-			dev->watched[i] = dev->watched[--dev->nwatched];
-			return;
-		}
-	}
-}
-
-/* Whether a watched peer has exited, for the hook and kill(pid, 0) polling modes. */
+/* Whether a polled peer has exited: only a confirmed ESRCH counts (EPERM means it is alive). */
 static bool peer_gone(const struct macnvd_cuda_device *dev, int32_t pid)
 {
 	if (dev->peer_alive)
@@ -452,19 +472,30 @@ static bool peer_gone(const struct macnvd_cuda_device *dev, int32_t pid)
 	return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
 }
 
-/* Arms exit notification for pid. Returns false when the process is already gone. */
-static bool arm_exit_watch_locked(struct macnvd_cuda_device *dev, int32_t pid)
+enum peer_watch_mode {
+	PEER_GONE,   /* the process has exited: release its slabs now */
+	PEER_ARMED,  /* NOTE_EXIT will report the exit through the kqueue */
+	PEER_POLLED, /* no kqueue watch: the exit is found by polling */
+};
+
+/* Arms exit notification for pid. */
+static enum peer_watch_mode arm_exit_watch_locked(struct macnvd_cuda_device *dev, int32_t pid)
 {
 #ifdef MACNVD_HAVE_KQUEUE
 	if (dev->watch_kq >= 0) {
 		struct kevent ev;
 
-		/* ESRCH: exited (or a zombie) before the watch existed, so no NOTE_EXIT will come. */
 		EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-		return kevent(dev->watch_kq, &ev, 1, NULL, 0, NULL) == 0;
+		if (kevent(dev->watch_kq, &ev, 1, NULL, 0, NULL) == 0)
+			return PEER_ARMED;
+		/*
+		 * ESRCH: exited (or a zombie) before the watch existed, so no NOTE_EXIT will come.
+		 * Any other failure says nothing about the process: fail closed and poll it.
+		 */
+		return errno == ESRCH ? PEER_GONE : PEER_POLLED;
 	}
 #endif
-	return !peer_gone(dev, pid);
+	return peer_gone(dev, pid) ? PEER_GONE : PEER_POLLED;
 }
 
 /*
@@ -481,66 +512,67 @@ static size_t collect_exited_locked(struct macnvd_cuda_device *dev, int32_t *gon
 	if (dev->watch_kq >= 0) {
 		struct kevent evs[64];
 		const struct timespec zero = {0, 0};
-		int nev = kevent(dev->watch_kq, NULL, 0, evs, (int)(max < 64u ? max : 64u), &zero);
+		const int want = (int)(max < 64u ? max : 64u);
+		int nev = kevent(dev->watch_kq, NULL, 0, evs, want, &zero);
 
 		for (int i = 0; i < nev; i++) {
 			int32_t pid = (int32_t)evs[i].ident;
 
-			if (evs[i].filter != EVFILT_PROC || !watched_has_locked(dev, pid))
-				continue;
-			watched_remove_locked(dev, pid);
-			gone[n++] = pid;
+			if (evs[i].filter == EVFILT_PROC && watched_remove_locked(dev, pid))
+				gone[n++] = pid;
 		}
-		*more = nev > 0 && (size_t)nev == (max < 64u ? max : 64u);
-		return n;
+		if (nev == want) {
+			*more = true;
+			return n;
+		}
 	}
 #endif
-	for (size_t i = 0; i < dev->nwatched;) {
-		int32_t pid = dev->watched[i];
+	for (struct peer_watch **pp = &dev->watched; *pp;) {
+		struct peer_watch *w = *pp;
 
-		if (!peer_gone(dev, pid)) {
-			i++;
+		if (!w->polled || !peer_gone(dev, w->pid)) {
+			pp = &w->next;
 			continue;
 		}
 		if (n == max) {
 			*more = true;
 			break;
 		}
-		dev->watched[i] = dev->watched[--dev->nwatched];
-		gone[n++] = pid;
+		gone[n++] = w->pid;
+		*pp = w->next;
+		free(w);
 	}
 	return n;
 }
 
 /*
- * Start watching pid, whose slabs were just retained. Returns false when the process is already
- * gone (the caller then releases its slabs at once) or cannot be watched at all: a slab is never
- * left retained without a way to observe its process exit.
+ * Start watching pid, whose slabs were just retained, with the caller's preallocated entry
+ * *entry (consumed, and set to NULL, when used). Returns false only when the process is known to
+ * have exited: the caller then releases its slabs at once. A process the kqueue cannot watch is
+ * polled instead, so slabs of a process that may be alive are never released.
  */
-static bool watch_peer(struct macnvd_cuda_device *dev, int32_t pid)
+static bool watch_peer(struct macnvd_cuda_device *dev, int32_t pid, struct peer_watch **entry)
 {
-	bool ok = true;
+	bool alive = true;
 
 	pthread_mutex_lock(&dev->watch_lock);
-	if (watched_has_locked(dev, pid))
-		goto out;
-	if (dev->nwatched == dev->watched_cap) {
-		size_t cap = dev->watched_cap ? dev->watched_cap * 2u : 8u;
-		int32_t *p = realloc(dev->watched, cap * sizeof(*p));
+	if (!watched_find_locked(dev, pid)) {
+		enum peer_watch_mode mode = arm_exit_watch_locked(dev, pid);
 
-		if (!p) {
-			ok = false;
-			goto out;
+		if (mode == PEER_GONE) {
+			alive = false;
+		} else {
+			struct peer_watch *w = *entry;
+
+			*entry = NULL;
+			w->pid = pid;
+			w->polled = mode == PEER_POLLED;
+			w->next = dev->watched;
+			dev->watched = w;
 		}
-		dev->watched = p;
-		dev->watched_cap = cap;
 	}
-	ok = arm_exit_watch_locked(dev, pid);
-	if (ok)
-		dev->watched[dev->nwatched++] = pid;
-out:
 	pthread_mutex_unlock(&dev->watch_lock);
-	return ok;
+	return alive;
 }
 
 size_t macnvd_cuda_reap_exited_peers(struct macnvd_cuda_device *dev)
@@ -579,9 +611,16 @@ static struct macnv_client *client_new_locked(struct macnvd_cuda_device *dev, in
 
 	if (!c)
 		return NULL;
+	c->peer_pid = peer_pid > 0 ? peer_pid : 0;
+	if (c->peer_pid > 0 && dev->ops->slab_retain_owner) {
+		c->watch = calloc(1, sizeof(*c->watch));
+		if (!c->watch) {
+			free(c);
+			return NULL;
+		}
+	}
 	c->dev = dev;
 	c->client_id = dev->next_id++;
-	c->peer_pid = peer_pid > 0 ? peer_pid : 0;
 	dev->nclients++;
 	return c;
 }
@@ -679,14 +718,16 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	pthread_mutex_unlock(&dev->lock);
 
 	/*
-	 * A process that received a slab fd may keep the slab mapped after its connection is gone:
-	 * hold its slabs back from every other client until that process exits. Slabs whose fd was
-	 * never delivered are released (and zeroed) at once. Both run outside the device lock.
+	 * A process that may hold a slab fd may keep the slab mapped after its connection is gone:
+	 * hold its slabs back from every other client until that process exits. That includes a
+	 * slab whose fd went out on a reply that failed part-way (fd_offered_mask, a superset of
+	 * sent_slab_mask): the fd may still have arrived. Slabs whose fd was never sent are released
+	 * (and zeroed) at once. Both run outside the device lock.
 	 */
-	retain = c->sent_slab_mask != 0 && c->peer_pid > 0 && ops->slab_retain_owner;
+	retain = c->fd_offered_mask != 0 && c->peer_pid > 0 && ops->slab_retain_owner;
 	if (retain) {
 		ops->slab_retain_owner(ops->ctx, c->client_id, c->peer_pid);
-		if (!watch_peer(dev, c->peer_pid))
+		if (!watch_peer(dev, c->peer_pid, &c->watch))
 			ops->slab_release_retained(ops->ctx, c->peer_pid);
 	} else if (ops->slab_release_owner) {
 		ops->slab_release_owner(ops->ctx, c->client_id);
@@ -701,6 +742,7 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	free(c->events.recs);
 	free(c->graphs.recs);
 	free(c->slabs.recs);
+	free(c->watch);
 	free(c);
 }
 
@@ -1647,8 +1689,11 @@ static void slab_rollback(struct macnvd_cuda_device *dev, struct macnv_client *c
 /*
  * SLAB_ALLOC. The first allocation from a slab carries the slab's fd; c->sent_slab_mask records
  * delivery and is set only after that reply was sent, so a lost reply is rolled back and the next
- * allocation from the slab carries the fd again. Slabs stay bound to their client for the whole
- * connection (macnvd_ops.slab_alloc), so a delivered fd stays valid for that client.
+ * allocation from the slab carries the fd again. A failed send may still have passed the fd (it
+ * rides on the first bytes of the reply), so c->fd_offered_mask is set before every send that
+ * carries it and is never cleared: on disconnect such a slab stays retained until the peer
+ * process exits. Slabs stay bound to their client for the whole connection
+ * (macnvd_ops.slab_alloc), so a delivered fd stays valid for that client.
  */
 static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
                               struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
@@ -1695,8 +1740,8 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 	}
 	rc = tab_reserve(&c->slabs);
 	if (rc == 0)
-		rc = dev->ops->slab_alloc(dev->ops->ctx, c->client_id, (size_t)q.nbytes, q.flags,
-		                          &sa);
+		rc = dev->ops->slab_alloc(dev->ops->ctx, c->client_id, c->peer_pid,
+		                          (size_t)q.nbytes, q.flags, &sa);
 	if (rc == 0 && (sa.slab_id >= MACNV_MAX_WIRE_SLABS || sa.alloc_size == 0 || sa.shm_fd < 0 ||
 	                sa.slab_total_size == 0)) {
 		(void)dev->ops->slab_free(dev->ops->ctx, sa.drv_handle);
@@ -1710,6 +1755,8 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 		resp.devptr = sa.devptr;
 		tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
 		send_fd = (c->sent_slab_mask & (1u << sa.slab_id)) == 0;
+		if (send_fd)
+			c->fd_offered_mask |= (uint16_t)(1u << sa.slab_id);
 	}
 	pthread_mutex_unlock(&dev->lock);
 
@@ -1727,6 +1774,7 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 	uint32_t wlen = 0;
 	rc = macnv_wire_pack_slab_bundle(&desc, 1u, &resp, (uint32_t)sizeof(resp), &wire, &wlen);
 	if (rc != 0) {
+		/* Never sent; the slab stays marked offered, which can only delay its release. */
 		slab_rollback(dev, c, resp.handle);
 		finish(peer_fd, c, hdr, rc, NULL, 0);
 		return;
@@ -1744,11 +1792,12 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 	rc = macnv_wire_send(peer_fd, &rep, wire, &shm_fd, 1u);
 	free(wire);
 	if (rc != 0) {
+		/* fd_offered_mask keeps the slab retained for the peer process after disconnect. */
 		slab_rollback(dev, c, resp.handle);
 		return;
 	}
 	pthread_mutex_lock(&dev->lock);
-	c->sent_slab_mask |= 1u << resp.slab_id;
+	c->sent_slab_mask |= (uint16_t)(1u << resp.slab_id);
 	pthread_mutex_unlock(&dev->lock);
 }
 

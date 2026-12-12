@@ -12,8 +12,11 @@
  * Pinned slab lifetime: a client that received a slab's shared-memory fd may keep the slab mapped
  * after its connection closes, for as long as its process lives. Such slabs are therefore retained
  * (unclaimable by any other client) until the peer process exits; the exit is observed through a
- * kqueue EVFILT_PROC/NOTE_EXIT watch (kill(pid, 0) polling where kqueue is unavailable), and the
- * slabs are then zeroed and returned to the pool. Accepted residual limit: a same-user process
+ * kqueue EVFILT_PROC/NOTE_EXIT watch (kill(pid, 0) polling where kqueue is unavailable or cannot
+ * watch that process), and the slabs are then zeroed and returned to the pool. A slab whose fd
+ * went out on a reply that then failed to send counts as delivered: part of that reply, fd
+ * included, may have reached the process. libcuda maps slabs VM_INHERIT_NONE on macOS, so a
+ * fork()ed child of a client never inherits them. Accepted residual limit: a same-user process
  * that forwards a received slab fd to a third process out of band (for example over its own
  * SCM_RIGHTS socket) lets that third process keep the slab mapped after the peer exits; the
  * daemon only tracks the process it delivered the fd to.
@@ -69,7 +72,10 @@ struct macnvd_cuda_config {
 	size_t slab_initial_slabs; /* 0 => default (2) */
 	size_t slab_max_slabs;     /* 0 => default (8) */
 	size_t slab_size_bytes;    /* 0 => default (64 MiB) */
-	/* Slabs one client may hold at once: 0 => max(1, slab_max_slabs / 2), clamped to [1, max]. */
+	/*
+	 * Slabs one client process may hold at once (bound to any of its connections or retained
+	 * for it): 0 => max(1, slab_max_slabs / 2), clamped to [1, max].
+	 */
 	size_t slab_max_per_client;
 	/*
 	 * Optional peer-process liveness hook (tests): returns whether process pid is still running.
@@ -149,10 +155,12 @@ struct macnvd_ops {
 	/*
 	 * Allocate pinned host memory for one client. owner_id is the client's device-unique id:
 	 * the backing slab (and the shm_fd exported for it) must never hold memory of any other
-	 * owner. On success out->drv_handle is owned by the daemon until passed to slab_free.
+	 * owner. peer_pid is the client's process (0 when unknown): the per-client slab quota covers
+	 * every slab of that process, whether bound to one of its connections or retained for it.
+	 * On success out->drv_handle is owned by the daemon until passed to slab_free.
 	 */
-	int (*slab_alloc)(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
-	                  struct macnv_driver_slab_alloc *out);
+	int (*slab_alloc)(void *ctx, uint64_t owner_id, int32_t peer_pid, size_t nbytes,
+	                  uint32_t flags, struct macnv_driver_slab_alloc *out);
 	/*
 	 * Release one allocation. Always consumes drv_handle, even when it returns an error (for
 	 * example a GPU unmap failure, after which the backing memory must be quarantined rather
@@ -211,8 +219,9 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 
 /*
  * Drain and release every resource a client still owns (crash-safe disconnect cleanup). If the
- * client ever received a slab fd and its peer process is known and alive, its slabs are retained
- * until that process exits; otherwise they are zeroed and released immediately.
+ * client was ever sent a slab fd (even on a reply that then failed to send) and its peer process
+ * is known and not confirmed gone, its slabs are retained until that process exits; otherwise
+ * they are zeroed and released immediately.
  */
 void macnvd_cuda_client_destroy(struct macnv_client *client);
 

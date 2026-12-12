@@ -82,8 +82,10 @@ struct macnv_slab_pool_config {
 	size_t slab_size_bytes; /* default slab size (0 => 64 MiB) */
 	size_t page_size;       /* power of two >= MACNV_SLAB_MMU_PAGE_SIZE (0 => 16 KiB) */
 	/*
-	 * Slabs one non-zero owner may hold bound at once (ACTIVE or being scrubbed for it), so no
-	 * single owner can take every slab. 0 => max(1, max_slabs / 2); clamped to [1, max_slabs].
+	 * Slabs one non-zero owner may hold at once: bound to it (ACTIVE, or being scrubbed for it)
+	 * or, when its process is known, bound to any owner of that process or RETAINED for it. No
+	 * single owner or process can take every slab. 0 => max(1, max_slabs / 2); clamped to
+	 * [1, max_slabs].
 	 */
 	size_t max_slabs_per_owner;
 	bool verbose; /* stderr diagnostics on slab add / OOM */
@@ -105,6 +107,7 @@ struct macnv_slab_pool_stats {
 struct macnv_slab_state_info {
 	enum macnv_slab_state state;
 	uint64_t owner_id;  /* ACTIVE / SCRUBBING: the owner it is (or will be) bound to, else 0 */
+	int32_t owner_pid;  /* ACTIVE / SCRUBBING: that owner's process (0 when unknown), else 0 */
 	int32_t retain_pid; /* RETAINED: the process that may still map it, else 0 */
 	size_t active_allocs; /* live allocations in the slab */
 };
@@ -131,15 +134,17 @@ void macnv_slab_pool_destroy(struct macnv_slab_pool *pool);
 int macnv_slab_pool_alloc(struct macnv_slab_pool *pool, size_t size,
                           struct macnv_slab_alloc_info *out);
 /*
- * Allocates zeroed memory for owner_id. A non-zero owner is served only from slabs already bound
- * to it (ACTIVE), or else from an empty UNOWNED slab (zeroed first, without the pool lock, if it
- * ever held data) that becomes bound to it, or else from a newly grown slab. A slab therefore never
- * holds allocations of two different owners. An owner that already holds max_slabs_per_owner
- * slabs and needs another one fails without growing the pool. owner_id 0 behaves like
- * macnv_slab_pool_alloc().
+ * Allocates zeroed memory for owner_id, whose process is owner_pid (> 0, or 0 when unknown). A
+ * non-zero owner is served only from slabs already bound to it (ACTIVE), or else from an empty
+ * UNOWNED slab (zeroed first, without the pool lock, if it ever held data) that becomes bound to
+ * it, or else from a newly grown slab. A slab therefore never holds allocations of two different
+ * owners. An owner needing another slab fails without growing the pool once max_slabs_per_owner
+ * slabs are held against its quota: its own, and with a known owner_pid also those of the other
+ * owners of that process and those RETAINED(owner_pid). owner_id 0 behaves like
+ * macnv_slab_pool_alloc() and ignores owner_pid.
  */
-int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id, size_t size,
-                                struct macnv_slab_alloc_info *out);
+int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id, int32_t owner_pid,
+                                size_t size, struct macnv_slab_alloc_info *out);
 /*
  * Unbinds every ACTIVE slab of owner_id that holds no live allocation: it is zeroed (SCRUBBING,
  * without the pool lock) and becomes UNOWNED. Slabs that still hold allocations of owner_id stay

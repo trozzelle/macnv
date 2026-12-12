@@ -11,7 +11,7 @@ Canonical vocabulary for `macnv`. Use these terms in code, docs, and reviews.
 | **`TinyGPU.app`** | Stock Apple-signed PCIDriverKit host (`TeamIdentifier=9YG3G8543N`). Never modified. |
 | **`src/tinynv/`** | Vendored MIT-licensed C userspace NVIDIA GSP/MMU/QMD driver derived from `Davinchy/macuda` and `tinygrad`. |
 | **Wire v3** | Framed little-endian binary RPC between clients and `macnvd`: magic `"MCNV"`, version `3`, `SCM_RIGHTS` slab bundles. |
-| **DART slab** | Shared-memory region `macnvd` maps for GPU DMA and exports whole to one client as a file descriptor; backs pinned host memory. A slab serves one client at a time (`--max-slabs-per-client` caps how many one client holds). |
+| **DART slab** | Shared-memory region `macnvd` maps for GPU DMA and exports whole to one client as a file descriptor; backs pinned host memory. A slab serves one client at a time (`--max-slabs-per-client` caps how many one client process holds across its connections, including slabs still reserved for it). |
 | **Retained slab** | A slab whose client connection is gone while the client's process, which received its descriptor, still runs. No other client can claim it until that process exits; it is then zeroed and released. |
 | **SDK prefix** | Relocatable install tree (`~/.local/macnv`, `/opt/macnv`, or Homebrew `libexec`). |
 | **Hardware-verified** | Run end to end on physical hardware. Currently NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`). |

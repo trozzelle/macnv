@@ -786,11 +786,11 @@ static void test_owner_isolation(void)
 		return;
 
 	struct macnv_slab_alloc_info a1, a2, b1, b2, z, c1, c2, d1;
-	CHECK(macnv_slab_pool_alloc_owned(pool, 101, KIB(16), &a1) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 202, KIB(16), &b1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101, 0, KIB(16), &a1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 202, 0, KIB(16), &b1) == 0);
 	CHECK(a1.slab_id != b1.slab_id && a1.shm_fd != b1.shm_fd);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 101, KIB(32), &a2) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 202, KIB(32), &b2) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101, 0, KIB(32), &a2) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 202, 0, KIB(32), &b2) == 0);
 	CHECK(a2.slab_id == a1.slab_id && b2.slab_id == b1.slab_id);
 	memset(a1.cpu_addr, 0xA1, a1.alloc_size);
 	memset(a2.cpu_addr, 0xA2, a2.alloc_size);
@@ -801,33 +801,33 @@ static void test_owner_isolation(void)
 	CHECK(z.slab_id != a1.slab_id && z.slab_id != b1.slab_id);
 	memset(z.cpu_addr, 0x5A, z.alloc_size);
 	/* No empty unbound slab is left and the pool is at its ceiling. */
-	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == -1);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, 0, KIB(16), &c1) == -1);
 	CHECK(c1.cpu_addr == NULL && c1.shm_fd == -1);
 
 	/* Owner A's emptied slab stays bound to A: it may still map the slab. */
 	uint8_t *slab_a = (uint8_t *)a1.cpu_addr - a1.slab_offset;
 	CHECK(macnv_slab_pool_free(pool, a1.cpu_addr) == 0);
 	CHECK(macnv_slab_pool_free(pool, a2.cpu_addr) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == -1);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, 0, KIB(16), &c1) == -1);
 	CHECK(all_bytes(slab_a + a2.slab_offset, a2.alloc_size, 0xA2));
 
 	/* Releasing A zeroes its slab and lets owner C take it cleanly. */
 	macnv_slab_pool_release_owner(pool, 101);
 	CHECK(all_bytes(slab_a, KIB(128), 0));
-	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, 0, KIB(16), &c1) == 0);
 	CHECK(c1.slab_id == a1.slab_id && c1.shm_fd == a1.shm_fd);
 
 	/* Releasing an owner that still holds allocations changes nothing. */
 	macnv_slab_pool_release_owner(pool, 202);
 	macnv_slab_pool_release_owner(pool, 0);
 	CHECK(all_bytes(b1.cpu_addr, b1.alloc_size, 0xB1));
-	CHECK(macnv_slab_pool_alloc_owned(pool, 303, KIB(16), &c2) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 303, 0, KIB(16), &c2) == 0);
 	CHECK(c2.slab_id == c1.slab_id);
 
 	/* A slab emptied by owner 0 is zeroed before a new owner binds it. */
 	uint8_t *slab_z = (uint8_t *)z.cpu_addr - z.slab_offset;
 	CHECK(macnv_slab_pool_free(pool, z.cpu_addr) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 404, KIB(16), &d1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 404, 0, KIB(16), &d1) == 0);
 	CHECK(d1.slab_id == z.slab_id);
 	CHECK(all_bytes(slab_z, KIB(128), 0));
 
@@ -925,7 +925,7 @@ static void test_retention_and_scrub(void)
 	g_scrub.pool = pool;
 
 	struct macnv_slab_alloc_info x, y, z;
-	CHECK(macnv_slab_pool_alloc_owned(pool, 11, KIB(16), &x) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 11, 0, KIB(16), &x) == 0);
 	uint8_t *slab_x = (uint8_t *)x.cpu_addr - x.slab_offset;
 	memset(slab_x, 0xAB, KIB(128)); /* the client writes through its whole-slab mapping */
 	CHECK(macnv_slab_pool_free(pool, x.cpu_addr) == 0);
@@ -937,9 +937,9 @@ static void test_retention_and_scrub(void)
 	CHECK(st.retained_slab_count == 1);
 
 	/* Nobody claims the retained slab, not even when the pool is exhausted. */
-	CHECK(macnv_slab_pool_alloc_owned(pool, 22, KIB(16), &y) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 22, 0, KIB(16), &y) == 0);
 	CHECK(y.slab_id != x.slab_id);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 33, KIB(16), &z) == -1);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 33, 0, KIB(16), &z) == -1);
 	CHECK(macnv_slab_pool_alloc(pool, KIB(16), &z) == -1);
 	CHECK(all_bytes(slab_x, KIB(128), 0xAB));
 	CHECK(g_scrub.calls == 0);
@@ -952,7 +952,7 @@ static void test_retention_and_scrub(void)
 	CHECK(all_bytes(slab_x, KIB(128), 0));
 	CHECK(slab_state_of(pool, x.slab_id, &pid) == MACNV_SLAB_STATE_UNOWNED && pid == 0);
 	CHECK(macnv_slab_pool_release_retained(pool, 777) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 33, KIB(16), &z) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 33, 0, KIB(16), &z) == 0);
 	CHECK(z.slab_id == x.slab_id);
 	CHECK(g_scrub.calls == 1); /* already clean: no second scrub */
 
@@ -973,7 +973,7 @@ static void test_retention_and_scrub(void)
 	CHECK(macnv_slab_pool_alloc(pool, KIB(16), &u) == 0);
 	memset(u.cpu_addr, 0x77, u.alloc_size);
 	CHECK(macnv_slab_pool_free(pool, u.cpu_addr) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 44, KIB(16), &w) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 44, 0, KIB(16), &w) == 0);
 	CHECK(w.slab_id == u.slab_id);
 	CHECK(g_scrub.calls == 4 && g_scrub.lock_busy == 0 && g_scrub.bad_state == 0);
 	CHECK(all_bytes((uint8_t *)w.cpu_addr - w.slab_offset, KIB(128), 0));
@@ -1007,21 +1007,21 @@ static void test_owner_quota(void)
 		return;
 
 	struct macnv_slab_alloc_info p[3], q[2], o;
-	CHECK(macnv_slab_pool_alloc_owned(pool, 5, KIB(96), &p[0]) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 5, KIB(96), &p[1]) == 0); /* grows slab #2 */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 5, 0, KIB(96), &p[0]) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 5, 0, KIB(96), &p[1]) == 0); /* grows slab #2 */
 	CHECK(p[0].slab_id != p[1].slab_id);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 5, KIB(96), &p[2]) == -1);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 5, 0, KIB(96), &p[2]) == -1);
 	CHECK(p[2].cpu_addr == NULL);
 	/* What still fits the owner's own slabs is served. */
-	CHECK(macnv_slab_pool_alloc_owned(pool, 5, KIB(16), &p[2]) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 5, 0, KIB(16), &p[2]) == 0);
 	struct macnv_slab_pool_stats st;
 	macnv_slab_pool_get_stats(pool, &st);
 	CHECK(st.slab_count == 2 && st.max_slabs_per_owner == 2);
 
 	/* Other owners and owner 0 still get the remaining slabs. */
-	CHECK(macnv_slab_pool_alloc_owned(pool, 6, KIB(96), &q[0]) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 6, 0, KIB(96), &q[0]) == 0);
 	CHECK(macnv_slab_pool_alloc(pool, KIB(96), &o) == 0);
-	CHECK(macnv_slab_pool_alloc_owned(pool, 6, KIB(96), &q[1]) == -1); /* pool at ceiling */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 6, 0, KIB(96), &q[1]) == -1); /* pool at ceiling */
 	macnv_slab_pool_get_stats(pool, &st);
 	CHECK(st.slab_count == 4);
 
@@ -1029,7 +1029,7 @@ static void test_owner_quota(void)
 	CHECK(macnv_slab_pool_free(pool, p[1].cpu_addr) == 0);
 	CHECK(macnv_slab_pool_free(pool, p[2].cpu_addr) == 0);
 	macnv_slab_pool_release_owner(pool, 5); /* p[1]'s slab is empty now: unbound */
-	CHECK(macnv_slab_pool_alloc_owned(pool, 6, KIB(96), &q[1]) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 6, 0, KIB(96), &q[1]) == 0);
 	CHECK(q[1].slab_id == p[1].slab_id);
 
 	CHECK(macnv_slab_pool_free(pool, p[0].cpu_addr) == 0);
@@ -1059,6 +1059,68 @@ static void test_owner_quota(void)
 	}
 }
 
+/*
+ * The quota of an owner whose process is known also counts that process's other owners' slabs and
+ * the slabs retained for it: one process cannot exceed it through more connections, nor by
+ * reconnecting while its old slabs are retained.
+ */
+static void test_process_quota(void)
+{
+	struct shm_adapter a = shm_adapter_split(1);
+	struct macnv_slab_allocator_ops ops = shm_ops(&a);
+	struct macnv_slab_pool_config cfg = {
+		.initial_slabs = 4,
+		.max_slabs = 4,
+		.slab_size_bytes = KIB(128),
+		.page_size = PAGE,
+		.max_slabs_per_owner = 2,
+	};
+	struct macnv_slab_pool *pool = NULL;
+	CHECK(macnv_slab_pool_create(&cfg, &ops, &pool) == 0);
+	if (!pool)
+		return;
+
+	struct macnv_slab_alloc_info p1, p2, p3, o, u, extra;
+	struct macnv_slab_state_info si;
+	CHECK(macnv_slab_pool_alloc_owned(pool, 1, 900, KIB(96), &p1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 2, 900, KIB(96), &p2) == 0);
+	CHECK(p1.slab_id != p2.slab_id);
+	CHECK(macnv_slab_pool_slab_state(pool, p2.slab_id, &si) == 0);
+	CHECK(si.state == MACNV_SLAB_STATE_ACTIVE && si.owner_id == 2 && si.owner_pid == 900);
+
+	/* A third connection of process 900 is refused a slab while two free ones remain. */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 3, 900, KIB(16), &p3) == -1);
+	CHECK(p3.cpu_addr == NULL);
+	/* Its existing connections are still served from their own slabs. */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 2, 900, KIB(16), &extra) == 0);
+	CHECK(extra.slab_id == p2.slab_id);
+	CHECK(macnv_slab_pool_free(pool, extra.cpu_addr) == 0);
+	/* Another process, and an owner whose process is unknown, are not affected. */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 4, 901, KIB(96), &o) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 5, 0, KIB(96), &u) == 0);
+	CHECK(macnv_slab_pool_slab_state(pool, u.slab_id, &si) == 0);
+	CHECK(si.owner_id == 5 && si.owner_pid == 0);
+
+	/* Connection 1 goes away while process 900 lives: its retained slab still counts. */
+	CHECK(macnv_slab_pool_free(pool, p1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_retain_owner(pool, 1, 900) == 1);
+	CHECK(macnv_slab_pool_slab_state(pool, p1.slab_id, &si) == 0);
+	CHECK(si.state == MACNV_SLAB_STATE_RETAINED && si.retain_pid == 900 && si.owner_pid == 0);
+	CHECK(macnv_slab_pool_free(pool, o.cpu_addr) == 0);
+	macnv_slab_pool_release_owner(pool, 4); /* a free slab is available again */
+	CHECK(macnv_slab_pool_alloc_owned(pool, 3, 900, KIB(16), &p3) == -1);
+
+	/* Once process 900 exits, its reconnecting owner may bind a slab again. */
+	CHECK(macnv_slab_pool_release_retained(pool, 900) == 1);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 3, 900, KIB(16), &p3) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 6, 900, KIB(16), &extra) == -1);
+
+	CHECK(macnv_slab_pool_free(pool, p2.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, p3.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, u.cpu_addr) == 0);
+	macnv_slab_pool_destroy(pool);
+}
+
 int main(void)
 {
 	test_preallocate();
@@ -1074,6 +1136,7 @@ int main(void)
 	test_owner_isolation();
 	test_retention_and_scrub();
 	test_owner_quota();
+	test_process_quota();
 
 	if (g_fail) {
 		fprintf(stderr, "test_macnv_slab_pool: FAIL (%d check(s))\n", g_fail);

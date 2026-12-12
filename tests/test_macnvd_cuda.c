@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1647,9 +1648,10 @@ static struct {
 	int lock_busy;        /* ... and found it held */
 	int32_t exited_pid;   /* the liveness hook reports this pid as gone */
 	bool all_exited;      /* ... or every pid */
+	int32_t last_pid;     /* peer process passed to the last slab_alloc */
 } g_sm;
 
-static int mock_slab_alloc(void *ctx, uint64_t owner, size_t nbytes, uint32_t flags,
+static int mock_slab_alloc(void *ctx, uint64_t owner, int32_t pid, size_t nbytes, uint32_t flags,
 			   struct macnv_driver_slab_alloc *out)
 {
 	int pick = -1;
@@ -1657,6 +1659,7 @@ static int mock_slab_alloc(void *ctx, uint64_t owner, size_t nbytes, uint32_t fl
 	(void)ctx;
 	(void)flags;
 	CHECK(owner != 0);
+	g_sm.last_pid = pid;
 	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
 		if (g_sm.owner[i] == owner)
 			pick = i;
@@ -1986,6 +1989,43 @@ static uint32_t alloc_one(struct macnv_client **slot)
 	return r.slab_id;
 }
 
+/*
+ * SLAB_ALLOC whose fd-carrying reply fails to send: to a closed peer (nothing goes out), or into
+ * a full socket buffer until the send timeout expires. The allocation is rolled back.
+ */
+static void slab_alloc_send_fails(struct macnv_client **slot, bool full_buffer)
+{
+	struct macnv_slab_alloc_req q = { .nbytes = 4096 };
+	struct macnv_msg_hdr hdr;
+	int sv[2];
+	int live = g_sm.live;
+
+	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+	if (full_buffer) {
+		struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
+		char junk[4096];
+		int fl = fcntl(sv[0], F_GETFL, 0);
+
+		memset(junk, 0, sizeof(junk));
+		CHECK_EQ(fcntl(sv[0], F_SETFL, fl | O_NONBLOCK), 0);
+		while (send(sv[0], junk, sizeof(junk), 0) > 0)
+			;
+		CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+		CHECK_EQ(fcntl(sv[0], F_SETFL, fl), 0);
+		CHECK_EQ(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)), 0);
+	} else {
+		close(sv[1]);
+		sv[1] = -1;
+	}
+	slab_alloc_hdr(&hdr, 0, &q);
+	macnvd_cuda_handle(g_dev, sv[0], slot, &hdr, (const uint8_t *)&q);
+	CHECK(*slot != NULL);
+	CHECK_EQ(g_sm.live, live);
+	close(sv[0]);
+	if (sv[1] >= 0)
+		close(sv[1]);
+}
+
 static void slab_retention_setup(struct macnvd_ops *ops)
 {
 	*ops = g_ops;
@@ -2043,22 +2083,32 @@ static void test_slab_retention(void)
 		CHECK(bad == NULL);
 	}
 
-	/* A slab whose fd never reached the client is released at once, even while it lives. */
-	CHECK_EQ(macnvd_cuda_client_create(g_dev, 1111, &r), 0);
-	{
-		struct macnv_slab_alloc_req q = { .nbytes = 4096 };
-		struct macnv_msg_hdr hdr;
-		int dead[2];
+	/*
+	 * A reply carrying a slab fd that fails to send may still have passed the fd: the slab stays
+	 * retained for the process after it disconnects, whether nothing went out (closed peer) or
+	 * the send timed out on a full socket, until the process exits.
+	 */
+	for (int full = 0; full < 2; full++) {
+		const int32_t pid = 1111 + full;
+		const int retains = g_sm.retains;
 
-		CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, dead), 0);
-		close(dead[1]);
-		slab_alloc_hdr(&hdr, 0, &q);
-		macnvd_cuda_handle(g_dev, dead[0], &r, &hdr, (const uint8_t *)&q);
-		close(dead[0]);
+		r = NULL;
+		CHECK_EQ(macnvd_cuda_client_create(g_dev, pid, &r), 0);
+		slab_alloc_send_fails(&r, full != 0);
+		CHECK_EQ(g_sm.last_pid, pid); /* the quota key is the peer process */
+		macnvd_cuda_client_destroy(r);
+		CHECK_EQ(g_sm.retains, retains + 1);
+		CHECK(slab_of_pid(pid) >= 0);
 	}
-	macnvd_cuda_client_destroy(r);
-	CHECK_EQ(g_sm.retains, 0);
-	CHECK_EQ(slab_of_pid(1111), -1);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	CHECK(slab_of_pid(1111) >= 0 && slab_of_pid(1112) >= 0);
+	g_sm.all_exited = true;
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 2);
+	g_sm.all_exited = false;
+	CHECK(slab_of_pid(1111) == -1 && slab_of_pid(1112) == -1);
+	CHECK_EQ(g_sm.releases, 2);
+	g_sm.retains = 0;
+	g_sm.releases = 0;
 
 	/* Connection A maps a slab and disconnects while its process still runs. */
 	CHECK_EQ(macnvd_cuda_client_create(g_dev, 4242, &a), 0);
@@ -2179,6 +2229,63 @@ static void test_slab_retention_process_watch(void)
 	slab_retention_teardown();
 }
 
+/*
+ * A peer the kqueue cannot watch is polled instead. Here the watch descriptor stops being a
+ * kqueue, so EVFILT_PROC registration fails with an error other than ESRCH: the slab must stay
+ * retained while the process runs, and still be released once it exits.
+ */
+static void test_slab_retention_unwatchable_peer(void)
+{
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL;
+	int go[2];
+
+	slab_retention_setup(&ops);
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+	int wfd = macnvd_cuda_peer_watch_fd(g_dev);
+	if (wfd >= 0) {
+		int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+		CHECK(nul >= 0);
+		CHECK_EQ(dup2(nul, wfd), wfd);
+		close(nul);
+	}
+
+	CHECK_EQ(pipe(go), 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		char ch;
+
+		close(go[1]);
+		_exit(read(go[0], &ch, 1) == 1 ? 0 : 1);
+	}
+	close(go[0]);
+
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(g_sm.retains, 1);
+	CHECK_EQ(g_sm.releases, 0);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+	for (int i = 0; i < 3; i++)
+		CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+
+	CHECK_EQ(write(go[1], "x", 1), 1);
+	close(go[1]);
+	int st = 0;
+	CHECK_EQ(waitpid(child, &st, 0), child);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 1);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.releases, 1);
+
+	slab_retention_teardown();
+}
+
 int main(void)
 {
 	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv), 0);
@@ -2207,6 +2314,7 @@ int main(void)
 	test_slabs();
 	test_slab_retention();
 	test_slab_retention_process_watch();
+	test_slab_retention_unwatchable_peer();
 
 	close(g_sv[0]);
 	close(g_sv[1]);

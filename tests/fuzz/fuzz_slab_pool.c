@@ -13,9 +13,10 @@
  * against a model of slab ownership: a slab never serves two owners until release_owner() frees
  * it, which must zero it; a slab retained for a process is never claimed until
  * release_retained() for that process zeroes it; no owner holds more than max_slabs_per_owner
- * slabs. expand_4k_pages() results are checked against an independent walk of
- * the mock's segments. All slabs handed to the pool, including rejected ones, must be released
- * by the end.
+ * slabs, and binding a slab never takes an owner's process (its owners' slabs plus the slabs
+ * retained for it) past that quota. expand_4k_pages() results are checked against an independent
+ * walk of the mock's segments. All slabs handed to the pool, including rejected ones, must be
+ * released by the end.
  *
  * Build with:  cc -std=c11 -g -fsanitize=fuzzer,address,undefined -Iinclude -Isrc \
  *                 tests/fuzz/fuzz_slab_pool.c src/macnv_slab_pool.c
@@ -41,6 +42,7 @@
 #define FUZZ_MAX_PAGES 1024u
 #define MMU ((uint64_t)MACNV_SLAB_MMU_PAGE_SIZE)
 #define RETAINED_FOR(pid) ((1ULL << 63) | (uint64_t)(pid)) /* model: slab retained for pid */
+#define PID_OF(owner) ((int32_t)(((owner) + 1u) / 2u)) /* model: owners 1, 2 share process 1 */
 
 struct fuzz_in {
 	const uint8_t *data;
@@ -290,7 +292,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 				1u + ((size_t)in_u16(&in) * scale) % (cfg.slab_size_bytes * 2u);
 			uint64_t owner = in_u8(&in) % 4u;
 			struct macnv_slab_alloc_info a;
-			if (macnv_slab_pool_alloc_owned(pool, owner, want, &a) != 0) {
+			if (macnv_slab_pool_alloc_owned(pool, owner, PID_OF(owner), want, &a) != 0) {
 				if (a.cpu_addr != NULL)
 					abort();
 				break;
@@ -303,7 +305,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			    (slab_owner[a.slab_id] != 0 ||
 			     live_in_slab(live, nlive, a.slab_id) != 0))
 				abort();
+			bool bound_now = owner != 0 && slab_owner[a.slab_id] != owner;
 			slab_owner[a.slab_id] = owner;
+			if (bound_now) {
+				/* Retain moves slabs to any pid, so only a fresh bind is bounded. */
+				struct macnv_slab_pool_stats qs;
+				size_t held = 0;
+				macnv_slab_pool_get_stats(pool, &qs);
+				for (uint32_t sid = 0; sid < MACNV_SLAB_MAX_SLABS; sid++) {
+					uint64_t so = slab_owner[sid];
+					held += (so != 0 && so < RETAINED_FOR(0) &&
+					         PID_OF(so) == PID_OF(owner)) ||
+					        so == RETAINED_FOR(PID_OF(owner));
+				}
+				if (held > qs.max_slabs_per_owner)
+					abort(); /* per-process slab quota exceeded */
+			}
 			if (owner != 0) {
 				struct macnv_slab_pool_stats qs;
 				size_t held = 0;

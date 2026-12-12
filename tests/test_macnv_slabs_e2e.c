@@ -7,7 +7,8 @@
  * re-executed with --slab-child) so that "the process exited" is real. Covered: a crashed client's
  * slab is reclaimed and zeroed once its process is gone; a client that closes its connection while
  * its process keeps the slab mapped never has that slab handed to another connection until the
- * process exits; libcuda revokes its slab mappings to PROT_NONE when its daemon connection drops.
+ * process exits; libcuda revokes its slab mappings to PROT_NONE when its daemon connection drops;
+ * on macOS a fork()ed child of a libcuda client never inherits its slab mappings.
  */
 #if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -26,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +102,8 @@ static int drv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	memset(&scfg, 0, sizeof(scfg));
 	scfg.initial_slabs = 1;
 	scfg.max_slabs = 2;
+	/* This process holds slabs through two connections (libcuda and a raw one) at once. */
+	scfg.max_slabs_per_owner = 2;
 	scfg.slab_size_bytes = 256u * 1024u;
 	scfg.page_size = MACNV_SLAB_PAGE_SIZE;
 	struct macnv_slab_allocator_ops sops = {
@@ -308,13 +312,13 @@ static int drv_event_sync(void *ctx, void *ev)
 	return 0;
 }
 
-static int drv_slab_alloc(void *ctx, uint64_t owner_id, size_t nbytes, uint32_t flags,
-                          struct macnv_driver_slab_alloc *out)
+static int drv_slab_alloc(void *ctx, uint64_t owner_id, int32_t peer_pid, size_t nbytes,
+                          uint32_t flags, struct macnv_driver_slab_alloc *out)
 {
 	struct e2e_drv *d = (struct e2e_drv *)ctx;
 	(void)flags;
 	struct macnv_slab_alloc_info info;
-	if (macnv_slab_pool_alloc_owned(d->pool, owner_id, nbytes, &info) != 0)
+	if (macnv_slab_pool_alloc_owned(d->pool, owner_id, peer_pid, nbytes, &info) != 0)
 		return -MACNV_LX_ENOMEM;
 	struct e2e_slab_rec *rec = (struct e2e_slab_rec *)calloc(1, sizeof(*rec));
 	if (!rec) {
@@ -651,6 +655,32 @@ int main(int argc, char **argv)
 
 	void *rt_dp2 = NULL;
 	assert(cudaHostGetDevicePointer(&rt_dp2, h2, 0) == cudaSuccess && rt_dp2 != NULL);
+
+#ifdef __APPLE__
+	/* A fork()ed child never inherits the slab mapping (VM_INHERIT_NONE): it cannot outlive the
+	 * process the daemon retains the slab for. The parent's mapping is unaffected. */
+	{
+		pid_t child = fork();
+		assert(child >= 0);
+		if (child == 0) {
+			int pp[2];
+			if (pipe(pp) != 0)
+				_exit(2);
+			errno = 0;
+			if (write(pp[1], h1, 1) != -1 || errno != EFAULT)
+				_exit(3); /* the kernel could read the parent's slab through h1 */
+			(void)signal(SIGSEGV, SIG_DFL);
+			(void)signal(SIGBUS, SIG_DFL);
+			(void)*(volatile const uint8_t *)h1;
+			_exit(4); /* the read did not fault */
+		}
+		int status = 0;
+		assert(waitpid(child, &status, 0) == child);
+		assert(WIFSIGNALED(status) &&
+		       (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+		assert(((volatile const uint32_t *)h1)[0] == 0xDEADBEEFu);
+	}
+#endif
 
 	/* Device ops (memset/dtod) accept client-owned pinned slab GPU VAs. */
 	assert(cuMemsetD8_v2(dp1, 0x5Au, 4096u) == CUDA_SUCCESS);
