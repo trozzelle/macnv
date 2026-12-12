@@ -277,13 +277,56 @@ version_le() {
 }
 
 verify_macho() {
-  local f="$1" bad dep_lines rpaths minos
+  local f="$1" bad dep_lines rpaths dup_rpaths dylib_id minos fdir is_exec
   dep_lines="$(otool -L "$f" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//')"
   bad="$(grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' <<<"$dep_lines" || true)"
   [[ -z "$bad" ]] || die "non-relocatable load path in ${f#"$PREFIX"/}: $bad"
+  if file -b "$f" | grep -q 'dynamically linked shared library'; then
+    dylib_id="$(otool -D "$f" | sed -n '2p')"
+    [[ "$dylib_id" == @rpath/* ]] || die "non-@rpath install name in ${f#"$PREFIX"/}: ${dylib_id:-unset}"
+  fi
   rpaths="$(otool -l "$f" | awk '/cmd LC_RPATH/ {r = 1; next} r && $1 == "path" {print $2; r = 0}')"
-  bad="$(grep -v -E '^(@loader_path|@executable_path)' <<<"$rpaths" || true)"
-  [[ -z "$bad" ]] || die "non-relocatable LC_RPATH in ${f#"$PREFIX"/}: $bad"
+  if [[ -n "$rpaths" ]]; then
+    bad="$(grep -v -E '^(@loader_path|@executable_path)' <<<"$rpaths" || true)"
+    [[ -z "$bad" ]] || die "non-relocatable LC_RPATH in ${f#"$PREFIX"/}: $bad"
+    fdir="$(dirname "$f")"
+    is_exec=0
+    if file -b "$f" | grep -q 'executable'; then
+      is_exec=1
+    fi
+    # Reject duplicate resolved LC_RPATH entries so Homebrew's keg relocation leaves
+    # pre-signed Mach-O binaries untouched instead of stripping Developer ID signatures.
+    dup_rpaths="$(awk -v dir="$fdir" -v is_exec="$is_exec" '
+      function norm(p,    n, i, out, seg, stack, sp) {
+        out = (substr(p, 1, 1) == "/" ? "/" : "")
+        n = split(p, seg, "/")
+        sp = 0
+        for (i = 1; i <= n; i++) {
+          if (seg[i] == "" || seg[i] == ".") continue
+          if (seg[i] == "..") {
+            if (sp > 0 && stack[sp] != "..") sp--
+            else if (out == "") stack[++sp] = ".."
+          } else {
+            stack[++sp] = seg[i]
+          }
+        }
+        for (i = 1; i <= sp; i++) {
+          out = (i == 1 ? out stack[i] : out "/" stack[i])
+        }
+        return (out == "" ? "." : out)
+      }
+      {
+        p = $0
+        if (p == "@loader_path" || index(p, "@loader_path/") == 1) {
+          p = norm(dir substr(p, length("@loader_path") + 1))
+        } else if (is_exec && (p == "@executable_path" || index(p, "@executable_path/") == 1)) {
+          p = norm(dir substr(p, length("@executable_path") + 1))
+        }
+        if (seen[p]++) print p
+      }
+    ' <<<"$rpaths")"
+    [[ -z "$dup_rpaths" ]] || die "duplicate resolved LC_RPATH in ${f#"$PREFIX"/}: $dup_rpaths"
+  fi
   minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/ {b = 1} b && $1 == "minos" {print $2; exit}')"
   if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then
     die "${f#"$PREFIX"/} minos is '${minos:-unset}', above macOS $MACOS_MIN_VERSION"

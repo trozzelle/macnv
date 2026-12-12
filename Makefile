@@ -34,13 +34,15 @@ export MACOSX_DEPLOYMENT_TARGET
 LDFLAGS_HEADERPAD := -Wl,-headerpad_max_install_names
 DYLIB_EXT := dylib
 DYLIB_FLAG = -dynamiclib -install_name @rpath/$(1) $(MACOS_MIN_FLAG) $(LDFLAGS_HEADERPAD)
-BIN_RPATH := $(MACOS_MIN_FLAG) -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/../../lib -Wl,-rpath,@loader_path/../lib -Wl,-rpath,@loader_path $(LDFLAGS_HEADERPAD)
+DYLIB_RPATH := -Wl,-rpath,@loader_path
+BIN_RPATH := $(MACOS_MIN_FLAG) -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/../../lib -Wl,-rpath,@executable_path $(LDFLAGS_HEADERPAD)
 CXX_STDLIB := -lc++
 else
 MACOS_MIN_FLAG :=
 LDFLAGS_HEADERPAD :=
 DYLIB_EXT := so
 DYLIB_FLAG = -shared -Wl,-soname,$(1)
+DYLIB_RPATH := -Wl,-rpath,'$$ORIGIN'
 BIN_RPATH := -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib' -Wl,-rpath,'$$ORIGIN'
 CXX_STDLIB := -lstdc++
 endif
@@ -226,20 +228,20 @@ $(LIBWIRE): $(BUILD_DIR)/src/macnv_wire.o
 
 $(LIBCUDA): $(BUILD_DIR)/src/libcuda.o $(LIBWIRE)
 	@mkdir -p $(@D)
-	$(CC) $(call DYLIB_FLAG,libcuda.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcuda.o -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
+	$(CC) $(call DYLIB_FLAG,libcuda.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/libcuda.o -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
 $(LIBCUDART): $(BUILD_DIR)/src/libcudart.o $(BUILD_DIR)/src/cudart_fatbin.o $(BUILD_DIR)/src/cudart_demangle.o $(LIBCUDA)
 	@mkdir -p $(@D)
-	$(CC) $(call DYLIB_FLAG,libcudart.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcudart.o $(BUILD_DIR)/src/cudart_fatbin.o $(BUILD_DIR)/src/cudart_demangle.o $(DEMANGLE_LIBS) -L$(BUILD_DIR) -lcuda -lpthread $(CXX_STDLIB) -o $@
+	$(CC) $(call DYLIB_FLAG,libcudart.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/libcudart.o $(BUILD_DIR)/src/cudart_fatbin.o $(BUILD_DIR)/src/cudart_demangle.o $(DEMANGLE_LIBS) -L$(BUILD_DIR) -lcuda -lpthread $(CXX_STDLIB) -o $@
 
 $(LIBCUBLAS): $(BUILD_DIR)/src/libcublas.o $(LIBCUDA)
 	@mkdir -p $(@D)
-	$(CC) $(call DYLIB_FLAG,libcublas.$(DYLIB_EXT)) $(BIN_RPATH) $(BUILD_DIR)/src/libcublas.o -L$(BUILD_DIR) -lcuda -lpthread -o $@
+	$(CC) $(call DYLIB_FLAG,libcublas.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/libcublas.o -L$(BUILD_DIR) -lcuda -lpthread -o $@
 
 ifeq ($(UNAME_S),Darwin)
 $(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
-	$(CXX) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(BIN_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
+	$(CXX) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
 endif
 
 $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
