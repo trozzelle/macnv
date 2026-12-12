@@ -1158,6 +1158,389 @@ static void test_connect_and_telemetry(void)
 	CHECK_RC(macnv_wire_query_telemetry(path, NULL), -MACNV_LX_EINVAL);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Vulkan payloads                                                            */
+/* ------------------------------------------------------------------------- */
+
+static void test_vk_layout(void)
+{
+	const uint16_t ops[] = {
+		MACNV_OP_VK_INFO,        MACNV_OP_VK_DEV_CREATE,   MACNV_OP_VK_DEV_DESTROY,
+		MACNV_OP_VK_BO_ALLOC,    MACNV_OP_VK_BO_FREE,      MACNV_OP_VK_VM_BIND,
+		MACNV_OP_VK_CHAN_CREATE, MACNV_OP_VK_CHAN_DESTROY, MACNV_OP_VK_EXEC,
+		MACNV_OP_VK_SYNC_CREATE, MACNV_OP_VK_SYNC_DESTROY, MACNV_OP_VK_SYNC_WAIT,
+		MACNV_OP_VK_SYNC_SIGNAL, MACNV_OP_VK_SYNC_QUERY,   MACNV_OP_VK_TIMESTAMP,
+	};
+	for (uint16_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+		CHECK(ops[i] == i + 1u);
+	CHECK(MACNV_WIRE_VERSION == 3u && MACNV_OP_TELEMETRY == 0x10);
+	CHECK(offsetof(struct macnv_vk_info_resp, architecture) == 8);
+	CHECK(offsetof(struct macnv_vk_info_resp, vram_total_bytes) == 80);
+	CHECK(offsetof(struct macnv_vk_info_resp, chip_name) == 152);
+	CHECK(offsetof(struct macnv_vk_dev_create_resp, va_start) == 16);
+	CHECK(offsetof(struct macnv_vk_bind_op, pte_kind) == 32);
+	CHECK(offsetof(struct macnv_vk_bo_alloc_resp, actual_size) == 8);
+	CHECK(MACNV_VK_SEM_PAGE_BYTES / 8u == 2048u);
+	/* the largest variable-length requests fit one frame */
+	CHECK(sizeof(struct macnv_vk_vm_bind_req) +
+	              (uint64_t)MACNV_VK_MAX_BIND_OPS * sizeof(struct macnv_vk_bind_op) +
+	              2ull * MACNV_VK_MAX_SYNC_OPS * sizeof(struct macnv_vk_sync_op) <=
+	      MACNV_MAX_PAYLOAD_BYTES);
+	CHECK(sizeof(struct macnv_vk_exec_req) +
+	              (uint64_t)MACNV_VK_MAX_PUSHES * sizeof(struct macnv_vk_push) +
+	              2ull * MACNV_VK_MAX_SYNC_OPS * sizeof(struct macnv_vk_sync_op) <=
+	      MACNV_MAX_PAYLOAD_BYTES);
+}
+
+/* Pack a VM_BIND with one tweak applied to a copy of the good op/sync arrays, and parse it. */
+static int vk_bind_try(const struct macnv_vk_vm_bind_req *h, const struct macnv_vk_bind_op *ops,
+                       const struct macnv_vk_sync_op *waits, const struct macnv_vk_sync_op *sigs)
+{
+	uint64_t len = sizeof(*h) + (uint64_t)h->nops * sizeof(*ops) +
+	               ((uint64_t)h->nwaits + h->nsignals) * sizeof(*waits);
+	uint8_t *buf = malloc((size_t)len);
+	if (!buf)
+		abort();
+	memcpy(buf, h, sizeof(*h));
+	memcpy(buf + sizeof(*h), ops, (size_t)h->nops * sizeof(*ops));
+	memcpy(buf + sizeof(*h) + h->nops * sizeof(*ops), waits, h->nwaits * sizeof(*waits));
+	memcpy(buf + sizeof(*h) + h->nops * sizeof(*ops) + h->nwaits * sizeof(*waits), sigs,
+	       h->nsignals * sizeof(*sigs));
+	struct macnv_vk_vm_bind_view v;
+	int rc = macnv_wire_vk_parse_vm_bind(buf, (uint32_t)len, &v);
+	free(buf);
+	return rc;
+}
+
+static void test_vk_vm_bind(void)
+{
+	struct macnv_vk_bind_op ops[3];
+	memset(ops, 0, sizeof(ops));
+	ops[0] = (struct macnv_vk_bind_op){.op = MACNV_VK_BIND_MAP,
+	                                   .bo_id = 5,
+	                                   .va = 16ull << 20,
+	                                   .range = 0x10000,
+	                                   .bo_offset = 0x4000,
+	                                   .pte_kind = MACNV_VK_PTE_KIND_GENERIC};
+	ops[1] = (struct macnv_vk_bind_op){
+		.op = MACNV_VK_BIND_MAP_SPARSE, .va = 32ull << 20, .range = 0x200000};
+	ops[2] = (struct macnv_vk_bind_op){
+		.op = MACNV_VK_BIND_UNMAP, .va = 16ull << 20, .range = 0x1000};
+	struct macnv_vk_sync_op waits[2] = {{.sync_id = 1, .value = 9}, {.sync_id = 2, .value = 1}};
+	struct macnv_vk_sync_op sigs[1] = {{.sync_id = 3, .value = 4}};
+	struct macnv_vk_vm_bind_req h = {.vm_id = 1, .nops = 3, .nwaits = 2, .nsignals = 1};
+
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+	CHECK_RC(macnv_wire_vk_pack_vm_bind(&h, ops, waits, sigs, &buf, &len), 0);
+	CHECK(len == 16u + 3u * 40u + 3u * 16u);
+	struct macnv_vk_vm_bind_view v;
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(buf, len, &v), 0);
+	CHECK(v.hdr.nops == 3 && v.ops[0].bo_id == 5 && v.ops[2].op == MACNV_VK_BIND_UNMAP);
+	CHECK(v.waits[1].sync_id == 2 && v.signals[0].value == 4);
+	/* the exact length only */
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(buf, len - 1, &v), -MACNV_LX_EINVAL);
+	uint8_t *longer = calloc(1, len + 8);
+	memcpy(longer, buf, len);
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(longer, len + 8, &v), -MACNV_LX_EINVAL);
+	free(longer);
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(buf, 15, &v), -MACNV_LX_EINVAL);
+	/* a payload the parser would have to read unaligned is refused */
+	uint8_t *odd = malloc(len + 1);
+	memcpy(odd + 1, buf, len);
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(odd + 1, len, &v), -MACNV_LX_EINVAL);
+	free(odd);
+	free(buf);
+
+	/* no ops and no syncs is a valid (empty) request */
+	struct macnv_vk_vm_bind_req empty = {.vm_id = 2};
+	CHECK_RC(vk_bind_try(&empty, ops, waits, sigs), 0);
+
+	struct macnv_vk_vm_bind_req bad = h;
+	bad.vm_id = 0;
+	CHECK_RC(vk_bind_try(&bad, ops, waits, sigs), -MACNV_LX_EINVAL);
+
+	/* each malformed op is refused */
+	const struct {
+		int field;
+		uint64_t value;
+	} tweaks[] = {
+		{0, 0},                      /* unknown op kind */
+		{0, 4},                      /* unknown op kind */
+		{1, 0},                      /* MAP without a BO */
+		{2, (16ull << 20) + 8},      /* unaligned va */
+		{3, 0},                      /* empty range */
+		{3, 0x10800},                /* unaligned range */
+		{2, UINT64_MAX & ~0xfffull}, /* va + range wraps */
+		{4, 0x4800},                 /* unaligned BO offset */
+		{4, UINT64_MAX & ~0xfffull}, /* BO offset + range wraps */
+		{5, 1},                      /* compressible kind */
+		{5, 0x10},                   /* kind wider than four bits */
+		{6, 1},                      /* reserved */
+	};
+	for (size_t i = 0; i < sizeof(tweaks) / sizeof(tweaks[0]); i++) {
+		struct macnv_vk_bind_op t[3];
+		memcpy(t, ops, sizeof(t));
+		switch (tweaks[i].field) {
+		case 0:
+			t[0].op = (uint32_t)tweaks[i].value;
+			break;
+		case 1:
+			t[0].bo_id = (uint32_t)tweaks[i].value;
+			break;
+		case 2:
+			t[0].va = tweaks[i].value;
+			break;
+		case 3:
+			t[0].range = tweaks[i].value;
+			break;
+		case 4:
+			t[0].bo_offset = tweaks[i].value;
+			break;
+		case 5:
+			t[0].pte_kind = (uint8_t)tweaks[i].value;
+			break;
+		default:
+			t[0].reserved[6] = (uint8_t)tweaks[i].value;
+			break;
+		}
+		CHECK_RC(vk_bind_try(&h, t, waits, sigs), -MACNV_LX_EINVAL);
+	}
+	/* UNMAP and MAP_SPARSE name no BO, offset or kind */
+	for (int f = 0; f < 3; f++) {
+		struct macnv_vk_bind_op t[3];
+		memcpy(t, ops, sizeof(t));
+		if (f == 0)
+			t[1].bo_id = 5;
+		else if (f == 1)
+			t[2].bo_offset = 0x1000;
+		else
+			t[2].pte_kind = MACNV_VK_PTE_KIND_GENERIC;
+		CHECK_RC(vk_bind_try(&h, t, waits, sigs), -MACNV_LX_EINVAL);
+	}
+	/* sync ops need an id and zero reserved */
+	struct macnv_vk_sync_op w2[2];
+	memcpy(w2, waits, sizeof(w2));
+	w2[1].sync_id = 0;
+	CHECK_RC(vk_bind_try(&h, ops, w2, sigs), -MACNV_LX_EINVAL);
+	memcpy(w2, waits, sizeof(w2));
+	w2[0].reserved = 1;
+	CHECK_RC(vk_bind_try(&h, ops, w2, sigs), -MACNV_LX_EINVAL);
+
+	/* counts over the limits are refused even when the length matches them */
+	struct macnv_vk_bind_op *many = calloc(MACNV_VK_MAX_BIND_OPS + 1u, sizeof(*many));
+	for (uint32_t i = 0; i <= MACNV_VK_MAX_BIND_OPS; i++)
+		many[i] = ops[1];
+	struct macnv_vk_vm_bind_req big = {.vm_id = 1, .nops = MACNV_VK_MAX_BIND_OPS};
+	CHECK_RC(vk_bind_try(&big, many, waits, sigs), 0);
+	big.nops++;
+	CHECK_RC(vk_bind_try(&big, many, waits, sigs), -MACNV_LX_EINVAL);
+	CHECK_RC(macnv_wire_vk_pack_vm_bind(&big, many, waits, sigs, &buf, &len), -MACNV_LX_EINVAL);
+	CHECK(buf == NULL && len == 0);
+	free(many);
+	/* counts that would wrap 32-bit size arithmetic */
+	uint8_t hdr_only[16];
+	struct macnv_vk_vm_bind_req wrap = {.vm_id = 1, .nops = 0x06666667u};
+	memcpy(hdr_only, &wrap, sizeof(wrap));
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(hdr_only, 16, &v), -MACNV_LX_EINVAL);
+
+	/* packing never produces what the parser refuses */
+	struct macnv_vk_bind_op badop = ops[0];
+	badop.pte_kind = 3;
+	struct macnv_vk_vm_bind_req one = {.vm_id = 1, .nops = 1};
+	CHECK_RC(macnv_wire_vk_pack_vm_bind(&one, &badop, NULL, NULL, &buf, &len),
+	         -MACNV_LX_EINVAL);
+	CHECK_RC(macnv_wire_vk_pack_vm_bind(&one, NULL, NULL, NULL, &buf, &len), -MACNV_LX_EINVAL);
+	CHECK_RC(macnv_wire_vk_parse_vm_bind(NULL, 16, &v), -MACNV_LX_EINVAL);
+}
+
+static void test_vk_exec(void)
+{
+	struct macnv_vk_push pushes[2] = {
+		{.va = 0x10000000ull, .size_bytes = 64, .flags = 0},
+		{.va = 0x10001000ull, .size_bytes = 4, .flags = MACNV_VK_PUSH_NO_PREFETCH},
+	};
+	struct macnv_vk_sync_op waits[1] = {{.sync_id = 7, .value = 3}};
+	struct macnv_vk_sync_op sigs[2] = {{.sync_id = 8, .value = 1}, {.sync_id = 9, .value = 2}};
+	struct macnv_vk_exec_req h = {.chan_id = 4, .npushes = 2, .nwaits = 1, .nsignals = 2};
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+	struct macnv_vk_exec_view v;
+
+	CHECK_RC(macnv_wire_vk_pack_exec(&h, pushes, waits, sigs, &buf, &len), 0);
+	CHECK(len == 16u + 2u * 16u + 3u * 16u);
+	CHECK_RC(macnv_wire_vk_parse_exec(buf, len, &v), 0);
+	CHECK(v.hdr.chan_id == 4 && v.pushes[1].flags == MACNV_VK_PUSH_NO_PREFETCH);
+	CHECK(v.waits[0].sync_id == 7 && v.signals[1].value == 2);
+	CHECK_RC(macnv_wire_vk_parse_exec(buf, len - 16, &v), -MACNV_LX_EINVAL);
+	free(buf);
+
+	/* signals alone: no pushes at all */
+	struct macnv_vk_exec_req sig_only = {.chan_id = 4, .nsignals = 1};
+	CHECK_RC(macnv_wire_vk_pack_exec(&sig_only, NULL, NULL, sigs, &buf, &len), 0);
+	CHECK_RC(macnv_wire_vk_parse_exec(buf, len, &v), 0);
+	CHECK(v.pushes == NULL && v.waits == NULL && v.signals != NULL);
+	free(buf);
+
+	const struct macnv_vk_push bad_pushes[] = {
+		{.va = 0x10000000ull, .size_bytes = 0},
+		{.va = 0x10000000ull, .size_bytes = 6},
+		{.va = 0x10000002ull, .size_bytes = 8},
+		{.va = 0x10000000ull, .size_bytes = 8, .flags = 2},
+		{.va = UINT64_MAX - 3u, .size_bytes = 8},
+	};
+	for (size_t i = 0; i < sizeof(bad_pushes) / sizeof(bad_pushes[0]); i++) {
+		struct macnv_vk_exec_req one = {.chan_id = 1, .npushes = 1};
+		CHECK_RC(macnv_wire_vk_pack_exec(&one, &bad_pushes[i], NULL, NULL, &buf, &len),
+		         -MACNV_LX_EINVAL);
+	}
+	struct macnv_vk_exec_req bad = h;
+	bad.chan_id = 0;
+	CHECK_RC(macnv_wire_vk_pack_exec(&bad, pushes, waits, sigs, &buf, &len), -MACNV_LX_EINVAL);
+	bad = h;
+	bad.nsignals = MACNV_VK_MAX_SYNC_OPS + 1u;
+	CHECK_RC(macnv_wire_vk_pack_exec(&bad, pushes, waits, sigs, &buf, &len), -MACNV_LX_EINVAL);
+	bad = h;
+	bad.npushes = MACNV_VK_MAX_PUSHES + 1u;
+	CHECK_RC(macnv_wire_vk_pack_exec(&bad, pushes, waits, sigs, &buf, &len), -MACNV_LX_EINVAL);
+
+	struct macnv_vk_push *max = calloc(MACNV_VK_MAX_PUSHES, sizeof(*max));
+	for (uint32_t i = 0; i < MACNV_VK_MAX_PUSHES; i++)
+		max[i] = pushes[0];
+	struct macnv_vk_exec_req full = {.chan_id = 1, .npushes = MACNV_VK_MAX_PUSHES};
+	CHECK_RC(macnv_wire_vk_pack_exec(&full, max, NULL, NULL, &buf, &len), 0);
+	CHECK_RC(macnv_wire_vk_parse_exec(buf, len, &v), 0);
+	free(buf);
+	free(max);
+}
+
+static void test_vk_sync_wait(void)
+{
+	struct macnv_vk_sync_op e[3] = {
+		{.sync_id = 1, .value = 5}, {.sync_id = 2, .value = 6}, {.sync_id = 3, .value = 7}};
+	struct macnv_vk_sync_wait_req h = {
+		.count = 3, .flags = MACNV_VK_WAIT_ANY, .timeout_ns = 1000};
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+	struct macnv_vk_sync_wait_view v;
+
+	CHECK_RC(macnv_wire_vk_pack_sync_wait(&h, e, &buf, &len), 0);
+	CHECK(len == 16u + 3u * 16u);
+	CHECK_RC(macnv_wire_vk_parse_sync_wait(buf, len, &v), 0);
+	CHECK(v.hdr.flags == MACNV_VK_WAIT_ANY && v.entries[2].value == 7);
+	CHECK_RC(macnv_wire_vk_parse_sync_wait(buf, len + 0u - 1u, &v), -MACNV_LX_EINVAL);
+	free(buf);
+
+	struct macnv_vk_sync_wait_req bad = h;
+	bad.count = 0;
+	CHECK_RC(macnv_wire_vk_pack_sync_wait(&bad, e, &buf, &len), -MACNV_LX_EINVAL);
+	bad = h;
+	bad.flags = 2;
+	CHECK_RC(macnv_wire_vk_pack_sync_wait(&bad, e, &buf, &len), -MACNV_LX_EINVAL);
+	bad = h;
+	bad.count = MACNV_VK_MAX_WAIT_ENTRIES + 1u;
+	CHECK_RC(macnv_wire_vk_pack_sync_wait(&bad, e, &buf, &len), -MACNV_LX_EINVAL);
+	e[1].sync_id = 0;
+	CHECK_RC(macnv_wire_vk_pack_sync_wait(&h, e, &buf, &len), -MACNV_LX_EINVAL);
+	CHECK(buf == NULL && len == 0);
+}
+
+/* Replies to VK_BO_ALLOC by request id: 1 with a slab fd, 2 without, 3 a daemon error carrying
+ * an fd anyway, 4 a short payload with an fd, 5 a stray request id. */
+static void *vk_slab_server(void *arg)
+{
+	int fd = *(int *)arg;
+	for (;;) {
+		struct macnv_msg_hdr h;
+		uint8_t *p = NULL;
+		if (macnv_wire_recv(fd, &h, &p, NULL, NULL, 0) != 0)
+			break;
+		free(p);
+		struct macnv_vk_bo_alloc_resp resp = {.bo_id = 7,
+		                                      .slab_id = 3,
+		                                      .actual_size = 0x4000,
+		                                      .slab_offset = 0x8000,
+		                                      .slab_total_size = 0x40000};
+		struct macnv_slab_desc d = {.slab_id = 3, .slab_size = 0x40000};
+		struct macnv_msg_hdr r = make_hdr(h.op, 0, h.req_id, sizeof(resp));
+		uint8_t *bundle = NULL;
+		uint32_t blen = 0;
+		const void *rp = &resp;
+		int rfd = -1;
+		if (h.req_id == 1 || h.req_id == 3 || h.req_id == 4) {
+			rfd = make_slab_file(3, 0x40000);
+			if (macnv_wire_pack_slab_bundle(&d, 1, &resp,
+			                                h.req_id == 4 ? 8u : sizeof(resp), &bundle,
+			                                &blen) != 0)
+				abort();
+			r.flags = MACNV_FLAG_HAS_SLAB_FDS;
+			r.payload_len = blen;
+			rp = bundle;
+		}
+		if (h.req_id == 3)
+			r.status = -MACNV_LX_ENOSPC;
+		if (h.req_id == 5)
+			r.req_id = 99;
+		int rc = macnv_wire_send(fd, &r, rp, rfd >= 0 ? &rfd : NULL, rfd >= 0 ? 1 : 0);
+		if (rfd >= 0)
+			close(rfd);
+		free(bundle);
+		if (rc != 0)
+			break;
+	}
+	return NULL;
+}
+
+static void test_vk_call_slab(void)
+{
+	int before = count_open_fds();
+	int sv[2];
+	make_pair(sv);
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, vk_slab_server, &sv[1]) == 0);
+
+	struct macnv_vk_bo_alloc_req q = {.vm_id = 1, .flags = MACNV_VK_BO_GART, .size = 0x4000};
+	struct macnv_vk_bo_alloc_resp resp;
+	struct macnv_slab_desc d;
+	int sfd = -2;
+	int32_t st = 1;
+
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 1, &q, sizeof(q), &resp,
+	                              sizeof(resp), &sfd, &d, &st),
+	         0);
+	CHECK(st == 0 && resp.bo_id == 7 && resp.slab_offset == 0x8000 && d.slab_id == 3 &&
+	      d.slab_size == 0x40000 && sfd >= 0);
+	if (sfd >= 0) {
+		check_slab_fd(sfd, 3, 0x40000);
+		close(sfd);
+	}
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 2, &q, sizeof(q), &resp,
+	                              sizeof(resp), &sfd, &d, &st),
+	         0);
+	CHECK(st == 0 && resp.bo_id == 7 && sfd == -1 && d.slab_size == 0);
+	/* a daemon error: status reported, any fd closed, nothing filled */
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 3, &q, sizeof(q), &resp,
+	                              sizeof(resp), &sfd, &d, &st),
+	         0);
+	CHECK(st == -MACNV_LX_ENOSPC && sfd == -1 && resp.bo_id == 0);
+	/* a reply of the wrong size is a protocol error, and its fd is closed */
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 4, &q, sizeof(q), &resp,
+	                              sizeof(resp), &sfd, &d, &st),
+	         -MACNV_LX_EPROTO);
+	CHECK(sfd == -1);
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 5, &q, sizeof(q), &resp,
+	                              sizeof(resp), &sfd, &d, &st),
+	         -MACNV_LX_EPROTO);
+	CHECK_RC(macnv_wire_call_slab(sv[0], MACNV_OP_VK_BO_ALLOC, 6, &q, sizeof(q), NULL,
+	                              sizeof(resp), &sfd, &d, &st),
+	         -MACNV_LX_EINVAL);
+
+	close(sv[0]);
+	pthread_join(t, NULL);
+	close(sv[1]);
+	CHECK(count_open_fds() == before);
+}
+
 int main(void)
 {
 	test_layout();
@@ -1173,6 +1556,11 @@ int main(void)
 	test_send_validation();
 	test_sigpipe();
 	test_connect_and_telemetry();
+	test_vk_layout();
+	test_vk_vm_bind();
+	test_vk_exec();
+	test_vk_sync_wait();
+	test_vk_call_slab();
 
 	if (g_fail) {
 		fprintf(stderr, "test_macnv_wire: FAIL (%d check(s))\n", g_fail);

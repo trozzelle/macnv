@@ -113,7 +113,23 @@ extern "C" {
 
 enum macnv_op {
 	MACNV_OP_PING = 0x000,
-	/* 0x001..0x00F reserved for future DRM/NVK ops */
+
+	/* Vulkan (0x001..0x00F): see the Vulkan payloads below */
+	MACNV_OP_VK_INFO = 0x001,
+	MACNV_OP_VK_DEV_CREATE = 0x002,
+	MACNV_OP_VK_DEV_DESTROY = 0x003,
+	MACNV_OP_VK_BO_ALLOC = 0x004,
+	MACNV_OP_VK_BO_FREE = 0x005,
+	MACNV_OP_VK_VM_BIND = 0x006,
+	MACNV_OP_VK_CHAN_CREATE = 0x007,
+	MACNV_OP_VK_CHAN_DESTROY = 0x008,
+	MACNV_OP_VK_EXEC = 0x009,
+	MACNV_OP_VK_SYNC_CREATE = 0x00A,
+	MACNV_OP_VK_SYNC_DESTROY = 0x00B,
+	MACNV_OP_VK_SYNC_WAIT = 0x00C,
+	MACNV_OP_VK_SYNC_SIGNAL = 0x00D,
+	MACNV_OP_VK_SYNC_QUERY = 0x00E,
+	MACNV_OP_VK_TIMESTAMP = 0x00F,
 
 	/* Daemon telemetry & introspection */
 	MACNV_OP_TELEMETRY = 0x010,
@@ -567,6 +583,312 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
                     "macnv_slab_info_resp must be 40 bytes");
 
 /* ------------------------------------------------------------------------- */
+/* Vulkan payloads (0x001..0x00F)                                            */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Every object a Vulkan client names (VM, BO, channel, sync) is a non-zero 32-bit id of that
+ * connection; another connection's ids are unknown to it. A VM (VK_DEV_CREATE) owns a 16 KiB
+ * semaphore page of sem_slot_count 64-bit slots, at GPU address sem_va + 8 * slot in that VM. Its
+ * fd comes with the reply (MACNV_FLAG_HAS_SLAB_FDS) the first time the connection is sent that
+ * slab, and the client may map it read-only for lock-free status reads. A sync object
+ * (VK_SYNC_CREATE) is one slot of one VM's page.
+ *
+ * Lifetimes, each enforced with -MACNV_LX_EBUSY: a VM is destroyed only once it holds no
+ * channel, sync, BO or queued bind; a BO is freed only while no range of its VM maps it and no
+ * queued bind names it; a sync is destroyed only while no pending wait or queued bind names it.
+ * Every resource of a connection is released when it disconnects.
+ *
+ * Only VK_EXEC may be sent with MACNV_FLAG_NOREPLY. A NOREPLY VK_EXEC that fails, and a queued
+ * VK_VM_BIND that fails when it runs, latches its error on the connection (first error wins);
+ * the next VK_EXEC, VK_SYNC_WAIT or VK_SYNC_QUERY that expects a reply reports that error
+ * instead of running. Any other Vulkan op sent with NOREPLY is not run and latches -EINVAL.
+ *
+ * Per-connection limits (exceeding one is -MACNV_LX_ENOSPC; a request over a per-request limit
+ * is -MACNV_LX_EINVAL):
+ */
+#define MACNV_VK_MAX_VMS 16u
+#define MACNV_VK_MAX_BOS 65536u
+#define MACNV_VK_MAX_CHANS 64u
+#define MACNV_VK_MAX_SYNCS 4096u
+#define MACNV_VK_MAX_PENDING_WAITS 64u
+#define MACNV_VK_MAX_PENDING_BINDS 256u
+/* Per-request limits */
+#define MACNV_VK_MAX_BIND_OPS 4096u
+#define MACNV_VK_MAX_PUSHES 4096u
+#define MACNV_VK_MAX_SYNC_OPS 256u /* waits, and signals, of one VK_VM_BIND or VK_EXEC */
+#define MACNV_VK_MAX_WAIT_ENTRIES 256u
+
+#define MACNV_VK_SEM_PAGE_BYTES 16384u
+#define MACNV_VK_PAGE_BYTES 4096u /* VK_VM_BIND granularity */
+#define MACNV_VK_NO_SLAB 0xffffffffu
+#define MACNV_VK_TIMEOUT_INFINITE UINT64_MAX
+
+/* VK_BO_ALLOC flags: exactly one placement */
+#define MACNV_VK_BO_VRAM (1u << 0) /* video memory, GPU-only */
+#define MACNV_VK_BO_GART (1u << 1) /* host memory in a client-mappable slab */
+
+/* VK_VM_BIND op kinds */
+#define MACNV_VK_BIND_MAP 1u        /* map [bo_offset, bo_offset + range) of bo_id at va */
+#define MACNV_VK_BIND_UNMAP 2u      /* leave the range unmapped (faulting) */
+#define MACNV_VK_BIND_MAP_SPARSE 3u /* sparse: reads return zero, writes are dropped */
+
+/* Page kinds a VK_VM_BIND MAP may use */
+#define MACNV_VK_PTE_KIND_PITCH 0x00u
+#define MACNV_VK_PTE_KIND_GENERIC 0x06u
+
+/* VK_CHAN_CREATE engine bits */
+#define MACNV_VK_ENGINE_COPY (1u << 0)
+#define MACNV_VK_ENGINE_2D (1u << 1)
+#define MACNV_VK_ENGINE_3D (1u << 2)
+#define MACNV_VK_ENGINE_M2MF (1u << 3)
+#define MACNV_VK_ENGINE_COMPUTE (1u << 4)
+#define MACNV_VK_ENGINE_ALL 0x1fu
+
+/* VK_EXEC push flags */
+#define MACNV_VK_PUSH_NO_PREFETCH (1u << 0)
+
+/* VK_SYNC_WAIT flags: without WAIT_ANY every entry must be reached */
+#define MACNV_VK_WAIT_ANY (1u << 0)
+
+struct macnv_vk_info_resp {
+	uint16_t pci_vendor_id;
+	uint16_t pci_device_id;
+	uint8_t pci_revision_id;
+	uint8_t reserved0[3];
+	uint32_t architecture;
+	uint32_t implementation;
+	uint32_t chipset;
+	uint32_t class_gpfifo;
+	uint32_t class_3d;
+	uint32_t class_compute;
+	uint32_t class_copy;
+	uint32_t class_2d;
+	uint32_t class_i2m;
+	uint32_t gpc_count;
+	uint32_t tpc_count; /* enabled TPCs */
+	uint32_t mp_per_tpc;
+	uint32_t max_warps_per_sm;
+	uint32_t sm_version; /* e.g. 0x806 for sm_86 */
+	uint32_t max_push;   /* pushes one VK_EXEC may carry on this device */
+	uint32_t sem_slots;  /* semaphore slots per VM */
+	uint32_t reserved1[2];
+	uint64_t vram_total_bytes;
+	uint64_t vram_free_bytes;
+	uint64_t va_start; /* the client's range of every VM: [va_start, va_end) */
+	uint64_t va_end;
+	uint64_t sem_va; /* GPU address of semaphore slot 0 in every VM */
+	uint64_t reserved_tail[4];
+	char chip_name[16];    /* e.g. "GA102" */
+	char device_name[128]; /* marketing name */
+};
+
+struct macnv_vk_dev_create_req {
+	uint32_t flags; /* 0 */
+	uint32_t reserved;
+};
+
+/*
+ * VK_DEV_CREATE reply. When the connection has not yet been sent the semaphore page's slab, the
+ * reply carries HAS_SLAB_FDS with a one-entry Slab Bundle (sem_slab_id) and its fd.
+ */
+struct macnv_vk_dev_create_resp {
+	uint32_t vm_id;
+	uint32_t sem_slot_count;
+	uint32_t sem_slab_id;
+	uint32_t reserved;
+	uint64_t va_start;
+	uint64_t va_end;
+	uint64_t sem_va;
+	uint64_t sem_slab_offset; /* the page's byte offset in its slab */
+	uint64_t sem_size;        /* MACNV_VK_SEM_PAGE_BYTES */
+};
+
+/* VK_DEV_DESTROY, VK_BO_FREE, VK_CHAN_DESTROY, VK_SYNC_DESTROY and VK_SYNC_QUERY */
+struct macnv_vk_id_req {
+	uint32_t id;
+	uint32_t reserved;
+};
+
+/* VK_CHAN_CREATE reply */
+struct macnv_vk_id_resp {
+	uint32_t id;
+	uint32_t reserved;
+};
+
+/* size is rounded up to the placement's granularity; align is 0 or a power of two */
+struct macnv_vk_bo_alloc_req {
+	uint32_t vm_id; /* the BO is mapped only into this VM */
+	uint32_t flags; /* MACNV_VK_BO_VRAM or MACNV_VK_BO_GART */
+	uint64_t size;
+	uint64_t align;
+};
+
+/*
+ * VK_BO_ALLOC reply. A GART BO lives at slab_offset in slab slab_id (slab_total_size bytes); the
+ * first reply naming a slab the connection was not yet sent carries HAS_SLAB_FDS with that slab's
+ * fd. VRAM BOs have slab_id MACNV_VK_NO_SLAB and zero slab fields.
+ */
+struct macnv_vk_bo_alloc_resp {
+	uint32_t bo_id;
+	uint32_t slab_id;
+	uint64_t actual_size;
+	uint64_t slab_offset;
+	uint64_t slab_total_size;
+};
+
+/*
+ * VK_VM_BIND: this header, then ops[nops], waits[nwaits], signals[nsignals]. With no waits and no
+ * bind of the VM still queued, the ops run before the reply and the reply reports them. Otherwise
+ * the request is validated, queued behind the VM's earlier binds (strict FIFO per VM) and
+ * answered at once; it runs once every wait is reached, and a failure then is latched. The
+ * signals are set (never lowered) once every op succeeded.
+ */
+struct macnv_vk_vm_bind_req {
+	uint32_t vm_id;
+	uint32_t nops;     /* 0..MACNV_VK_MAX_BIND_OPS */
+	uint32_t nwaits;   /* 0..MACNV_VK_MAX_SYNC_OPS */
+	uint32_t nsignals; /* 0..MACNV_VK_MAX_SYNC_OPS */
+};
+
+/* va, range and bo_offset are MACNV_VK_PAGE_BYTES aligned; UNMAP and MAP_SPARSE leave bo_id,
+ * bo_offset and pte_kind zero. */
+struct macnv_vk_bind_op {
+	uint32_t op; /* MACNV_VK_BIND_* */
+	uint32_t bo_id;
+	uint64_t va;
+	uint64_t range;
+	uint64_t bo_offset;
+	uint8_t pte_kind; /* MACNV_VK_PTE_KIND_* */
+	uint8_t reserved[7];
+};
+
+/* A wait (value reached: slot >= value) or a signal (slot set to value) on a sync object */
+struct macnv_vk_sync_op {
+	uint32_t sync_id;
+	uint32_t reserved;
+	uint64_t value;
+};
+
+struct macnv_vk_chan_create_req {
+	uint32_t vm_id;
+	uint32_t engine_mask; /* MACNV_VK_ENGINE_* */
+};
+
+/*
+ * VK_EXEC: this header, then pushes[npushes], waits[nwaits], signals[nsignals]. The GPU waits for
+ * every wait, runs the pushbuffers in order and then releases every signal. Waits and signals
+ * name syncs of the channel's VM.
+ */
+struct macnv_vk_exec_req {
+	uint32_t chan_id;
+	uint32_t npushes;  /* 0..MACNV_VK_MAX_PUSHES */
+	uint32_t nwaits;   /* 0..MACNV_VK_MAX_SYNC_OPS */
+	uint32_t nsignals; /* 0..MACNV_VK_MAX_SYNC_OPS */
+};
+
+struct macnv_vk_push {
+	uint64_t va;         /* 4-byte aligned, in the channel's VM */
+	uint32_t size_bytes; /* non-zero multiple of 4 */
+	uint32_t flags;      /* MACNV_VK_PUSH_* */
+};
+
+struct macnv_vk_sync_create_req {
+	uint32_t vm_id;
+	uint32_t flags; /* 0 */
+	uint64_t initial_value;
+};
+
+struct macnv_vk_sync_create_resp {
+	uint32_t sync_id;
+	uint32_t sem_slot;
+	uint64_t sem_offset; /* byte offset of the slot in its VM's semaphore page */
+};
+
+/*
+ * VK_SYNC_WAIT: this header, then entries[count] (sync_id, value to reach). The reply is 0 once
+ * the entries are reached (any one with MACNV_VK_WAIT_ANY, else all), or -MACNV_LX_ETIME after
+ * timeout_ns (relative; 0 polls once, MACNV_VK_TIMEOUT_INFINITE never times out). The daemon
+ * keeps serving every connection meanwhile.
+ */
+struct macnv_vk_sync_wait_req {
+	uint32_t count; /* 1..MACNV_VK_MAX_WAIT_ENTRIES */
+	uint32_t flags; /* MACNV_VK_WAIT_ANY or 0 */
+	uint64_t timeout_ns;
+};
+
+/* VK_SYNC_SIGNAL: the slot becomes max(slot, value); pending waits and binds it satisfies run. */
+struct macnv_vk_sync_signal_req {
+	uint32_t sync_id;
+	uint32_t reserved;
+	uint64_t value;
+};
+
+struct macnv_vk_sync_query_resp {
+	uint64_t value;
+};
+
+struct macnv_vk_timestamp_resp {
+	uint64_t ptimer_ns;
+};
+
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_info_resp) == 296,
+                    "macnv_vk_info_resp must be 296 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_dev_create_req) == 8,
+                    "macnv_vk_dev_create_req must be 8 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_dev_create_resp) == 56,
+                    "macnv_vk_dev_create_resp must be 56 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_id_req) == 8, "macnv_vk_id_req must be 8 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_id_resp) == 8, "macnv_vk_id_resp must be 8 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bo_alloc_req) == 24,
+                    "macnv_vk_bo_alloc_req must be 24 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bo_alloc_resp) == 32,
+                    "macnv_vk_bo_alloc_resp must be 32 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_vm_bind_req) == 16,
+                    "macnv_vk_vm_bind_req must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bind_op) == 40, "macnv_vk_bind_op must be 40 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_op) == 16, "macnv_vk_sync_op must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_chan_create_req) == 8,
+                    "macnv_vk_chan_create_req must be 8 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_exec_req) == 16, "macnv_vk_exec_req must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_push) == 16, "macnv_vk_push must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_create_req) == 16,
+                    "macnv_vk_sync_create_req must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_create_resp) == 16,
+                    "macnv_vk_sync_create_resp must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_wait_req) == 16,
+                    "macnv_vk_sync_wait_req must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_signal_req) == 16,
+                    "macnv_vk_sync_signal_req must be 16 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_sync_query_resp) == 8,
+                    "macnv_vk_sync_query_resp must be 8 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_timestamp_resp) == 8,
+                    "macnv_vk_timestamp_resp must be 8 bytes");
+
+/*
+ * Views of a validated variable-length request: the header copied out and the arrays pointing
+ * into the payload. The payload must be 8-byte aligned (a macnv_wire_recv() buffer is).
+ */
+struct macnv_vk_vm_bind_view {
+	struct macnv_vk_vm_bind_req hdr;
+	const struct macnv_vk_bind_op *ops;
+	const struct macnv_vk_sync_op *waits;
+	const struct macnv_vk_sync_op *signals;
+};
+
+struct macnv_vk_exec_view {
+	struct macnv_vk_exec_req hdr;
+	const struct macnv_vk_push *pushes;
+	const struct macnv_vk_sync_op *waits;
+	const struct macnv_vk_sync_op *signals;
+};
+
+struct macnv_vk_sync_wait_view {
+	struct macnv_vk_sync_wait_req hdr;
+	const struct macnv_vk_sync_op *entries;
+};
+
+/* ------------------------------------------------------------------------- */
 /* Framing, bundle and client API                                            */
 /* ------------------------------------------------------------------------- */
 
@@ -653,6 +975,48 @@ int macnv_wire_power_get(const char *sock_path, struct macnv_power_state_resp *o
 
 int macnv_wire_power_set(const char *sock_path, const struct macnv_power_set_req *req,
                          struct macnv_power_state_resp *out, int32_t *status_out);
+
+/*
+ * Synchronous request/reply whose reply payload is exactly resp_len bytes and may carry one slab
+ * (MACNV_FLAG_HAS_SLAB_FDS with a one-entry Slab Bundle): VK_DEV_CREATE, VK_BO_ALLOC and
+ * SLAB_ALLOC. On return 0 the daemon's status is in *status_out; with status 0, *resp is filled
+ * and, when a slab came with the reply, *slab_fd_out is its FD_CLOEXEC fd (owned by the caller)
+ * and *desc_out its descriptor, else *slab_fd_out is -1 and *desc_out zeroed.
+ */
+int macnv_wire_call_slab(int fd, uint16_t op, uint32_t req_id, const void *req, uint32_t req_len,
+                         void *resp, uint32_t resp_len, int *slab_fd_out,
+                         struct macnv_slab_desc *desc_out, int32_t *status_out);
+
+/*
+ * Validate a VK_VM_BIND, VK_EXEC or VK_SYNC_WAIT payload: exact length for its counts (checked
+ * without overflow), counts within the per-request limits, zero reserved fields, known flags and
+ * op kinds, page-aligned non-empty non-wrapping bind ranges, non-zero ids and push sizes that
+ * are non-zero multiples of 4. Returns 0 and fills *out, or -MACNV_LX_EINVAL. Whether the ids
+ * name live objects is the daemon's to check.
+ */
+int macnv_wire_vk_parse_vm_bind(const void *payload, uint32_t len,
+                                struct macnv_vk_vm_bind_view *out);
+int macnv_wire_vk_parse_exec(const void *payload, uint32_t len, struct macnv_vk_exec_view *out);
+int macnv_wire_vk_parse_sync_wait(const void *payload, uint32_t len,
+                                  struct macnv_vk_sync_wait_view *out);
+
+/*
+ * Build a VK_VM_BIND, VK_EXEC or VK_SYNC_WAIT payload from its header (whose counts size the
+ * arrays) and arrays; only payloads the matching parser accepts are built. *out_buf is
+ * malloc()ed and owned by the caller.
+ */
+int macnv_wire_vk_pack_vm_bind(const struct macnv_vk_vm_bind_req *hdr,
+                               const struct macnv_vk_bind_op *ops,
+                               const struct macnv_vk_sync_op *waits,
+                               const struct macnv_vk_sync_op *signals, uint8_t **out_buf,
+                               uint32_t *out_len);
+int macnv_wire_vk_pack_exec(const struct macnv_vk_exec_req *hdr, const struct macnv_vk_push *pushes,
+                            const struct macnv_vk_sync_op *waits,
+                            const struct macnv_vk_sync_op *signals, uint8_t **out_buf,
+                            uint32_t *out_len);
+int macnv_wire_vk_pack_sync_wait(const struct macnv_vk_sync_wait_req *hdr,
+                                 const struct macnv_vk_sync_op *entries, uint8_t **out_buf,
+                                 uint32_t *out_len);
 
 #ifdef __cplusplus
 }
