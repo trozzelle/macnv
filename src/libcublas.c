@@ -1236,3 +1236,182 @@ cublasStatus_t cublasStrsmBatched(cublasHandle_t handle, cublasSideMode_t side,
 	free(Bh);
 	return rc;
 }
+
+/* ------------------------------------------------------------------------- */
+/* cuBLASLt link-compatibility entry points (fail closed on matmul ops)      */
+/* ------------------------------------------------------------------------- */
+
+typedef struct cublasLtContext *cublasLtHandle_t;
+typedef struct cublasLtMatmulDescStruct *cublasLtMatmulDesc_t;
+typedef struct cublasLtMatrixLayoutStruct *cublasLtMatrixLayout_t;
+typedef struct cublasLtMatmulPreferenceStruct *cublasLtMatmulPreference_t;
+
+cublasStatus_t cublasLtCreate(cublasLtHandle_t *lighthandle);
+cublasStatus_t cublasLtDestroy(cublasLtHandle_t lighthandle);
+cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *matmulDesc,
+                                        cublasComputeType_t computeType, cudaDataType scaleType);
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t matmulDesc);
+cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc, int attr,
+                                              const void *buf, size_t sizeInBytes);
+cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *matLayout, cudaDataType type,
+                                          uint64_t rows, uint64_t cols, int64_t ld);
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout);
+cublasStatus_t cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t matLayout, int attr,
+                                                const void *buf, size_t sizeInBytes);
+cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref);
+cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref);
+cublasStatus_t
+cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t operationDesc,
+                               cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+                               cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc,
+                               cublasLtMatmulPreference_t preference, int requestedAlgoCount,
+                               void *heuristicResultsArray, int *returnAlgoCount);
+cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t computeDesc,
+                              const void *alpha, const void *A, cublasLtMatrixLayout_t Adesc,
+                              const void *B, cublasLtMatrixLayout_t Bdesc, const void *beta,
+                              const void *C, cublasLtMatrixLayout_t Cdesc, void *D,
+                              cublasLtMatrixLayout_t Ddesc, const void *algo, void *workspace,
+                              size_t workspaceSizeInBytes, void *stream);
+
+struct cublasLtContext {
+	uint32_t magic;
+};
+
+#define CUBLASLT_HANDLE_MAGIC 0x4C54424Cu
+
+cublasStatus_t cublasLtCreate(cublasLtHandle_t *lighthandle)
+{
+	if (!lighthandle)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	struct cublasLtContext *ctx = (struct cublasLtContext *)calloc(1u, sizeof(*ctx));
+	if (!ctx)
+		return CUBLAS_STATUS_ALLOC_FAILED;
+	ctx->magic = CUBLASLT_HANDLE_MAGIC;
+	*lighthandle = ctx;
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtDestroy(cublasLtHandle_t lighthandle)
+{
+	if (!lighthandle)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	if (lighthandle->magic != CUBLASLT_HANDLE_MAGIC)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	lighthandle->magic = 0u;
+	free(lighthandle);
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *matmulDesc,
+                                        cublasComputeType_t computeType, cudaDataType scaleType)
+{
+	(void)computeType;
+	(void)scaleType;
+	if (matmulDesc)
+		*matmulDesc = NULL;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t matmulDesc)
+{
+	(void)matmulDesc;
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc, int attr,
+                                              const void *buf, size_t sizeInBytes)
+{
+	(void)matmulDesc;
+	(void)attr;
+	(void)buf;
+	(void)sizeInBytes;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *matLayout, cudaDataType type,
+                                          uint64_t rows, uint64_t cols, int64_t ld)
+{
+	(void)type;
+	(void)rows;
+	(void)cols;
+	(void)ld;
+	if (matLayout)
+		*matLayout = NULL;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout)
+{
+	(void)matLayout;
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t matLayout, int attr,
+                                                const void *buf, size_t sizeInBytes)
+{
+	(void)matLayout;
+	(void)attr;
+	(void)buf;
+	(void)sizeInBytes;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref)
+{
+	if (pref)
+		*pref = NULL;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref)
+{
+	(void)pref;
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t
+cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t operationDesc,
+                               cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+                               cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc,
+                               cublasLtMatmulPreference_t preference, int requestedAlgoCount,
+                               void *heuristicResultsArray, int *returnAlgoCount)
+{
+	(void)lightHandle;
+	(void)operationDesc;
+	(void)Adesc;
+	(void)Bdesc;
+	(void)Cdesc;
+	(void)Ddesc;
+	(void)preference;
+	(void)requestedAlgoCount;
+	(void)heuristicResultsArray;
+	if (returnAlgoCount)
+		*returnAlgoCount = 0;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t computeDesc,
+                              const void *alpha, const void *A, cublasLtMatrixLayout_t Adesc,
+                              const void *B, cublasLtMatrixLayout_t Bdesc, const void *beta,
+                              const void *C, cublasLtMatrixLayout_t Cdesc, void *D,
+                              cublasLtMatrixLayout_t Ddesc, const void *algo, void *workspace,
+                              size_t workspaceSizeInBytes, void *stream)
+{
+	(void)lightHandle;
+	(void)computeDesc;
+	(void)alpha;
+	(void)A;
+	(void)Adesc;
+	(void)B;
+	(void)Bdesc;
+	(void)beta;
+	(void)C;
+	(void)Cdesc;
+	(void)D;
+	(void)Ddesc;
+	(void)algo;
+	(void)workspace;
+	(void)workspaceSizeInBytes;
+	(void)stream;
+	return CUBLAS_STATUS_NOT_SUPPORTED;
+}

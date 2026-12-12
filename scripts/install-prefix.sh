@@ -192,7 +192,19 @@ for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
     stage_exec "$BUILD_DIR/${lib}.${DYLIB_EXT}" "lib/${lib}.${DYLIB_EXT}"
   fi
 done
-
+if [[ -f "$PREFIX/lib/libcublas.${DYLIB_EXT}" ]]; then
+  ln -sfn "libcublas.${DYLIB_EXT}" "$PREFIX/lib/libcublasLt.${DYLIB_EXT}"
+fi
+# Empty arm64 static stub so CMake enable_language(CUDA)'s implicit -lcudadevrt links cleanly.
+if [[ "$(uname -s)" == "Darwin" ]] && command -v cc >/dev/null 2>&1 && command -v ar >/dev/null 2>&1; then
+  _stub_tmp="$(mktemp -d "${TMPDIR:-/tmp}/macnv-cudadevrt.XXXXXX")"
+  printf 'void __macnv_cudadevrt_stub(void) {}\n' >"$_stub_tmp/stub.c"
+  cc -mmacosx-version-min="$MACOS_MIN_VERSION" -c "$_stub_tmp/stub.c" -o "$_stub_tmp/stub.o"
+  rm -f "$PREFIX/lib/libcudadevrt.a"
+  ar rcs "$PREFIX/lib/libcudadevrt.a" "$_stub_tmp/stub.o"
+  chmod 0644 "$PREFIX/lib/libcudadevrt.a"
+  rm -rf "$_stub_tmp"
+fi
 # Public headers, prebuilt device kernels, Python discovery
 for hdr in "$ROOT"/include/macnv/*.h; do
   stage_file "$hdr" "include/macnv/$(basename "$hdr")"

@@ -1303,6 +1303,13 @@ static void test_streams_events_graphs_device(struct mock_server *s)
 
 	char bus[32];
 	assert(cudaDeviceGetPCIBusId(bus, (int)sizeof(bus), 0) == cudaSuccess && strlen(bus) > 0);
+	int dev_by_pci = -1;
+	assert(cudaDeviceGetByPCIBusId(&dev_by_pci, bus) == cudaSuccess && dev_by_pci == 0);
+	assert(cudaDeviceGetByPCIBusId(&dev_by_pci, "0000:02:00.0") == cudaErrorInvalidDevice);
+	assert(cudaDeviceGetByPCIBusId(&dev_by_pci, "invalid") == cudaErrorInvalidValue);
+	assert(cudaDeviceGetByPCIBusId(NULL, bus) == cudaErrorInvalidValue);
+	/* Preserve expected TLS last-error state for test_tls_error_state(). */
+	assert(cudaSetDevice(5) == cudaErrorInvalidDevice);
 	int peer = -1;
 	assert(cudaDeviceCanAccessPeer(&peer, 0, 0) == cudaSuccess && peer == 0);
 }

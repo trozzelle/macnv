@@ -442,6 +442,69 @@ got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" HOME="$TMP_ROOT" \
   "$FETCH_SCRIPT" --dest "$DRY_DEST" --dry-run)"
 assert_contains "fetch-cuda-headers honors MACNV_CONTAINER_BIN" "$got" "$MOCK_CONTAINER"
 
+# 8. CMake CUDA compiler probes (--version, -v __cmake_determine_cuda, -Xcompiler --version,
+#    --options-file, -compress-mode=none, -Xclang -target-sdk-version=, CCCL macOS fixup)
+ver_out="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_CUDA_SYSROOT="$SYSROOT_DIR" \
+  "$NVCC_SCRIPT" --version)"
+assert_contains "nvcc --version banner" "$ver_out" "nvcc: NVIDIA (R) Cuda compiler driver"
+assert_contains "nvcc --version release" "$ver_out" "Cuda compilation tools, release 12.8"
+
+det_out="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOME="$TMP_ROOT/pfx" \
+  MACNV_CUDA_SYSROOT="$SYSROOT_DIR" "$NVCC_SCRIPT" -v __cmake_determine_cuda)"
+assert_contains "cmake determine TOP" "$det_out" "#\$ TOP=$TMP_ROOT/pfx"
+assert_contains "cmake determine NVVMIR_LIBRARY_DIR" "$det_out" "#\$ NVVMIR_LIBRARY_DIR=$SYSROOT_DIR/nvvm/libdevice"
+assert_contains "cmake determine INCLUDES" "$det_out" "#\$ INCLUDES=\"-I$SYSROOT_DIR/include\""
+assert_contains "cmake determine LIBRARIES" "$det_out" "#\$ LIBRARIES=-L$TMP_ROOT/pfx/lib"
+
+PROBE_CXX="$TMP_ROOT/probe-clang++"
+cat > "$PROBE_CXX" <<'EOF'
+#!/usr/bin/env bash
+echo "Homebrew clang version 22.1.8 ($*)"
+EOF
+chmod +x "$PROBE_CXX"
+xc_out="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOST_CXX="$PROBE_CXX" \
+  "$NVCC_SCRIPT" .c -Xcompiler --version)"
+assert_contains "ggml-cuda -Xcompiler --version probe" "$xc_out" "Homebrew clang version 22.1.8 (--version)"
+
+RSP_FILE="$TMP_ROOT/includes_CUDA.rsp"
+printf -- '-I"%s" -isystem "%s"\n' "$INC_DIR" "$SYS_INC_DIR" > "$RSP_FILE"
+rsp_out="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" \
+  MACNV_HOST_CXX="$FAKE_CXX" MACNV_CUDA_SYSROOT="$SYSROOT_DIR" MACNV_MACOS_SDK="$SDK_DIR" \
+  "$NVCC_SCRIPT" --dry-run -c -arch=sm_86 --options-file "$RSP_FILE" -compress-mode=size \
+  -Xcompiler "-Wall -Wunreachable-code-break -Wno-pedantic" "$SAMPLE_CU" -o "$OUT_OBJ")"
+rsp_dev="$(printf '%s\n' "$rsp_out" | sed -n '1p')"
+rsp_host="$(printf '%s\n' "$rsp_out" | sed -n '2p')"
+assert_contains "split forces -compress-mode=none" "$rsp_dev" "-compress-mode=none"
+assert_not_contains "split strips -compress-mode=size" "$rsp_dev" "-compress-mode=size"
+assert_not_contains "device filters clang-only -Wunreachable-code-break" "$rsp_dev" "-Wunreachable-code-break"
+assert_contains "host keeps -Wunreachable-code-break" "$rsp_host" "-Wunreachable-code-break"
+assert_contains "host passes -target-sdk-version" "$rsp_host" "-Xclang -target-sdk-version=12.8"
+assert_contains "host defines __CORRECT_ISO_CPP_STRING_H_PROTO" "$rsp_host" "-D__CORRECT_ISO_CPP_STRING_H_PROTO"
+assert_contains "options-file -I reaches host" "$rsp_host" "-I$INC_DIR"
+assert_contains "options-file -isystem reaches host" "$rsp_host" "-isystem $SYS_INC_DIR"
+
+# fetch-cuda-headers CCCL __APPLE__ semaphore visibility patch
+CCCL_SRC="$TMP_ROOT/cccl-inc"
+mkdir -p "$CCCL_SRC/cuda/std/detail/libcxx/include"
+printf '/* cuda_runtime.h */\n' > "$CCCL_SRC/cuda_runtime.h"
+cat > "$CCCL_SRC/cuda/std/detail/libcxx/include/__threading_support" <<'EOF'
+#      if defined(__APPLE__)
+
+bool __libcpp_semaphore_init(__libcpp_semaphore_t* __sem, int __init)
+{ return true; }
+bool __libcpp_semaphore_destroy(__libcpp_semaphore_t* __sem)
+{ return true; }
+#      else
+EOF
+CCCL_DEST="$TMP_ROOT/cccl-sysroot"
+env -i PATH="$STUB_BIN:/usr/bin:/bin" HOME="$TMP_ROOT" \
+  MACNV_CUDA_INCLUDE_SRC="$CCCL_SRC" "$FETCH_SCRIPT" --dest "$CCCL_DEST" >/dev/null
+patched_ts="$(cat "$CCCL_DEST/include/cuda/std/detail/libcxx/include/__threading_support")"
+assert_contains "fetch-cuda-headers patches CCCL __APPLE__ semaphore_init" \
+  "$patched_ts" $'_LIBCUDACXX_THREAD_ABI_VISIBILITY\nbool __libcpp_semaphore_init('
+assert_contains "fetch-cuda-headers patches CCCL __APPLE__ semaphore_destroy" \
+  "$patched_ts" $'_LIBCUDACXX_THREAD_ABI_VISIBILITY\nbool __libcpp_semaphore_destroy('
+
 printf 'test_macnv_nvcc: %d passed, %d failed\n' "$PASS" "$FAIL"
 if (( FAIL > 0 )); then
   exit 1

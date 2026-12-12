@@ -1453,6 +1453,21 @@ cudaError_t cudaDeviceGetPCIBusId(char *pciBusId, int len, int device)
 	return record_err(cu_to_cuda(cuDeviceGetPCIBusId(pciBusId, len, dev)));
 }
 
+cudaError_t cudaDeviceGetByPCIBusId(int *device, const char *pciBusId)
+{
+	if (!device || !pciBusId)
+		return record_err(cudaErrorInvalidValue);
+	cudaError_t err = ensure_init();
+	if (err != cudaSuccess)
+		return record_err(err);
+	CUdevice dev = 0;
+	CUresult cr = cuDeviceGetByPCIBusId(&dev, pciBusId);
+	if (cr != CUDA_SUCCESS)
+		return record_err(cu_to_cuda(cr));
+	*device = (int)dev;
+	return record_err(cudaSuccess);
+}
+
 cudaError_t cudaDeviceCanAccessPeer(int *canAccessPeer, int device, int peerDevice)
 {
 	if (!canAccessPeer)
