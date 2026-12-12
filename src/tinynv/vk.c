@@ -378,18 +378,76 @@ int tinynv_vk_bo_free(tinynv_vk_bo_t *bo) {
   if (bo->map_count)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan BO is still mapped by %u VM range(s); unmap it first",
                   bo->map_count);
+  if (bo->leaked) {
+    const uint64_t size = bo->size;
+    free(bo->ranges);
+    free(bo);
+    return VK_ERR(TINYNV_ERR_DRIVER, "Vulkan BO of %#llx bytes was LEAKED by a map that could not be undone: its handle "
+                  "is gone, its memory is never released", (unsigned long long)size);
+  }
   vk_bo_release(bo);
   return TINYNV_OK;
 }
 
-void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo) {
-  if (!bo) return;
+/* The BO's memory is given up for good: counted as leaked, and the device wedged. */
+static void vk_bo_count_leak(tinynv_vk_bo_t *bo) {
   tinynv_mm_t *mm = &bo->gpu->mm;
   mm->wedged = 1;
   mm->leaked_bytes += bo->size;
   mm->leaked_n++;
+}
+
+void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo) {
+  if (!bo) return;
+  vk_bo_count_leak(bo);
   free(bo->ranges);
   free(bo);
+}
+
+/* The BO is mapped for the moment at a scratch address in the driver's own tree, zeroed, and unmapped again. *leak is
+ * set when the BO may still be reached - the clear failed and the copy engine was not confirmed idle, or the unmap was
+ * not confirmed - in which case neither the address nor the BO may ever be reused. */
+static int vk_bo_clear(tinynv_vk_bo_t *bo, const tinynv_vk_clear_t *clear, int *leak) {
+  tinynv_mm_t *mm = &bo->gpu->mm;
+  *leak = 0;
+  uint64_t va = tinynv_mm_alloc_va(mm, bo->size, 2ull << 20);
+  if (va == TINYNV_BAD_ADDR) return TINYNV_ERR_OOM;
+  int rc = tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0) ? TINYNV_ERR_OOM
+                                                                                                 : TINYNV_OK;
+  /* A clear that failed part way may have left copies queued or running into the BO through va. Until the copy engine
+   * says it is idle neither may be given back - the rule tinynv_free and tinynv_unmap_host_dma keep. */
+  if (!rc && clear->zero(clear->arg, va, bo->size)) {
+    rc = TINYNV_ERR_DRIVER;
+    if (clear->idle(clear->arg)) {
+      *leak = 1;
+      return VK_ERR(TINYNV_ERR_DRIVER,
+                    "clearing a new %#llx byte Vulkan BO failed and the copy engine did not go idle, so the BO and its "
+                    "scratch address %#llx are LEAKED",
+                    (unsigned long long)bo->size, (unsigned long long)va);
+    }
+  }
+  if (tinynv_mm_unmap_range(mm, mm->root_page_table, va, bo->size, NULL)) {
+    *leak = 1;
+    return TINYNV_ERR_DRIVER;
+  }
+  tinynv_va_ledger_free(va, bo->size);
+  tinynv_tlsf_release(mm->va, va);
+  return rc;
+}
+
+int tinynv_vk_bo_alloc_cleared(tinynv_gpu_t *g, uint64_t size, uint64_t align, const tinynv_vk_clear_t *clear,
+                               tinynv_vk_bo_t **out) {
+  tinynv_vk_bo_t *bo = NULL;
+  int rc = tinynv_vk_bo_alloc(g, size, align, &bo);
+  if (rc) return rc;
+  int leak = 0;
+  if ((rc = vk_bo_clear(bo, clear, &leak))) {
+    if (leak) tinynv_vk_bo_leak(bo);
+    else (void)tinynv_vk_bo_free(bo);
+    return rc;
+  }
+  *out = bo;
+  return TINYNV_OK;
 }
 
 static int vk_validate_client_va(uint64_t va, uint64_t size) {
@@ -447,14 +505,21 @@ static void vk_binds_remove(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size) {
 /* A change to a client range that failed part way may already have replaced some of it, so what backs the range is no
  * longer known. Take all of it out; once the MMU confirms that, nothing that was mapped there is reachable through it.
  * If it cannot be confirmed either, the record stays as it was, which keeps those BOs from being freed - and `bo`, the
- * one the failed change was writing in and which the record does not name, is pinned for the same reason: its pages
- * may be in the tree, and the walker may hold them. */
+ * one the failed change was writing in and which the record does not name, is leaked for the same reason: its pages
+ * may be in the tree, and the walker may hold them. No unmap can release it, so it is counted as leaked now, and once
+ * no range maps it tinynv_vk_bo_free takes the handle without releasing the memory. */
 static int vk_change_failed(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size, int rc, tinynv_vk_bo_t *bo) {
   if (rc == TINYNV_ERR_INVALID) return rc;
-  if (!tinynv_mm_unmap_range(&vm->gpu->mm, vm->root_page_table, va, size, &vm->pt_budget))
+  if (!tinynv_mm_unmap_range(&vm->gpu->mm, vm->root_page_table, va, size, &vm->pt_budget)) {
     vk_binds_remove(vm, va, size);
-  else if (bo)
-    bo->map_count++;
+  } else if (bo && !bo->leaked) {
+    bo->leaked = 1;
+    vk_bo_count_leak(bo);
+    tinynv_fail("a failed map of Vulkan BO into %#llx+%#llx could not be undone, so its %#llx bytes are LEAKED (%llu "
+                "bytes leaked in %llu mappings so far)",
+                (unsigned long long)va, (unsigned long long)size, (unsigned long long)bo->size,
+                (unsigned long long)vm->gpu->mm.leaked_bytes, (unsigned long long)vm->gpu->mm.leaked_n);
+  }
   return rc;
 }
 
@@ -787,11 +852,11 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   return TINYNV_OK;
 
 fail:
-  (void)tinynv_vk_chan_destroy(ch);
+  (void)tinynv_vk_chan_destroy(ch, NULL, NULL);
   return rc;
 }
 
-int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch) {
+int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, tinynv_vk_relax_fn relax, void *arg) {
   if (!ch) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan channel");
   if (ch->busy)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan channel %#x is being waited on by another thread", ch->rm_channel);
@@ -799,7 +864,9 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch) {
   tinynv_gpu_t *g = vm->gpu;
   const uint32_t cl = vm->rm_client;
 
-  if (ch->rm_channel && ch->fence_seq > 0) (void)tinynv_vk_chan_sync_internal(ch, 2000, NULL, NULL);
+  /* Let submitted work finish first, through the caller's relax. A drain that times out goes on regardless: what
+   * follows releases nothing the engine might still reach unless GSP-RM confirms the channel freed. */
+  (void)tinynv_vk_chan_sync_internal(ch, 2000, relax, arg);
 
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_copy);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_i2m);

@@ -243,6 +243,9 @@ const char* tinynv_status_str(tinynv_status_t);
 //     closed with TINYNV_ERR_DRIVER, which means GSP-RM would not free it, so it may still run and keeps the VM.
 //   - A BO outlives its mappings: tinynv_vk_vram_free refuses while any VM range maps it. A range stops mapping a BO
 //     when it is unmapped, remapped (BO, sysmem or sparse) or its VM is closed; a partial unmap keeps the rest.
+//     A BO a failed tinynv_vk_vm_map_bo could not take back out of the page tables is leaked: its memory is counted
+//     as leaked and the device refuses new allocations, and once no range maps it tinynv_vk_vram_free returns
+//     TINYNV_ERR_DRIVER, consuming the handle without releasing the memory.
 //   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit,
 //     and once tinynv_vk_chan_close has begun, submit, sync and close on that channel are refused until it returns.
 //   - Semaphore slots: only slots returned by tinynv_vk_sem_create and not yet destroyed may be read, written,

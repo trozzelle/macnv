@@ -659,9 +659,9 @@ static void test_lifetimes(void)
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_INVALID);
 	CHECK(vm->chan_slots == (1ull << 3)); /* still alive */
 	ch->busy = 1;
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_ERR_INVALID);
 	ch->busy = 0;
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_OK);
 	CHECK(vm->chan_slots == 0);
 
 	tinynv_vk_bo_t *bo = NULL, *bo2 = NULL;
@@ -711,7 +711,7 @@ static void test_teardown_wedges_on_unmap_failure(void)
 
 	m.hw.stall = 1;
 	const uint64_t used = pt_bytes_used(mm);
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_OK);
 	CHECK(mm->wedged == 1);
 	CHECK(mm->leaked_n >= 2 && mm->leaked_bytes >= TINYNV_VK_SCRATCH_BYTES + 0x4000ull);
 	CHECK(m.hw.dma_frees == frees);   /* the scratch buffer was not freed */
@@ -768,7 +768,7 @@ static void test_sem_slot_isolation(void)
 	CHECK(tinynv_vk_sem_write(vm, 18, 1234) == TINYNV_OK);
 	CHECK(tinynv_vk_sem_read(vm, 18, &v) == TINYNV_OK && v == 1234);
 
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
 }
@@ -900,7 +900,7 @@ static void test_gpfifo_ring_and_scratch_wrap(void)
 	CHECK(m.hw.doorbells == 1500 && m.hw.last_token == ch->token);
 	CHECK(ch->fence_seq == 1500);
 
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
 }
@@ -995,7 +995,7 @@ static void test_driver_tree_small_and_huge_cycles(int mmu_ver)
 		CHECK(va != TINYNV_BAD_ADDR);
 		if (!i)
 			va0 = va;
-		CHECK(va == va0); /* the same address every time, as vk_bo_zero gets it */
+		CHECK(va == va0); /* the same address every time, as a new BO's clear gets it */
 		CHECK(tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges,
 		                          bo->nranges, 0) == 0);
 		expect_page(mm, mm->root_page_table, va + bo->size - 0x1000ull,
@@ -1075,7 +1075,8 @@ static void test_dual_demote_is_hitless(int mmu_ver)
 }
 
 /* An invalidate the MMU never acknowledges wedges the device even when no table was retired, and a BO a failed map was
- * writing in stays pinned when taking the range back out cannot be confirmed either. */
+ * writing in is leaked when taking the range back out cannot be confirmed either: counted, never released, and its
+ * handle consumed once no range maps it. */
 static void test_unacknowledged_change_wedges_and_pins(void)
 {
 	mock_gpu_t m;
@@ -1098,17 +1099,22 @@ static void test_unacknowledged_change_wedges_and_pins(void)
 	tinynv_vk_vm_t *vm = fake_vm(&m);
 	tinynv_vk_bo_t *bo = NULL;
 	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo) == TINYNV_OK);
+	const uint64_t paddr = bo->ranges[0].paddr;
+	CHECK(tinynv_vk_vm_map_bo(vm, 32ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_OK);
+	const uint64_t leaked_bytes = mm->leaked_bytes, leaked_n = mm->leaked_n;
 	m.hw.stall = 1;
 	CHECK(tinynv_vk_vm_map_bo(vm, 16ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_ERR_DRIVER);
 	m.hw.stall = 0;
 	CHECK(mm->wedged == 1);
-	CHECK(bo->map_count == 1 && vm->nbinds == 0);
-	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
+	CHECK(bo->map_count == 1 && vm->nbinds == 1); /* only the range that did map it */
+	CHECK(mm->leaked_bytes == leaked_bytes + 0x10000ull && mm->leaked_n == leaked_n + 1);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID); /* still mapped: unmap it first */
 	CHECK(tinynv_vk_vm_close(vm) == TINYNV_OK);
-	CHECK(bo->map_count == 1); /* no binding names it, so closing the VM does not release it */
-	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
-	bo->map_count = 0; /* the test's own cleanup */
-	CHECK(tinynv_vk_vram_free(bo) == TINYNV_OK);
+	CHECK(bo->map_count == 0);
+	/* leaked: the handle goes, the memory stays where the failed map may have left it reachable */
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_DRIVER);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, paddr) != 0);
+	CHECK(mm->leaked_bytes == leaked_bytes + 0x10000ull && mm->leaked_n == leaked_n + 1);
 	mock_gpu_fini(&m);
 }
 
@@ -1227,7 +1233,7 @@ static void test_chan_destroy_keeps_unfreed_channel(void)
 	const uint32_t frees = m.hw.dma_frees;
 
 	gsp_refuse_all(m.g, 1);
-	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_ERR_DRIVER);
+	CHECK(tinynv_vk_chan_destroy(ch, NULL, NULL) == TINYNV_ERR_DRIVER);
 	gsp_refuse_all(m.g, 0);
 	CHECK(vm->chan_slots == (1ull << 2));
 	CHECK(m.hw.dma_frees == frees);
@@ -1303,6 +1309,142 @@ static void test_sem_read_under_lock(void)
 	mock_gpu_fini(&m);
 }
 
+static double now_s(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+typedef struct {
+	tinynv_vk_vm_t *vm;
+	uint32_t slot;
+	int stop;
+	uint64_t reads;
+	double worst; /* the longest one read waited, in seconds */
+} lock_probe_t;
+
+static void *lock_prober(void *p)
+{
+	lock_probe_t *r = (lock_probe_t *)p;
+	while (!__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
+		uint64_t v = 0;
+		const double t0 = now_s();
+		CHECK(tinynv_vk_sem_read(r->vm, r->slot, &v) == TINYNV_OK && v == 7);
+		const double dt = now_s() - t0;
+		if (dt > r->worst)
+			r->worst = dt;
+		r->reads++;
+		sleep_us(1000);
+	}
+	return NULL;
+}
+
+/* A channel whose work never retires and which GSP-RM will not free: its close drains once, for 2 s, with the lock let
+ * go between polls, and gives up - another thread's calls are never held up behind it for longer than a poll. */
+static void test_hung_chan_close_keeps_lock_free(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 5);
+	ch->rm_channel = 0xcafe0005u;
+	tinynv_dma_t scratch = ch->scratch_dma;
+	uint32_t s = 0;
+	CHECK(tinynv_vk_sem_create(vm, 7, &s) == TINYNV_OK);
+	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4, .flags = 0};
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK); /* never retires */
+
+	lock_probe_t r = {.vm = vm, .slot = s};
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, lock_prober, &r) == 0);
+	gsp_refuse_all(m.g, 1);
+	const double t0 = now_s();
+	CHECK(tinynv_vk_chan_close(ch) == TINYNV_ERR_DRIVER);
+	const double took = now_s() - t0;
+	gsp_refuse_all(m.g, 0);
+	__atomic_store_n(&r.stop, 1, __ATOMIC_RELEASE);
+	CHECK(pthread_join(t, NULL) == 0);
+	if (r.worst >= 0.5 || took >= 3.5)
+		fprintf(stderr, "hung close took %.2f s; a read waited up to %.2f s\n", took,
+		        r.worst);
+	CHECK(r.reads > 100 && r.worst < 0.5);
+	CHECK(took >= 1.9 && took < 3.5);     /* one drain, not two */
+	CHECK(vm->chan_slots == (1ull << 5)); /* not freed by GSP-RM: kept */
+
+	/* the test's own cleanup */
+	vm->chan_slots = 0;
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_dma_free(&m.pci, &scratch);
+	mock_gpu_fini(&m);
+}
+
+typedef struct {
+	int zero_rc, idle_rc;
+	uint32_t zeros, idles;
+	uint64_t va, bytes; /* where the last clear was asked for */
+} mock_clear_t;
+
+static int mock_clear_zero(void *p, uint64_t va, uint64_t bytes)
+{
+	mock_clear_t *c = (mock_clear_t *)p;
+	c->zeros++;
+	c->va = va;
+	c->bytes = bytes;
+	return c->zero_rc;
+}
+
+static int mock_clear_idle(void *p)
+{
+	mock_clear_t *c = (mock_clear_t *)p;
+	c->idles++;
+	return c->idle_rc;
+}
+
+/* A new BO's clear that fails: when the copy engine is then confirmed idle, the scratch address and the BO go back and
+ * nothing leaks; when it is not, the copy engine may still be writing through that address into that memory, so both
+ * are leaked, counted, and the device wedged. */
+static void test_bo_clear_failure(int idle_confirmed)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	const uint64_t size = 0x10000ull;
+	mock_clear_t mc = {.zero_rc = -1, .idle_rc = idle_confirmed ? 0 : -1};
+	const tinynv_vk_clear_t clear = {
+		.zero = mock_clear_zero, .idle = mock_clear_idle, .arg = &mc};
+	const uint64_t pa_used = tinynv_tlsf_used(mm->pa.alloc), va_used = tinynv_tlsf_used(mm->va);
+	const uint64_t leaked_bytes = mm->leaked_bytes, leaked_n = mm->leaked_n;
+
+	tinynv_vk_bo_t *bo = NULL;
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_ERR_DRIVER);
+	CHECK(bo == NULL && mc.zeros == 1 && mc.idles == 1 && mc.bytes == size);
+	if (idle_confirmed) {
+		CHECK(!mm->wedged);
+		CHECK(mm->leaked_bytes == leaked_bytes && mm->leaked_n == leaked_n);
+		expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_EMPTY, -1);
+		CHECK(tinynv_tlsf_block_size(mm->va, mc.va) == 0);
+		CHECK(tinynv_tlsf_used(mm->va) == va_used &&
+		      tinynv_tlsf_used(mm->pa.alloc) == pa_used);
+		/* and the next clear that works hands its BO out */
+		mc.zero_rc = 0;
+		CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_OK &&
+		      bo != NULL);
+		CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
+	} else {
+		CHECK(mm->wedged == 1);
+		CHECK(mm->leaked_bytes == leaked_bytes + size && mm->leaked_n == leaked_n + 1);
+		expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_PAGE, -1); /* still mapped */
+		CHECK(tinynv_tlsf_block_size(mm->va, mc.va) != 0);               /* and reserved */
+		CHECK(tinynv_tlsf_used(mm->pa.alloc) ==
+		      pa_used + size); /* the BO's memory is kept */
+		CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) !=
+		      TINYNV_OK); /* nothing more */
+		CHECK(mc.zeros == 1);
+	}
+	mock_gpu_fini(&m);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -1331,6 +1473,9 @@ int main(void)
 	test_chan_close_latch();
 	test_chan_destroy_keeps_unfreed_channel();
 	test_sem_read_under_lock();
+	test_hung_chan_close_keeps_lock_free();
+	test_bo_clear_failure(1);
+	test_bo_clear_failure(0);
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

@@ -92,6 +92,9 @@ typedef struct tinynv_vk_bo {
   tinynv_paddr_range_t *ranges;
   /* How many VM ranges map this BO now; the BO refuses to be freed while it is not zero. */
   uint32_t map_count;
+  /* Set when a failed map may have left the BO's pages where the MMU can still reach them: its memory is counted as
+   * leaked, and freeing it takes the handle without releasing the memory. */
+  int leaked;
 } tinynv_vk_bo_t;
 
 typedef struct tinynv_vk_chan {
@@ -163,10 +166,23 @@ uint64_t tinynv_vk_vm_sem_read(const tinynv_vk_vm_t *vm, uint32_t slot);
 void tinynv_vk_vm_sem_write(const tinynv_vk_vm_t *vm, uint32_t slot, uint64_t val);
 
 int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk_bo_t **out);
-/* Refuses (TINYNV_ERR_INVALID) while any VM still maps the BO. */
+/* Refuses (TINYNV_ERR_INVALID) while any VM still maps the BO. TINYNV_ERR_DRIVER means the BO was leaked by a map
+ * that could not be undone: the struct is freed, its memory is not. */
 int tinynv_vk_bo_free(tinynv_vk_bo_t *bo);
 /* Give up on a BO whose memory something may still reach: the struct goes, the memory is counted as leaked. */
 void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo);
+/* What clearing a new BO needs from the copy engine: zero writes zeros over [va, va+bytes) of the driver's own tree and
+ * waits for them, idle confirms nothing queued on the engine is still running. Both return 0 on success. */
+typedef struct {
+  int (*zero)(void *arg, uint64_t va, uint64_t bytes);
+  int (*idle)(void *arg);
+  void *arg;
+} tinynv_vk_clear_t;
+/* A new BO that reads as zero, cleared through `clear`. When the clear cannot be confirmed finished - it failed and the
+ * engine was not confirmed idle, or its scratch mapping could not be taken down - the BO and its scratch address are
+ * leaked (tinynv_vk_bo_leak) rather than released, and TINYNV_ERR_DRIVER is returned. */
+int tinynv_vk_bo_alloc_cleared(tinynv_gpu_t *g, uint64_t size, uint64_t align, const tinynv_vk_clear_t *clear,
+                               tinynv_vk_bo_t **out);
 int tinynv_vk_vm_map_bo_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size, tinynv_vk_bo_t *bo,
                                  uint64_t bo_offset, uint8_t pte_kind);
 int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
@@ -175,15 +191,17 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
 int tinynv_vk_vm_map_sparse_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size);
 int tinynv_vk_vm_unmap_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size);
 
-int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_chan_t **out);
-/* Refuses (TINYNV_ERR_INVALID) while another thread is waiting on the channel. Otherwise the channel is gone when this
- * returns; TINYNV_ERR_DRIVER means GSP-RM would not free it, so everything it may still use - its memory, its mappings
- * and its slot in the VM - was kept and leaked rather than released. */
-int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan);
-
 /* Called between polls of a fence instead of sleeping, so a caller can drop its lock for the wait: it must sleep
  * briefly and return with the lock held again. NULL sleeps with the lock held. */
 typedef void (*tinynv_vk_relax_fn)(void *arg);
+
+int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_chan_t **out);
+/* Refuses (TINYNV_ERR_INVALID) while another thread is waiting on the channel. Otherwise it drains submitted work for up
+ * to 2 s, calling `relax` between polls, and the channel is gone when this returns; TINYNV_ERR_DRIVER means GSP-RM
+ * would not free it, so everything it may still use - its memory, its mappings and its slot in the VM - was kept and
+ * leaked rather than released. */
+int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan, tinynv_vk_relax_fn relax, void *arg);
+
 /* Wait until the channel's fence reaches `target` (0: nothing to wait for). */
 int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *chan, uint64_t target, int timeout_ms,
                               tinynv_vk_relax_fn relax, void *arg);

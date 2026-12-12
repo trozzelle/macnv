@@ -1667,38 +1667,10 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
 }
 
 // New video memory holds whatever was last there - another context's tensors, a freed context image - and a Vulkan
-// client must never read it. It is cleared through the copy engine, which reaches all of video memory where a write
-// through the window would silently miss everything past it on a small-bar card: the BO is mapped for the moment at a
-// scratch address in the driver's own tree, zeroed, and unmapped again. *leak is set when the BO may still be reached
-// - the clear failed and the copy engine was not confirmed idle, or the unmap was not confirmed - in which case neither
-// the address nor the BO may ever be reused.
-static int vk_bo_zero(tinynv_device_t d, tinynv_vk_bo_t *bo, int *leak) {
-  tinynv_mm_t *mm = &d->gpu.mm;
-  *leak = 0;
-  if (!d->exec_ready) return tinynv_fail("the copy engine is not up, so a new Vulkan BO cannot be cleared"), TINYNV_ERR_DRIVER;
-  uint64_t va = tinynv_mm_alloc_va(mm, bo->size, 2ull << 20);
-  if (va == TINYNV_BAD_ADDR) return TINYNV_ERR_OOM;
-  int rc = tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0) ? TINYNV_ERR_OOM
-                                                                                                 : TINYNV_OK;
-  // A clear that failed part way may have left copies queued or running into the BO through va. Until the copy engine
-  // says it is idle neither may be given back - the rule tinynv_free and tinynv_unmap_host_dma keep.
-  if (!rc && tinynv_exec_zero(&d->exec, va, bo->size)) {
-    rc = TINYNV_ERR_DRIVER;
-    if (tinynv_exec_idle(&d->exec)) {
-      *leak = 1;
-      return tinynv_fail("clearing a new %#llx byte Vulkan BO failed and the copy engine did not go idle, so the BO "
-                         "and its scratch address %#llx are LEAKED", (unsigned long long)bo->size,
-                         (unsigned long long)va), TINYNV_ERR_DRIVER;
-    }
-  }
-  if (tinynv_mm_unmap_range(mm, mm->root_page_table, va, bo->size, NULL)) {
-    *leak = 1;
-    return TINYNV_ERR_DRIVER;
-  }
-  tinynv_va_ledger_free(va, bo->size);
-  tinynv_tlsf_release(mm->va, va);
-  return rc;
-}
+// client must never read it. It is cleared through the copy engine (tinynv_vk_bo_alloc_cleared), which reaches all of
+// video memory where a write through the window would silently miss everything past it on a small-bar card.
+static int vk_exec_zero(void *arg, uint64_t va, uint64_t bytes) { return tinynv_exec_zero(arg, va, bytes); }
+static int vk_exec_idle(void *arg) { return tinynv_exec_idle(arg); }
 
 tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t align,
                                     tinynv_vk_bo_handle_t *out) {
@@ -1706,16 +1678,14 @@ tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t 
   if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
   if (booted(d)) return TINYNV_ERR_DRIVER;
   pthread_mutex_lock(&g_lock);
-  tinynv_vk_bo_t *bo = NULL;
-  int rc = tinynv_vk_bo_alloc(&d->gpu, size, align, &bo);
-  int leak = 0;
-  if (!rc && (rc = vk_bo_zero(d, bo, &leak))) {
-    if (leak) tinynv_vk_bo_leak(bo);
-    else (void)tinynv_vk_bo_free(bo);
-    bo = NULL;
+  int rc;
+  if (!d->exec_ready) {
+    rc = (tinynv_fail("the copy engine is not up, so a new Vulkan BO cannot be cleared"), TINYNV_ERR_DRIVER);
+  } else {
+    const tinynv_vk_clear_t clear = {.zero = vk_exec_zero, .idle = vk_exec_idle, .arg = &d->exec};
+    rc = tinynv_vk_bo_alloc_cleared(&d->gpu, size, align, &clear, out);
   }
   pthread_mutex_unlock(&g_lock);
-  if (!rc) *out = bo;
   return (tinynv_status_t)rc;
 }
 
@@ -1791,9 +1761,8 @@ tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
     return (tinynv_status_t)rc;
   }
   chan->closing = 1;
-  // drain with the lock let go between polls; destroy's own drain then finds nothing left to wait for
-  (void)tinynv_vk_chan_sync_internal(chan, 2000, vk_relax, NULL);
-  rc = tinynv_vk_chan_destroy(chan);
+  // drain with the lock let go between polls, and only then take the channel apart
+  rc = tinynv_vk_chan_destroy(chan, vk_relax, NULL);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
