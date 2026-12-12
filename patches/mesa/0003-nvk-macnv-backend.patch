@@ -135,7 +135,7 @@ diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/n
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,106 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -149,6 +149,7 @@ new file mode 100644
 +struct nvkmd_macnv_pdev {
 +   struct nvkmd_pdev base;
 +   uint32_t max_push;
++   uint64_t vram_used_B;
 +   pthread_mutex_t mutex;
 +   struct macnv_connection *conn;
 +};
@@ -1214,7 +1215,7 @@ diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c b/src/nouveau/vul
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,96 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <unistd.h>
@@ -1232,10 +1233,13 @@ new file mode 100644
 +static uint64_t
 +vram_used(struct nvkmd_pdev *pdev)
 +{
++   struct nvkmd_macnv_pdev *p = nvkmd_macnv_pdev(pdev);
 +   struct macnv_vk_info_resp info;
 +   if (get_info(&info) != VK_SUCCESS)
-+      return pdev->dev_info.vram_size_B;
-+   return info.vram_total_bytes - info.vram_free_bytes;
++      return __atomic_load_n(&p->vram_used_B, __ATOMIC_RELAXED);
++   const uint64_t used = info.vram_total_bytes - info.vram_free_bytes;
++   __atomic_store_n(&p->vram_used_B, used, __ATOMIC_RELAXED);
++   return used;
 +}
 +
 +static void
@@ -1277,6 +1281,7 @@ new file mode 100644
 +   static const struct vk_sync_type *const types[] = { &nvkmd_macnv_sync_type, NULL };
 +   pthread_mutex_init(&pdev->mutex, NULL);
 +   pdev->max_push = MIN2(i.max_push, MACNV_VK_MAX_PUSHES);
++   pdev->vram_used_B = i.vram_total_bytes - i.vram_free_bytes;
 +   pdev->base = (struct nvkmd_pdev) {
 +      .ops = &nvkmd_macnv_pdev_ops,
 +      .debug_flags = debug,

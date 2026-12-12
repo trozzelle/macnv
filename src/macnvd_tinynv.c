@@ -23,6 +23,7 @@
 /* libtinynv drives one process-wide device, so adapter state is a singleton. */
 static struct {
 	tinynv_device_t dev;
+	struct macnv_vk_info_resp vk_info;
 	char fw_root
 		[PATH_MAX]; /* tinynv_fw_set_root() keeps the pointer: must outlive the device */
 	/* Client-exportable MACNV_OP_SLAB_* pool; libtinynv DMA uses the separate internal pool. */
@@ -219,6 +220,7 @@ static void tnv_shutdown(void *ctx)
 {
 	(void)ctx;
 	g_tnv.dev = NULL;
+	memset(&g_tnv.vk_info, 0, sizeof(g_tnv.vk_info));
 	g_tnv.client_pool = NULL;
 	tinynv_shutdown();
 }
@@ -846,7 +848,12 @@ static int tnv_vk_get_info(void *ctx, struct macnv_vk_info_resp *out)
 	tinynv_device_props_t p;
 	tinynv_status_t st;
 
-	(void)ctx;
+	/* Only the allocator counters change. Sampling before CUDA waits must not
+	 * add PCI configuration round trips to every synchronization. */
+	if (g_tnv.vk_info.vram_total_bytes) {
+		*out = g_tnv.vk_info;
+		return tnv_mem_info(ctx, &out->vram_free_bytes, &out->vram_total_bytes);
+	}
 	if ((st = tinynv_vk_get_info(g_tnv.dev, &vi)) != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] tinynv_vk_get_info failed: %s\n", tinynv_last_error());
 		return status_to_lx(st);
@@ -879,6 +886,7 @@ static int tnv_vk_get_info(void *ctx, struct macnv_vk_info_resp *out)
 	snprintf(out->chip_name, sizeof(out->chip_name), "%s", vi.chip_name);
 	if (tinynv_device_props(g_tnv.dev, &p) == TINYNV_OK)
 		snprintf(out->device_name, sizeof(out->device_name), "%s", p.name);
+	g_tnv.vk_info = *out;
 	return 0;
 }
 

@@ -161,6 +161,7 @@ struct macnvd_vk_client {
 struct macnvd_vk_device {
 	const struct macnvd_vk_ops *ops;
 	struct macnvd_cuda_device *cuda;
+	struct macnv_vk_info_resp snapshot;
 	uint64_t va_start, va_end, sem_va;
 	bool depth_kinds;
 	struct macnvd_vk_client *clients;  /* connected */
@@ -1168,6 +1169,14 @@ static int take_latch(struct vk_req *r)
 	return err;
 }
 
+const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
+{
+	struct macnv_vk_info_resp info = {0};
+	if (vk->ops->get_info(vk->ops->ctx, &info) == 0)
+		vk->snapshot = info;
+	return &vk->snapshot;
+}
+
 static int op_info(struct vk_req *r)
 {
 	if (r->in_len != 0)
@@ -1690,6 +1699,7 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 		return -MACNV_LX_ENOMEM;
 	vk->ops = ops;
 	vk->cuda = cuda;
+	vk->snapshot = info;
 	vk->va_start = info.va_start;
 	vk->va_end = info.va_end;
 	vk->sem_va = info.sem_va;

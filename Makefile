@@ -182,9 +182,10 @@ $(BUILD_DIR)/nvk.%.spv: tests/nvk.%
 	@mkdir -p $(@D)
 	glslangValidator -V -o $@ $<
 
-$(BUILD_DIR)/test_macnv_nvk_offline: tests/test_macnv_nvk_offline.c $(LIBWIRE)
+NVK_TEST_SERVER := $(addprefix $(BUILD_DIR)/src/,macnvd_server.o macnvd_cuda.o macnvd_vk.o macnvd_power.o macnv_power_config.o)
+$(BUILD_DIR)/test_macnv_nvk_offline: tests/test_macnv_nvk_offline.c $(LIBWIRE) $(NVK_TEST_SERVER)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lmacnv_wire -o $@
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $(NVK_TEST_SERVER) $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
 $(BUILD_DIR)/test_macnv_nvk_live: tests/test_macnv_nvk_live.c $(LIBCUDA) $(LIBWIRE) $(addprefix $(BUILD_DIR)/nvk.,comp.spv vert.spv frag.spv)
 	@mkdir -p $(@D)
