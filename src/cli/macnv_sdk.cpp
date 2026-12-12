@@ -286,15 +286,21 @@ int register_vulkan(const JsonValue &sdk, const SdkRegistrationEnv &env, bool fo
 {
 	const auto *icd = sdk.find("vulkan_icd");
 	const auto *libs = sdk.find("libraries");
-	if (!icd || !libs || !libs->find("vulkan"))
+	const auto *lib = libs ? libs->find("vulkan") : nullptr;
+	if (!icd || !lib)
 		return 0;
 	if (!force) {
 		for (const auto &brew : env.homebrew_icds) {
-			if (is_regular_file(brew)) {
+			if (!is_regular_file(brew))
+				continue;
+			// Homebrew links the keg's manifest into the loader search path.
+			if (paths_match(vulkan_icd_target(canonical_or_norm(brew)),
+			                lib->as_string()))
+				message += "; Vulkan discovery provided by Homebrew: " + brew;
+			else
 				message += "; warning: Homebrew already provides " + brew +
 				           "; skipping user Vulkan ICD (use --force to override)";
-				return 0;
-			}
+			return 0;
 		}
 	}
 	JsonValue doc;
@@ -302,7 +308,7 @@ int register_vulkan(const JsonValue &sdk, const SdkRegistrationEnv &env, bool fo
 		message = "invalid Vulkan ICD: " + icd->as_string();
 		return -EINVAL;
 	}
-	doc["ICD"]["library_path"] = libs->find("vulkan")->as_string();
+	doc["ICD"]["library_path"] = lib->as_string();
 	std::string err;
 	const auto path = user_vulkan_icd_path(env.home_dir);
 	const int rc = write_file_atomic_nofollow(path, json_stringify(doc) + "\n", err);
@@ -444,6 +450,9 @@ int refresh_vulkan_registration(const InstallPaths &paths, const SdkRegistration
 		                                          json_dumps_python(sdk, dump) + "\n", err);
 		if (rc != 0)
 			return rc;
+		if (const auto *disabled = sdk.find("vulkan_icd_disabled");
+		    disabled && disabled->as_bool())
+			return 0;
 	}
 	std::string message = "Vulkan discovery";
 	const int rc = register_vulkan(sdk, env, false, message);
@@ -472,7 +481,9 @@ SdkRegisterResult register_sdk(const InstallPaths &paths, const SdkRegisterOptio
 	}
 	JsonDumpsOptions dump;
 	dump.indent = 2;
-	const auto sdk = build_sdk_json(paths);
+	auto sdk = build_sdk_json(paths);
+	if (!opts.system && opts.no_vulkan)
+		sdk["vulkan_icd_disabled"] = true;
 	const std::string text = json_dumps_python(sdk, dump) + "\n";
 	std::string err;
 	const int rc = write_file_atomic_nofollow(res.sdk_json_path, text, err);

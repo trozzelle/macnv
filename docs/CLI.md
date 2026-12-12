@@ -196,6 +196,8 @@ macnv runtime remove cuda-headers
 
 `runtime list` reports Mesa 26.2.4 NVK. To rebuild in a writable prefix, install the [Vulkan build dependencies](../README.md#headless-vulkan-14) and run `macnv runtime install nvk`. `--source` uses an existing pinned Mesa checkout without modifying it. `--debug` selects a debug build and `--reconfigure` reruns Meson configuration. Installed builds cache sources and tools in `~/.cache/macnv/nvk`; source builds use `build/nvk`. Installation refreshes discovery for a registered prefix. Removal deletes the driver, staged ICD and matching user registration, not other Vulkan drivers.
 
+Homebrew manages NVK as part of `macnv`. Use `brew reinstall macnv` to restore it or `brew uninstall macnv` to remove the whole package. `runtime install nvk` and `runtime remove nvk` refuse to modify a Homebrew installation.
+
 ### Compile and run
 
 ```sh
@@ -231,7 +233,9 @@ macnv app remove <app>
 
 `--system` targets `/Library/Application Support/macnv/sdk.json` instead of the user file, `register --force` registers a source checkout, and `unregister --all` removes any macnv `sdk.json`. `sdk info --json` prints the `sdk.json` fields (`schema_version`, `version`, `prefix`, `socket`, `nvcc`, `pkgconfig_dir`, `cmake_dir`, `libs`) plus `layout`, `cuda_sysroot`, `firmware_dir`, `discovery`, and `daemon`.
 
-When NVK is installed, `macnv setup` and `macnv sdk register` publish `libraries.vulkan` (also in `libs`) and `vulkan_icd` in `sdk.json`. `sdk env` exports the paths without restricting Vulkan driver selection. User registration also writes `$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json` (default `~/.local/share/vulkan/icd.d/macnv_nouveau_icd.json`), so applications can find NVK alongside MoltenVK and macrdna. `--no-vulkan` skips writing the loader file. `--system` only writes the system SDK pointer. If Homebrew provides a shared ICD, registration warns and skips the user copy unless you pass `--force`. `sdk unregister` and prefix or package uninstall remove the matching user ICD. For Homebrew, run `macnv sdk unregister` before `brew uninstall macnv`.
+When NVK is installed, `macnv setup` and `macnv sdk register` publish `libraries.vulkan` (also in `libs`) and `vulkan_icd` in `sdk.json`. `sdk env` exports the paths without restricting Vulkan driver selection. User registration also writes `$XDG_DATA_HOME/vulkan/icd.d/macnv_nouveau_icd.json` (default `~/.local/share/vulkan/icd.d/macnv_nouveau_icd.json`), so applications can find NVK alongside MoltenVK and macrdna.
+
+`--no-vulkan` skips writing the loader file, including on later NVK installs, until you run `macnv sdk register` without that flag. `--system` only writes the system SDK pointer. If Homebrew provides a shared ICD, registration skips the user copy unless you pass `--force`. It warns only if the shared ICD does not point to this driver. `sdk unregister` and prefix or package uninstall remove the matching user ICD. For Homebrew, run `macnv sdk unregister` before `brew uninstall macnv`.
 
 `macnv app run` fails fast with `macnv app install <app>` when the app is not installed. `remove` deletes only `<prefix>/apps/<app>`. From a source checkout, apps install into `$MACNV_HOME`, else `~/.local/macnv`. See [RECIPES.md](RECIPES.md) and [SDK.md](SDK.md).
 

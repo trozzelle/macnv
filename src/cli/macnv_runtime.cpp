@@ -1214,6 +1214,17 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 
+	// Reject the whole request before a mixed command can change any components.
+	auto refuses_homebrew_nvk = [&](const std::vector<std::string> &names) {
+		if (std::find(names.begin(), names.end(), "nvk") == names.end() ||
+		    !is_homebrew_install(paths))
+			return false;
+		std::fprintf(stderr, "macnv runtime %s: Homebrew manages NVK; run '%s' instead.\n",
+		             sub.c_str(),
+		             sub == "install" ? "brew reinstall macnv" : "brew uninstall macnv");
+		return true;
+	};
+
 	if (sub == "install") {
 		std::vector<std::string> names;
 		std::string source;
@@ -1250,6 +1261,8 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		if (!nvk_options.empty() &&
 		    std::find(names.begin(), names.end(), "nvk") == names.end())
 			return usage_error("--debug and --reconfigure require nvk");
+		if (refuses_homebrew_nvk(names))
+			return 1;
 		if (!source.empty())
 			nvk_options.insert(nvk_options.end(), {"--source", source});
 		for (const auto &name : names) {
@@ -1302,6 +1315,8 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 				return rc == -EINVAL ? 2 : 1;
 			}
 		}
+		if (refuses_homebrew_nvk(names))
+			return 1;
 		for (const auto &name : names) {
 			std::string err;
 			const int rc = name == "nvk" ? update_nvk(paths, false, {}, err)

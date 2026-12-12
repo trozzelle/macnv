@@ -66,6 +66,9 @@ InstallPaths resolve_install_paths_from_prefix(const std::string &prefix,
  */
 InstallPaths resolve_current_install_paths();
 
+/* Homebrew owns the keg even when $MACNV_HOME names its opt symlink. */
+bool is_homebrew_install(const InstallPaths &paths);
+
 /*
  * Rewrite a Homebrew Cellar-rooted Installed layout onto its version-stable
  * <prefix>/opt/<formula>[/libexec] symlink so LaunchAgents survive

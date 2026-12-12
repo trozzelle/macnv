@@ -727,6 +727,106 @@ CheckStatus status_of(const std::vector<DoctorCheck> &checks, const char *name)
 	return c ? c->status : CheckStatus::Fail;
 }
 
+// Produce the two build artifacts offline; let the CLI stage and register them.
+void stage_nvk_builder(const InstallPaths &p)
+{
+	write_file(p.libexec_dir + "/nvk/scripts/build-nvk.sh", R"(#!/bin/sh
+set -eu
+mkdir -p "$4/install/lib" "$4/install/share/vulkan/icd.d"
+echo driver > "$4/install/lib/libvulkan_nouveau.dylib"
+echo '{"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}}' > "$4/install/share/vulkan/icd.d/nouveau_icd.json"
+)",
+	           0755);
+}
+
+void test_nvk_registration_refresh()
+{
+	TempDir t("nvk_refresh");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv data("XDG_DATA_HOME", (t.path() + "/data").c_str());
+	const auto p = make_fake_prefix(t.path() + "/prefix");
+	stage_nvk_builder(p);
+	auto env = make_default_sdk_registration_env();
+	env.homebrew_icds.clear();
+	const auto user = user_vulkan_icd_path(env.home_dir);
+	const auto sdk = user_sdk_json_path(env);
+	const auto lib = p.root + "/" + kVulkanLibrary;
+	CHECK(cmd_sdk(p, {"register", "--no-vulkan"}) == 0, "opt out before NVK install");
+	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0 && !exists(user),
+	      "NVK install respects loader opt-out");
+	auto json = parse_json(read_file(sdk));
+	CHECK(field(json, "vulkan_icd_disabled").as_bool() &&
+	              field(field(json, "libraries"), "vulkan").as_string() == lib,
+	      "refresh keeps the opt-out and publishes the SDK path");
+	CHECK(register_sdk(p, {}, env).exit_code == 0 && vulkan_icd_target(user) == lib &&
+	              !parse_json(read_file(sdk)).find("vulkan_icd_disabled"),
+	      "plain registration re-enables loader discovery");
+	CHECK(cmd_runtime(p, {"remove", "nvk"}) == 0 && !exists(user), "remove NVK");
+	CHECK(register_sdk(p, {}, env).exit_code == 0 && !exists(user), "register before NVK");
+	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0, "reinstall NVK");
+	std::string err;
+	// Exercise refresh without any shared ICD, even on hosts with Homebrew macnv.
+	CHECK(refresh_vulkan_registration(p, env, err) == 0 && vulkan_icd_target(user) == lib,
+	      "a registration without the opt-out picks up NVK: %s", err.c_str());
+	report("nvk_registration_refresh");
+}
+
+void test_homebrew_nvk()
+{
+	TempDir t("brew_icd");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv data("XDG_DATA_HOME", (t.path() + "/data").c_str());
+	const auto keg = t.path() + "/Cellar/macnv/1.0";
+	const auto p = make_fake_prefix(keg + "/libexec");
+	stage_nvk_builder(p);
+	fs::create_directories(t.path() + "/opt");
+	fs::create_directory_symlink(keg, t.path() + "/opt/macnv");
+	const auto lib = p.root + "/" + kVulkanLibrary;
+	const auto icd = p.root + "/" + kVulkanIcd;
+	write_file(lib, "brew driver");
+	write_file(
+		icd,
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	const auto manifest = keg + "/share/vulkan/icd.d/macnv_nouveau_icd.json";
+	const auto shared = t.path() + "/share/vulkan/icd.d/macnv_nouveau_icd.json";
+	fs::create_directories(fs::path(shared).parent_path());
+	fs::create_symlink(manifest, shared);
+	auto env = make_default_sdk_registration_env();
+	env.homebrew_icds = {shared};
+	const auto user = user_vulkan_icd_path(env.home_dir);
+	auto publish = [&](const std::string &path) {
+		auto doc = parse_json(read_file(icd));
+		doc["ICD"]["library_path"] = path;
+		write_file(manifest, json_stringify(doc));
+		return register_sdk(p, {}, env);
+	};
+	auto result = publish(lib);
+	CHECK(result.exit_code == 0 && contains(result.message, "Homebrew") &&
+	              !contains(result.message, "warning") &&
+	              !contains(result.message, "--force") && !exists(user),
+	      "Homebrew already registers this driver: %s", result.message.c_str());
+	result = publish("/other/lib/libvulkan_nouveau.dylib");
+	CHECK(result.exit_code == 0 && contains(result.message, "warning") &&
+	              contains(result.message, "--force") && !exists(user),
+	      "different Homebrew driver requires an explicit override");
+
+	const auto opt =
+		resolve_install_paths_from_prefix(t.path() + "/opt/macnv/libexec", p.exe_path);
+	publish(opt.root + "/" + kVulkanLibrary);
+	const auto staged = read_file(icd);
+	const auto linked = read_file(shared);
+	for (const auto *prefix : {&p, &opt}) {
+		for (const auto *action : {"install", "remove"}) {
+			CHECK(cmd_runtime(*prefix, {action, "nvk"}) == 1,
+			      "refuse Homebrew runtime %s nvk", action);
+			CHECK(read_file(lib) == "brew driver" && read_file(icd) == staged &&
+			              read_file(shared) == linked && !exists(p.manifest_path),
+			      "runtime %s must not change Homebrew files", action);
+		}
+	}
+	report("homebrew_nvk");
+}
+
 void test_vulkan_registration()
 {
 	TempDir t("vulkan");
@@ -896,6 +996,9 @@ void test_doctor_checks()
 	CHECK(status_of(checks, "macnvd") == CheckStatus::Warn, "daemon offline");
 	CHECK(status_of(checks, "sdk_discovery") == CheckStatus::Warn, "unregistered prefix");
 	CHECK(status_of(checks, "vulkan_icd") == CheckStatus::Warn, "optional NVK absent");
+	const auto *discovery = find_doctor_check(checks, "vulkan_discovery");
+	CHECK(discovery && contains(discovery->fix, "macnv runtime install nvk"),
+	      "install missing NVK before registering it");
 	JsonValue j = parse_json(format_doctor_json(checks));
 	CHECK(field(j, "ok").as_bool() && field(j, "checks").as_array().size() == order.size(),
 	      "doctor json ok");
@@ -1728,6 +1831,8 @@ int main()
 	test_app_list_and_lifecycle();
 	test_doctor_checks();
 	test_vulkan_registration();
+	test_nvk_registration_refresh();
+	test_homebrew_nvk();
 	test_setup_flow();
 	test_uninstall();
 	test_service_plist_and_flags();

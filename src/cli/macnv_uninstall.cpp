@@ -279,11 +279,9 @@ InstallOrigin detect_install_origin(const InstallPaths &paths, const UninstallHo
 {
 	if (paths.mode != LayoutMode::Installed)
 		return InstallOrigin::InTree;
-	const std::string root = strip_trailing_slashes(paths.root);
-	if (root.find("/Cellar/macnv/") != std::string::npos ||
-	    root.find("/opt/homebrew/opt/macnv") == 0u || root.find("/usr/local/opt/macnv") == 0u)
+	if (is_homebrew_install(paths))
 		return InstallOrigin::Homebrew;
-	if (root == kMacosPkgPrefix && hooks.pkg_receipt_exists &&
+	if (strip_trailing_slashes(paths.root) == kMacosPkgPrefix && hooks.pkg_receipt_exists &&
 	    hooks.pkg_receipt_exists(kMacosPkgId))
 		return InstallOrigin::MacosPkg;
 	return InstallOrigin::Prefix;

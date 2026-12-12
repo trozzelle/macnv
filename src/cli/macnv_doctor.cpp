@@ -543,12 +543,15 @@ void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
 		       ::stat(lib.c_str(), &a) == 0 && ::stat(target.c_str(), &b) == 0 &&
 		       a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 	};
-	if (matches(icd))
+	const bool staged = matches(icd);
+	const char *install = !staged && is_homebrew_install(paths)
+	                              ? "Run 'brew reinstall macnv'"
+	                              : "Run 'macnv runtime install nvk'";
+	if (staged)
 		checks.push_back({"vulkan_icd", CheckStatus::Pass, icd, {}});
 	else
 		checks.push_back({"vulkan_icd", CheckStatus::Warn,
-		                  "Optional NVK driver or ICD missing or broken: " + icd,
-		                  "Run 'macnv runtime install nvk'"});
+		                  "Optional NVK driver or ICD missing or broken: " + icd, install});
 	std::string registered;
 	bool duplicate = false;
 	auto inspect = [&](const std::string &path) {
@@ -562,7 +565,10 @@ void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
 	inspect(user_vulkan_icd_path(env.home_dir));
 	for (const auto &brew : env.homebrew_icds)
 		inspect(brew);
-	DoctorCheck check{"vulkan_discovery", CheckStatus::Warn, {}, "Run 'macnv sdk register'"};
+	DoctorCheck check{"vulkan_discovery",
+	                  CheckStatus::Warn,
+	                  {},
+	                  staged ? "Run 'macnv sdk register'" : install};
 	if (duplicate) {
 		check.detail = "Duplicate Vulkan ICD registrations";
 		check.fix = "Keep only one macnv_nouveau_icd.json";

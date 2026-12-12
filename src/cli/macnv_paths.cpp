@@ -294,6 +294,20 @@ InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_pat
 	return p;
 }
 
+bool is_homebrew_install(const InstallPaths &paths)
+{
+	if (paths.mode != LayoutMode::Installed)
+		return false;
+	const auto &root = paths.root;
+	if (root.find("/Cellar/macnv/") != std::string::npos ||
+	    root.ends_with("/opt/macnv/libexec") || root == "/opt/homebrew/opt/macnv" ||
+	    root == "/usr/local/opt/macnv")
+		return true;
+	// An explicit prefix can also reach the keg through another symlink.
+	char resolved[PATH_MAX];
+	return ::realpath(root.c_str(), resolved) && std::strstr(resolved, "/Cellar/macnv/");
+}
+
 InstallPaths resolve_stable_service_paths(const InstallPaths &paths)
 {
 	if (paths.mode != LayoutMode::Installed)

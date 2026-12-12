@@ -184,6 +184,7 @@ stage_exec "$BUILD_DIR/macnv-probe" "libexec/macnv/macnv-probe"
 stage_exec "$ROOT/scripts/fetch-firmware.sh" "libexec/macnv/macnv-fetch-firmware"
 # Installed runtime builds use the SDK's wire headers and library, not a source checkout.
 NVK_TOOLS=libexec/macnv/nvk
+rm -rf "${PREFIX:?}/${NVK_TOOLS:?}"
 mkdir -p "$PREFIX/$NVK_TOOLS/scripts" "$PREFIX/$NVK_TOOLS/patches/mesa"
 for tool in scripts/build-nvk.sh scripts/verify-nvk.sh; do
   stage_exec "$ROOT/$tool" "$NVK_TOOLS/$tool"

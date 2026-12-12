@@ -732,8 +732,12 @@ else
   else
     grep -q 'make nvk' "$TMP_ROOT/nvk-error" || fail "no NVK build guidance"
   fi
+  stale_patch="$STAGE_PREFIX/libexec/macnv/nvk/patches/mesa/9999-stale.patch"
+  mkdir -p "$(dirname "$stale_patch")"
+  touch "$stale_patch"
   bash "$ROOT/scripts/install-prefix.sh" "${stage_args[@]}" >/dev/null ||
     fail "install-prefix.sh --stage-existing failed"
+  [[ ! -e "$stale_patch" ]] || fail "prefix upgrade retained an obsolete Mesa patch"
 
   [[ -x "$STAGE_PREFIX/bin/macnv" ]] || fail "missing staged bin/macnv"
   [[ -x "$STAGE_PREFIX/bin/macnv-stat" ]] || fail "missing staged bin/macnv-stat"
