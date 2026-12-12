@@ -178,6 +178,20 @@ void test_parse_power_cli_args()
 	assert(parse({"reset", "fan-pwm"}, p) == 0 &&
 	       p.req.reset_mask == MACNV_POWER_FIELD_FAN_PWM);
 
+	/* --no-save is an alias for --no-persist on set and reset */
+	assert(parse({"set", "300", "--no-save"}, p) == 0 &&
+	       p.action == PowerCliParsed::Action::Set);
+	assert(p.req.power_limit_mw == 300000u && p.req.flags == 0u);
+	assert(parse({"set", "380", "--allow-over-default", "--no-save"}, p) == 0);
+	assert(p.req.flags == MACNV_POWER_SET_FLAG_ALLOW_OVER_DEFAULT);
+	assert(parse({"set", "--no-save", "--fan-pwm", "55"}, p) == 0);
+	assert(p.req.set_mask == MACNV_POWER_FIELD_FAN_PWM && p.req.flags == 0u);
+	assert(parse({"reset", "--no-save"}, p) == 0 && p.action == PowerCliParsed::Action::Reset);
+	assert(p.req.reset_mask == MACNV_POWER_FIELD_ALL && p.req.flags == 0u);
+	assert(parse({"reset", "fan", "--no-save"}, p) == 0);
+	assert(p.req.reset_mask == MACNV_POWER_FIELD_FAN_PWM && p.req.flags == 0u);
+	assert(parse({"set", "300", "--no-save", "--no-persist"}, p) == 0 && p.req.flags == 0u);
+
 	/* errors */
 	assert(parse_power_cli_args({"bogus"}, p, err) == -EINVAL && contains(err, "bogus"));
 	assert(parse_power_cli_args({"set"}, p, err) == -EINVAL && contains(err, "set needs"));
@@ -199,6 +213,12 @@ void test_parse_power_cli_args()
 	       contains(err, "fan-curve"));
 	assert(parse({"show", "300"}, p) == -EINVAL);
 	assert(parse({"--no-persist"}, p) == -EINVAL);
+	assert(parse({"--no-save"}, p) == -EINVAL);
+	assert(parse({"show", "--no-save"}, p) == -EINVAL);
+	assert(parse_power_cli_args({"set", "300", "--no-save=1"}, p, err) == -EINVAL &&
+	       contains(err, "--no-save does not take a value"));
+	assert(parse_power_cli_args({"reset", "--no-persist=yes"}, p, err) == -EINVAL &&
+	       contains(err, "--no-persist does not take a value"));
 	assert(parse({"reset", "--allow-over-default"}, p) == -EINVAL);
 	assert(parse({"reset", "--fan-pwm", "5"}, p) == -EINVAL);
 	assert(parse({"--json=1"}, p) == -EINVAL);
@@ -638,6 +658,14 @@ void test_cmd_power_writable_board()
 	assert(r.rc == 0 && d.hw.cur == 245000u);
 	assert(contains(slurp(cfg), "\"power_limit_mw\": 300000"));
 
+	/* --no-save applies live without touching power.json, for set and reset alike */
+	r = run_power(d.sock, {"set", "260", "--no-save"});
+	assert(r.rc == 0 && d.hw.cur == 260000u);
+	assert(contains(slurp(cfg), "\"power_limit_mw\": 300000"));
+	r = run_power(d.sock, {"reset", "watts", "--no-save"});
+	assert(r.rc == 0 && d.hw.cur == 350000u);
+	assert(contains(slurp(cfg), "\"power_limit_mw\": 300000"));
+
 	/* milliwatt precision */
 	r = run_power(d.sock, {"set", "--mw", "287500", "--no-persist"});
 	assert(r.rc == 0 && d.hw.cur == 287500u && contains(r.out, "287.5 W"));
@@ -692,7 +720,8 @@ void test_cmd_power_writable_board()
 	/* help needs no daemon */
 	r = run_power("/nonexistent/sock", {"set", "--help"});
 	assert(r.rc == 0 && contains(r.out, "Usage: macnv power"));
-	assert(contains(r.out, "--no-persist") && contains(r.out, "--allow-over-default"));
+	assert(contains(r.out, "--no-persist") && contains(r.out, "--no-save") &&
+	       contains(r.out, "--allow-over-default"));
 
 	/* usage errors exit 2 without touching the daemon */
 	r = run_power(d.sock, {"set"});

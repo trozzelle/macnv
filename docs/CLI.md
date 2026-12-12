@@ -133,11 +133,11 @@ macnv power set 300                               # limit in watts (or --watts W
 macnv power set quiet|balanced|full               # 70% / 80% / 100% of the default limit, rounded to 5 W
 macnv power set 380 --allow-over-default          # permit a limit above the default
 macnv power set --fan-pwm 60                      # fan duty in percent, where the GPU allows it
-macnv power set 300 --no-persist                  # apply live without writing power.json
+macnv power set 300 --no-persist                  # apply live without writing power.json (alias: --no-save)
 macnv power reset [all|watts|fan] [--no-persist]  # restore the boot default (default: all)
 ```
 
-One power limit per request: a positional value, `--watts`, `--mw`, and a preset are mutually exclusive. Presets are clamped to the reported `[min, default]` range. `set` and `reset` persist to `~/.config/macnv/power.json` (`$MACNV_POWER_CONFIG`) by default, and `macnvd` reapplies the saved settings at startup with the precedence `--power-limit`, then `power.json`, then the boot default. `--json` prints `ok`, `power_now_mw`, `power_limit` (`current_mw`, `default_mw`, `min_mw`, `max_mw`, `bounds_known`, with bounds `null` when unknown), `fan` (`rpm`, `pwm_pct`), `sources`, `persisted_fields`, `config_path`, and `persist_err`; failures print `{"ok": false, "error": ..., "errno": ...}`.
+One power limit per request: a positional value, `--watts`, `--mw`, and a preset are mutually exclusive. Presets are clamped to the reported `[min, default]` range. `set` and `reset` persist to `~/.config/macnv/power.json` (`$MACNV_POWER_CONFIG`) by default; `--no-persist`, or its alias `--no-save`, applies the change live and leaves `power.json` untouched. `macnvd` reapplies the saved settings at startup with the precedence `--power-limit`, then `power.json`, then the boot default. `--json` prints `ok`, `power_now_mw`, `power_limit` (`current_mw`, `default_mw`, `min_mw`, `max_mw`, `bounds_known`, with bounds `null` when unknown), `fan` (`rpm`, `pwm_pct`), `sources`, `persisted_fields`, `config_path`, and `persist_err`; failures print `{"ok": false, "error": ..., "errno": ...}`.
 
 On GPUs whose firmware reports its limit read-only, including the RTX 3090 with GSP-RM `570.144`, `show` prints the enforced limit with unknown bounds, presets are refused because the bounds are unknown, and `set` explains that the limit is read-only (`EOPNOTSUPP`). See [HARDWARE.md](HARDWARE.md#power-telemetry).
 

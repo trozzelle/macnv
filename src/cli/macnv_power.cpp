@@ -121,7 +121,7 @@ std::string usage_text()
 	       "automatic)\n"
 	       "\n"
 	       "Common options:\n"
-	       "  --no-persist            Apply to the GPU without writing power.json\n"
+	       "  --no-persist, --no-save Apply to the GPU without writing power.json\n"
 	       "  --json                  Machine-readable output\n"
 	       "  --socket PATH           macnvd socket (default: $MACNV_SOCKET or "
 	       "/tmp/macnvd.sock)\n"
@@ -384,7 +384,8 @@ int parse_power_cli_args(const std::vector<std::string> &args, PowerCliParsed &o
 				err = "--socket requires a non-empty path";
 				return -EINVAL;
 			}
-		} else if ((is_set || is_reset) && name == "--no-persist") {
+		} else if ((is_set || is_reset) &&
+		           (name == "--no-persist" || name == "--no-save")) {
 			if (!flag_only())
 				return -EINVAL;
 			no_persist = true;
