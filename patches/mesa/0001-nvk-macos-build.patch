@@ -1,0 +1,540 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -390,6 +390,7 @@
+   with_intel_vk,
+ ].contains(true)
+ with_any_nouveau = with_gallium_nouveau or with_nouveau_vk
++with_nvk_macnv = with_nouveau_vk and host_machine.system() == 'darwin'
+
+ # needed in the loader
+ if with_nouveau_vk
+@@ -2147,7 +2148,7 @@
+   pre_args += '-DUSE_LIBELF'
+ elif with_gallium_radeonsi and with_gfx_compute
+   error('Gallium driver radeonsi requires libelf')
+-elif with_nouveau_vk
++elif with_nouveau_vk and not with_nvk_macnv
+   error('NVK requires libelf')
+ endif
+
+diff --git a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build
++++ b/src/nouveau/compiler/meson.build
+@@ -65,11 +65,7 @@
+     '--no-prepend-enum-name',
+     '--with-derive-default',
+   ],
+-  dependencies : [
+-    dep_libdrm,
+-    idep_nouveau_ws,
+-    libnak_deps,
+-  ],
++  dependencies : with_nvk_macnv ? libnak_deps : [dep_libdrm, idep_nouveau_ws, libnak_deps],
+ )
+
+ _libnak_bindings_rs = static_library(
+@@ -119,7 +115,7 @@
+ #
+ # Also, don't build on Android because we do cross-builds and, unlike most
+ # tests, these depend on libdrm and that confuses the build system.
+-if with_tests and get_option('b_sanitize') == 'none' and not with_platform_android
++if with_tests and get_option('b_sanitize') == 'none' and not with_platform_android and not with_nvk_macnv
+   rust.test(
+     'nak',
+     _libnak_rs,
+diff --git a/src/nouveau/compiler/nak_bindings.h b/src/nouveau/compiler/nak_bindings.h
+--- a/src/nouveau/compiler/nak_bindings.h
++++ b/src/nouveau/compiler/nak_bindings.h
+@@ -5,6 +5,7 @@
+
+ #include "nak_private.h"
+
++#ifndef __APPLE__
+ #include "nouveau_bo.h"
+ #include "nouveau_context.h"
+ #include "nouveau_device.h"
+@@ -18,3 +19,4 @@
+ enum ENUM_PACKED drm_rs_ioctls {
+    DRM_RS_IOCTL(NOUVEAU_EXEC),
+ };
++#endif
+diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
+--- a/src/nouveau/meson.build
++++ b/src/nouveau/meson.build
+@@ -2,8 +2,10 @@
+ # SPDX-License-Identifier: MIT
+
+ subdir('headers')
+-subdir('drm')
+-subdir('winsys')
++if not with_nvk_macnv
++  subdir('drm')
++  subdir('winsys')
++endif
+ if with_nouveau_vk
+   subdir('rust')
+   subdir('nil')
+@@ -14,7 +16,9 @@
+ endif
+
+ if with_nouveau_vk
+-  subdir('cubin')
++  if not with_nvk_macnv
++    subdir('cubin')
++  endif
+   subdir('mme')
+   subdir('vulkan')
+ endif
+diff --git a/src/nouveau/mme/meson.build b/src/nouveau/mme/meson.build
+--- a/src/nouveau/mme/meson.build
++++ b/src/nouveau/mme/meson.build
+@@ -108,6 +108,10 @@
+   install : with_tools.contains('nouveau'),
+ )
+
++if with_nvk_macnv
++  subdir_done()
++endif
++
+ executable(
+   'nv_mme_method_dumper',
+   'nv_mme_method_dumper.c',
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -16,8 +16,6 @@
+   'nvk_cmd_meta.c',
+   'nvk_cmd_pool.c',
+   'nvk_cmd_pool.h',
+-  'nvk_cubin.c',
+-  'nvk_cubin.h',
+   'nvk_debug.h',
+   'nvk_descriptor_set.h',
+   'nvk_descriptor_set.c',
+@@ -72,12 +70,6 @@
+   'nvk_wsi.h',
+   'layers/nvk_app_workarounds.c',
+   'layers/nvk_app_workarounds.h',
+-  'nvkmd/nouveau/nvkmd_nouveau.h',
+-  'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_dev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_mem.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_va.c',
+   'nvkmd/nvkmd.c',
+   'nvkmd/nvkmd.h',
+ )
+@@ -135,21 +127,43 @@
+ )
+
+ nvk_deps = [
+-  dep_libdrm,
+-  dep_elf,
+   idep_nak,
+   idep_nil,
+   idep_nir,
+   idep_mesautil,
+-  idep_nouveau_cubin,
+   idep_nouveau_mme,
+-  idep_nouveau_ws,
+   idep_nvidia_headers,
+   idep_vulkan_runtime,
+   idep_vulkan_util,
+   idep_vulkan_wsi,
+   idep_vulkan_wsi_headers,
+ ]
++
++nvk_link_args = [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections]
++if with_nvk_macnv
++  nvk_files += files(
++    'nvkmd/macnv/nvkmd_macnv.h',
++    'nvkmd/macnv/nvkmd_macnv_ctx.c',
++    'nvkmd/macnv/nvkmd_macnv_dev.c',
++    'nvkmd/macnv/nvkmd_macnv_mem.c',
++    'nvkmd/macnv/nvkmd_macnv_pdev.c',
++    'nvkmd/macnv/nvkmd_macnv_sync.c',
++    'nvkmd/macnv/nvkmd_macnv_va.c',
++  )
++  nvk_deps += dependency('macnv-wire', method : 'pkg-config')
++  nvk_link_args += ['-Wl,-undefined,dynamic_lookup', '-Wl,-headerpad_max_install_names']
++else
++  nvk_files += files(
++    'nvk_cubin.c', 'nvk_cubin.h',
++    'nvkmd/nouveau/nvkmd_nouveau.h',
++    'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
++    'nvkmd/nouveau/nvkmd_nouveau_dev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_mem.c',
++    'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_va.c',
++  )
++  nvk_deps += [dep_libdrm, dep_elf, idep_nouveau_cubin, idep_nouveau_ws]
++endif
+
+ nvk_flags = []
+
+@@ -184,7 +198,8 @@
+ libvulkan_nouveau = shared_library(
+   'vulkan_nouveau',
+   link_whole : [libnvk],
+-  link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
++  link_args: nvk_link_args,
++  install_rpath : with_nvk_macnv ? '@loader_path' : '',
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+ )
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -47,6 +47,7 @@
+    return pdev->info.cls_eng3d;
+ }
+
++#ifndef __APPLE__
+ static uint32_t
+ get_sm_disp_ctrl_reg(const struct nv_device_info *devinfo)
+ {
+@@ -66,6 +67,7 @@
+       return 0x419ea8;
+    return 0x419e44;
+ }
++#endif
+
+ static uint32_t
+ get_conservative_raster_reg(const struct nv_device_info *devinfo)
+@@ -178,6 +180,11 @@
+    if (pdev->info.cls_eng3d >= TURING_A && pdev->info.cls_eng3d < BLACKWELL_A)
+       P_IMMD(p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+
++   /* macnv channels fault on SET_FALCON04. Keep the firmware's defaults
++    * for helper loads and warp exceptions instead of issuing privileged
++    * register writes through the MME.
++    */
++#ifndef __APPLE__
+    /* Enable FP helper invocation memory loads
+     *
+     * For generations with firmware support for our `SET_PRIV_REG` mme method
+@@ -251,6 +258,7 @@
+       P_INLINE_DATA(p, BITFIELD_BIT(14));
+       P_INLINE_DATA(p, reg);
+    }
++#endif
+
+    /* Set CONSERVATIVE_RASTER_STATE to an invalid value, to ensure the
+     * hardware reg is always set the first time conservative rasterization
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -14,7 +14,9 @@
+ #include "nvkmd/nvkmd.h"
+
+ #include "vk_common_entrypoints.h"
++#ifndef __APPLE__
+ #include "vk_drm_syncobj.h"
++#endif
+ #include "vk_pipeline_cache.h"
+ #include "vk_debug_utils.h"
+ #include "util/u_printf.h"
+@@ -257,11 +259,13 @@
+       if (result != VK_SUCCESS)
+          goto fail_init;
+
++#ifndef __APPLE__
+       vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
++      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++#endif
+       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
+
+       dev->vk.get_timestamp = nvk_device_get_timestamp;
+-      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+
+       result = nvk_upload_queue_init(dev, &dev->upload);
+       if (result != VK_SUCCESS)
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -172,6 +172,7 @@
+
+       mem->dedicated_image = image;
+
++#if MESA_SYSTEM_HAS_KMS_DRM
+       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+           image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
+          /* This image might be shared with GL so we need to set the BO flags
+@@ -181,7 +182,9 @@
+          alignment = MAX2(alignment, image->planes[0].nil.align_B);
+          pte_kind = image->planes[0].nil.pte_kind;
+          tile_mode = image->planes[0].nil.tile_mode;
+-      } else if (image->can_compress && not_shared) {
++      } else
++#endif
++      if (image->can_compress && not_shared) {
+          /* If it's a dedicated alloc and it's not modifiers or shared, then
+           * it's marked for compression and larger pages, so we set the pinned
+           * bit and up the alignment.
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -899,6 +899,7 @@
+    for (uint8_t plane = 0; plane < NVK_MAX_IMAGE_PLANES; plane++)
+       explicit_offsets_B[plane] = -1;
+
++#if MESA_SYSTEM_HAS_KMS_DRM
+    /* This section is removed by the optimizer for non-ANDROID builds */
+    if (vk_image_is_android_native_buffer(&image->vk)) {
+       VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
+@@ -914,6 +915,7 @@
+          explicit_offsets_B[plane] = eci.pPlaneLayouts[plane].offset;
+       }
+    }
++#endif
+
+    uint32_t max_alignment_B = 0;
+    const VkImageAlignmentControlCreateInfoMESA *alignment =
+@@ -926,6 +928,7 @@
+
+    const struct vk_format_ycbcr_info *ycbcr_info =
+       vk_format_get_ycbcr_info(image->vk.format);
++#if MESA_SYSTEM_HAS_KMS_DRM
+    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+       const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit_info =
+          vk_find_struct_const(pCreateInfo->pNext,
+@@ -999,6 +1002,7 @@
+          }
+       }
+    }
++#endif
+
+    simple_mtx_init(&image->tiled_shadow_mutex, mtx_plain);
+
+@@ -1026,7 +1030,11 @@
+       nil_info[plane] = (struct nil_image_init_info) {
+          .dim = vk_image_type_to_nil_dim(image->vk.image_type),
+          .format = nil_format(nvk_format_to_pipe_format(format)),
++#if MESA_SYSTEM_HAS_KMS_DRM
+          .modifier = image->vk.drm_format_mod,
++#else
++         .modifier = DRM_FORMAT_MOD_INVALID,
++#endif
+          .extent_px = {
+             .width = image->vk.extent.width / width_scale,
+             .height = image->vk.extent.height / height_scale,
+@@ -1358,11 +1366,14 @@
+       switch (ext->sType) {
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+          VkMemoryDedicatedRequirements *dedicated = (void *)ext;
++#if MESA_SYSTEM_HAS_KMS_DRM
+          if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+              image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
+             dedicated->prefersDedicatedAllocation = true;
+             dedicated->requiresDedicatedAllocation = true;
+-         } else if (image->can_compress) {
++         } else
++#endif
++         if (image->can_compress) {
+             /* We need dedicated allocations as compressed images have to be
+              * pinned to VRAM due to nouveau, and we can't have a separate
+              * memory type that's pinned and non evictable due to the Vulkan API
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -47,7 +47,7 @@
+ #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+    .EXT_acquire_xlib_display = true,
+ #endif
+-#ifdef VK_USE_PLATFORM_DISPLAY_KHR
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR) && !defined(__APPLE__)
+    .KHR_display = true,
+    .KHR_get_display_properties2 = true,
+    .EXT_direct_mode_display = true,
+@@ -160,8 +160,12 @@
+    nvk_init_experimental_flags(instance);
+    nvk_init_dri_options(instance);
+
++#ifdef __APPLE__
++   instance->vk.physical_devices.enumerate = nvk_enumerate_macnv_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm =
+       nvk_create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
+
+    const struct build_id_note *note =
+@@ -173,6 +177,10 @@
+    }
+
+    unsigned build_id_len = build_id_length(note);
++#ifdef __APPLE__
++   /* Mach-O LC_UUID contains a 16-byte UUID, not an ELF SHA-1 note. */
++   _mesa_blake3_compute(build_id_data(note), build_id_len, instance->driver_build_sha);
++#else
+    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
+       result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                         "build-id too short.  It needs to be a SHA");
+@@ -181,6 +189,7 @@
+
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#endif
+
+    *pInstance = nvk_instance_to_handle(instance);
+    return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -16,7 +16,6 @@
+ #include "nvk_shader.h"
+ #include "nvk_wsi.h"
+ #include "nvkmd/nvkmd.h"
+-#include "nvkmd/nouveau/nvkmd_nouveau.h"
+ #include "git_sha1.h"
+ #include "util/detect_os.h"
+ #include "util/disk_cache.h"
+@@ -26,12 +25,13 @@
+
+ #include "vk_android.h"
+ #include "vk_device.h"
+-#include "vk_drm_syncobj.h"
+ #include "vk_physical_device.h"
+ #include "vk_shader_module.h"
+ #include "vulkan/wsi/wsi_common.h"
+
++#ifndef __APPLE__
+ #include <sys/sysmacros.h>
++#endif
+
+ #include "nv_push.h"
+ #include "cl90c0.h"
+@@ -135,11 +135,11 @@
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = MESA_SYSTEM_HAS_KMS_DRM,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = MESA_SYSTEM_HAS_KMS_DRM,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = MESA_SYSTEM_HAS_KMS_DRM,
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shader_barycentric = info->cls_eng3d >= TURING_A,
+       .KHR_fragment_shading_rate = info->cls_eng3d >= TURING_A,
+@@ -242,7 +242,7 @@
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = MESA_SYSTEM_HAS_KMS_DRM,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -259,17 +259,17 @@
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+       .EXT_mesh_shader = info->cls_eng3d >= TURING_A,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = MESA_SYSTEM_HAS_KMS_DRM,
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_pci_bus_info = info->type == NV_DEVICE_TYPE_DIS,
++      .EXT_pci_bus_info = MESA_SYSTEM_HAS_KMS_DRM && info->type == NV_DEVICE_TYPE_DIS,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_robustness = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = MESA_SYSTEM_HAS_KMS_DRM,
+       .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
+ #ifdef NVK_USE_WSI_PLATFORM
+       .EXT_present_timing = true,
+@@ -321,8 +321,10 @@
+       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
+       .NV_shader_sm_builtins = true,
+       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
++#ifndef __APPLE__
+       .NVX_binary_import = info->cls_eng3d >= MAXWELL_A &&
+          instance->experimental_flags & NVK_EXPERIMENTAL_DLSS,
++#endif
+       .VALVE_mutable_descriptor_type = true,
+    };
+ }
+@@ -696,9 +698,9 @@
+       .legacyVertexAttributes = true,
+
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = supported_extensions->EXT_map_memory_placed,
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = supported_extensions->EXT_map_memory_placed,
+
+       /* VK_EXT_mesh_shader */
+       .taskShader = info->cls_eng3d >= TURING_A,
+@@ -1005,9 +1007,12 @@
+       .independentResolveNone = true,
+       .independentResolve = true,
+       .driverID = VK_DRIVER_ID_MESA_NVK,
++#ifndef __APPLE__
++      /* The macnv backend is not covered by the upstream CTS submission. */
+       .conformanceVersion =
+          nvk_is_conformant(info) ? (VkConformanceVersion) { 1, 4, 3, 0 }
+                                  : (VkConformanceVersion) { 0, 0, 0, 0 },
++#endif
+       .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+       .shaderSignedZeroInfNanPreserveFloat16 = true,
+@@ -1485,6 +1490,20 @@
+    return pdev->info.vram_size_B - used;
+ }
+
++#ifdef __APPLE__
++VkResult
++nvk_enumerate_macnv_physical_devices(struct vk_instance *instance)
++{
++   struct vk_physical_device *pdev;
++   VkResult result = nvk_create_drm_physical_device(instance, NULL, &pdev);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result == VK_SUCCESS)
++      list_addtail(&pdev->link, &instance->physical_devices.list);
++   return result;
++}
++#endif
++
+ VkResult
+ nvk_create_drm_physical_device(struct vk_instance *_instance,
+                                struct _drmDevice *drm_device,
+@@ -1549,6 +1568,7 @@
+    struct vk_properties properties;
+    nvk_get_device_properties(instance, &nvkmd->dev_info, &properties);
+
++#ifndef __APPLE__
+    if (nvkmd->drm.render_dev) {
+       properties.drmHasRender = true;
+       properties.drmRenderMajor = major(nvkmd->drm.render_dev);
+@@ -1560,6 +1580,7 @@
+       properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
+       properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
+    }
++#endif
+
+    result = vk_physical_device_init(&pdev->vk, &instance->vk,
+                                     &supported_extensions,
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -81,6 +81,11 @@
+    return (struct nvk_instance *)pdev->vk.instance;
+ }
+
++struct _drmDevice;
++#ifdef __APPLE__
++VkResult nvk_enumerate_macnv_physical_devices(struct vk_instance *instance);
++#endif
++
+ VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **pdev_out);

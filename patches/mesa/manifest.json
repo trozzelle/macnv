@@ -1,0 +1,18 @@
+{
+  "tag": "mesa-26.2.4",
+  "commit": "96cb43121031992b85767f9c1be8f3f48e22b1d2",
+  "patches": [
+    {
+      "file": "0001-nvk-macos-build.patch",
+      "sha256": "1f6ff0134598bc558f25d303e443ee0752cca2fa9cd1421229d21facc136cee9"
+    },
+    {
+      "file": "0002-nvk-apple-silicon-heaps.patch",
+      "sha256": "8159d874f0a62a0ca225e9df9eb771b3097d94c4769443003c5b12351f927380"
+    },
+    {
+      "file": "0003-nvk-macnv-backend.patch",
+      "sha256": "0228371decb6b71b487e97b96732e9cb1dbed7e53bb83ee71b35eae731d70bc0"
+    }
+  ]
+}

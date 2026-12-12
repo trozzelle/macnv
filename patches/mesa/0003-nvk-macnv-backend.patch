@@ -1,0 +1,1681 @@
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -4,7 +4,11 @@
+  */
+
+ #include "nvkmd.h"
++#ifdef __APPLE__
++#include "macnv/nvkmd_macnv.h"
++#else
+ #include "nouveau/nvkmd_nouveau.h"
++#endif
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+@@ -88,8 +92,12 @@
+                               enum nvk_debug debug_flags,
+                               struct nvkmd_pdev **pdev_out)
+ {
++#ifdef __APPLE__
++   return nvkmd_macnv_try_create_pdev(debug_flags, pdev_out);
++#else
+    return nvkmd_nouveau_try_create_pdev(drm_device, log_obj,
+                                         debug_flags, pdev_out);
++#endif
+ }
+
+ VkResult MUST_CHECK
+@@ -454,6 +462,9 @@
+ nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+                       uint64_t offset_B, uint64_t range_B)
+ {
++#ifdef __APPLE__
++   return mem->ops->sync_to_gpu(mem, offset_B, range_B);
++#endif
+    if (mem->flags & NVKMD_MEM_COHERENT)
+       return;
+
+@@ -473,6 +484,9 @@
+ nvkmd_mem_sync_from_gpu(struct nvkmd_mem *mem, bool client_map,
+                         uint64_t offset_B, uint64_t range_B)
+ {
++#ifdef __APPLE__
++   return mem->ops->sync_from_gpu(mem, offset_B, range_B);
++#endif
+    if (mem->flags & NVKMD_MEM_COHERENT)
+       return;
+
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#include "../nvkmd.h"
++#include "vk_sync.h"
++#include "util/u_memory.h"
++#include "util/vma.h"
++#include <macnv/wire.h>
++#include <pthread.h>
++
++struct nvkmd_macnv_pdev {
++   struct nvkmd_pdev base;
++   uint32_t max_push;
++};
++NVKMD_DECL_SUBCLASS(pdev, macnv);
++
++struct nvkmd_macnv_dev {
++   struct nvkmd_dev base;
++   uint32_t vm_id, max_push, sem_slot_count;
++   const uint64_t *sem;
++   struct {
++      void *map;
++      uint64_t size;
++   } slabs[MACNV_MAX_WIRE_SLABS];
++   int fd;
++   uint32_t next_id;
++   pthread_mutex_t tx, lock;
++   pthread_t reader;
++   struct list_head pending;
++   bool lost;
++   pthread_cond_t submitted;
++   struct nvkmd_macnv_ctx *contexts;
++   uint32_t retired;
++   struct {
++      uint64_t pending;
++      uint32_t id, next;
++   } sync_slots[MACNV_VK_SEM_PAGE_BYTES / sizeof(uint64_t)];
++
++   simple_mtx_t heap_mutex, pool_mutex;
++   struct util_vma_heap heap, replay_heap;
++   struct list_head chunks;
++};
++NVKMD_DECL_SUBCLASS(dev, macnv);
++
++struct nvkmd_macnv_mem {
++   struct nvkmd_mem base;
++   struct macnv_chunk *chunk;
++   uint32_t bo_id;
++   uint64_t offset;
++};
++NVKMD_DECL_SUBCLASS(mem, macnv);
++
++struct nvkmd_macnv_sync {
++   struct vk_sync base;
++   uint32_t id, slot;
++   uint64_t value;
++};
++extern const struct vk_sync_type nvkmd_macnv_sync_type;
++
++VkResult macnv_call(struct nvkmd_macnv_dev *, uint16_t op, const void *req,
++                    uint32_t req_len, void *resp, uint32_t resp_len);
++VkResult macnv_destroy_id(struct nvkmd_macnv_dev *, uint16_t op, uint32_t id);
++VkResult macnv_sync_init(struct nvkmd_macnv_dev *, struct nvkmd_macnv_sync *, uint64_t);
++VkResult macnv_sync_wait(struct nvkmd_macnv_dev *, struct nvkmd_macnv_sync *, uint64_t);
++void macnv_reap_syncs(struct nvkmd_macnv_dev *);
++void macnv_retire_sync(struct nvkmd_macnv_dev *, struct nvkmd_macnv_sync *);
++uint64_t macnv_signal_value(struct nvkmd_macnv_dev *, struct nvkmd_macnv_sync *, uint64_t);
++struct macnv_vk_bind_op macnv_bind_op(const struct nvkmd_ctx_bind *);
++struct macnv_alias;
++VkResult macnv_track_alias(const struct nvkmd_ctx_bind *, struct macnv_alias **,
++                            uint64_t serial);
++void macnv_release_aliases(struct macnv_alias **, uint64_t completed);
++void macnv_pool_finish(struct nvkmd_macnv_dev *);
++
++VkResult nvkmd_macnv_try_create_pdev(enum nvk_debug, struct nvkmd_pdev **);
++VkResult nvkmd_macnv_create_dev(struct nvkmd_pdev *, struct vk_object_base *,
++                                struct nvkmd_dev **);
++VkResult nvkmd_macnv_create_ctx(struct nvkmd_dev *, struct vk_object_base *,
++                                enum nvkmd_engines, struct nvkmd_ctx **);
++VkResult nvkmd_macnv_alloc_mem(struct nvkmd_dev *, struct vk_object_base *,
++                               uint64_t, uint64_t, enum nvkmd_mem_flags,
++                               struct nvkmd_mem **);
++VkResult nvkmd_macnv_alloc_tiled_mem(struct nvkmd_dev *, struct vk_object_base *,
++                                     uint64_t, uint64_t, uint8_t, uint16_t,
++                                     enum nvkmd_mem_flags, struct nvkmd_mem **);
++VkResult nvkmd_macnv_alloc_va(struct nvkmd_dev *, struct vk_object_base *,
++                              enum nvkmd_va_flags, uint8_t, uint64_t, uint64_t,
++                              uint64_t, struct nvkmd_va **);
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
+@@ -0,0 +1,410 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++
++#include "util/u_dynarray.h"
++
++union request_header {
++   struct macnv_vk_exec_req exec;
++   struct macnv_vk_vm_bind_req bind;
++};
++
++struct nvkmd_macnv_ctx {
++   struct nvkmd_ctx base;
++   struct nvkmd_macnv_ctx *next;
++   uint32_t chan_id; /* Zero for a VM bind context. */
++   struct nvkmd_macnv_sync done;
++   struct macnv_alias *retired_aliases;
++
++   /* Accumulate pushes or binds directly after the wire header. Waits go
++    * after those operations on the wire, so stage them separately.
++    */
++   struct util_dynarray req;
++   uint32_t nops, nwaits;
++   bool incomplete;
++   struct macnv_vk_sync_op waits[MACNV_VK_MAX_SYNC_OPS];
++   uint32_t slots[2 * MACNV_VK_MAX_SYNC_OPS];
++
++   /* Last submission using each slot. A single watermark per slot suffices
++    * because both channel execution and VM binds are FIFO.
++    */
++   uint64_t last_use[];
++};
++
++static struct nvkmd_macnv_ctx *
++macnv_ctx(struct nvkmd_ctx *base)
++{
++   return container_of(base, struct nvkmd_macnv_ctx, base);
++}
++
++/* The daemon retains queued requests, not semaphore addresses already in a
++ * GPFIFO. Mesa may free a moved binary payload immediately after submission.
++ * Keep its daemon object until every referencing queue has both acknowledged
++ * the request and released its final signal. All tracking uses dev->lock;
++ * never hold it across an RPC, as the reply reader needs it too.
++ */
++static bool
++slot_busy_locked(struct nvkmd_macnv_dev *dev, uint32_t slot)
++{
++   for (struct nvkmd_macnv_ctx *ctx = dev->contexts; ctx; ctx = ctx->next) {
++      const uint64_t use = ctx->last_use[slot];
++      if (use && (use > ctx->done.value ||
++                  use > __atomic_load_n(&dev->sem[ctx->done.slot], __ATOMIC_ACQUIRE)))
++         return true;
++   }
++   return false;
++}
++
++void
++macnv_retire_sync(struct nvkmd_macnv_dev *dev, struct nvkmd_macnv_sync *sync)
++{
++   pthread_mutex_lock(&dev->lock);
++   bool busy = slot_busy_locked(dev, sync->slot);
++   if (busy) {
++      /* One-based links leave zero as the empty list, including at init. */
++      dev->sync_slots[sync->slot].id = sync->id;
++      dev->sync_slots[sync->slot].next = dev->retired;
++      dev->retired = sync->slot + 1;
++   }
++   pthread_mutex_unlock(&dev->lock);
++   if (!busy)
++      macnv_destroy_id(dev, MACNV_OP_VK_SYNC_DESTROY, sync->id);
++}
++
++void
++macnv_reap_syncs(struct nvkmd_macnv_dev *dev)
++{
++   uint32_t ids[ARRAY_SIZE(dev->sync_slots)];
++   uint32_t count = 0;
++   pthread_mutex_lock(&dev->lock);
++   uint32_t *link = &dev->retired;
++   while (*link) {
++      const uint32_t slot = *link - 1;
++      if (slot_busy_locked(dev, slot)) {
++         link = &dev->sync_slots[slot].next;
++      } else {
++         ids[count++] = dev->sync_slots[slot].id;
++         *link = dev->sync_slots[slot].next;
++      }
++   }
++   pthread_mutex_unlock(&dev->lock);
++   for (uint32_t i = 0; i < count; i++)
++      macnv_destroy_id(dev, MACNV_OP_VK_SYNC_DESTROY, ids[i]);
++}
++
++static void
++ctx_destroy(struct nvkmd_ctx *base)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base->dev);
++   if (ctx->chan_id) {
++      macnv_destroy_id(dev, MACNV_OP_VK_CHAN_DESTROY, ctx->chan_id);
++   } else if (__atomic_load_n(&dev->sem[ctx->done.slot], __ATOMIC_ACQUIRE) <
++              ctx->done.value) {
++      /* A bind without waits is acknowledged only after earlier binds run. */
++      const struct macnv_vk_vm_bind_req drain = { .vm_id = dev->vm_id };
++      macnv_call(dev, MACNV_OP_VK_VM_BIND, &drain, sizeof(drain), NULL, 0);
++   }
++
++   pthread_mutex_lock(&dev->lock);
++   struct nvkmd_macnv_ctx **link = &dev->contexts;
++   while (*link != ctx)
++      link = &(*link)->next;
++   *link = ctx->next;
++   pthread_mutex_unlock(&dev->lock);
++
++   macnv_release_aliases(&ctx->retired_aliases, UINT64_MAX);
++   macnv_reap_syncs(dev);
++   macnv_destroy_id(dev, MACNV_OP_VK_SYNC_DESTROY, ctx->done.id);
++   util_dynarray_fini(&ctx->req);
++   FREE(ctx);
++}
++
++static VkResult
++submit(struct nvkmd_macnv_ctx *ctx, uint32_t count,
++       const struct vk_sync_signal *signals)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(ctx->base.dev);
++   assert(count < MACNV_VK_MAX_SYNC_OPS);
++   if (ctx->incomplete || ctx->done.value == UINT64_MAX)
++      return VK_ERROR_DEVICE_LOST;
++
++   const uint64_t serial = ctx->done.value + 1;
++   struct macnv_vk_sync_op *ops = util_dynarray_grow(&ctx->req,
++      struct macnv_vk_sync_op, ctx->nwaits + count + 1);
++   if (!ops)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   memcpy(ops, ctx->waits, ctx->nwaits * sizeof(*ops));
++   struct macnv_vk_sync_op *sigs = ops + ctx->nwaits;
++   sigs[count] = (struct macnv_vk_sync_op) {
++      .sync_id = ctx->done.id, .value = serial,
++   };
++
++   union request_header *hdr = ctx->req.data;
++   if (ctx->chan_id) {
++      hdr->exec = (struct macnv_vk_exec_req) {
++         .chan_id = ctx->chan_id, .npushes = ctx->nops,
++         .nwaits = ctx->nwaits, .nsignals = count + 1,
++      };
++   } else {
++      hdr->bind = (struct macnv_vk_vm_bind_req) {
++         .vm_id = dev->vm_id, .nops = ctx->nops,
++         .nwaits = ctx->nwaits, .nsignals = count + 1,
++      };
++   }
++
++   pthread_mutex_lock(&dev->lock);
++   for (uint32_t i = 0; i < count; i++) {
++      assert(signals[i].sync->type == &nvkmd_macnv_sync_type);
++      struct nvkmd_macnv_sync *sync =
++         container_of(signals[i].sync, struct nvkmd_macnv_sync, base);
++      sigs[i] = (struct macnv_vk_sync_op) {
++         .sync_id = sync->id,
++         .value = macnv_signal_value(dev, sync, signals[i].signal_value),
++      };
++      if (!sigs[i].value) {
++         pthread_mutex_unlock(&dev->lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
++      ctx->slots[ctx->nwaits + i] = sync->slot;
++   }
++   for (uint32_t i = 0; i < ctx->nwaits + count; i++)
++      ctx->last_use[ctx->slots[i]] = serial;
++   pthread_mutex_unlock(&dev->lock);
++
++   const uint16_t op = ctx->chan_id ? MACNV_OP_VK_EXEC : MACNV_OP_VK_VM_BIND;
++   VkResult result = macnv_call(dev, op, ctx->req.data, ctx->req.size, NULL, 0);
++   if (result == VK_SUCCESS) {
++      /* A fence can already have completed and been freed before our reply.
++       * Publish by pinned slot, never through the caller's vk_sync pointer.
++       */
++      pthread_mutex_lock(&dev->lock);
++      for (uint32_t i = 0; i < count; i++) {
++         uint32_t slot = ctx->slots[ctx->nwaits + i];
++         uint64_t *pending = &dev->sync_slots[slot].pending;
++         *pending = MAX2(*pending, sigs[i].value);
++      }
++      ctx->done.value = serial;
++      if (count)
++         pthread_cond_broadcast(&dev->submitted);
++      pthread_mutex_unlock(&dev->lock);
++      if (ctx->retired_aliases)
++         macnv_release_aliases(&ctx->retired_aliases,
++            __atomic_load_n(&dev->sem[ctx->done.slot], __ATOMIC_ACQUIRE));
++   }
++   ctx->req.size = sizeof(union request_header);
++   ctx->nops = ctx->nwaits = 0;
++   return result;
++}
++
++static VkResult
++ctx_flush(struct nvkmd_ctx *base, struct vk_object_base *log_obj)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   if (!ctx->nops && !ctx->nwaits)
++      return VK_SUCCESS;
++   return submit(ctx, 0, NULL);
++}
++
++static VkResult
++ctx_wait(struct nvkmd_ctx *base, struct vk_object_base *log_obj,
++         uint32_t count, const struct vk_sync_wait *waits)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   for (uint32_t i = 0; i < count; i++) {
++      if (ctx->nwaits == MACNV_VK_MAX_SYNC_OPS) {
++         VkResult result = submit(ctx, 0, NULL);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++      assert(waits[i].sync->type == &nvkmd_macnv_sync_type);
++      const struct nvkmd_macnv_sync *sync =
++         container_of(waits[i].sync, struct nvkmd_macnv_sync, base);
++      ctx->slots[ctx->nwaits] = sync->slot;
++      ctx->waits[ctx->nwaits++] = (struct macnv_vk_sync_op) {
++         .sync_id = sync->id,
++         .value = (sync->base.flags & VK_SYNC_IS_TIMELINE) ?
++                  waits[i].wait_value : sync->value,
++      };
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++ctx_signal(struct nvkmd_ctx *base, struct vk_object_base *log_obj,
++           uint32_t count, const struct vk_sync_signal *signals)
++{
++   if (!count)
++      return ctx_flush(base, log_obj);
++
++   /* The last signal is reserved for the context completion watermark. */
++   while (count) {
++      const uint32_t n = MIN2(count, MACNV_VK_MAX_SYNC_OPS - 1);
++      VkResult result = submit(macnv_ctx(base), n, signals);
++      if (result != VK_SUCCESS)
++         return result;
++      signals += n;
++      count -= n;
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++ctx_sync(struct nvkmd_ctx *base, struct vk_object_base *log_obj)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   VkResult result = ctx_flush(base, log_obj);
++   if (result != VK_SUCCESS)
++      return result;
++   return macnv_sync_wait(nvkmd_macnv_dev(base->dev), &ctx->done, ctx->done.value);
++}
++
++static VkResult
++ctx_exec(struct nvkmd_ctx *base, struct vk_object_base *log_obj,
++         uint32_t count, const struct nvkmd_ctx_exec *execs)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   const uint32_t limit = MIN2(nvkmd_macnv_dev(base->dev)->max_push,
++                               MACNV_VK_MAX_PUSHES);
++   for (uint32_t i = 0; i < count;) {
++      /* Reserve a whole method and its continuations in one request. If a
++       * call ends mid-method, leave the entire next batch available to it.
++       */
++      uint32_t end = i;
++      while (end < count && execs[end].incomplete)
++         end++;
++      const bool incomplete = end == count;
++      if (!incomplete)
++         end++;
++      const uint32_t n = end - i;
++      if (n > limit || (incomplete && n == limit))
++         return VK_ERROR_DEVICE_LOST;
++      if (n + incomplete > limit - ctx->nops ||
++          (incomplete && !ctx->incomplete && ctx->nops)) {
++         VkResult result = ctx_flush(base, log_obj);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++
++      struct macnv_vk_push *push = util_dynarray_grow(&ctx->req,
++                                                       struct macnv_vk_push, n);
++      if (!push)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      for (; i < end; i++) {
++         assert(!((execs[i].addr | execs[i].size_B) & 3));
++         assert(execs[i].size_B && execs[i].size_B < (1u << 23));
++         *push++ = (struct macnv_vk_push) {
++            .va = execs[i].addr,
++            .size_bytes = execs[i].size_B,
++            .flags = execs[i].no_prefetch ? MACNV_VK_PUSH_NO_PREFETCH : 0,
++         };
++      }
++      ctx->nops += n;
++      ctx->incomplete = incomplete;
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++ctx_bind(struct nvkmd_ctx *base, struct vk_object_base *log_obj,
++         uint32_t count, const struct nvkmd_ctx_bind *binds)
++{
++   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
++   while (count) {
++      if (ctx->nops == MACNV_VK_MAX_BIND_OPS) {
++         VkResult result = submit(ctx, 0, NULL);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++      uint32_t n = MIN2(count, MACNV_VK_MAX_BIND_OPS - ctx->nops);
++      struct macnv_vk_bind_op *ops = util_dynarray_grow(&ctx->req,
++                                                        struct macnv_vk_bind_op, n);
++      if (!ops)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      for (uint32_t i = 0; i < n; i++) {
++         VkResult result = macnv_track_alias(&binds[i], &ctx->retired_aliases,
++                                             ctx->done.value + 1);
++         if (result != VK_SUCCESS)
++            return result;
++         ops[i] = macnv_bind_op(&binds[i]);
++      }
++      ctx->nops += n;
++      binds += n;
++      count -= n;
++   }
++   return VK_SUCCESS;
++}
++
++static const struct nvkmd_ctx_ops exec_ops = {
++   .destroy = ctx_destroy,
++   .wait = ctx_wait,
++   .exec = ctx_exec,
++   .signal = ctx_signal,
++   .flush = ctx_flush,
++   .sync = ctx_sync,
++};
++
++static const struct nvkmd_ctx_ops bind_ops = {
++   .destroy = ctx_destroy,
++   .wait = ctx_wait,
++   .bind = ctx_bind,
++   .signal = ctx_signal,
++   .flush = ctx_flush,
++   .sync = ctx_sync,
++};
++
++VkResult
++nvkmd_macnv_create_ctx(struct nvkmd_dev *base, struct vk_object_base *log_obj,
++                       enum nvkmd_engines engines, struct nvkmd_ctx **out)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
++   const bool bind = engines == NVKMD_ENGINE_BIND;
++   STATIC_ASSERT(NVKMD_ENGINE_COPY == MACNV_VK_ENGINE_COPY);
++   STATIC_ASSERT(NVKMD_ENGINE_2D == MACNV_VK_ENGINE_2D);
++   STATIC_ASSERT(NVKMD_ENGINE_3D == MACNV_VK_ENGINE_3D);
++   STATIC_ASSERT(NVKMD_ENGINE_M2MF == MACNV_VK_ENGINE_M2MF);
++   STATIC_ASSERT(NVKMD_ENGINE_COMPUTE == MACNV_VK_ENGINE_COMPUTE);
++   if (!bind && (!engines || (engines & ~MACNV_VK_ENGINE_ALL) || !dev->max_push))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   struct nvkmd_macnv_ctx *ctx = CALLOC_VARIANT_LENGTH_STRUCT(nvkmd_macnv_ctx,
++      dev->sem_slot_count * sizeof(ctx->last_use[0]));
++   if (!ctx)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   ctx->base.dev = base;
++   ctx->base.ops = bind ? &bind_ops : &exec_ops;
++   ctx->done.base.flags = VK_SYNC_IS_TIMELINE;
++   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (!util_dynarray_grow(&ctx->req, union request_header, 1))
++      goto fail;
++
++   result = macnv_sync_init(dev, &ctx->done, 0);
++   if (result != VK_SUCCESS)
++      goto fail;
++   if (!bind) {
++      const struct macnv_vk_chan_create_req req = {
++         .vm_id = dev->vm_id, .engine_mask = engines,
++      };
++      struct macnv_vk_id_resp resp;
++      result = macnv_call(dev, MACNV_OP_VK_CHAN_CREATE, &req, sizeof(req),
++                          &resp, sizeof(resp));
++      if (result == VK_SUCCESS && !resp.id)
++         result = VK_ERROR_DEVICE_LOST;
++      if (result != VK_SUCCESS) {
++         macnv_destroy_id(dev, MACNV_OP_VK_SYNC_DESTROY, ctx->done.id);
++         goto fail;
++      }
++      ctx->chan_id = resp.id;
++   }
++
++   pthread_mutex_lock(&dev->lock);
++   ctx->next = dev->contexts;
++   dev->contexts = ctx;
++   pthread_mutex_unlock(&dev->lock);
++   *out = &ctx->base;
++   return VK_SUCCESS;
++
++fail:
++   util_dynarray_fini(&ctx->req);
++   FREE(ctx);
++   return result;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
+@@ -0,0 +1,269 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* Callers own their pending record until the reader unlinks it. Only the
++ * framed send is serialized; a sleeping wait does not hold either mutex.
++ */
++struct pending {
++   struct list_head link;
++   pthread_cond_t ready;
++   uint32_t id, size;
++   uint16_t op;
++   void *resp;
++   VkResult result;
++};
++
++static void
++complete(struct pending *p, VkResult result)
++{
++   list_delinit(&p->link);
++   p->result = result;
++   pthread_cond_signal(&p->ready);
++}
++
++static void
++disconnect_locked(struct nvkmd_macnv_dev *dev)
++{
++   dev->lost = true;
++   pthread_cond_broadcast(&dev->submitted);
++   shutdown(dev->fd, SHUT_RDWR);
++   list_for_each_entry_safe(struct pending, p, &dev->pending, link)
++      complete(p, VK_ERROR_DEVICE_LOST);
++}
++
++static bool
++receive_slab(struct nvkmd_macnv_dev *dev, int fd, const uint8_t **data, uint32_t *len)
++{
++   struct macnv_slab_desc desc;
++   struct stat st;
++   if (macnv_wire_unpack_slab_bundle(*data, *len, 1, &desc, 1, data, len) ||
++       desc.slab_id >= ARRAY_SIZE(dev->slabs) || dev->slabs[desc.slab_id].map ||
++       fstat(fd, &st) || st.st_size < 0 || desc.slab_size > (uint64_t)st.st_size)
++      return false;
++   void *map = mmap(NULL, desc.slab_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (map == MAP_FAILED)
++      return false;
++   dev->slabs[desc.slab_id].map = map;
++   dev->slabs[desc.slab_id].size = desc.slab_size;
++   return true;
++}
++
++static bool
++reply(struct nvkmd_macnv_dev *dev, struct macnv_msg_hdr h, const uint8_t *data,
++      int fd, uint32_t nfds)
++{
++   list_for_each_entry(struct pending, p, &dev->pending, link) {
++      if (p->id != h.req_id)
++         continue;
++      if (h.op != p->op || h.flags & ~MACNV_FLAG_HAS_SLAB_FDS)
++         return false;
++      if (h.status) {
++         if (nfds || h.payload_len)
++            return false;
++         VkResult err = VK_ERROR_DEVICE_LOST;
++         if (h.status == -MACNV_LX_ETIME)
++            err = VK_TIMEOUT;
++         else if (h.status == -MACNV_LX_ENOMEM || h.status == -MACNV_LX_ENOSPC)
++            err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         else
++            fprintf(stderr, "NVK: macnvd opcode %u failed (%d)\n", h.op, h.status);
++         complete(p, err);
++         return true;
++      }
++      if (nfds && ((h.op != MACNV_OP_VK_DEV_CREATE && h.op != MACNV_OP_VK_BO_ALLOC) ||
++                   !receive_slab(dev, fd, &data, &h.payload_len)))
++         return false;
++      if (h.payload_len != p->size)
++         return false;
++      if (p->size)
++         memcpy(p->resp, data, p->size);
++      complete(p, VK_SUCCESS);
++      return true;
++   }
++   return false;
++}
++
++static void *
++read_replies(void *arg)
++{
++   struct nvkmd_macnv_dev *dev = arg;
++   for (;;) {
++      struct macnv_msg_hdr h;
++      uint8_t *payload = NULL;
++      int fd = -1;
++      uint32_t nfds;
++      int ret = macnv_wire_recv(dev->fd, &h, &payload, &fd, &nfds, 1);
++      pthread_mutex_lock(&dev->lock);
++      bool ok = !ret && reply(dev, h, payload, fd, nfds);
++      if (!ok)
++         disconnect_locked(dev);
++      pthread_mutex_unlock(&dev->lock);
++      if (!ret && nfds)
++         close(fd);
++      free(payload);
++      if (!ok)
++         return NULL;
++   }
++}
++
++VkResult
++macnv_call(struct nvkmd_macnv_dev *dev, uint16_t op, const void *req,
++           uint32_t len, void *resp, uint32_t size)
++{
++   struct pending p = {
++      .ready = PTHREAD_COND_INITIALIZER, .op = op, .resp = resp, .size = size,
++   };
++   pthread_mutex_lock(&dev->tx);
++   pthread_mutex_lock(&dev->lock);
++   if (dev->lost) {
++      pthread_mutex_unlock(&dev->lock);
++      pthread_mutex_unlock(&dev->tx);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   bool collision;
++   do {
++      p.id = ++dev->next_id;
++      collision = !p.id;
++      list_for_each_entry(struct pending, other, &dev->pending, link)
++         collision |= other->id == p.id;
++   } while (collision);
++   list_addtail(&p.link, &dev->pending);
++   pthread_mutex_unlock(&dev->lock);
++
++   struct macnv_msg_hdr hdr = {
++      .magic = MACNV_WIRE_MAGIC, .version = MACNV_WIRE_VERSION,
++      .op = op, .req_id = p.id, .payload_len = len,
++   };
++   int ret = macnv_wire_send(dev->fd, &hdr, req, NULL, 0);
++   pthread_mutex_unlock(&dev->tx);
++   pthread_mutex_lock(&dev->lock);
++   if (ret)
++      disconnect_locked(dev);
++   while (!list_is_empty(&p.link))
++      pthread_cond_wait(&p.ready, &dev->lock);
++   pthread_mutex_unlock(&dev->lock);
++   pthread_cond_destroy(&p.ready);
++   return p.result;
++}
++
++VkResult
++macnv_destroy_id(struct nvkmd_macnv_dev *dev, uint16_t op, uint32_t id)
++{
++   struct macnv_vk_id_req req = { .id = id };
++   return macnv_call(dev, op, &req, sizeof(req), NULL, 0);
++}
++
++static void
++finish(struct nvkmd_macnv_dev *dev)
++{
++   shutdown(dev->fd, SHUT_RDWR);
++   pthread_join(dev->reader, NULL);
++   close(dev->fd);
++   pthread_cond_destroy(&dev->submitted);
++   pthread_mutex_destroy(&dev->lock);
++   pthread_mutex_destroy(&dev->tx);
++   for (unsigned i = 0; i < ARRAY_SIZE(dev->slabs); i++) {
++      if (dev->slabs[i].map)
++         munmap(dev->slabs[i].map, dev->slabs[i].size);
++   }
++   free(dev);
++}
++
++VkResult
++nvkmd_macnv_create_dev(struct nvkmd_pdev *pdev, struct vk_object_base *log,
++                       struct nvkmd_dev **out)
++{
++   struct nvkmd_macnv_dev *dev = CALLOC_STRUCT(nvkmd_macnv_dev);
++   if (!dev)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (macnv_wire_connect(getenv("MACNV_SOCKET"), &dev->fd)) {
++      free(dev);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   list_inithead(&dev->pending);
++   pthread_mutex_init(&dev->tx, NULL);
++   pthread_mutex_init(&dev->lock, NULL);
++   pthread_cond_init(&dev->submitted, NULL);
++   if (pthread_create(&dev->reader, NULL, read_replies, dev)) {
++      pthread_cond_destroy(&dev->submitted);
++      pthread_mutex_destroy(&dev->lock);
++      pthread_mutex_destroy(&dev->tx);
++      close(dev->fd);
++      free(dev);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   struct macnv_vk_dev_create_req req = {0};
++   struct macnv_vk_dev_create_resp r;
++   VkResult result = macnv_call(dev, MACNV_OP_VK_DEV_CREATE, &req, sizeof(req), &r, sizeof(r));
++   if (result != VK_SUCCESS) {
++      finish(dev);
++      return result;
++   }
++   const uint64_t split = 1ull << 38;
++   if (r.va_start == 0 || r.va_start >= split || r.va_end <= split ||
++       r.sem_slab_id >= ARRAY_SIZE(dev->slabs) || r.sem_size != MACNV_VK_SEM_PAGE_BYTES ||
++       r.sem_slot_count != r.sem_size / 8 || r.sem_slab_offset % r.sem_size ||
++       r.sem_slab_offset > dev->slabs[r.sem_slab_id].size ||
++       r.sem_size > dev->slabs[r.sem_slab_id].size - r.sem_slab_offset) {
++      finish(dev);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   dev->sem = dev->slabs[r.sem_slab_id].map + r.sem_slab_offset;
++   if (mprotect((void *)dev->sem, r.sem_size, PROT_READ)) {
++      finish(dev);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++   dev->vm_id = r.vm_id;
++   dev->max_push = nvkmd_macnv_pdev(pdev)->max_push;
++   dev->sem_slot_count = r.sem_slot_count;
++   dev->base.ops = &nvkmd_macnv_dev_ops;
++   dev->base.pdev = pdev;
++   dev->base.va_start = r.va_start;
++   dev->base.va_end = r.va_end;
++   list_inithead(&dev->base.mems);
++   list_inithead(&dev->chunks);
++   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++   simple_mtx_init(&dev->heap_mutex, mtx_plain);
++   simple_mtx_init(&dev->pool_mutex, mtx_plain);
++   util_vma_heap_init(&dev->heap, r.va_start, split - r.va_start);
++   util_vma_heap_init(&dev->replay_heap, split, r.va_end - split);
++   *out = &dev->base;
++   return VK_SUCCESS;
++}
++
++static void
++destroy(struct nvkmd_dev *base)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
++   macnv_reap_syncs(dev);
++   macnv_pool_finish(dev);
++   macnv_destroy_id(dev, MACNV_OP_VK_DEV_DESTROY, dev->vm_id);
++   util_vma_heap_finish(&dev->heap);
++   util_vma_heap_finish(&dev->replay_heap);
++   simple_mtx_destroy(&dev->pool_mutex);
++   simple_mtx_destroy(&dev->heap_mutex);
++   simple_mtx_destroy(&base->mems_mutex);
++   finish(dev);
++}
++
++static uint64_t
++timestamp(struct nvkmd_dev *base)
++{
++   struct macnv_vk_timestamp_resp r;
++   VkResult result = macnv_call(nvkmd_macnv_dev(base), MACNV_OP_VK_TIMESTAMP,
++                                NULL, 0, &r, sizeof(r));
++   return result == VK_SUCCESS ? r.ptimer_ns : 0;
++}
++
++const struct nvkmd_dev_ops nvkmd_macnv_dev_ops = {
++   .destroy = destroy,
++   .get_gpu_timestamp = timestamp,
++   .alloc_mem = nvkmd_macnv_alloc_mem,
++   .alloc_tiled_mem = nvkmd_macnv_alloc_tiled_mem,
++   .alloc_va = nvkmd_macnv_alloc_va,
++   .create_ctx = nvkmd_macnv_create_ctx,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
+@@ -0,0 +1,197 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++#include "util/u_math.h"
++
++#define CHUNK_SIZE (16ull << 20)
++/* util_vma_heap reserves address zero to indicate allocation failure. */
++#define CHUNK_BASE (1ull << 32)
++
++struct macnv_chunk {
++   struct list_head link;
++   struct util_vma_heap heap;
++   void *map;
++   uint32_t bo_id, users;
++   uint64_t size;
++};
++
++static void
++destroy_chunk(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++{
++   assert(c->users == 0);
++   list_del(&c->link);
++   util_vma_heap_finish(&c->heap);
++   macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
++   free(c);
++}
++
++void
++macnv_pool_finish(struct nvkmd_macnv_dev *dev)
++{
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->chunks, link)
++      destroy_chunk(dev, c);
++}
++
++static bool
++suballoc(struct macnv_chunk *c, struct nvkmd_macnv_mem *mem, uint64_t align)
++{
++   uint64_t addr = util_vma_heap_alloc(&c->heap, mem->base.size_B, align);
++   if (!addr)
++      return false;
++   c->users++;
++   mem->chunk = c;
++   mem->bo_id = c->bo_id;
++   mem->offset = addr - CHUNK_BASE;
++   return true;
++}
++
++static VkResult
++alloc_gart_locked(struct nvkmd_macnv_dev *dev, struct nvkmd_macnv_mem *mem,
++                  uint64_t align)
++{
++   list_for_each_entry(struct macnv_chunk, c, &dev->chunks, link) {
++      if (suballoc(c, mem, align))
++         return VK_SUCCESS;
++   }
++   struct macnv_chunk *c = CALLOC_STRUCT(macnv_chunk);
++   if (!c)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct macnv_vk_bo_alloc_req req = {
++      .vm_id = dev->vm_id, .flags = MACNV_VK_BO_GART,
++      .size = MAX2(CHUNK_SIZE, mem->base.size_B), .align = align,
++   };
++   struct macnv_vk_bo_alloc_resp r;
++   VkResult result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
++   if (result != VK_SUCCESS) {
++      free(c);
++      return result;
++   }
++   if (r.slab_id >= ARRAY_SIZE(dev->slabs) || r.actual_size < req.size ||
++       r.slab_total_size != dev->slabs[r.slab_id].size ||
++       r.slab_offset > r.slab_total_size || r.actual_size > r.slab_total_size - r.slab_offset) {
++      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, r.bo_id);
++      free(c);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   c->map = dev->slabs[r.slab_id].map + r.slab_offset;
++   c->bo_id = r.bo_id;
++   c->size = req.size;
++   util_vma_heap_init(&c->heap, CHUNK_BASE, c->size);
++   list_add(&c->link, &dev->chunks);
++   if (!suballoc(c, mem, align)) {
++      destroy_chunk(dev, c);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   return VK_SUCCESS;
++}
++
++static void
++free_mem(struct nvkmd_mem *base)
++{
++   struct nvkmd_macnv_mem *mem = nvkmd_macnv_mem(base);
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base->dev);
++   if (base->va)
++      nvkmd_va_free(base->va);
++   if (mem->chunk) {
++      simple_mtx_lock(&dev->pool_mutex);
++      struct macnv_chunk *c = mem->chunk;
++      util_vma_heap_free(&c->heap, CHUNK_BASE + mem->offset, base->size_B);
++      if (--c->users == 0 && (c->size > CHUNK_SIZE || !list_is_singular(&dev->chunks)))
++         destroy_chunk(dev, c);
++      simple_mtx_unlock(&dev->pool_mutex);
++   } else if (mem->bo_id) {
++      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, mem->bo_id);
++   }
++   simple_mtx_destroy(&base->map_mutex);
++   free(mem);
++}
++
++VkResult
++nvkmd_macnv_alloc_tiled_mem(struct nvkmd_dev *base, struct vk_object_base *log,
++                            uint64_t size, uint64_t align, uint8_t kind, uint16_t tile_mode,
++                            enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
++   struct nvkmd_macnv_mem *mem = CALLOC_STRUCT(nvkmd_macnv_mem);
++   if (!mem)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   align = MAX2(align, base->pdev->bind_align_B);
++   size = align64(size, align);
++   bool gart = flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP);
++   nvkmd_mem_init(base, &mem->base, &nvkmd_macnv_mem_ops, flags, size,
++                  base->pdev->bind_align_B);
++   VkResult result;
++   if (gart) {
++      simple_mtx_lock(&dev->pool_mutex);
++      result = alloc_gart_locked(dev, mem, align);
++      simple_mtx_unlock(&dev->pool_mutex);
++   } else {
++      struct macnv_vk_bo_alloc_req req = {
++         .vm_id = dev->vm_id, .flags = MACNV_VK_BO_VRAM, .size = size, .align = align,
++      };
++      struct macnv_vk_bo_alloc_resp r;
++      result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
++      if (result == VK_SUCCESS)
++         mem->bo_id = r.bo_id;
++   }
++   if (result == VK_SUCCESS)
++      result = nvkmd_dev_alloc_va(base, log, gart ? NVKMD_VA_GART : 0,
++                                  kind, size, align, 0, &mem->base.va);
++   if (result == VK_SUCCESS)
++      result = nvkmd_va_bind_mem(mem->base.va, log, 0, &mem->base, 0, size);
++   if (result != VK_SUCCESS) {
++      free_mem(&mem->base);
++      return result;
++   }
++   *out = &mem->base;
++   return VK_SUCCESS;
++}
++
++VkResult
++nvkmd_macnv_alloc_mem(struct nvkmd_dev *dev, struct vk_object_base *log,
++                      uint64_t size, uint64_t align, enum nvkmd_mem_flags flags,
++                      struct nvkmd_mem **out)
++{
++   return nvkmd_macnv_alloc_tiled_mem(dev, log, size, align, 0, 0, flags, out);
++}
++
++static VkResult
++map(struct nvkmd_mem *base, struct vk_object_base *log, enum nvkmd_mem_map_flags flags,
++    void *fixed, void **out)
++{
++   struct nvkmd_macnv_mem *mem = nvkmd_macnv_mem(base);
++   if (!mem->chunk || fixed)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   *out = mem->chunk->map + mem->offset;
++   return VK_SUCCESS;
++}
++
++static void
++unmap(struct nvkmd_mem *base, enum nvkmd_mem_map_flags flags, void *ptr)
++{
++   /* nvkmd_mem_unmap drops the map reference. The slab outlives all BOs. */
++   assert(ptr == nvkmd_macnv_mem(base)->chunk->map + nvkmd_macnv_mem(base)->offset);
++}
++
++static void
++sync_to_gpu(struct nvkmd_mem *mem, uint64_t offset, uint64_t range)
++{
++   __asm__ volatile("dmb oshst" ::: "memory");
++}
++
++static void
++sync_from_gpu(struct nvkmd_mem *mem, uint64_t offset, uint64_t range)
++{
++   __asm__ volatile("dmb oshld" ::: "memory");
++}
++
++static uint32_t
++log_handle(struct nvkmd_mem *base)
++{
++   return nvkmd_macnv_mem(base)->bo_id;
++}
++
++const struct nvkmd_mem_ops nvkmd_macnv_mem_ops = {
++   .free = free_mem, .map = map, .unmap = unmap,
++   .sync_to_gpu = sync_to_gpu, .sync_from_gpu = sync_from_gpu,
++   .log_handle = log_handle,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++#include <unistd.h>
++
++static VkResult
++get_info(struct macnv_vk_info_resp *info)
++{
++   int fd;
++   int ret = macnv_wire_connect(getenv("MACNV_SOCKET"), &fd);
++   if (ret == -MACNV_LX_ENOENT || ret == -MACNV_LX_ECONNREFUSED)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   if (ret)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   int32_t status;
++   uint32_t len;
++   uint8_t *payload = NULL;
++   ret = macnv_wire_call(fd, MACNV_OP_VK_INFO, 0, 1, NULL, 0,
++                         &payload, &len, &status);
++   close(fd);
++   if (ret || status || len != sizeof(*info)) {
++      free(payload);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   memcpy(info, payload, len);
++   free(payload);
++   return VK_SUCCESS;
++}
++
++static uint64_t
++vram_used(struct nvkmd_pdev *pdev)
++{
++   struct macnv_vk_info_resp info;
++   if (get_info(&info) != VK_SUCCESS)
++      return pdev->dev_info.vram_size_B;
++   return info.vram_total_bytes - info.vram_free_bytes;
++}
++
++static void
++destroy(struct nvkmd_pdev *pdev)
++{
++   free(nvkmd_macnv_pdev(pdev));
++}
++
++const struct nvkmd_pdev_ops nvkmd_macnv_pdev_ops = {
++   .destroy = destroy,
++   .get_vram_used = vram_used,
++   .create_dev = nvkmd_macnv_create_dev,
++};
++
++VkResult
++nvkmd_macnv_try_create_pdev(enum nvk_debug debug, struct nvkmd_pdev **out)
++{
++   struct macnv_vk_info_resp i;
++   VkResult result = get_info(&i);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* GSP reports major/minor bytes (GB20x reports 0xa04), NAK wants decimal. */
++   unsigned minor = i.sm_version & 0xff;
++   unsigned sm = i.sm_version == 0xa04 ? 120 :
++                 (i.sm_version >> 8) * 10 + (minor > 15 ? minor >> 4 : minor);
++   if (i.pci_vendor_id != NVIDIA_VENDOR_ID || (sm != 86 && sm != 89 && sm != 120))
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   if (!i.gpc_count || !i.tpc_count || !i.mp_per_tpc || !i.max_warps_per_sm ||
++       !i.max_push || !i.vram_total_bytes)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   struct nvkmd_macnv_pdev *pdev = CALLOC_STRUCT(nvkmd_macnv_pdev);
++   if (!pdev)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   static const struct vk_sync_type *const types[] = { &nvkmd_macnv_sync_type, NULL };
++   pdev->max_push = MIN2(i.max_push, MACNV_VK_MAX_PUSHES);
++   pdev->base = (struct nvkmd_pdev) {
++      .ops = &nvkmd_macnv_pdev_ops,
++      .debug_flags = debug,
++      .kmd_info.has_get_vram_used = true,
++      .bind_align_B = 64 * 1024,
++      .sync_types = types,
++      .dev_info = {
++         .type = NV_DEVICE_TYPE_DIS,
++         .device_id = i.pci_device_id, .pci.revision_id = i.pci_revision_id,
++         .chipset = i.chipset, .sm = sm,
++         .gpc_count = i.gpc_count, .tpc_count = i.tpc_count,
++         .mp_per_tpc = i.mp_per_tpc, .max_warps_per_mp = i.max_warps_per_sm,
++         .nc_atom_size_B = 128,
++         .cls_copy = i.class_copy, .cls_eng2d = i.class_2d,
++         .cls_eng3d = i.class_3d, .cls_m2mf = i.class_i2m,
++         .cls_compute = i.class_compute, .cls_gpfifo = i.class_gpfifo,
++         .vram_size_B = i.vram_total_bytes, .bar_size_B = 0,
++         .max_smem_per_wg_kB = 100,
++         .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 }, .sm_smem_size_count = 6,
++      },
++   };
++   struct nv_device_info *info = &pdev->base.dev_info;
++   if (i.pci_device_id == 0x2204)
++      strcpy(info->device_name, "NVIDIA GeForce RTX 3090");
++   else
++      memcpy(info->device_name, i.device_name, sizeof(info->device_name) - 1);
++   memcpy(info->chipset_name, i.chip_name, sizeof(info->chipset_name) - 1);
++   *out = &pdev->base;
++   return VK_SUCCESS;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
+@@ -0,0 +1,310 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++
++#include "../../nvk_device.h"
++#include "util/os_time.h"
++
++#include <errno.h>
++
++static struct nvkmd_macnv_dev *
++macnv_device(struct vk_device *device)
++{
++   struct nvk_device *nvk = container_of(device, struct nvk_device, vk);
++   return nvkmd_macnv_dev(nvk->nvkmd);
++}
++
++static struct nvkmd_macnv_sync *
++macnv_sync(struct vk_sync *base)
++{
++   assert(base->type == &nvkmd_macnv_sync_type);
++   return container_of(base, struct nvkmd_macnv_sync, base);
++}
++
++static uint64_t
++completed(struct nvkmd_macnv_dev *dev, uint32_t slot)
++{
++   return __atomic_load_n(&dev->sem[slot], __ATOMIC_ACQUIRE);
++}
++
++VkResult
++macnv_sync_init(struct nvkmd_macnv_dev *dev, struct nvkmd_macnv_sync *sync,
++                uint64_t initial)
++{
++   /* A queue which last used a temporary payload may now be idle. */
++   macnv_reap_syncs(dev);
++
++   const struct macnv_vk_sync_create_req req = {
++      .vm_id = dev->vm_id,
++      .initial_value = initial,
++   };
++   struct macnv_vk_sync_create_resp resp;
++   VkResult result = macnv_call(dev, MACNV_OP_VK_SYNC_CREATE, &req, sizeof(req),
++                                 &resp, sizeof(resp));
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (!resp.sync_id || resp.sem_slot >= dev->sem_slot_count ||
++       resp.sem_offset != resp.sem_slot * sizeof(uint64_t)) {
++      if (resp.sync_id)
++         macnv_destroy_id(dev, MACNV_OP_VK_SYNC_DESTROY, resp.sync_id);
++      return VK_ERROR_DEVICE_LOST;
++   }
++
++   sync->id = resp.sync_id;
++   sync->slot = resp.sem_slot;
++   sync->value = (sync->base.flags & VK_SYNC_IS_TIMELINE) ? initial : 1;
++   dev->sync_slots[sync->slot].pending = initial;
++   return VK_SUCCESS;
++}
++
++static VkResult
++sync_init(struct vk_device *device, struct vk_sync *base, uint64_t initial)
++{
++   return macnv_sync_init(macnv_device(device), macnv_sync(base), initial);
++}
++
++static void
++sync_finish(struct vk_device *device, struct vk_sync *base)
++{
++   macnv_retire_sync(macnv_device(device), macnv_sync(base));
++}
++
++/* Binary payloads are generations of one monotonically increasing slot.
++ * Do not clear the slot: an earlier acquire may still be on the GPU.
++ */
++static VkResult
++sync_reset(struct vk_device *device, struct vk_sync *base)
++{
++   struct nvkmd_macnv_sync *sync = macnv_sync(base);
++   if (sync->value == UINT64_MAX)
++      return VK_ERROR_DEVICE_LOST;
++   sync->value++;
++   return VK_SUCCESS;
++}
++
++static VkResult
++sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *src)
++{
++   struct nvkmd_macnv_sync *d = macnv_sync(dst);
++   struct nvkmd_macnv_sync *s = macnv_sync(src);
++   VkResult result = sync_reset(device, dst);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Swap only payloads. The source gets the reset destination, while
++    * pending and in-flight references follow their original slots.
++    */
++   SWAP(d->id, s->id);
++   SWAP(d->slot, s->slot);
++   SWAP(d->value, s->value);
++   return VK_SUCCESS;
++}
++
++/* Called under dev->lock. A wait and re-signal in the same submit has no
++ * intervening vk_sync_reset, nor do consecutive GPU_MULTI_WAIT signals.
++ */
++uint64_t
++macnv_signal_value(struct nvkmd_macnv_dev *dev, struct nvkmd_macnv_sync *sync,
++                   uint64_t value)
++{
++   if (sync->base.flags & VK_SYNC_IS_TIMELINE)
++      return value;
++
++   if (dev->sync_slots[sync->slot].pending >= sync->value) {
++      if (sync->value == UINT64_MAX)
++         return 0;
++      sync->value++;
++   }
++   return sync->value;
++}
++
++static VkResult
++sync_signal(struct vk_device *device, struct vk_sync *base, uint64_t value)
++{
++   struct nvkmd_macnv_dev *dev = macnv_device(device);
++   struct nvkmd_macnv_sync *sync = macnv_sync(base);
++   pthread_mutex_lock(&dev->lock);
++   const struct macnv_vk_sync_signal_req req = {
++      .sync_id = sync->id,
++      .value = macnv_signal_value(dev, sync, value),
++   };
++   pthread_mutex_unlock(&dev->lock);
++   if (!req.value)
++      return VK_ERROR_DEVICE_LOST;
++
++   VkResult result = macnv_call(dev, MACNV_OP_VK_SYNC_SIGNAL, &req, sizeof(req),
++                                 NULL, 0);
++   if (result == VK_SUCCESS) {
++      pthread_mutex_lock(&dev->lock);
++      uint64_t *pending = &dev->sync_slots[sync->slot].pending;
++      *pending = MAX2(*pending, req.value);
++      pthread_cond_broadcast(&dev->submitted);
++      pthread_mutex_unlock(&dev->lock);
++   }
++   return result;
++}
++
++static VkResult
++sync_get_value(struct vk_device *device, struct vk_sync *base, uint64_t *value)
++{
++   *value = completed(macnv_device(device), macnv_sync(base)->slot);
++   return VK_SUCCESS;
++}
++
++static uint64_t
++wait_value(const struct vk_sync_wait *wait)
++{
++   return (wait->sync->flags & VK_SYNC_IS_TIMELINE) ? wait->wait_value :
++                                                     macnv_sync(wait->sync)->value;
++}
++
++static uint64_t
++remaining_ns(uint64_t deadline)
++{
++   if (deadline == UINT64_MAX || deadline == 0)
++      return deadline;
++   const uint64_t now = os_time_get_nano();
++   return now < deadline ? deadline - now : 0;
++}
++
++/* Mesa's assisted timeline mode probes this before enabling a submit
++ * thread. A GPU signal is pending once accepted, not once executed; waiting
++ * on the semaphore page here would serialize dependent queues on the CPU.
++ */
++static VkResult
++wait_pending(struct vk_device *device, uint32_t count,
++             const struct vk_sync_wait *waits, bool any, uint64_t deadline)
++{
++   struct nvkmd_macnv_dev *dev = macnv_device(device);
++   VkResult result = VK_SUCCESS;
++   pthread_mutex_lock(&dev->lock);
++   for (;;) {
++      bool ready = !any;
++      for (uint32_t i = 0; i < count; i++) {
++         const uint32_t slot = macnv_sync(waits[i].sync)->slot;
++         ready = dev->sync_slots[slot].pending >= wait_value(&waits[i]);
++         if (ready == any)
++            break;
++      }
++      if (ready)
++         break;
++      if (dev->lost || vk_device_is_lost_no_report(device)) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      uint64_t ns = remaining_ns(deadline);
++      if (!ns) {
++         result = VK_TIMEOUT;
++         break;
++      }
++      /* A queue can be lost without another submit or a socket error. */
++      const struct timespec delay = { .tv_nsec = MIN2(ns, 100000000u) };
++      int err = pthread_cond_timedwait_relative_np(&dev->submitted, &dev->lock,
++                                                    &delay);
++      if (err && err != ETIMEDOUT) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&dev->lock);
++   return result;
++}
++
++struct wait_request {
++   struct macnv_vk_sync_wait_req hdr;
++   struct macnv_vk_sync_op entries[MACNV_VK_MAX_WAIT_ENTRIES];
++};
++
++static VkResult
++wait_rpc(struct nvkmd_macnv_dev *dev, struct wait_request *req,
++         bool any, uint64_t timeout)
++{
++   if (!timeout)
++      return VK_TIMEOUT;
++   req->hdr.flags = any ? MACNV_VK_WAIT_ANY : 0;
++   req->hdr.timeout_ns = timeout;
++   return macnv_call(dev, MACNV_OP_VK_SYNC_WAIT, req,
++                     sizeof(req->hdr) + req->hdr.count * sizeof(req->entries[0]),
++                     NULL, 0);
++}
++
++VkResult
++macnv_sync_wait(struct nvkmd_macnv_dev *dev, struct nvkmd_macnv_sync *sync,
++                uint64_t value)
++{
++   if (completed(dev, sync->slot) >= value)
++      return VK_SUCCESS;
++
++   struct wait_request req;
++   req.hdr.count = 1;
++   req.entries[0] = (struct macnv_vk_sync_op) {
++      .sync_id = sync->id, .value = value,
++   };
++   return wait_rpc(dev, &req, false, MACNV_VK_TIMEOUT_INFINITE);
++}
++
++static VkResult
++sync_wait_many(struct vk_device *device, uint32_t count,
++               const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags,
++               uint64_t deadline)
++{
++   if (!count)
++      return VK_SUCCESS;
++   const bool any = flags & VK_SYNC_WAIT_ANY;
++   if (flags & VK_SYNC_WAIT_PENDING)
++      return wait_pending(device, count, waits, any, deadline);
++
++   struct nvkmd_macnv_dev *dev = macnv_device(device);
++   struct wait_request req;
++   for (;;) {
++      req.hdr.count = 0;
++      for (uint32_t i = 0; i < count; i++) {
++         struct nvkmd_macnv_sync *sync = macnv_sync(waits[i].sync);
++         const uint64_t value = wait_value(&waits[i]);
++         if (completed(dev, sync->slot) >= value) {
++            if (any)
++               return VK_SUCCESS;
++            continue;
++         }
++         if (req.hdr.count == MACNV_VK_MAX_WAIT_ENTRIES) {
++            if (any)
++               continue;
++            VkResult result = wait_rpc(dev, &req, false, remaining_ns(deadline));
++            if (result != VK_SUCCESS)
++               return result;
++            req.hdr.count = 0;
++         }
++         req.entries[req.hdr.count++] = (struct macnv_vk_sync_op) {
++            .sync_id = sync->id, .value = value,
++         };
++      }
++      if (!req.hdr.count)
++         return VK_SUCCESS;
++      uint64_t ns = remaining_ns(deadline);
++      if (!any || count <= MACNV_VK_MAX_WAIT_ENTRIES || !ns)
++         return wait_rpc(dev, &req, any, ns);
++
++      /* Never block indefinitely on a subset of an ANY wait. Recheck the
++       * whole mapped page after each bounded sleep, even at the deadline.
++       */
++      VkResult result = wait_rpc(dev, &req, true, MIN2(ns, 1000000u));
++      if (result != VK_TIMEOUT)
++         return result;
++   }
++}
++
++const struct vk_sync_type nvkmd_macnv_sync_type = {
++   .size = sizeof(struct nvkmd_macnv_sync),
++   .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_BINARY |
++               VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
++               VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
++               VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_ANY |
++               VK_SYNC_FEATURE_WAIT_PENDING,
++   .init = sync_init,
++   .finish = sync_finish,
++   .reset = sync_reset,
++   .move = sync_move,
++   .signal = sync_signal,
++   .get_value = sync_get_value,
++   .wait_many = sync_wait_many,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
+new file mode 100644
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
+@@ -0,0 +1,221 @@
++/* SPDX-License-Identifier: MIT */
++#include "nvkmd_macnv.h"
++#include "util/u_math.h"
++
++/* A tiled image, an arena or a sparse resource has a mapping separate from
++ * the BO's primary VA. Keep its memory alive if vkFreeMemory comes first.
++ * For sparse replacements the old reference survives until the bind queue
++ * has actually updated the page tables, not just accepted the request.
++ */
++struct macnv_alias {
++   struct macnv_alias *next;
++   struct nvkmd_mem *mem;
++   uint64_t start, end, serial;
++};
++
++struct macnv_va {
++   struct nvkmd_va base;
++   struct macnv_alias *aliases;
++};
++
++void
++macnv_release_aliases(struct macnv_alias **list, uint64_t completed)
++{
++   while (*list) {
++      struct macnv_alias *a = *list;
++      if (a->serial > completed) {
++         list = &a->next;
++         continue;
++      }
++      *list = a->next;
++      nvkmd_mem_unref(a->mem);
++      free(a);
++   }
++}
++
++VkResult
++macnv_track_alias(const struct nvkmd_ctx_bind *b, struct macnv_alias **retired,
++                   uint64_t serial)
++{
++   if (b->mem && b->mem->va == b->va)
++      return VK_SUCCESS;
++
++   struct macnv_va *va = container_of(b->va, struct macnv_va, base);
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(b->va->dev);
++   uint64_t start = b->va_offset_B, end = start + b->range_B;
++   struct macnv_alias *add = b->mem ? CALLOC_STRUCT(macnv_alias) : NULL;
++   if (b->mem && !add)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   simple_mtx_lock(&dev->heap_mutex);
++   struct macnv_alias **link = &va->aliases;
++   while (*link && (*link)->end <= start)
++      link = &(*link)->next;
++   while (*link && (*link)->start < end) {
++      struct macnv_alias *a = *link;
++      if (a->start < start) {
++         if (a->end > end) {
++            struct macnv_alias *tail = CALLOC_STRUCT(macnv_alias);
++            if (!tail) {
++               simple_mtx_unlock(&dev->heap_mutex);
++               free(add);
++               return VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++            *tail = *a;
++            nvkmd_mem_ref(tail->mem);
++            tail->start = end;
++            a->next = tail;
++         }
++         a->end = start;
++         link = &a->next;
++      } else if (a->end > end) {
++         a->start = end;
++         break;
++      } else {
++         *link = a->next;
++         a->serial = serial;
++         a->next = *retired;
++         *retired = a;
++      }
++   }
++   if (add) {
++      *add = (struct macnv_alias) {
++         .mem = nvkmd_mem_ref(b->mem), .start = start, .end = end, .next = *link,
++      };
++      *link = add;
++   }
++   simple_mtx_unlock(&dev->heap_mutex);
++   return VK_SUCCESS;
++}
++
++struct macnv_vk_bind_op
++macnv_bind_op(const struct nvkmd_ctx_bind *b)
++{
++   struct macnv_vk_bind_op op = {
++      .va = b->va->addr + b->va_offset_B,
++      .range = b->range_B,
++   };
++   if (b->op == NVKMD_BIND_OP_BIND) {
++      struct nvkmd_macnv_mem *mem = nvkmd_macnv_mem(b->mem);
++      op.op = MACNV_VK_BIND_MAP;
++      op.bo_id = mem->bo_id;
++      op.bo_offset = mem->offset + b->mem_offset_B;
++      op.pte_kind = b->va->pte_kind;
++   } else {
++      op.op = b->va->flags & NVKMD_VA_SPARSE ? MACNV_VK_BIND_MAP_SPARSE :
++                                               MACNV_VK_BIND_UNMAP;
++   }
++   return op;
++}
++
++static VkResult
++submit(struct nvkmd_va *va, struct macnv_vk_bind_op op)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(va->dev);
++   struct {
++      struct macnv_vk_vm_bind_req hdr;
++      struct macnv_vk_bind_op op;
++   } req = { .hdr = { .vm_id = dev->vm_id, .nops = 1 }, .op = op };
++   return macnv_call(dev, MACNV_OP_VK_VM_BIND, &req, sizeof(req), NULL, 0);
++}
++
++static VkResult
++bind_mem(struct nvkmd_va *va, struct vk_object_base *log, uint64_t offset,
++         struct nvkmd_mem *mem, uint64_t mem_offset, uint64_t size)
++{
++   struct nvkmd_ctx_bind b = {
++      .op = mem ? NVKMD_BIND_OP_BIND : NVKMD_BIND_OP_UNBIND,
++      .va = va, .va_offset_B = offset, .mem = mem,
++      .mem_offset_B = mem_offset, .range_B = size,
++   };
++   struct macnv_alias *retired = NULL;
++   VkResult result = macnv_track_alias(&b, &retired, 0);
++   if (result == VK_SUCCESS)
++      result = submit(va, macnv_bind_op(&b));
++   macnv_release_aliases(&retired, 0);
++   return result;
++}
++
++static VkResult
++unbind(struct nvkmd_va *va, struct vk_object_base *log,
++       uint64_t offset, uint64_t size)
++{
++   return bind_mem(va, log, offset, NULL, 0, size);
++}
++
++static struct util_vma_heap *
++heap_for(struct nvkmd_macnv_dev *dev, enum nvkmd_va_flags flags)
++{
++   return flags & NVKMD_VA_REPLAY ? &dev->replay_heap : &dev->heap;
++}
++
++static void
++release_va(struct nvkmd_va *va)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(va->dev);
++   simple_mtx_lock(&dev->heap_mutex);
++   util_vma_heap_free(heap_for(dev, va->flags), va->addr, va->size_B);
++   simple_mtx_unlock(&dev->heap_mutex);
++}
++
++static void
++free_va(struct nvkmd_va *va)
++{
++   struct macnv_vk_bind_op op = {
++      .op = MACNV_VK_BIND_UNMAP, .va = va->addr, .range = va->size_B,
++   };
++   if (submit(va, op) == VK_SUCCESS)
++      release_va(va);
++   struct macnv_va *m = container_of(va, struct macnv_va, base);
++   macnv_release_aliases(&m->aliases, UINT64_MAX);
++   free(m);
++}
++
++static const struct nvkmd_va_ops ops = {
++   .free = free_va, .bind_mem = bind_mem, .unbind = unbind,
++};
++
++VkResult
++nvkmd_macnv_alloc_va(struct nvkmd_dev *base, struct vk_object_base *log,
++                     enum nvkmd_va_flags flags, uint8_t kind, uint64_t size,
++                     uint64_t align, uint64_t fixed, struct nvkmd_va **out)
++{
++   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
++   align = MAX2(align, base->pdev->bind_align_B);
++   size = align64(size, align);
++   struct macnv_va *m = CALLOC_STRUCT(macnv_va);
++   if (!m)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct nvkmd_va *va = &m->base;
++   *va = (struct nvkmd_va) {
++      .ops = &ops, .dev = base, .flags = flags, .size_B = size,
++      /* No compression: all block-linear images use the generic kind. */
++      .pte_kind = kind ? MACNV_VK_PTE_KIND_GENERIC : MACNV_VK_PTE_KIND_PITCH,
++   };
++   struct util_vma_heap *heap = heap_for(dev, flags);
++   simple_mtx_lock(&dev->heap_mutex);
++   if (flags & NVKMD_VA_ALLOC_FIXED) {
++      if ((flags & NVKMD_VA_REPLAY) && fixed && fixed % align == 0 &&
++          fixed < base->va_end && size <= base->va_end - fixed &&
++          util_vma_heap_alloc_addr(heap, fixed, size))
++         va->addr = fixed;
++   } else {
++      va->addr = util_vma_heap_alloc(heap, size, align);
++   }
++   simple_mtx_unlock(&dev->heap_mutex);
++   if (!va->addr) {
++      free(m);
++      return flags & NVKMD_VA_ALLOC_FIXED ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS :
++                                            VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   if (flags & NVKMD_VA_SPARSE) {
++      VkResult result = unbind(va, log, 0, size);
++      if (result != VK_SUCCESS) {
++         release_va(va);
++         free(m);
++         return result;
++      }
++   }
++   *out = va;
++   return VK_SUCCESS;
++}
