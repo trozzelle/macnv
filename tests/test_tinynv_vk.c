@@ -12,10 +12,12 @@
 #include "vk.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Evaluated in every build, unlike assert: most checks here call the code under test. */
 #define CHECK(x)                                                                                   \
@@ -114,7 +116,10 @@ static void test_ptimer_rollover_retry(void)
 /* --- A GPU with nothing behind it: video memory is a host buffer, the MMU acknowledges every invalidate unless told to
  * stall, the doorbell is counted, and host DMA is plain host memory with made-up bus addresses. --- */
 
-#define MOCK_VRAM_BYTES (64ull << 20)
+/* Large enough that a reserved page-table region (managed / 512, rounded up to 1 MiB) is 2 MiB, so video memory starts
+ * on a 2 MiB boundary with large_bar 0 as on a real card and 2 MiB chunks can be 2 MiB pages. The buffer is calloc'd,
+ * so only the pages a test touches are ever backed. */
+#define MOCK_VRAM_BYTES (1ull << 30)
 
 typedef struct {
 	uint8_t *vram;
@@ -123,6 +128,12 @@ typedef struct {
 	int stall; /* invalidates never complete: every waiting call times out after a second */
 	uint32_t doorbells, last_token;
 	uint32_t dma_allocs, dma_frees;
+	/* When set, every write to video memory is followed by a walk of probe_va, as the MMU could make at that moment,
+	 * counting the walks that did not find probe_want. */
+	tinynv_mm_t *probe_mm;
+	uint64_t probe_root, probe_va;
+	int probe_want;
+	uint32_t probe_n, probe_bad;
 } mock_hw_t;
 
 static uint32_t mmu_mock_mmio_rd32(tinynv_mmio_t *m, uint64_t off)
@@ -172,6 +183,12 @@ static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *s
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
 	memcpy(hw->vram + off, src, n);
+	if (hw->probe_mm) {
+		hw->probe_n++;
+		if (tinynv_pt_lookup(hw->probe_mm, hw->probe_root, hw->probe_va, NULL, NULL) !=
+		    hw->probe_want)
+			hw->probe_bad++;
+	}
 }
 
 static int mock_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
@@ -955,6 +972,337 @@ static void test_ring_entry_flags_and_submit_encoding(void)
 	assert(cb.n == n_after_wait + 8u);
 }
 
+/* The scratch mapping a new BO is cleared through, as small and 2 MiB BOs alternate at one address of the driver's own
+ * tree, which keeps its tables when a range is unmapped: a 2 MiB mapping descends into the table a small one left
+ * instead of writing a page over it, so no cycle costs a page table. */
+static void test_driver_tree_small_and_huge_cycles(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	const uint64_t two_mib = 2ull << 20;
+	CHECK(mm->pa.base % two_mib == 0);
+
+	tinynv_vk_bo_t *small = NULL, *big = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x1000ull, 0, &small) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_alloc(m.g, two_mib, 0, &big) == TINYNV_OK);
+	CHECK(big->nranges == 1 && big->ranges[0].paddr % two_mib == 0);
+
+	uint64_t va0 = 0, used = 0;
+	for (int i = 0; i < 64; i++) {
+		tinynv_vk_bo_t *bo = (i & 1) ? big : small;
+		const uint64_t va = tinynv_mm_alloc_va(mm, bo->size, two_mib);
+		CHECK(va != TINYNV_BAD_ADDR);
+		if (!i)
+			va0 = va;
+		CHECK(va == va0); /* the same address every time, as vk_bo_zero gets it */
+		CHECK(tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges,
+		                          bo->nranges, 0) == 0);
+		expect_page(mm, mm->root_page_table, va + bo->size - 0x1000ull,
+		            bo->ranges[0].paddr + bo->size - 0x1000ull, leaf_lv(mm));
+		CHECK(tinynv_mm_unmap_range(mm, mm->root_page_table, va, bo->size, NULL) == 0);
+		tinynv_va_ledger_free(va, bo->size);
+		tinynv_tlsf_release(mm->va, va);
+		if (!i)
+			used = pt_bytes_used(mm);
+		CHECK(pt_bytes_used(mm) == used);
+	}
+	CHECK(tinynv_vk_bo_free(small) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_free(big) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+static void probe(mock_gpu_t *m, uint64_t root, uint64_t va, int want)
+{
+	m->hw.probe_mm = &m->g->mm;
+	m->hw.probe_root = root;
+	m->hw.probe_va = va;
+	m->hw.probe_want = want;
+	m->hw.probe_n = m->hw.probe_bad = 0;
+}
+
+/* Turning a 2 MiB page or sparse entry into a table never lets the rest of it read as empty, not even between the two
+ * halves of the dual entry; and the second generation's sparse table entries carry NO_ATS, as its table pointers do. */
+static void test_dual_demote_is_hitless(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+	const uint64_t two_mib = 2ull << 20, one_mib = 1ull << 20;
+
+	/* a 2 MiB page losing its first 64 KiB */
+	const uint64_t va = 8ull << 20, pa = 6ull << 20;
+	tinynv_paddr_range_t r = {.paddr = pa, .size = two_mib};
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, two_mib, &r, 1, 0, TINYNV_PTE_KIND_GENERIC, 1,
+	                              &b) == 0);
+	expect_page(mm, root, va, pa, dual_lv(mm));
+	probe(&m, root, va + one_mib, TINYNV_PT_PAGE);
+	CHECK(tinynv_mm_unmap_range(mm, root, va, 0x10000ull, &b) == 0);
+	m.hw.probe_mm = NULL;
+	CHECK(m.hw.probe_n >= 3 && m.hw.probe_bad == 0);
+	expect_kind(mm, root, va, TINYNV_PT_EMPTY, leaf_lv(mm));
+	expect_page(mm, root, va + one_mib, pa + one_mib, leaf_lv(mm));
+
+	/* a 2 MiB sparse entry gaining a 64 KiB binding */
+	const uint64_t sva = 16ull << 20;
+	CHECK(tinynv_mm_map_sparse(mm, root, sva, two_mib, &b) == 0);
+	uint64_t w[2];
+	int lv = -1;
+	CHECK(lookup(mm, root, sva, &lv, w) == TINYNV_PT_SPARSE && lv == dual_lv(mm));
+	if (mmu_ver == 2)
+		CHECK(NV_GET_E(w, NV_MMU_VER2_DUAL_PDE, NO_ATS) == 1);
+	probe(&m, root, sva + one_mib, TINYNV_PT_SPARSE);
+	tinynv_paddr_range_t rb = {.paddr = 10ull << 20, .size = 0x10000ull};
+	CHECK(tinynv_mm_map_range_ext(mm, root, sva, 0x10000ull, &rb, 1, 0, TINYNV_PTE_KIND_GENERIC,
+	                              1, &b) == 0);
+	m.hw.probe_mm = NULL;
+	CHECK(m.hw.probe_n >= 3 && m.hw.probe_bad == 0);
+	expect_page(mm, root, sva, 10ull << 20, leaf_lv(mm));
+	expect_kind(mm, root, sva + one_mib, TINYNV_PT_SPARSE, leaf_lv(mm));
+
+	/* a sparse entry a level up */
+	CHECK(tinynv_mm_map_sparse(mm, root, 1ull << 30, 1ull << 30, &b) == 0);
+	CHECK(lookup(mm, root, 1ull << 30, &lv, w) == TINYNV_PT_SPARSE && lv == mm->levels - 3);
+	if (mmu_ver == 2)
+		CHECK(NV_GET_E(w, NV_MMU_VER2_PDE, NO_ATS) == 1);
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	CHECK(b.tables == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+}
+
+/* An invalidate the MMU never acknowledges wedges the device even when no table was retired, and a BO a failed map was
+ * writing in stays pinned when taking the range back out cannot be confirmed either. */
+static void test_unacknowledged_change_wedges_and_pins(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+
+	/* a change to leaves only: nothing retired, nothing leaked, and still wedged */
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+	map4k(mm, root, 8ull << 20, 0x500000ull, &b);
+	const uint64_t leaked = mm->leaked_bytes;
+	m.hw.stall = 1;
+	CHECK(tinynv_mm_unmap_range(mm, root, 8ull << 20, 0x1000ull, &b) != 0);
+	m.hw.stall = 0;
+	CHECK(mm->wedged == 1 && mm->leaked_bytes == leaked);
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mm->wedged = 0;
+
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_bo_t *bo = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo) == TINYNV_OK);
+	m.hw.stall = 1;
+	CHECK(tinynv_vk_vm_map_bo(vm, 16ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_ERR_DRIVER);
+	m.hw.stall = 0;
+	CHECK(mm->wedged == 1);
+	CHECK(bo->map_count == 1 && vm->nbinds == 0);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_close(vm) == TINYNV_OK);
+	CHECK(bo->map_count == 1); /* no binding names it, so closing the VM does not release it */
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
+	bo->map_count = 0; /* the test's own cleanup */
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+typedef struct {
+	tinynv_vk_chan_t *ch;
+	int timeout_ms;
+	int rc;
+} chan_call_t;
+
+static void *sync_thread(void *p)
+{
+	chan_call_t *c = (chan_call_t *)p;
+	c->rc = tinynv_vk_chan_sync(c->ch, c->timeout_ms);
+	return NULL;
+}
+
+static void *close_thread(void *p)
+{
+	chan_call_t *c = (chan_call_t *)p;
+	c->rc = tinynv_vk_chan_close(c->ch);
+	return NULL;
+}
+
+static void sleep_us(long us)
+{
+	struct timespec ts = {.tv_sec = 0, .tv_nsec = us * 1000};
+	nanosleep(&ts, NULL);
+}
+
+/* Closing a channel is refused while another thread waits on it, and once a close has begun the channel takes no new
+ * submit, sync or close while that close drains with the lock let go. */
+static void test_chan_close_latch(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 4);
+	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4, .flags = 0};
+	pthread_t t;
+
+	/* already closing: everything is refused, and the refusal does not consume the channel */
+	ch->closing = 1;
+	CHECK(tinynv_vk_chan_close(ch) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_chan_sync(ch, 10) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_INVALID);
+	CHECK(m.hw.doorbells == 0 && ch->fence_seq == 0 && vm->chan_slots == (1ull << 4));
+	ch->closing = 0;
+
+	/* a thread waiting inside sync: close is refused rather than joining the wait, and latches nothing */
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	chan_call_t waiter = {.ch = ch, .timeout_ms = 10000, .rc = -1};
+	CHECK(pthread_create(&t, NULL, sync_thread, &waiter) == 0);
+	while (!__atomic_load_n(&ch->busy, __ATOMIC_ACQUIRE))
+		sleep_us(100);
+	CHECK(tinynv_vk_chan_close(ch) == TINYNV_ERR_INVALID);
+	CHECK(!__atomic_load_n(&ch->closing, __ATOMIC_ACQUIRE));
+	CHECK(vm->chan_slots == (1ull << 4));
+	gpu_retire(&m, ch, 1);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(waiter.rc == TINYNV_OK);
+
+	/* a close draining with the lock let go: submit, sync and close arriving meanwhile are refused */
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	const uint32_t doorbells = m.hw.doorbells, fence_slot = ch->fence_slot;
+	const uint64_t seq = ch->fence_seq;
+	chan_call_t closer = {.ch = ch, .timeout_ms = 0, .rc = -1};
+	CHECK(pthread_create(&t, NULL, close_thread, &closer) == 0);
+	while (!__atomic_load_n(&ch->closing, __ATOMIC_ACQUIRE))
+		sleep_us(100);
+	CHECK(tinynv_vk_chan_sync(ch, 10) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_submit(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_chan_close(ch) == TINYNV_ERR_INVALID);
+	CHECK(m.hw.doorbells == doorbells && ch->fence_seq == seq);
+	tinynv_vk_vm_sem_write(vm, fence_slot,
+	                       seq); /* the work retires: the drain ends, the channel goes */
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(closer.rc == TINYNV_OK && vm->chan_slots == 0);
+
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+/* A GSP-RM that refuses every call: the status queue's pointers are outside a ring of no slots, and a reply is owed, so
+ * each call fails while draining before anything is sent. */
+static void gsp_refuse_all(tinynv_gpu_t *g, int on)
+{
+	static uint32_t queue[16];
+	queue[0] = 1; /* read pointer 1; the write pointer, at 16, stays 0 */
+	g->gsp.queues.view.ptr = on ? queue : NULL;
+	g->gsp.rpc_desync = on;
+}
+
+/* A channel GSP-RM would not free may still be scheduled: its scratch buffer, context buffers and ring stay mapped and
+ * allocated, are counted as leaked, and the VM keeps its slot - so the VM cannot be closed under it. */
+static void test_chan_destroy_keeps_unfreed_channel(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 3, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 2);
+	ch->grctx_size[0] = 0x10000ull;
+	ch->grctx_paddr[0] =
+		tinynv_mm_palloc(mm, ch->grctx_size[0], 0x1000ull, 1, TINYNV_REGION_VRAM);
+	CHECK(ch->grctx_paddr[0] != TINYNV_BAD_ADDR);
+	ch->grctx_va[0] = ch->fifo_va + (2ull << 20);
+	tinynv_paddr_range_t gr = {.paddr = ch->grctx_paddr[0], .size = ch->grctx_size[0]};
+	CHECK(tinynv_mm_map_range_ext(mm, vm->root_page_table, ch->grctx_va[0], ch->grctx_size[0],
+	                              &gr, 1, 0, 0, 1, &vm->pt_budget) == 0);
+	ch->rm_channel = 0xcafe0001u;
+
+	tinynv_dma_t scratch = ch->scratch_dma;
+	const uint64_t fifo = ch->fifo_paddr, fifo_va = ch->fifo_va, scratch_va = ch->scratch_va;
+	const uint64_t grctx = ch->grctx_paddr[0], grctx_va = ch->grctx_va[0];
+	const uint64_t leaked = mm->leaked_bytes;
+	const uint32_t frees = m.hw.dma_frees;
+
+	gsp_refuse_all(m.g, 1);
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_ERR_DRIVER);
+	gsp_refuse_all(m.g, 0);
+	CHECK(vm->chan_slots == (1ull << 2));
+	CHECK(m.hw.dma_frees == frees);
+	CHECK(mm->leaked_bytes >= leaked + scratch.size + 0x10000ull + 0x4000ull);
+	expect_page(mm, vm->root_page_table, scratch_va, scratch.pages[0], leaf_lv(mm));
+	expect_page(mm, vm->root_page_table, grctx_va, grctx, -1);
+	expect_page(mm, vm->root_page_table, fifo_va, fifo, -1);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, grctx) != 0);
+	CHECK(tinynv_tlsf_block_size(mm->ptable.alloc, fifo) ||
+	      tinynv_tlsf_block_size(mm->pa.alloc, fifo));
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_INVALID);
+
+	/* the test's own cleanup */
+	vm->chan_slots = 0;
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_dma_free(&m.pci, &scratch);
+	mock_gpu_fini(&m);
+}
+
+typedef struct {
+	tinynv_vk_vm_t *vm;
+	uint32_t slot;
+	int stop;
+	uint64_t reads, bad;
+} sem_race_t;
+
+static void *sem_reader(void *p)
+{
+	sem_race_t *r = (sem_race_t *)p;
+	while (!__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
+		uint64_t v = 0;
+		if (tinynv_vk_sem_read(r->vm, r->slot, &v) == TINYNV_OK) {
+			r->reads++;
+			if (v != 0xa)
+				r->bad++;
+		}
+	}
+	return NULL;
+}
+
+/* A read is answered from a slot that is allocated when it is read, not only when it was checked: whatever a slot
+ * holds while it is free never reaches a reader. Several readers, so that one is nearly always between its check and
+ * its read when the slot is freed. */
+static void test_sem_read_under_lock(void)
+{
+	enum { READERS = 4 };
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	uint32_t s = 0;
+	CHECK(tinynv_vk_sem_create(vm, 0xa, &s) == TINYNV_OK);
+	sem_race_t r[READERS];
+	pthread_t t[READERS];
+	for (int k = 0; k < READERS; k++) {
+		r[k] = (sem_race_t){.vm = vm, .slot = s};
+		CHECK(pthread_create(&t[k], NULL, sem_reader, &r[k]) == 0);
+	}
+	for (int i = 0; i < 200000; i++) {
+		uint32_t again = 0;
+		CHECK(tinynv_vk_sem_destroy(vm, s) == TINYNV_OK);
+		tinynv_vk_vm_sem_write(vm, s, 0xdead); /* a free slot may hold anything */
+		CHECK(tinynv_vk_sem_create(vm, 0xa, &again) == TINYNV_OK && again == s);
+	}
+	uint64_t reads = 0, bad = 0;
+	for (int k = 0; k < READERS; k++) {
+		__atomic_store_n(&r[k].stop, 1, __ATOMIC_RELEASE);
+		CHECK(pthread_join(t[k], NULL) == 0);
+		reads += r[k].reads;
+		bad += r[k].bad;
+	}
+	CHECK(reads > 0 && bad == 0);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -975,6 +1323,14 @@ int main(void)
 	test_error_codes();
 	test_gpfifo_ring_and_scratch_wrap();
 	test_teardown_wedges_on_unmap_failure();
+	for (int ver = 2; ver <= 3; ver++) {
+		test_driver_tree_small_and_huge_cycles(ver);
+		test_dual_demote_is_hitless(ver);
+	}
+	test_unacknowledged_change_wedges_and_pins();
+	test_chan_close_latch();
+	test_chan_destroy_keeps_unfreed_channel();
+	test_sem_read_under_lock();
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

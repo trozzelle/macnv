@@ -292,7 +292,7 @@ $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libti
 
 $(ASAN_DIR)/test_tinynv_vk: tests/test_tinynv_vk.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -lpthread -o $@
 
 $(ASAN_DIR)/test_tinygpu_select: tests/test_tinygpu_select.c $(ASAN_DIR)/src/tinygpu_select.o $(ASAN_DIR)/src/macnv_pci.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)

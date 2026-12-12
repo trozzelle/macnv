@@ -273,7 +273,8 @@ fail:
 int tinynv_vk_vm_destroy(tinynv_vk_vm_t *vm) {
   if (!vm) return VK_ERR(TINYNV_ERR_INVALID, "invalid VM");
   if (vm->chan_slots)
-    return VK_ERR(TINYNV_ERR_INVALID, "Vulkan VM still has %d open channel(s); close them first",
+    return VK_ERR(TINYNV_ERR_INVALID,
+                  "Vulkan VM still holds %d channel(s), open or not freed by GSP-RM; it cannot be closed under them",
                   __builtin_popcountll(vm->chan_slots));
   tinynv_gpu_t *g = vm->gpu;
   tinynv_mm_t *mm = &g->mm;
@@ -445,11 +446,15 @@ static void vk_binds_remove(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size) {
 
 /* A change to a client range that failed part way may already have replaced some of it, so what backs the range is no
  * longer known. Take all of it out; once the MMU confirms that, nothing that was mapped there is reachable through it.
- * If it cannot be confirmed either, the record stays as it was, which keeps those BOs from being freed. */
-static int vk_change_failed(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size, int rc) {
-  if (rc != TINYNV_ERR_INVALID &&
-      !tinynv_mm_unmap_range(&vm->gpu->mm, vm->root_page_table, va, size, &vm->pt_budget))
+ * If it cannot be confirmed either, the record stays as it was, which keeps those BOs from being freed - and `bo`, the
+ * one the failed change was writing in and which the record does not name, is pinned for the same reason: its pages
+ * may be in the tree, and the walker may hold them. */
+static int vk_change_failed(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size, int rc, tinynv_vk_bo_t *bo) {
+  if (rc == TINYNV_ERR_INVALID) return rc;
+  if (!tinynv_mm_unmap_range(&vm->gpu->mm, vm->root_page_table, va, size, &vm->pt_budget))
     vk_binds_remove(vm, va, size);
+  else if (bo)
+    bo->map_count++;
   return rc;
 }
 
@@ -487,7 +492,7 @@ int tinynv_vk_vm_map_bo_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
   rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, slice, nslice, 0,
                                             pte_kind, 1, &vm->pt_budget));
   free(slice);
-  if (rc) return vk_change_failed(vm, va, size, rc);
+  if (rc) return vk_change_failed(vm, va, size, rc, bo);
   vk_binds_remove(vm, va, size);
   vm->binds[vm->nbinds++] = (tinynv_vk_bind_t){.va = va, .size = size, .bo = bo};
   bo->map_count++;
@@ -515,7 +520,7 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, ranges, (int)npages,
                                             TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, pte_kind, 1, &vm->pt_budget));
   free(ranges);
-  if (rc) return vk_change_failed(vm, va, size, rc);
+  if (rc) return vk_change_failed(vm, va, size, rc, NULL);
   vk_binds_remove(vm, va, size);
   return TINYNV_OK;
 }
@@ -527,7 +532,7 @@ int tinynv_vk_vm_map_sparse_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   /* No separate cap on the request's size: sparse is written at the highest level each aligned piece allows, so even
    * the whole client range costs a handful of tables, and the VM's table budget bounds the rest. */
   rc = vk_mm_status(tinynv_mm_map_sparse(&vm->gpu->mm, vm->root_page_table, va, size, &vm->pt_budget));
-  if (rc) return vk_change_failed(vm, va, size, rc);
+  if (rc) return vk_change_failed(vm, va, size, rc, NULL);
   vk_binds_remove(vm, va, size);
   return TINYNV_OK;
 }
@@ -801,35 +806,44 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch) {
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_2d);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_compute);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_3d);
-  /* A channel GSP-RM would not free may still be scheduled, and the memory it was described with - ramfc, notifier,
-   * method buffer, ring - is still the engine's to read and write, so that memory is kept rather than reused. */
+  /* A channel GSP-RM would not free may still be scheduled. Everything it was described with or reaches - ramfc,
+   * notifier, method buffer, ring, its context buffers, the scratch buffer its fences come from - is still the
+   * engine's to read and write, and so are the VM mappings it reaches them through and the fence slot its number
+   * names. None of it is unmapped or released: all of it is counted as leaked, and the VM keeps the slot, so neither
+   * the slot nor the VM - its semaphore page and page tables - can be reused under the channel. */
   int channel_gone = !tinynv_gsp_rm_free_as(g, cl, ch->rm_tsg, ch->rm_channel);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_tsg, ch->rm_ctxshare);
   (void)tinynv_gsp_rm_free_as(g, cl, vm->rm_device, ch->rm_tsg);
+  if (ch->rm_channel && !channel_gone) {
+    uint64_t kept = VK_FIFO_BYTES + VK_MTHDBUF_BYTES + 2u * VK_PAGE + (ch->scratch_dma.va ? ch->scratch_dma.size : 0);
+    for (int i = 0; i < 3; i++)
+      if (ch->grctx_paddr[i] != TINYNV_BAD_ADDR) kept += ch->grctx_size[i];
+    g->mm.leaked_bytes += kept;
+    g->mm.leaked_n++;
+    tinynv_fail("GSP-RM would not free Vulkan channel %#x, so its %#llx bytes and VM slot %u are LEAKED (%llu bytes "
+                "leaked in %llu mappings so far)",
+                ch->rm_channel, (unsigned long long)kept, ch->slot, (unsigned long long)g->mm.leaked_bytes,
+                (unsigned long long)g->mm.leaked_n);
+    free(ch);
+    return TINYNV_ERR_DRIVER;
+  }
 
   /* Each VM mapping is torn down before what backs it is released, and what backs it is leaked instead when the MMU
    * does not confirm (vk_unmap_or_leak). */
   for (int i = 0; i < 3; i++) {
     if (ch->grctx_paddr[i] == TINYNV_BAD_ADDR) continue;
     if (ch->grctx_va[i] && !vk_unmap_or_leak(vm, ch->grctx_va[i], ch->grctx_size[i], ch->grctx_size[i])) continue;
-    if (channel_gone) tinynv_mm_pfree(&g->mm, ch->grctx_paddr[i]);
+    tinynv_mm_pfree(&g->mm, ch->grctx_paddr[i]);
   }
   if (ch->scratch_dma.va &&
       (!ch->scratch_va || vk_unmap_or_leak(vm, ch->scratch_va, (uint64_t)ch->scratch_dma.npages * VK_PAGE,
                                            ch->scratch_dma.size)))
     g->dev.pci->dma_free(g->dev.pci, &ch->scratch_dma);
-  int fifo_free = ch->fifo_paddr != TINYNV_BAD_ADDR &&
-                  (!ch->fifo_va || vk_unmap_or_leak(vm, ch->fifo_va, VK_FIFO_BYTES, VK_FIFO_BYTES));
-
-  if (channel_gone || !ch->rm_channel) {
-    if (fifo_free) tinynv_mm_pfree(&g->mm, ch->fifo_paddr);
-    tinynv_mm_pfree(&g->mm, ch->mthdbuf_paddr);
-    tinynv_mm_pfree(&g->mm, ch->ramfc_paddr);
-    tinynv_mm_pfree(&g->mm, ch->notifier_paddr);
-  } else {
-    g->mm.leaked_bytes += VK_FIFO_BYTES + VK_MTHDBUF_BYTES + 2u * VK_PAGE;
-    g->mm.leaked_n++;
-  }
+  if (ch->fifo_paddr != TINYNV_BAD_ADDR && (!ch->fifo_va || vk_unmap_or_leak(vm, ch->fifo_va, VK_FIFO_BYTES, VK_FIFO_BYTES)))
+    tinynv_mm_pfree(&g->mm, ch->fifo_paddr);
+  tinynv_mm_pfree(&g->mm, ch->mthdbuf_paddr);
+  tinynv_mm_pfree(&g->mm, ch->ramfc_paddr);
+  tinynv_mm_pfree(&g->mm, ch->notifier_paddr);
 
   vm->chan_slots &= ~(1ull << ch->slot);
   free(ch);

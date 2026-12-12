@@ -113,15 +113,18 @@ static void encode_sparse(tinynv_mm_t *mm, int lv, uint64_t w[2]) {
       NV_PUT(w, NV_MMU_VER2_PTE, VALID, 0);
       NV_PUT(w, NV_MMU_VER2_PTE, VOL, 1);
     } else if (is_dual(mm, lv)) {
+      // NO_ATS as every table pointer at these levels carries it, so demoting a sparse entry into a table never flips it
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, IS_PTE, 0);
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, APERTURE_BIG, 0);
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, APERTURE_SMALL, 0);
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, VOL_BIG, 1);
       NV_PUT(w, NV_MMU_VER2_DUAL_PDE, VOL_SMALL, 1);
+      NV_PUT(w, NV_MMU_VER2_DUAL_PDE, NO_ATS, 1);
     } else {
       NV_PUT(w, NV_MMU_VER2_PDE, IS_PTE, 0);
       NV_PUT(w, NV_MMU_VER2_PDE, APERTURE, 0);
       NV_PUT(w, NV_MMU_VER2_PDE, VOL, 1);
+      NV_PUT(w, NV_MMU_VER2_PDE, NO_ATS, 1);
     }
     return;
   }
@@ -295,16 +298,33 @@ static void level_up(tinynv_pt_walk_t *c) {
   }
 }
 
+// Is this entry a pointer to a table? The lowest level holds none.
+static int entry_is_table(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
+  if (pt->lv >= mm->levels - 1) return 0;
+  uint64_t w[2];
+  entry_read(mm, pt, idx, w);
+  return entry_decode(mm, pt->lv, w, NULL) == TINYNV_PT_TABLE;
+}
+
 // The next run of entries at one level that can cover part of this mapping. Returns 1 when it produced a run, 0 when the
 // mapping is fully described, and -1 on failure.
+//
+// A building walk never writes a page over a table that is already there. The driver's own tree keeps its tables when a
+// range is unmapped, so the empty 4 KiB table a small mapping left under a 2 MiB entry is still linked when a 2 MiB
+// mapping lands on the same address - and a page written over it would unlink that table, and everything under it, for
+// good. So the walk descends into it instead, and a run of pages stops short of the next one. Not in a faithful replay:
+// the recorded boot never meets an emptied table, and the reads this costs would not be in its stream.
 int tinynv_pt_walk_next(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint64_t paddr, tinynv_pt_run_t *out) {
   tinynv_mm_t *mm = c->mm;
   if (!*size) return 0;
 
   tinynv_pt_frame_t *f = &c->stack[c->depth - 1];
+  const int reuse = c->create && !tinynv_is_faithful();
   if (c->create) {
-    // descend until one entry covers no more than what is left, is allowed to be a page, and lines up with the address
-    while (f->covers > *size || !supports_huge_page(mm, &f->pt, paddr + *off) || (c->vaddr & (f->covers - 1)) != 0) {
+    // descend until one entry covers no more than what is left, is allowed to be a page, lines up with the address, and
+    // is not a table already
+    while (f->covers > *size || !supports_huge_page(mm, &f->pt, paddr + *off) || (c->vaddr & (f->covers - 1)) != 0 ||
+           (reuse && entry_is_table(mm, &f->pt, f->idx))) {
       if (level_down(c)) return -1;
       f = &c->stack[c->depth - 1];
     }
@@ -322,6 +342,20 @@ int tinynv_pt_walk_next(tinynv_pt_walk_t *c, uint64_t *size, uint64_t *off, uint
   if (!entries && !c->create) entries = 1;
   if (!entries) return tinynv_fail("a page table level covering %#llx cannot describe %#llx bytes",
                                    (unsigned long long)f->covers, (unsigned long long)*size);
+
+  if (reuse && entries > 1 && f->pt.lv < mm->levels - 1) {
+    // the entries after the first, in one read: the run ends before the first of them that is a table
+    uint32_t step = is_dual(mm, f->pt.lv) ? 2 : 1;
+    uint64_t img[PAGE / 8];
+    nv_rd_block(&mm->dev->vram, entry_addr(mm, &f->pt, f->idx), img, (size_t)entries * step * 8);
+    for (uint32_t e = 1; e < entries; e++) {
+      uint64_t w[2] = {img[e * step], step == 2 ? img[e * step + 1] : 0};
+      if (entry_decode(mm, f->pt.lv, w, NULL) == TINYNV_PT_TABLE) {
+        entries = e;
+        break;
+      }
+    }
+  }
 
   *out = (tinynv_pt_run_t){.pt = f->pt, .idx = f->idx, .entries = entries, .covers = f->covers, .off = *off};
   // A run can cover more than was asked for: a walk that is only looking reports one entry even when that entry spans
@@ -517,8 +551,15 @@ static uint64_t pt_table_new(pt_op_t *o, int lv, const uint64_t *image) {
 }
 
 // A huge page or a sparse entry, as a table of the level below saying the same thing entry by entry. The table is
-// complete before the entry above is pointed at it: until that one write the walker sees the old entry, after it the new
+// complete before the entry above is pointed at it: until that write the walker sees the old entry, after it the new
 // table, and both translate every address identically - so nothing outside the range ever changes, not even briefly.
+//
+// At the dual level "that write" is two, and here the order is the reverse of entry_write's. The old entry is decided by
+// its first half - IS_PTE for a page, the big half's sparse marker for a sparse entry - and the new table by its second,
+// the small half's aperture and address. Writing the first half first would clear the old meaning before the new one
+// exists, and for the moment between the two the whole 2 MiB would read as empty to everything still using it. Second
+// half first: while IS_PTE is set the walker ignores it, and for a sparse entry it names a table that is already
+// complete, so the second write only takes away a marker the table has replaced.
 static uint64_t pt_demote(pt_op_t *o, const tinynv_pt_t *pt, uint32_t idx, const uint64_t w[2], int kind) {
   tinynv_mm_t *mm = o->mm;
   int clv = pt->lv + 1, v2 = mm->dev->mmu_ver == 2;
@@ -539,7 +580,11 @@ static uint64_t pt_demote(pt_op_t *o, const tinynv_pt_t *pt, uint32_t idx, const
     if (step == 2) image[i * step + 1] = e[1];
   }
   uint64_t t = pt_table_new(o, clv, image);
-  if (t != TINYNV_BAD_ADDR) tinynv_pt_set_entry(mm, pt, idx, t, 1, 0, 1);
+  if (t == TINYNV_BAD_ADDR) return t;
+  uint64_t p[2], at = entry_addr(mm, pt, idx);
+  encode_entry(mm, pt->lv, t, 1, 0, TINYNV_PTE_KIND_GENERIC, 1, p);
+  if (is_dual(mm, pt->lv)) nv_wr_block(&mm->dev->vram, at + 8, &p[1], 8);
+  nv_wr_block(&mm->dev->vram, at, &p[0], 8);
   return t;
 }
 
@@ -629,14 +674,16 @@ static int pt_apply(pt_op_t *o, uint64_t table, int lv, uint64_t base, uint64_t 
 }
 
 // The invalidate, whether or not the change completed - entries written before a failure are as live as any - and then
-// the retired tables. If the MMU never acknowledged, the walker may still hold them, so they are leaked and the device
-// marked wedged for the reason tinynv_vmap_free gives: memory something may still reach is never handed out again.
+// the retired tables. If the MMU never acknowledged, the walker may still hold them, so they are leaked; and the device
+// is marked wedged whether or not there were any, for the reason tinynv_vmap_free gives: entries were written that the
+// walker may not have seen, so what they pointed at before may still be reachable, and memory something may still
+// reach is never handed out again.
 static int pt_finish(pt_op_t *o, uint64_t root, int rc) {
   tinynv_mm_t *mm = o->mm;
   int inv = mmu_invalidate(mm, root);
   if (inv) {
+    mm->wedged = 1;
     if (o->ndead) {
-      mm->wedged = 1;
       mm->leaked_bytes += (uint64_t)o->ndead * PAGE;
       mm->leaked_n++;
     }

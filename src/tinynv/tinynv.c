@@ -1669,8 +1669,9 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
 // New video memory holds whatever was last there - another context's tensors, a freed context image - and a Vulkan
 // client must never read it. It is cleared through the copy engine, which reaches all of video memory where a write
 // through the window would silently miss everything past it on a small-bar card: the BO is mapped for the moment at a
-// scratch address in the driver's own tree, zeroed, and unmapped again. *leak is set when that last step could not be
-// confirmed, in which case neither the address nor the BO may ever be reused.
+// scratch address in the driver's own tree, zeroed, and unmapped again. *leak is set when the BO may still be reached
+// - the clear failed and the copy engine was not confirmed idle, or the unmap was not confirmed - in which case neither
+// the address nor the BO may ever be reused.
 static int vk_bo_zero(tinynv_device_t d, tinynv_vk_bo_t *bo, int *leak) {
   tinynv_mm_t *mm = &d->gpu.mm;
   *leak = 0;
@@ -1678,8 +1679,18 @@ static int vk_bo_zero(tinynv_device_t d, tinynv_vk_bo_t *bo, int *leak) {
   uint64_t va = tinynv_mm_alloc_va(mm, bo->size, 2ull << 20);
   if (va == TINYNV_BAD_ADDR) return TINYNV_ERR_OOM;
   int rc = tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0) ? TINYNV_ERR_OOM
-           : tinynv_exec_zero(&d->exec, va, bo->size)                                           ? TINYNV_ERR_DRIVER
                                                                                                  : TINYNV_OK;
+  // A clear that failed part way may have left copies queued or running into the BO through va. Until the copy engine
+  // says it is idle neither may be given back - the rule tinynv_free and tinynv_unmap_host_dma keep.
+  if (!rc && tinynv_exec_zero(&d->exec, va, bo->size)) {
+    rc = TINYNV_ERR_DRIVER;
+    if (tinynv_exec_idle(&d->exec)) {
+      *leak = 1;
+      return tinynv_fail("clearing a new %#llx byte Vulkan BO failed and the copy engine did not go idle, so the BO "
+                         "and its scratch address %#llx are LEAKED", (unsigned long long)bo->size,
+                         (unsigned long long)va), TINYNV_ERR_DRIVER;
+    }
+  }
   if (tinynv_mm_unmap_range(mm, mm->root_page_table, va, bo->size, NULL)) {
     *leak = 1;
     return TINYNV_ERR_DRIVER;
@@ -1760,12 +1771,29 @@ tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_ma
   return (tinynv_status_t)rc;
 }
 
+// A channel being closed takes nothing new: its close has already let the lock go to drain, and work submitted or a wait
+// begun now would either be cut off by the destroy or hold it up.
+static int vk_chan_closing(const tinynv_vk_chan_t *ch) {
+  if (!ch->closing) return TINYNV_OK;
+  return tinynv_fail("Vulkan channel %#x is being closed", ch->rm_channel), TINYNV_ERR_INVALID;
+}
+
 tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
+  // Refused before the lock is let go, and latched before it is: a thread already waiting on the channel would
+  // otherwise be joined rather than refused, and one arriving during the drain could add work or a waiter of its own.
+  int rc = vk_chan_closing(chan);
+  if (!rc && chan->busy)
+    rc = (tinynv_fail("Vulkan channel %#x is being waited on by another thread", chan->rm_channel), TINYNV_ERR_INVALID);
+  if (rc) {
+    pthread_mutex_unlock(&g_lock);
+    return (tinynv_status_t)rc;
+  }
+  chan->closing = 1;
   // drain with the lock let go between polls; destroy's own drain then finds nothing left to wait for
   (void)tinynv_vk_chan_sync_internal(chan, 2000, vk_relax, NULL);
-  int rc = tinynv_vk_chan_destroy(chan);
+  rc = tinynv_vk_chan_destroy(chan);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
@@ -1791,8 +1819,8 @@ tinynv_status_t tinynv_vk_sem_read(tinynv_vk_vm_handle_t vm, uint32_t slot, uint
   if (!vm || !val_out) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
   int rc = tinynv_vk_vm_sem_check(vm, slot);
-  pthread_mutex_unlock(&g_lock);
   if (!rc) *val_out = tinynv_vk_vm_sem_read(vm, slot);
+  pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
 
@@ -1810,7 +1838,8 @@ tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_s
                                 const tinynv_vk_sem_op_t *signals, uint32_t nsignals) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
-  int rc = tinynv_vk_chan_submit_internal(chan, waits, nwaits, pushes, npushes, signals, nsignals, vk_relax, NULL);
+  int rc = vk_chan_closing(chan);
+  if (!rc) rc = tinynv_vk_chan_submit_internal(chan, waits, nwaits, pushes, npushes, signals, nsignals, vk_relax, NULL);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
@@ -1818,7 +1847,8 @@ tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_s
 tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
-  int rc = tinynv_vk_chan_sync_internal(chan, timeout_ms, vk_relax, NULL);
+  int rc = vk_chan_closing(chan);
+  if (!rc) rc = tinynv_vk_chan_sync_internal(chan, timeout_ms, vk_relax, NULL);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }

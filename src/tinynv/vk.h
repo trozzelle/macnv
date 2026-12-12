@@ -80,7 +80,8 @@ typedef struct tinynv_vk_vm {
   tinynv_vk_bind_t *binds;
   uint32_t nbinds, capbinds;
 
-  /* Open channels' VA/fence slots (bitmask over TINYNV_VK_MAX_CHANS). The VM refuses to close while any is set. */
+  /* Open channels' VA/fence slots (bitmask over TINYNV_VK_MAX_CHANS). The VM refuses to close while any is set. A
+   * channel GSP-RM would not free keeps its bit for good, since it may still be scheduled on this VM. */
   uint64_t chan_slots;
 } tinynv_vk_vm_t;
 
@@ -139,6 +140,9 @@ typedef struct tinynv_vk_chan {
   /* Waiters that may have dropped the caller's lock (see tinynv_vk_chan_wait_fence); the channel refuses to close
    * while any is inside. */
   uint32_t busy;
+  /* Set by tinynv_vk_chan_close before it lets the lock go to drain: from then on the public submit, sync and close
+   * calls refuse the channel, so nothing new can start on it or wait on it while it is being taken apart. */
+  int closing;
 } tinynv_vk_chan_t;
 
 int tinynv_vk_validate_engines(uint32_t engine_mask);
@@ -172,7 +176,9 @@ int tinynv_vk_vm_map_sparse_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
 int tinynv_vk_vm_unmap_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size);
 
 int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_chan_t **out);
-/* Refuses (TINYNV_ERR_INVALID) while another thread is waiting on the channel. */
+/* Refuses (TINYNV_ERR_INVALID) while another thread is waiting on the channel. Otherwise the channel is gone when this
+ * returns; TINYNV_ERR_DRIVER means GSP-RM would not free it, so everything it may still use - its memory, its mappings
+ * and its slot in the VM - was kept and leaked rather than released. */
 int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan);
 
 /* Called between polls of a fence instead of sleeping, so a caller can drop its lock for the wait: it must sleep

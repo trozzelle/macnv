@@ -239,10 +239,12 @@ const char* tinynv_status_str(tinynv_status_t);
 // tables, semaphore slots or channels ran out, TINYNV_ERR_DRIVER when GSP-RM, the MMU or the engine failed.
 //
 // Lifetimes - every rule is enforced, a call that would break one is refused with TINYNV_ERR_INVALID:
-//   - A VM outlives its channels: tinynv_vk_vm_close refuses while any channel opened on it is still open.
+//   - A VM outlives its channels: tinynv_vk_vm_close refuses while any channel opened on it is still open - or was
+//     closed with TINYNV_ERR_DRIVER, which means GSP-RM would not free it, so it may still run and keeps the VM.
 //   - A BO outlives its mappings: tinynv_vk_vram_free refuses while any VM range maps it. A range stops mapping a BO
 //     when it is unmapped, remapped (BO, sysmem or sparse) or its VM is closed; a partial unmap keeps the rest.
-//   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit.
+//   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit,
+//     and once tinynv_vk_chan_close has begun, submit, sync and close on that channel are refused until it returns.
 //   - Semaphore slots: only slots returned by tinynv_vk_sem_create and not yet destroyed may be read, written,
 //     destroyed, waited on or signalled. The page's last 64 slots are the channels' own fences and are never handed out.
 // New VRAM BOs read as zero.
