@@ -747,6 +747,47 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	free(c);
 }
 
+uint64_t macnvd_cuda_client_id(const struct macnv_client *c)
+{
+	return c ? c->client_id : 0;
+}
+
+int32_t macnvd_cuda_client_peer_pid(const struct macnv_client *c)
+{
+	return c ? c->peer_pid : 0;
+}
+
+bool macnvd_cuda_client_slab_fd_known(struct macnv_client *c, uint32_t slab_id)
+{
+	bool known;
+
+	if (!c || slab_id >= MACNV_MAX_WIRE_SLABS)
+		return false;
+	pthread_mutex_lock(&c->dev->lock);
+	known = (c->sent_slab_mask & (1u << slab_id)) != 0;
+	pthread_mutex_unlock(&c->dev->lock);
+	return known;
+}
+
+void macnvd_cuda_client_note_slab_fd_offered(struct macnv_client *c, uint32_t slab_id)
+{
+	if (!c || slab_id >= MACNV_MAX_WIRE_SLABS)
+		return;
+	pthread_mutex_lock(&c->dev->lock);
+	c->fd_offered_mask |= (uint16_t)(1u << slab_id);
+	pthread_mutex_unlock(&c->dev->lock);
+}
+
+void macnvd_cuda_client_note_slab_fd_sent(struct macnv_client *c, uint32_t slab_id)
+{
+	if (!c || slab_id >= MACNV_MAX_WIRE_SLABS)
+		return;
+	pthread_mutex_lock(&c->dev->lock);
+	c->fd_offered_mask |= (uint16_t)(1u << slab_id);
+	c->sent_slab_mask |= (uint16_t)(1u << slab_id);
+	pthread_mutex_unlock(&c->dev->lock);
+}
+
 /* ------------------------------------------------------------------------- */
 /* CUDA ops (all run under the device lock)                                  */
 /* ------------------------------------------------------------------------- */

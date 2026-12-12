@@ -226,6 +226,20 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 void macnvd_cuda_client_destroy(struct macnv_client *client);
 
 /*
+ * Shared client identity for the other backends of the same connection (macnvd_vk): the
+ * device-unique owner id its pinned memory is allocated under, its peer process (0 when
+ * unknown), and which slab fds the connection has been sent. A slab fd is sent at most once per
+ * connection, whichever backend's reply carries it; note_slab_fd_offered() before a send that
+ * carries one (the slab is then retained after disconnect, as for SLAB_ALLOC) and
+ * note_slab_fd_sent() once that send succeeded.
+ */
+uint64_t macnvd_cuda_client_id(const struct macnv_client *c);
+int32_t macnvd_cuda_client_peer_pid(const struct macnv_client *c);
+bool macnvd_cuda_client_slab_fd_known(struct macnv_client *c, uint32_t slab_id);
+void macnvd_cuda_client_note_slab_fd_offered(struct macnv_client *c, uint32_t slab_id);
+void macnvd_cuda_client_note_slab_fd_sent(struct macnv_client *c, uint32_t slab_id);
+
+/*
  * Release the slabs retained for peer processes that have exited. Also run before SLAB_ALLOC and
  * SLAB_INFO and on client create/destroy. Returns the number of exited processes reaped.
  */

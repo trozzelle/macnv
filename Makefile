@@ -139,6 +139,7 @@ ASAN_TESTS := \
 	$(ASAN_DIR)/test_macnv_metal_ring \
 	$(ASAN_DIR)/test_macnv_power \
 	$(ASAN_DIR)/test_macnvd_cuda \
+	$(ASAN_DIR)/test_macnvd_vk \
 	$(ASAN_DIR)/test_macnv_libcuda \
 	$(ASAN_DIR)/test_macnv_libcudart \
 	$(ASAN_DIR)/test_macnv_libcublas \
@@ -246,7 +247,7 @@ $(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 	$(CXX) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
 endif
 
-$(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
+$(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_vk.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
@@ -257,6 +258,11 @@ $(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $
 $(BUILD_DIR)/test_tinynv_vk_live: tests/test_tinynv_vk_live.c $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(BIN_RPATH) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
+# Live Vulkan daemon gate: a Wire v3 client of a running macnvd (see the test's header).
+$(BUILD_DIR)/test_macnvd_vk_live: tests/test_macnvd_vk_live.c $(LIBWIRE)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
 $(BIN_STAT): $(BUILD_DIR)/src/macnv_stat.o $(LIBWIRE)
 	@mkdir -p $(@D)
@@ -336,6 +342,10 @@ $(ASAN_DIR)/test_macnvd_cuda: tests/test_macnvd_cuda.c $(ASAN_DIR)/src/macnvd_cu
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
+$(ASAN_DIR)/test_macnvd_vk: tests/test_macnvd_vk.c $(ASAN_DIR)/src/macnvd_vk.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
 $(ASAN_DIR)/test_macnv_libcuda: tests/test_macnv_libcuda.c $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
@@ -348,7 +358,7 @@ $(ASAN_DIR)/test_macnv_libcublas: tests/test_macnv_libcublas.c $(ASAN_DIR)/src/l
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
-$(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_wire.o
+$(ASAN_DIR)/test_macnvd_server: tests/test_macnvd_server.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_vk.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
@@ -356,7 +366,7 @@ $(ASAN_DIR)/test_macnv_pci_slab: tests/test_macnv_pci_slab.c $(ASAN_DIR)/src/tin
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
-$(ASAN_DIR)/test_macnv_slabs_e2e: tests/test_macnv_slabs_e2e.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/src/libcudart.o $(ASAN_DIR)/src/cudart_fatbin.o $(ASAN_DIR)/src/cudart_demangle.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
+$(ASAN_DIR)/test_macnv_slabs_e2e: tests/test_macnv_slabs_e2e.c $(ASAN_DIR)/src/macnvd_server.o $(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_vk.o $(ASAN_DIR)/src/macnvd_power.o $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnv_slab_pool.o $(ASAN_DIR)/src/libcudart.o $(ASAN_DIR)/src/cudart_fatbin.o $(ASAN_DIR)/src/cudart_demangle.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/macnv_wire.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) $(DEMANGLE_LIBS) -lpthread $(CXX_STDLIB) -o $@
 

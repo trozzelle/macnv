@@ -1,0 +1,681 @@
+/*
+ * Offline mock drivers for the macnvd Vulkan backend tests: a struct macnvd_vk_ops whose
+ * semaphore pages and GART BOs live in real shared-memory slab files (so a client can map the fd
+ * it is sent and read the semaphores), and the smallest struct macnvd_ops a macnvd_cuda_device
+ * needs, recording slab retention (left out with MVK_NO_CUDA_MOCK). Every live object is
+ * counted so a test can demand zero leaks; a log of driver calls lets it check ordering.
+ * Header-only: include it from one test file per binary.
+ */
+#ifndef MACNVD_VK_MOCK_H
+#define MACNVD_VK_MOCK_H
+
+#include "macnvd_cuda.h"
+#include "macnvd_vk.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define MVK_SLABS 8u
+#define MVK_SLAB_BYTES (1u << 20)
+#define MVK_SEM_SLOTS (MACNV_VK_SEM_PAGE_BYTES / 8u)
+#define MVK_LOG 512
+
+struct mvk_slab {
+	int fd;
+	uint8_t *base;
+	uint64_t next; /* bump allocator */
+};
+
+struct mvk_vm {
+	uint64_t *sem;
+	uint8_t used[MVK_SEM_SLOTS];
+	int nsems, nchans;
+};
+
+struct mvk_gart {
+	uint32_t slab;
+	uint64_t off, size;
+};
+
+struct mvk_call {
+	char op[16];
+	uint64_t va;
+};
+
+struct mvk {
+	struct mvk_slab slabs[MVK_SLABS];
+	int live_vms, live_vram, live_gart, live_chans, live_sems;
+	int kept_sem_pages, forgotten_vram, forgotten_gart;
+	int order_violations;
+	/* failure injection: the next call of that kind fails with this status */
+	int fail_vm_destroy, fail_chan_destroy, fail_map, fail_submit;
+	int submits;
+	uint32_t last_nwaits, last_npushes, last_nsignals;
+	struct macnvd_vk_sem_op last_waits[4], last_signals[4];
+	struct macnv_vk_push last_pushes[4];
+	/* GPU releases of submitted work, written by mvk_gpu_retire() */
+	struct {
+		struct mvk_vm *vm;
+		uint32_t slot;
+		uint64_t value;
+	} gpu[256];
+	int ngpu;
+	struct mvk_call log[MVK_LOG];
+	int nlog;
+};
+
+static struct mvk g_mvk;
+
+static void mvk_log(const char *op, uint64_t va)
+{
+	if (g_mvk.nlog < MVK_LOG) {
+		snprintf(g_mvk.log[g_mvk.nlog].op, sizeof(g_mvk.log[0].op), "%s", op);
+		g_mvk.log[g_mvk.nlog].va = va;
+		g_mvk.nlog++;
+	}
+}
+
+/* Index in the log of the first call op at va (any va when va is UINT64_MAX), or -1. */
+static inline int mvk_find(const char *op, uint64_t va)
+{
+	for (int i = 0; i < g_mvk.nlog; i++) {
+		if (strcmp(g_mvk.log[i].op, op) == 0 && (va == UINT64_MAX || g_mvk.log[i].va == va))
+			return i;
+	}
+	return -1;
+}
+
+static inline int mvk_count(const char *op)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_mvk.nlog; i++)
+		n += strcmp(g_mvk.log[i].op, op) == 0;
+	return n;
+}
+
+static inline void mvk_init(void)
+{
+	memset(&g_mvk, 0, sizeof(g_mvk));
+	for (uint32_t i = 0; i < MVK_SLABS; i++) {
+		char path[] = "/tmp/macnvd-vk-slab-XXXXXX";
+		int fd = mkstemp(path);
+
+		if (fd < 0 || unlink(path) != 0 || ftruncate(fd, MVK_SLAB_BYTES) != 0)
+			abort();
+		g_mvk.slabs[i].fd = fd;
+		g_mvk.slabs[i].base =
+			mmap(NULL, MVK_SLAB_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (g_mvk.slabs[i].base == MAP_FAILED)
+			abort();
+		g_mvk.slabs[i].next = 0x4000; /* offset 0 is never handed out */
+	}
+}
+
+static inline void mvk_fini(void)
+{
+	for (uint32_t i = 0; i < MVK_SLABS; i++) {
+		munmap(g_mvk.slabs[i].base, MVK_SLAB_BYTES);
+		close(g_mvk.slabs[i].fd);
+	}
+}
+
+static inline int mvk_live_total(void)
+{
+	return g_mvk.live_vms + g_mvk.live_vram + g_mvk.live_gart + g_mvk.live_chans +
+	       g_mvk.live_sems;
+}
+
+/* Semaphore pages come from slab owner % 4, GART BOs from 4 + owner % 4. */
+static int mvk_carve(uint32_t slab, uint64_t size, struct macnvd_vk_mem *out)
+{
+	struct mvk_slab *s = &g_mvk.slabs[slab];
+	uint64_t sz = (size + 0x3fffu) & ~0x3fffull;
+
+	if (sz > MVK_SLAB_BYTES - s->next)
+		return -MACNV_LX_ENOMEM;
+	memset(out, 0, sizeof(*out));
+	out->slab_id = slab;
+	out->shm_fd = s->fd;
+	out->slab_total_size = MVK_SLAB_BYTES;
+	out->slab_offset = s->next;
+	out->size = sz;
+	memset(s->base + s->next, 0, sz);
+	s->next += sz;
+	return 0;
+}
+
+static int mvk_get_info(void *ctx, struct macnv_vk_info_resp *out)
+{
+	(void)ctx;
+	memset(out, 0, sizeof(*out));
+	out->pci_vendor_id = 0x10de;
+	out->pci_device_id = 0x2204;
+	out->class_gpfifo = 0xc56f;
+	out->class_3d = 0xc797;
+	out->class_compute = 0xc7c0;
+	out->class_copy = 0xc7b5;
+	out->class_2d = 0x902d;
+	out->class_i2m = 0xa140;
+	out->gpc_count = 7;
+	out->tpc_count = 41;
+	out->mp_per_tpc = 2;
+	out->sm_version = 0x806;
+	out->max_push = 1020;
+	out->sem_slots = MVK_SEM_SLOTS;
+	out->vram_total_bytes = 24ull << 30;
+	out->va_start = 4ull << 20;
+	out->va_end = 1ull << 39;
+	out->sem_va = 1ull << 39;
+	snprintf(out->chip_name, sizeof(out->chip_name), "GA102");
+	snprintf(out->device_name, sizeof(out->device_name), "Mock RTX 3090");
+	return 0;
+}
+
+static int mvk_timestamp(void *ctx, uint64_t *ns)
+{
+	(void)ctx;
+	*ns = 123456789ull;
+	return 0;
+}
+
+static int mvk_vm_create(void *ctx, uint64_t owner, int32_t pid, void **vm_out,
+                         struct macnvd_vk_mem *sem)
+{
+	(void)ctx;
+	(void)pid;
+	struct mvk_vm *vm = calloc(1, sizeof(*vm));
+	int rc = mvk_carve((uint32_t)(owner % 4u), MACNV_VK_SEM_PAGE_BYTES, sem);
+
+	if (!vm || rc != 0) {
+		free(vm);
+		return rc ? rc : -MACNV_LX_ENOMEM;
+	}
+	vm->sem = (uint64_t *)(g_mvk.slabs[sem->slab_id].base + sem->slab_offset);
+	*vm_out = vm;
+	g_mvk.live_vms++;
+	mvk_log("vm_create", 0);
+	return 0;
+}
+
+static int mvk_vm_destroy(void *ctx, void *p)
+{
+	struct mvk_vm *vm = p;
+	int rc = g_mvk.fail_vm_destroy;
+
+	(void)ctx;
+	if (vm->nsems)
+		g_mvk.order_violations++; /* syncs go before their VM */
+	g_mvk.fail_vm_destroy = 0;
+	if (vm->nchans && !rc)
+		rc = -MACNV_LX_EINVAL; /* a channel that was not freed keeps its VM, as in libtinynv */
+	if (rc)
+		g_mvk.kept_sem_pages++;
+	g_mvk.live_vms--;
+	mvk_log("vm_destroy", 0);
+	/* work the VM's channels left unretired goes with it */
+	int n = 0;
+	for (int i = 0; i < g_mvk.ngpu; i++) {
+		if (g_mvk.gpu[i].vm != vm)
+			g_mvk.gpu[n++] = g_mvk.gpu[i];
+	}
+	g_mvk.ngpu = n;
+	free(vm);
+	return rc;
+}
+
+static int mvk_sem_alloc(void *ctx, void *p, uint64_t initial, uint32_t *slot)
+{
+	struct mvk_vm *vm = p;
+
+	(void)ctx;
+	for (uint32_t i = 0; i < MVK_SEM_SLOTS; i++) {
+		if (!vm->used[i]) {
+			vm->used[i] = 1;
+			vm->sem[i] = initial;
+			*slot = i;
+			vm->nsems++;
+			g_mvk.live_sems++;
+			return 0;
+		}
+	}
+	return -MACNV_LX_ENOMEM;
+}
+
+static int mvk_sem_free(void *ctx, void *p, uint32_t slot)
+{
+	struct mvk_vm *vm = p;
+
+	(void)ctx;
+	if (slot >= MVK_SEM_SLOTS || !vm->used[slot])
+		return -MACNV_LX_EINVAL;
+	vm->used[slot] = 0;
+	vm->nsems--;
+	g_mvk.live_sems--;
+	mvk_log("sem_free", slot);
+	return 0;
+}
+
+static int mvk_sem_read(void *ctx, void *p, uint32_t slot, uint64_t *v)
+{
+	struct mvk_vm *vm = p;
+
+	(void)ctx;
+	if (slot >= MVK_SEM_SLOTS || !vm->used[slot])
+		return -MACNV_LX_EINVAL;
+	*v = __atomic_load_n(&vm->sem[slot], __ATOMIC_ACQUIRE);
+	return 0;
+}
+
+static int mvk_sem_write(void *ctx, void *p, uint32_t slot, uint64_t v)
+{
+	struct mvk_vm *vm = p;
+
+	(void)ctx;
+	if (slot >= MVK_SEM_SLOTS || !vm->used[slot])
+		return -MACNV_LX_EINVAL;
+	__atomic_store_n(&vm->sem[slot], v, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int mvk_vram_alloc(void *ctx, uint64_t size, uint64_t align, void **bo, uint64_t *sz)
+{
+	const uint64_t a = align > 4096u ? align : 4096u;
+	uint64_t *rec = malloc(sizeof(*rec));
+
+	(void)ctx;
+	if (!rec)
+		return -MACNV_LX_ENOMEM;
+	*rec = (size + a - 1u) & ~(a - 1u);
+	*sz = *rec;
+	*bo = rec;
+	g_mvk.live_vram++;
+	return 0;
+}
+
+static int mvk_vram_free(void *ctx, void *bo)
+{
+	(void)ctx;
+	free(bo);
+	g_mvk.live_vram--;
+	mvk_log("vram_free", 0);
+	return 0;
+}
+
+static void mvk_vram_forget(void *ctx, void *bo)
+{
+	(void)ctx;
+	free(bo);
+	g_mvk.live_vram--;
+	g_mvk.forgotten_vram++;
+}
+
+static int mvk_gart_alloc(void *ctx, uint64_t owner, int32_t pid, uint64_t size,
+                          struct macnvd_vk_mem *out)
+{
+	struct mvk_gart *g = malloc(sizeof(*g));
+	int rc;
+
+	(void)ctx;
+	(void)pid;
+	if (!g)
+		return -MACNV_LX_ENOMEM;
+	if ((rc = mvk_carve(4u + (uint32_t)(owner % 4u), size, out)) != 0) {
+		free(g);
+		return rc;
+	}
+	g->slab = out->slab_id;
+	g->off = out->slab_offset;
+	g->size = out->size;
+	out->drv = g;
+	g_mvk.live_gart++;
+	return 0;
+}
+
+static int mvk_gart_free(void *ctx, void *drv)
+{
+	(void)ctx;
+	free(drv);
+	g_mvk.live_gart--;
+	mvk_log("gart_free", 0);
+	return 0;
+}
+
+static void mvk_gart_forget(void *ctx, void *drv)
+{
+	(void)ctx;
+	free(drv);
+	g_mvk.live_gart--;
+	g_mvk.forgotten_gart++;
+}
+
+static int mvk_take_fail_map(void)
+{
+	int rc = g_mvk.fail_map;
+
+	g_mvk.fail_map = 0;
+	return rc;
+}
+
+static int mvk_map_vram(void *ctx, void *vm, uint64_t va, uint64_t size, void *bo, uint64_t off,
+                        uint8_t kind)
+{
+	(void)ctx;
+	(void)vm;
+	(void)size;
+	(void)bo;
+	(void)off;
+	(void)kind;
+	mvk_log("map_vram", va);
+	return mvk_take_fail_map();
+}
+
+static int mvk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void *drv, uint64_t off,
+                        uint8_t kind)
+{
+	const struct mvk_gart *g = drv;
+
+	(void)ctx;
+	(void)vm;
+	(void)kind;
+	if (off > g->size || size > g->size - off)
+		return -MACNV_LX_EINVAL;
+	mvk_log("map_gart", va);
+	return mvk_take_fail_map();
+}
+
+static int mvk_map_sparse(void *ctx, void *vm, uint64_t va, uint64_t size)
+{
+	(void)ctx;
+	(void)vm;
+	(void)size;
+	mvk_log("map_sparse", va);
+	return mvk_take_fail_map();
+}
+
+static int mvk_unmap(void *ctx, void *vm, uint64_t va, uint64_t size)
+{
+	(void)ctx;
+	(void)vm;
+	(void)size;
+	mvk_log("unmap", va);
+	return mvk_take_fail_map();
+}
+
+struct mvk_chan {
+	struct mvk_vm *vm;
+};
+
+static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
+{
+	struct mvk_chan *ch = malloc(sizeof(*ch));
+
+	(void)ctx;
+	(void)mask;
+	if (!ch)
+		return -MACNV_LX_ENOMEM;
+	ch->vm = vm;
+	ch->vm->nchans++;
+	*out = ch;
+	g_mvk.live_chans++;
+	return 0;
+}
+
+static int mvk_chan_destroy(void *ctx, void *p)
+{
+	struct mvk_chan *ch = p;
+	int rc = g_mvk.fail_chan_destroy;
+
+	(void)ctx;
+	g_mvk.fail_chan_destroy = 0;
+	/* one GSP-RM would not free keeps its VM, as libtinynv does */
+	if (!rc)
+		ch->vm->nchans--;
+	free(ch);
+	g_mvk.live_chans--;
+	mvk_log("chan_destroy", 0);
+	return rc;
+}
+
+static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
+                      const struct macnv_vk_push *pushes, uint32_t npushes,
+                      const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
+{
+	struct mvk_chan *ch = p;
+	int rc = g_mvk.fail_submit;
+
+	(void)ctx;
+	g_mvk.fail_submit = 0;
+	if (rc)
+		return rc;
+	g_mvk.submits++;
+	g_mvk.last_nwaits = nwaits;
+	g_mvk.last_npushes = npushes;
+	g_mvk.last_nsignals = nsignals;
+	for (uint32_t i = 0; i < nwaits && i < 4u; i++)
+		g_mvk.last_waits[i] = waits[i];
+	for (uint32_t i = 0; i < npushes && i < 4u; i++)
+		g_mvk.last_pushes[i] = pushes[i];
+	for (uint32_t i = 0; i < nsignals && i < 4u; i++)
+		g_mvk.last_signals[i] = signals[i];
+	for (uint32_t i = 0; i < nsignals && g_mvk.ngpu < 256; i++) {
+		g_mvk.gpu[g_mvk.ngpu].vm = ch->vm;
+		g_mvk.gpu[g_mvk.ngpu].slot = signals[i].slot;
+		g_mvk.gpu[g_mvk.ngpu].value = signals[i].value;
+		g_mvk.ngpu++;
+	}
+	return 0;
+}
+
+/* The GPU finishes everything submitted: its signals land in the semaphore pages. */
+static inline void mvk_gpu_retire(void)
+{
+	for (int i = 0; i < g_mvk.ngpu; i++)
+		__atomic_store_n(&g_mvk.gpu[i].vm->sem[g_mvk.gpu[i].slot], g_mvk.gpu[i].value,
+		                 __ATOMIC_RELEASE);
+	g_mvk.ngpu = 0;
+}
+
+static const struct macnvd_vk_ops g_mvk_ops = {
+	.ctx = &g_mvk,
+	.get_info = mvk_get_info,
+	.timestamp = mvk_timestamp,
+	.vm_create = mvk_vm_create,
+	.vm_destroy = mvk_vm_destroy,
+	.sem_alloc = mvk_sem_alloc,
+	.sem_free = mvk_sem_free,
+	.sem_read = mvk_sem_read,
+	.sem_write = mvk_sem_write,
+	.vram_alloc = mvk_vram_alloc,
+	.vram_free = mvk_vram_free,
+	.vram_forget = mvk_vram_forget,
+	.gart_alloc = mvk_gart_alloc,
+	.gart_free = mvk_gart_free,
+	.gart_forget = mvk_gart_forget,
+	.map_vram = mvk_map_vram,
+	.map_gart = mvk_map_gart,
+	.map_sparse = mvk_map_sparse,
+	.unmap = mvk_unmap,
+	.chan_create = mvk_chan_create,
+	.chan_destroy = mvk_chan_destroy,
+	.submit = mvk_submit,
+};
+
+/* ------------------------------------------------------------------------- */
+/* The smallest CUDA driver a macnvd_cuda_device runs on                     */
+/* ------------------------------------------------------------------------- */
+
+/* A test with a CUDA mock of its own defines MVK_NO_CUDA_MOCK. */
+#ifndef MVK_NO_CUDA_MOCK
+
+static struct {
+	int retained, released, released_retained;
+	int32_t last_retain_pid;
+} g_mcu;
+
+static int mcu_init(void *ctx, const struct macnvd_cuda_config *cfg,
+                    struct macnv_cuda_info_resp *info, char *chip, size_t chip_sz)
+{
+	(void)ctx;
+	(void)cfg;
+	info->vendor_id = 0x10de;
+	info->device_id = 0x2204;
+	snprintf(chip, chip_sz, "GA102");
+	return 0;
+}
+
+static int mcu_get_props(void *ctx, struct macnv_cuda_info_resp *out)
+{
+	(void)ctx;
+	out->cc_major = 8;
+	out->cc_minor = 6;
+	out->sm_count = 82;
+	snprintf(out->name, sizeof(out->name), "Mock RTX 3090");
+	return 0;
+}
+
+static int mcu_mem_info(void *ctx, uint64_t *f, uint64_t *t)
+{
+	(void)ctx;
+	*f = *t = 24ull << 30;
+	return 0;
+}
+
+static int mcu_malloc(void *ctx, size_t n, uint64_t *out)
+{
+	(void)ctx;
+	(void)n;
+	*out = 0x100000000ull;
+	return 0;
+}
+
+static int mcu_free(void *ctx, uint64_t p)
+{
+	(void)ctx;
+	(void)p;
+	return 0;
+}
+
+static int mcu_htod(void *ctx, void *s, uint64_t d, const void *src, size_t n)
+{
+	(void)ctx, (void)s, (void)d, (void)src, (void)n;
+	return 0;
+}
+
+static int mcu_dtoh(void *ctx, void *s, void *dst, uint64_t src, size_t n)
+{
+	(void)ctx, (void)s, (void)dst, (void)src, (void)n;
+	return 0;
+}
+
+static int mcu_dtod(void *ctx, void *s, uint64_t d, uint64_t src, size_t n)
+{
+	(void)ctx, (void)s, (void)d, (void)src, (void)n;
+	return 0;
+}
+
+static int mcu_memset(void *ctx, void *s, uint64_t d, uint32_t v, size_t n)
+{
+	(void)ctx, (void)s, (void)d, (void)v, (void)n;
+	return 0;
+}
+
+static int mcu_mod_load(void *ctx, const void *img, size_t len, void **out)
+{
+	(void)ctx, (void)img, (void)len;
+	*out = &g_mcu;
+	return 0;
+}
+
+static int mcu_mod_unload(void *ctx, void *m)
+{
+	(void)ctx, (void)m;
+	return 0;
+}
+
+static int mcu_get_kernel(void *ctx, void *m, const char *name, void **k,
+                          struct macnv_cuda_get_kernel_resp *info)
+{
+	(void)ctx, (void)m, (void)name, (void)info;
+	*k = &g_mcu;
+	return 0;
+}
+
+static int mcu_launch(void *ctx, void *s, void *k, uint32_t gx, uint32_t gy, uint32_t gz,
+                      uint32_t bx, uint32_t by, uint32_t bz, uint32_t sm, const void *p,
+                      size_t plen)
+{
+	(void)ctx, (void)s, (void)k, (void)gx, (void)gy, (void)gz, (void)bx, (void)by, (void)bz;
+	(void)sm, (void)p, (void)plen;
+	return 0;
+}
+
+static int mcu_create(void *ctx, uint32_t fl, void **out)
+{
+	(void)ctx, (void)fl;
+	*out = &g_mcu;
+	return 0;
+}
+
+static int mcu_handle(void *ctx, void *h)
+{
+	(void)ctx, (void)h;
+	return 0;
+}
+
+static int mcu_record(void *ctx, void *e, void *s)
+{
+	(void)ctx, (void)e, (void)s;
+	return 0;
+}
+
+static void mcu_release_owner(void *ctx, uint64_t owner)
+{
+	(void)ctx, (void)owner;
+	g_mcu.released++;
+}
+
+static void mcu_retain_owner(void *ctx, uint64_t owner, int32_t pid)
+{
+	(void)ctx, (void)owner;
+	g_mcu.retained++;
+	g_mcu.last_retain_pid = pid;
+}
+
+static void mcu_release_retained(void *ctx, int32_t pid)
+{
+	(void)ctx, (void)pid;
+	g_mcu.released_retained++;
+}
+
+static const struct macnvd_ops g_mcu_ops = {
+	.init = mcu_init,
+	.get_props = mcu_get_props,
+	.mem_info = mcu_mem_info,
+	.malloc_dev = mcu_malloc,
+	.free_dev = mcu_free,
+	.memcpy_htod = mcu_htod,
+	.memcpy_dtoh = mcu_dtoh,
+	.memcpy_dtod = mcu_dtod,
+	.memset_dev = mcu_memset,
+	.module_load = mcu_mod_load,
+	.module_unload = mcu_mod_unload,
+	.get_kernel = mcu_get_kernel,
+	.launch = mcu_launch,
+	.stream_create = mcu_create,
+	.stream_destroy = mcu_handle,
+	.stream_sync = mcu_handle,
+	.event_create = mcu_create,
+	.event_destroy = mcu_handle,
+	.event_record = mcu_record,
+	.event_sync = mcu_handle,
+	.slab_release_owner = mcu_release_owner,
+	.slab_retain_owner = mcu_retain_owner,
+	.slab_release_retained = mcu_release_retained,
+};
+#endif /* MVK_NO_CUDA_MOCK */
+
+#endif /* MACNVD_VK_MOCK_H */
