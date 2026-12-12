@@ -621,11 +621,14 @@ assert_empty_dir "failing link removes its temporary objects" "$LINK_TMP"
 
 # --dry-run in link, -dlink and CMakeCUDACompilerId modes prints commands without running them.
 : > "$LINK_LOG"
-got="$("${link_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 -DLINKFLAG=1 \
+got="$("${link_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 -DLINKFLAG=1 -DSRC=foo.c \
+  -Xlinker -rpath -Xlinker @loader_path/../lib \
   "$LINK_PROJ/kernel.cu" "$LINK_OBJ" -o "$TMP_ROOT/link/dry-app")"
 assert_contains "link dry-run prints the device pass" "$got" "[device] "
 assert_contains "link dry-run prints the host pass" "$got" "[host] "
 assert_contains "link dry-run forwards compile flags" "$got" "-DLINKFLAG=1"
+assert_contains "link dry-run forwards -DSRC=foo.c flag" "$got" "-DSRC=foo.c"
+assert_contains "link dry-run preserves @loader_path linker arg" "$got" "@loader_path/../lib"
 assert_contains "link dry-run prints the link" "$got" "[link] $LINK_CXX"
 assert_contains "link dry-run links object inputs" "$got" "$LINK_OBJ"
 assert_eq "link dry-run runs no compiler" "$(cat "$LINK_LOG")" ""

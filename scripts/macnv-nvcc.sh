@@ -505,6 +505,9 @@ is_link_only_arg() {
     -L|-L*|-l|-l*|-Xlinker|-Xlinker=*|-framework|-Wl,*|-F*|-ccbin|-ccbin=*|--compiler-bindir|--compiler-bindir=*)
       return 0
       ;;
+    -*)
+      return 1
+      ;;
     *.o|*.a|*.dylib|*.so|*.cu|*.hip|*.c|*.cc|*.cpp)
       return 0
       ;;
@@ -677,7 +680,11 @@ for _raw_arg in "$@"; do
       expand_options_file "${_raw_arg#*=}"
       ;;
     @*)
-      expand_options_file "${_raw_arg#@}"
+      if [[ -f "${_raw_arg#@}" ]]; then
+        expand_options_file "${_raw_arg#@}"
+      else
+        expanded_args+=("$_raw_arg")
+      fi
       ;;
     *)
       expanded_args+=("$_raw_arg")
