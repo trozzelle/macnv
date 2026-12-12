@@ -5,13 +5,15 @@
  *   - Exclusive O_CLOEXEC | O_NOFOLLOW flock lockfile
  *   - 0600 AF_UNIX listen socket + getpeereid() same-UID check; the peer PID
  *     (LOCAL_PEERPID / SO_PEERCRED) keeps its delivered slabs retained until it exits
- *   - Up to 128 concurrent clients multiplexed with poll()
+ *   - Up to 128 concurrent clients multiplexed with poll(); Vulkan waits and queued binds
+ *     are advanced between requests, never blocking the loop
  *   - Self-pipe wakeup for clean SIGINT/SIGTERM GSP unload
  */
 #ifndef MACNVD_SERVER_H
 #define MACNVD_SERVER_H
 
 #include "macnvd_cuda.h"
+#include "macnvd_vk.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -27,6 +29,9 @@ struct macnvd_server_config {
 	int preacquired_lock_fd; /* >= 0 transfers an already-locked fd; -1 acquires lock_path */
 	bool install_signal_handlers;
 	int stop_pipe_rd_fd; /* optional caller-owned wakeup pipe (-1 if unused) */
+	/* Serves the Vulkan opcodes 0x001..0x00F when set (else they fail with -ENOTTY). Built over
+	 * the same CUDA device; the caller destroys it after the server. */
+	struct macnvd_vk_device *vk;
 };
 
 struct macnvd_server;

@@ -20,17 +20,20 @@
 /* Per-VM GPU virtual address layout: the client owns [VA_START, VA_END); everything from VA_END up is the driver's. */
 #define TINYNV_VK_VA_START       (4ull << 20)
 #define TINYNV_VK_VA_END         (1ull << 39)
+/* The client semaphore page: every one of its 64-bit slots is the client's. */
 #define TINYNV_VK_SEM_PAGE_BYTES (16u * 1024u)
 #define TINYNV_VK_SEM_SLOTS      (TINYNV_VK_SEM_PAGE_BYTES / 8u)
 #define TINYNV_VK_SEM_VA         (1ull << 39)
-#define TINYNV_VK_CHAN_VA_BASE   ((1ull << 39) + (1ull << 20))
-#define TINYNV_VK_CHAN_VA_STRIDE (64ull << 20)
-#define TINYNV_VK_MAX_CHANS      64u
-/* The last TINYNV_VK_MAX_CHANS semaphore slots are the channels' own fences, one per channel slot. A client can neither
- * allocate, free, read, write, wait on nor signal them through this API: a fence the client could move would let a
- * sync return while the engine is still fetching the scratch batches it guards. */
-#define TINYNV_VK_USER_SEM_SLOTS (TINYNV_VK_SEM_SLOTS - TINYNV_VK_MAX_CHANS)
-#define TINYNV_VK_FENCE_SLOT(chan_slot) (TINYNV_VK_USER_SEM_SLOTS + (chan_slot))
+/* The channels' own fences, one 64-bit slot per channel slot, on a page of their own the driver allocates and never
+ * shares. A client can neither read, write, wait on nor signal them: a fence the client could move would let a sync
+ * return while the engine is still fetching the scratch batches it guards. The page is mapped at FENCE_VA, inside a
+ * reserved FENCE_VA_BYTES window (the host page it comes from may be larger than the fences need). */
+#define TINYNV_VK_FENCE_PAGE_BYTES 4096u
+#define TINYNV_VK_FENCE_VA         (TINYNV_VK_SEM_VA + TINYNV_VK_SEM_PAGE_BYTES)
+#define TINYNV_VK_FENCE_VA_BYTES   (64ull << 10)
+#define TINYNV_VK_CHAN_VA_BASE     ((1ull << 39) + (1ull << 20))
+#define TINYNV_VK_CHAN_VA_STRIDE   (64ull << 20)
+#define TINYNV_VK_MAX_CHANS        64u
 /* The graphics engine's global context buffers, mapped into every VM above the channel slices (see vk.c). */
 #define TINYNV_VK_GLOBAL_CTX_VA    ((1ull << 39) + (8ull << 30))
 #define TINYNV_VK_GLOBAL_CTX_BYTES (4ull << 30)
@@ -45,12 +48,18 @@ _Static_assert(TINYNV_VK_SEM_VA >= TINYNV_VK_VA_END, "the semaphore page must si
 _Static_assert(TINYNV_VK_CHAN_VA_BASE + (uint64_t)TINYNV_VK_MAX_CHANS * TINYNV_VK_CHAN_VA_STRIDE <=
                    TINYNV_VK_GLOBAL_CTX_VA,
                "the global context buffers must sit above every channel slice");
-_Static_assert(TINYNV_VK_USER_SEM_SLOTS % 64u == 0, "client semaphore slots are allocated a 64-bit word at a time");
+_Static_assert(TINYNV_VK_SEM_SLOTS % 64u == 0, "client semaphore slots are allocated a 64-bit word at a time");
+_Static_assert(TINYNV_VK_MAX_CHANS * 8u <= TINYNV_VK_FENCE_PAGE_BYTES, "every channel's fence fits the fence page");
+_Static_assert(TINYNV_VK_FENCE_VA + TINYNV_VK_FENCE_VA_BYTES <= TINYNV_VK_CHAN_VA_BASE,
+               "the fence page window must sit below the channel slices");
 
-/* One client range backed by a BO, so the BO cannot be freed while any VM can still reach it. */
-typedef struct {
+/* One client range backed by a BO, so the BO cannot be freed while any VM can still reach it: a node of the VM's AVL
+ * tree of such ranges, ordered by va (they never overlap), so recording a change costs O(log n) whatever the VM holds. */
+typedef struct tinynv_vk_bind {
   uint64_t va, size;
   struct tinynv_vk_bo *bo;
+  struct tinynv_vk_bind *kid[2];
+  int height;
 } tinynv_vk_bind_t;
 
 typedef struct tinynv_vk_vm {
@@ -66,23 +75,34 @@ typedef struct tinynv_vk_vm {
   uint32_t rm_virtmem;
   uint32_t rm_vaspace;
 
-  /* 16 KiB host-DMA shared semaphore page mapped at TINYNV_VK_SEM_VA. */
+  /* The 16 KiB client semaphore page mapped at TINYNV_VK_SEM_VA: the VM's own host-DMA page (sem_dma), or one the
+   * caller owns (sem_external), which the VM maps but never frees. sem_mapped is set once mapping it has begun, so a
+   * VM whose creation failed before that can say the GPU never had the page. */
   tinynv_dma_t sem_dma;
+  int sem_external;
+  int sem_mapped;
   uint64_t *sem_cpu;
-  uint64_t sem_used[TINYNV_VK_USER_SEM_SLOTS / 64u];
+  uint64_t sem_used[TINYNV_VK_SEM_SLOTS / 64u];
+
+  /* The channels' fence page, mapped at TINYNV_VK_FENCE_VA; always the VM's own, never handed to a client. */
+  tinynv_dma_t fence_dma;
+  uint64_t *fence_cpu;
 
   /* The boot's global GR context buffers, mapped (not owned) at TINYNV_VK_GLOBAL_CTX_VA and up. */
   uint16_t gctx_id[TINYNV_VK_GLOBAL_CTX_MAX];
   uint64_t gctx_va[TINYNV_VK_GLOBAL_CTX_MAX];
   uint32_t ngctx;
 
-  /* Client ranges backed by BOs, non-overlapping, unordered. */
-  tinynv_vk_bind_t *binds;
-  uint32_t nbinds, capbinds;
+  /* Client ranges backed by BOs (the tree's root, nbinds nodes), and nodes reserved for the change being made (linked
+   * through kid[0]). */
+  tinynv_vk_bind_t *binds, *spare;
+  uint32_t nbinds, nspare;
 
-  /* Open channels' VA/fence slots (bitmask over TINYNV_VK_MAX_CHANS). The VM refuses to close while any is set. A
-   * channel GSP-RM would not free keeps its bit for good, since it may still be scheduled on this VM. */
+  /* Open channels' VA/fence slots (bitmask over TINYNV_VK_MAX_CHANS); the VM refuses to close while any is set. A
+   * channel GSP-RM would not free moves to leaked_chan_slots for good: it may still be scheduled on this VM, so the slot
+   * is never reused and the VM can only be given up (tinynv_vk_vm_destroy), never released. */
   uint64_t chan_slots;
+  uint64_t leaked_chan_slots;
 } tinynv_vk_vm_t;
 
 typedef struct tinynv_vk_bo {
@@ -138,7 +158,7 @@ typedef struct tinynv_vk_chan {
   uint32_t token;
   uint32_t entries;
   uint64_t put;
-  uint32_t fence_slot; /* TINYNV_VK_FENCE_SLOT(slot) */
+  uint32_t fence_slot; /* == slot: this channel's 64-bit fence on the VM's fence page */
   uint64_t fence_seq;
   /* Waiters that may have dropped the caller's lock (see tinynv_vk_chan_wait_fence); the channel refuses to close
    * while any is inside. */
@@ -150,20 +170,34 @@ typedef struct tinynv_vk_chan {
 
 int tinynv_vk_validate_engines(uint32_t engine_mask);
 
-int tinynv_vk_vm_create(tinynv_gpu_t *g, tinynv_vk_vm_t **out);
-/* Refuses (TINYNV_ERR_INVALID) while a channel is open. TINYNV_ERR_DRIVER means the VM is gone but the MMU did not
- * confirm its tear-down, so what it mapped was leaked rather than released. */
+/* A VM whose client semaphore page is its own (sem_cpu NULL) or the caller's: sem_cpu and n_4k_pages 4 KiB pages at
+ * sem_iova_4k, TINYNV_VK_SEM_PAGE_BYTES in all. The caller keeps such a page allocated - and where the GPU can reach
+ * it - until tinynv_vk_vm_destroy returns TINYNV_OK. When this call fails, *sem_quarantined_out (may be NULL) is set
+ * only if the caller's page was mapped and the tear-down of the half-made VM was not confirmed: the GPU may then still
+ * reach the page, which must never be reused. Otherwise the page is the caller's again. */
+int tinynv_vk_vm_create(tinynv_gpu_t *g, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages,
+                        tinynv_vk_vm_t **out, int *sem_quarantined_out);
+/* Refuses (TINYNV_ERR_INVALID) while a channel is open. TINYNV_ERR_DRIVER means the VM is gone but what it mapped was
+ * leaked rather than released: the MMU did not confirm its tear-down, or a channel GSP-RM would not free may still be
+ * scheduled on it (leaked_chan_slots). Either way the semaphore page may still be reached and is never reused. */
 int tinynv_vk_vm_destroy(tinynv_vk_vm_t *vm);
+/* The part of tinynv_vk_vm_create after the GSP-RM objects: give the VM its semaphore page (as there) and its fence
+ * page, and map both. On failure tinynv_vk_vm_destroy takes back whatever was set up. */
+int tinynv_vk_vm_map_sem_pages(tinynv_vk_vm_t *vm, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages);
 
-/* Client semaphore slots, [0, TINYNV_VK_USER_SEM_SLOTS). */
+/* Client semaphore slots, [0, TINYNV_VK_SEM_SLOTS). */
 int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *slot_out);
 int tinynv_vk_vm_sem_free(tinynv_vk_vm_t *vm, uint32_t slot);
 /* Is `slot` a client slot that is currently allocated? */
 int tinynv_vk_vm_sem_check(const tinynv_vk_vm_t *vm, uint32_t slot);
 uint64_t tinynv_vk_vm_sem_va(const tinynv_vk_vm_t *vm, uint32_t slot);
-/* Raw access to any slot of the page, fences included; the public API checks with tinynv_vk_vm_sem_check first. */
+/* Raw access to any slot of the page; the public API checks with tinynv_vk_vm_sem_check first. */
 uint64_t tinynv_vk_vm_sem_read(const tinynv_vk_vm_t *vm, uint32_t slot);
 void tinynv_vk_vm_sem_write(const tinynv_vk_vm_t *vm, uint32_t slot, uint64_t val);
+/* A channel slot's fence on the fence page. */
+uint64_t tinynv_vk_vm_fence_va(uint32_t chan_slot);
+uint64_t tinynv_vk_vm_fence_read(const tinynv_vk_vm_t *vm, uint32_t chan_slot);
+void tinynv_vk_vm_fence_write(const tinynv_vk_vm_t *vm, uint32_t chan_slot, uint64_t val);
 
 int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk_bo_t **out);
 /* Refuses (TINYNV_ERR_INVALID) while any VM still maps the BO. TINYNV_ERR_DRIVER means the BO was leaked by a map
@@ -197,19 +231,24 @@ typedef void (*tinynv_vk_relax_fn)(void *arg);
 
 int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_chan_t **out);
 /* Refuses (TINYNV_ERR_INVALID) while another thread is waiting on the channel. Otherwise it drains submitted work for up
- * to 2 s, calling `relax` between polls, and the channel is gone when this returns; TINYNV_ERR_DRIVER means GSP-RM
- * would not free it, so everything it may still use - its memory, its mappings and its slot in the VM - was kept and
- * leaked rather than released. */
-int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan, tinynv_vk_relax_fn relax, void *arg);
+ * to drain_ms (0: not at all), calling `relax` between polls, and the channel is gone when this returns. The drain is
+ * a courtesy, not what makes the release safe: TINYNV_ERR_DRIVER means GSP-RM would not free the channel, so
+ * everything it may still use - its memory, its mappings and its slot in the VM - was kept and leaked rather than
+ * released, and its VM can no longer be released either. */
+int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan, int drain_ms, tinynv_vk_relax_fn relax, void *arg);
+/* Whether everything submitted to the channel has retired. Never waits. */
+int tinynv_vk_chan_idle(const tinynv_vk_chan_t *chan);
 
 /* Wait until the channel's fence reaches `target` (0: nothing to wait for). */
 int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *chan, uint64_t target, int timeout_ms,
                               tinynv_vk_relax_fn relax, void *arg);
 int tinynv_vk_chan_sync_internal(tinynv_vk_chan_t *chan, int timeout_ms, tinynv_vk_relax_fn relax,
                                  void *arg);
+/* When the ring or the scratch buffer has no room until earlier work retires, waits for it (up to 2 s, through `relax`)
+ * or, with nowait, submits nothing and returns TINYNV_ERR_NOT_READY at once. */
 int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *chan, const tinynv_vk_sem_op_t *waits,
                                    uint32_t nwaits, const tinynv_vk_push_t *pushes,
                                    uint32_t npushes, const tinynv_vk_sem_op_t *signals,
-                                   uint32_t nsignals, tinynv_vk_relax_fn relax, void *arg);
+                                   uint32_t nsignals, int nowait, tinynv_vk_relax_fn relax, void *arg);
 
 #endif

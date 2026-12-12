@@ -689,8 +689,9 @@ static int pt_finish(pt_op_t *o, uint64_t root, int rc) {
     }
   } else {
     for (size_t i = 0; i < o->ndead; i++) tinynv_mm_pfree(mm, o->dead[i]);
-    if (o->budget) o->budget->tables -= o->ndead < o->budget->tables ? o->ndead : o->budget->tables;
   }
+  // Retired tables have left the tree either way. Leaked ones were counted above, not again at VM teardown.
+  if (o->budget) o->budget->tables -= o->ndead < o->budget->tables ? o->ndead : o->budget->tables;
   free(o->dead);
   return rc ? rc : inv ? -1 : 0;
 }

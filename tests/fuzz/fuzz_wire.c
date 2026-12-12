@@ -2,11 +2,13 @@
  * libFuzzer harness for the macnv wire protocol.
  *
  * Input layout:
- *   byte 0     mode selector (bit 0: stream mode, otherwise bundle mode)
+ *   byte 0     mode selector (bit 0: stream mode; else bit 1: Vulkan mode; else bundle mode)
  *   stream mode:  byte 1 = number of fds (0..20) attached to the first byte of the stream,
  *                 remaining bytes = raw stream fed to macnv_wire_recv() until it fails
  *   bundle mode:  byte 1 = nfds, remaining bytes = buffer for macnv_wire_unpack_slab_bundle();
  *                 a successful unpack must survive a pack/unpack round trip
+ *   Vulkan mode:  byte 1 % 3 picks the VK_VM_BIND, VK_EXEC or VK_SYNC_WAIT parser, remaining
+ *                 bytes = payload; whatever is accepted must survive a pack/parse round trip
  *
  * Build with:  cc -std=c11 -g -fsanitize=fuzzer,address,undefined -Iinclude \
  *                 tests/fuzz/fuzz_wire.c src/macnv_wire.c
@@ -143,20 +145,144 @@ static void fuzz_bundle(const uint8_t *data, size_t size)
 	free(buf);
 }
 
+/*
+ * Vulkan request parsers. Byte 0 picks VK_VM_BIND, VK_EXEC or VK_SYNC_WAIT; the rest is the
+ * payload, copied to an aligned buffer as the daemon receives it. Whatever a parser accepts must
+ * lie inside the payload, respect the limits and survive a pack/parse round trip byte for byte.
+ */
+static void fuzz_vk(const uint8_t *data, size_t size)
+{
+	if (size < 1)
+		return;
+	const unsigned which = data[0] % 3u;
+	data++;
+	size--;
+	if (size > MACNV_MAX_PAYLOAD_BYTES)
+		size = MACNV_MAX_PAYLOAD_BYTES;
+	uint8_t *in = (uint8_t *)malloc(size ? size : 1u);
+	if (!in)
+		return;
+	if (size)
+		memcpy(in, data, size);
+	const uint32_t len = (uint32_t)size;
+	uint8_t *buf = NULL;
+	uint32_t blen = 0;
+	int rc = 0;
+
+	if (which == 0) {
+		struct macnv_vk_vm_bind_view v;
+		if (macnv_wire_vk_parse_vm_bind(in, len, &v) == 0) {
+			if (v.hdr.nops > MACNV_VK_MAX_BIND_OPS ||
+			    v.hdr.nwaits > MACNV_VK_MAX_SYNC_OPS ||
+			    v.hdr.nsignals > MACNV_VK_MAX_SYNC_OPS)
+				abort();
+			if ((v.ops && (const uint8_t *)(v.ops + v.hdr.nops) > in + len) ||
+			    (v.signals &&
+			     (const uint8_t *)(v.signals + v.hdr.nsignals) != in + len))
+				abort();
+			rc = macnv_wire_vk_pack_vm_bind(&v.hdr, v.ops, v.waits, v.signals, &buf,
+			                                &blen);
+			if (rc != 0 || blen != len || memcmp(buf, in, len) != 0)
+				abort();
+		}
+	} else if (which == 1) {
+		struct macnv_vk_exec_view v;
+		if (macnv_wire_vk_parse_exec(in, len, &v) == 0) {
+			if (v.hdr.npushes > MACNV_VK_MAX_PUSHES ||
+			    v.hdr.nwaits > MACNV_VK_MAX_SYNC_OPS ||
+			    v.hdr.nsignals > MACNV_VK_MAX_SYNC_OPS)
+				abort();
+			if ((v.pushes && (const uint8_t *)(v.pushes + v.hdr.npushes) > in + len) ||
+			    (v.signals &&
+			     (const uint8_t *)(v.signals + v.hdr.nsignals) != in + len))
+				abort();
+			rc = macnv_wire_vk_pack_exec(&v.hdr, v.pushes, v.waits, v.signals, &buf,
+			                             &blen);
+			if (rc != 0 || blen != len || memcmp(buf, in, len) != 0)
+				abort();
+		}
+	} else {
+		struct macnv_vk_sync_wait_view v;
+		if (macnv_wire_vk_parse_sync_wait(in, len, &v) == 0) {
+			if (v.hdr.count == 0 || v.hdr.count > MACNV_VK_MAX_WAIT_ENTRIES ||
+			    (const uint8_t *)(v.entries + v.hdr.count) != in + len)
+				abort();
+			rc = macnv_wire_vk_pack_sync_wait(&v.hdr, v.entries, &buf, &blen);
+			if (rc != 0 || blen != len || memcmp(buf, in, len) != 0)
+				abort();
+		}
+	}
+	free(buf);
+	free(in);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
+/* Byte 0: bit 0 set selects stream mode; otherwise bit 1 set selects the Vulkan parsers, clear
+ * the slab bundle mode. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
 	if (size < 1)
 		return 0;
 	if (data[0] & 1u)
 		fuzz_stream(data + 1, size - 1);
+	else if (data[0] & 2u)
+		fuzz_vk(data + 1, size - 1);
 	else
 		fuzz_bundle(data + 1, size - 1);
 	return 0;
 }
 
 #ifdef MACNV_FUZZ_STANDALONE
+/* Valid Vulkan requests with random bytes flipped, so the parsers are reached past their header
+ * checks even without libFuzzer's coverage guidance. */
+static void smoke_vk(uint32_t *rng)
+{
+	uint8_t in[1 + 2 + 16 + 3 * 40 + 4 * 16];
+	struct macnv_vk_bind_op ops[3] = {
+		{.op = MACNV_VK_BIND_MAP, .bo_id = 1, .va = 1ull << 22, .range = 0x2000},
+		{.op = MACNV_VK_BIND_UNMAP, .va = 1ull << 23, .range = 0x1000},
+		{.op = MACNV_VK_BIND_MAP_SPARSE, .va = 1ull << 24, .range = 0x10000},
+	};
+	struct macnv_vk_sync_op syncs[4] = {{.sync_id = 1, .value = 1},
+	                                    {.sync_id = 2},
+	                                    {.sync_id = 3, .value = 9},
+	                                    {.sync_id = 4}};
+	struct macnv_vk_push pushes[2] = {{.va = 1ull << 22, .size_bytes = 8},
+	                                  {.va = 1ull << 23, .size_bytes = 4, .flags = 1}};
+	for (unsigned which = 0; which < 3; which++) {
+		uint8_t *p = NULL;
+		uint32_t n = 0;
+		if (which == 0) {
+			struct macnv_vk_vm_bind_req h = {
+				.vm_id = 1, .nops = 3, .nwaits = 2, .nsignals = 2};
+			(void)macnv_wire_vk_pack_vm_bind(&h, ops, syncs, syncs + 2, &p, &n);
+		} else if (which == 1) {
+			struct macnv_vk_exec_req h = {
+				.chan_id = 1, .npushes = 2, .nwaits = 2, .nsignals = 2};
+			(void)macnv_wire_vk_pack_exec(&h, pushes, syncs, syncs + 2, &p, &n);
+		} else {
+			struct macnv_vk_sync_wait_req h = {.count = 4, .flags = MACNV_VK_WAIT_ANY};
+			(void)macnv_wire_vk_pack_sync_wait(&h, syncs, &p, &n);
+		}
+		if (!p || n + 2u > sizeof(in))
+			abort();
+		for (int iter = 0; iter < 256; iter++) {
+			in[0] = 2u;
+			in[1] = (uint8_t)which;
+			memcpy(in + 2, p, n);
+			size_t len = n + 2u;
+			*rng = *rng * 1664525u + 1013904223u;
+			if (iter > 0)
+				in[2 + (*rng >> 8) % n] ^= (uint8_t)(1u << ((*rng >> 4) & 7u));
+			if ((*rng & 0xfu) == 0)
+				len -= (*rng >> 16) % n;
+			(void)LLVMFuzzerTestOneInput(in, len);
+		}
+		free(p);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int files_run = 0;
@@ -188,6 +314,7 @@ int main(int argc, char **argv)
 			}
 			(void)LLVMFuzzerTestOneInput(buf, len);
 		}
+		smoke_vk(&rng);
 	}
 	return 0;
 }

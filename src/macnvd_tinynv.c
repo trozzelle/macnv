@@ -804,3 +804,424 @@ const struct macnvd_ops *macnvd_tinynv_ops(void)
 {
 	return &g_tinynv_ops;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Vulkan                                                                    */
+/* ------------------------------------------------------------------------- */
+
+MACNV_STATIC_ASSERT(MACNV_VK_ENGINE_COPY == TINYNV_VK_ENGINE_COPY &&
+                            MACNV_VK_ENGINE_2D == TINYNV_VK_ENGINE_2D &&
+                            MACNV_VK_ENGINE_3D == TINYNV_VK_ENGINE_3D &&
+                            MACNV_VK_ENGINE_M2MF == TINYNV_VK_ENGINE_M2MF &&
+                            MACNV_VK_ENGINE_COMPUTE == TINYNV_VK_ENGINE_COMPUTE &&
+                            MACNV_VK_ENGINE_ALL == TINYNV_VK_ENGINE_ALL,
+                    "wire and libtinynv engine bits must agree");
+MACNV_STATIC_ASSERT(MACNV_VK_PUSH_NO_PREFETCH == TINYNV_VK_PUSH_NO_PREFETCH,
+                    "wire and libtinynv push flags must agree");
+
+/* A VM and the client-pool slice its semaphore page lives in. */
+struct tnv_vk_vm {
+	tinynv_vk_vm_handle_t vm;
+	void *sem_cpu;
+};
+
+/* A GART BO: a client-pool slice, mapped into a VM only by VK_VM_BIND. */
+struct tnv_vk_gart {
+	void *cpu;
+	uint32_t slab_id;
+	uint64_t slab_offset;
+	uint64_t size;
+};
+
+/* Submit arrays in libtinynv's types; the daemon serves one request at a time. */
+static struct {
+	tinynv_vk_sem_op_t waits[MACNV_VK_MAX_SYNC_OPS];
+	tinynv_vk_sem_op_t signals[MACNV_VK_MAX_SYNC_OPS];
+	tinynv_vk_push_t pushes[MACNV_VK_MAX_PUSHES];
+} g_vk_submit;
+
+static int tnv_vk_get_info(void *ctx, struct macnv_vk_info_resp *out)
+{
+	tinynv_vk_info_t vi;
+	tinynv_device_props_t p;
+	tinynv_status_t st;
+
+	(void)ctx;
+	if ((st = tinynv_vk_get_info(g_tnv.dev, &vi)) != TINYNV_OK) {
+		fprintf(stderr, "[macnvd] tinynv_vk_get_info failed: %s\n", tinynv_last_error());
+		return status_to_lx(st);
+	}
+	memset(out, 0, sizeof(*out));
+	out->pci_vendor_id = vi.pci_vendor_id;
+	out->pci_device_id = vi.pci_device_id;
+	out->pci_revision_id = vi.pci_revision_id;
+	out->architecture = vi.architecture;
+	out->implementation = vi.implementation;
+	out->chipset = vi.chipset;
+	out->class_gpfifo = vi.class_gpfifo;
+	out->class_3d = vi.class_3d;
+	out->class_compute = vi.class_compute;
+	out->class_copy = vi.class_dma_copy;
+	out->class_2d = vi.class_2d;
+	out->class_i2m = vi.class_i2m;
+	out->gpc_count = vi.gpc_count;
+	out->tpc_count = vi.tpc_count;
+	out->mp_per_tpc = vi.mp_per_tpc;
+	out->max_warps_per_sm = vi.max_warps_per_sm;
+	out->sm_version = vi.sm_version;
+	out->max_push = vi.max_push;
+	out->sem_slots = vi.sem_slots;
+	out->vram_total_bytes = vi.vram_total_bytes;
+	out->vram_free_bytes = vi.vram_free_bytes;
+	out->va_start = vi.va_start;
+	out->va_end = vi.va_end;
+	out->sem_va = vi.sem_va;
+	snprintf(out->chip_name, sizeof(out->chip_name), "%s", vi.chip_name);
+	if (tinynv_device_props(g_tnv.dev, &p) == TINYNV_OK)
+		snprintf(out->device_name, sizeof(out->device_name), "%s", p.name);
+	return 0;
+}
+
+static int tnv_vk_timestamp(void *ctx, uint64_t *ns_out)
+{
+	(void)ctx;
+	*ns_out = tinynv_vk_ptimer_ns(g_tnv.dev);
+	return *ns_out ? 0 : -MACNV_LX_EIO;
+}
+
+/* The 4 KiB DMA addresses of [off, off + len) of a client-pool slab, malloc()ed. */
+static int tnv_vk_pages(uint32_t slab_id, uint64_t off, uint64_t len, uint64_t **pages_out,
+                        size_t *npages_out)
+{
+	size_t npages = (size_t)(len / MACNV_SLAB_MMU_PAGE_SIZE), got = 0;
+	uint64_t *pages = calloc(npages ? npages : 1u, sizeof(*pages));
+
+	if (!pages)
+		return -MACNV_LX_ENOMEM;
+	if (macnv_slab_pool_expand_4k_pages(g_tnv.client_pool, slab_id, off, len, pages, npages,
+	                                    &got) != 0 ||
+	    got != npages) {
+		free(pages);
+		return -MACNV_LX_EIO;
+	}
+	*pages_out = pages;
+	*npages_out = npages;
+	return 0;
+}
+
+static int tnv_vk_vm_create(void *ctx, uint64_t owner_id, int32_t peer_pid, void **vm_out,
+                            struct macnvd_vk_mem *sem_out)
+{
+	struct macnv_slab_alloc_info info;
+	struct tnv_vk_vm *rec;
+	uint64_t *pages = NULL;
+	size_t npages = 0;
+	tinynv_status_t st;
+	int quarantined = 0;
+	int rc;
+
+	(void)ctx;
+	if (!g_tnv.client_pool || !g_tnv.dev)
+		return -MACNV_LX_ENODEV;
+	rec = calloc(1, sizeof(*rec));
+	if (!rec)
+		return -MACNV_LX_ENOMEM;
+	if (macnv_slab_pool_alloc_owned(g_tnv.client_pool, owner_id, peer_pid,
+	                                MACNV_VK_SEM_PAGE_BYTES, &info) != 0) {
+		free(rec);
+		return -MACNV_LX_ENOMEM;
+	}
+	rc = tnv_vk_pages(info.slab_id, info.slab_offset, MACNV_VK_SEM_PAGE_BYTES, &pages, &npages);
+	if (rc != 0) {
+		(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
+		free(rec);
+		return rc;
+	}
+	st = tinynv_vk_vm_open_with_sem_pages(g_tnv.dev, info.cpu_addr, pages, npages, &rec->vm,
+	                                      &quarantined);
+	free(pages);
+	if (st != TINYNV_OK) {
+		fprintf(stderr, "[macnvd] Vulkan VM create failed: %s\n", tinynv_last_error());
+		/* only a page the GPU was given, and may still reach, is never reused */
+		if (!quarantined)
+			(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
+		free(rec);
+		return status_to_lx(st);
+	}
+	rec->sem_cpu = info.cpu_addr;
+	*vm_out = rec;
+	memset(sem_out, 0, sizeof(*sem_out));
+	sem_out->slab_id = info.slab_id;
+	sem_out->shm_fd = info.shm_fd;
+	sem_out->slab_total_size = (uint64_t)info.slab_total_size;
+	sem_out->slab_offset = info.slab_offset;
+	sem_out->size = (uint64_t)info.alloc_size;
+	return 0;
+}
+
+static int tnv_vk_vm_destroy(void *ctx, void *vm)
+{
+	struct tnv_vk_vm *rec = (struct tnv_vk_vm *)vm;
+	tinynv_status_t st;
+
+	(void)ctx;
+	st = tinynv_vk_vm_close(rec->vm);
+	if (st == TINYNV_OK) {
+		(void)macnv_slab_pool_free(g_tnv.client_pool, rec->sem_cpu);
+	} else {
+		fprintf(stderr,
+		        "[macnvd] Vulkan VM could not be torn down (%s); its semaphore page is "
+		        "never reused\n",
+		        tinynv_last_error());
+	}
+	free(rec);
+	return status_to_lx(st);
+}
+
+static int tnv_vk_sem_alloc(void *ctx, void *vm, uint64_t initial, uint32_t *slot_out)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_sem_create(((struct tnv_vk_vm *)vm)->vm, initial, slot_out));
+}
+
+static int tnv_vk_sem_free(void *ctx, void *vm, uint32_t slot)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_sem_destroy(((struct tnv_vk_vm *)vm)->vm, slot));
+}
+
+static int tnv_vk_sem_read(void *ctx, void *vm, uint32_t slot, uint64_t *value_out)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_sem_read(((struct tnv_vk_vm *)vm)->vm, slot, value_out));
+}
+
+static int tnv_vk_sem_write(void *ctx, void *vm, uint32_t slot, uint64_t value)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_sem_write(((struct tnv_vk_vm *)vm)->vm, slot, value));
+}
+
+static int tnv_vk_vram_alloc(void *ctx, uint64_t size, uint64_t align, void **bo_out,
+                             uint64_t *size_out)
+{
+	/* libtinynv rounds a BO up to its alignment, and to 4 KiB at least */
+	const uint64_t a = align > 4096u ? align : 4096u;
+	tinynv_vk_bo_handle_t bo = NULL;
+	tinynv_status_t st;
+
+	(void)ctx;
+	if (size > UINT64_MAX - (a - 1u))
+		return -MACNV_LX_EINVAL;
+	st = tinynv_vk_vram_alloc(g_tnv.dev, size, align, &bo);
+	if (st != TINYNV_OK) {
+		fprintf(stderr, "[macnvd] Vulkan VRAM alloc of %llu bytes failed: %s\n",
+		        (unsigned long long)size, tinynv_last_error());
+		return status_to_lx(st);
+	}
+	*bo_out = bo;
+	*size_out = (size + a - 1u) & ~(a - 1u);
+	return 0;
+}
+
+static int tnv_vk_vram_free(void *ctx, void *bo)
+{
+	tinynv_status_t st;
+
+	(void)ctx;
+	st = tinynv_vk_vram_free((tinynv_vk_bo_handle_t)bo);
+	if (st != TINYNV_OK)
+		fprintf(stderr, "[macnvd] Vulkan VRAM free failed (%s); the BO is leaked\n",
+		        tinynv_last_error());
+	return status_to_lx(st);
+}
+
+static void tnv_vk_vram_forget(void *ctx, void *bo)
+{
+	(void)ctx;
+	(void)bo; /* a VM that could not be torn down maps it: libtinynv keeps it counted as leaked */
+}
+
+static int tnv_vk_gart_alloc(void *ctx, uint64_t owner_id, int32_t peer_pid, uint64_t size,
+                             struct macnvd_vk_mem *out)
+{
+	struct macnv_slab_alloc_info info;
+	struct tnv_vk_gart *rec;
+
+	(void)ctx;
+	if (!g_tnv.client_pool)
+		return -MACNV_LX_ENODEV;
+	rec = calloc(1, sizeof(*rec));
+	if (!rec)
+		return -MACNV_LX_ENOMEM;
+	if (macnv_slab_pool_alloc_owned(g_tnv.client_pool, owner_id, peer_pid, (size_t)size,
+	                                &info) != 0) {
+		free(rec);
+		return -MACNV_LX_ENOMEM;
+	}
+	rec->cpu = info.cpu_addr;
+	rec->slab_id = info.slab_id;
+	rec->slab_offset = info.slab_offset;
+	rec->size = (uint64_t)info.alloc_size;
+	memset(out, 0, sizeof(*out));
+	out->drv = rec;
+	out->slab_id = info.slab_id;
+	out->shm_fd = info.shm_fd;
+	out->slab_total_size = (uint64_t)info.slab_total_size;
+	out->slab_offset = info.slab_offset;
+	out->size = rec->size;
+	return 0;
+}
+
+static int tnv_vk_gart_free(void *ctx, void *drv)
+{
+	struct tnv_vk_gart *rec = (struct tnv_vk_gart *)drv;
+
+	(void)ctx;
+	(void)macnv_slab_pool_free(g_tnv.client_pool, rec->cpu);
+	free(rec);
+	return 0;
+}
+
+static void tnv_vk_gart_forget(void *ctx, void *drv)
+{
+	struct tnv_vk_gart *rec = (struct tnv_vk_gart *)drv;
+
+	(void)ctx;
+	fprintf(stderr,
+	        "[macnvd] a Vulkan GART BO of %llu bytes may still be reached by the GPU; its "
+	        "host pages are never reused\n",
+	        (unsigned long long)rec->size);
+	free(rec);
+}
+
+static int tnv_vk_map_vram(void *ctx, void *vm, uint64_t va, uint64_t size, void *bo,
+                           uint64_t bo_offset, uint8_t pte_kind)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_vm_map_bo(((struct tnv_vk_vm *)vm)->vm, va, size,
+	                                        (tinynv_vk_bo_handle_t)bo, bo_offset, pte_kind));
+}
+
+static int tnv_vk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void *drv,
+                           uint64_t offset, uint8_t pte_kind)
+{
+	const struct tnv_vk_gart *rec = (const struct tnv_vk_gart *)drv;
+	uint64_t *pages = NULL;
+	size_t npages = 0;
+	int rc;
+
+	(void)ctx;
+	if (offset > rec->size || size > rec->size - offset)
+		return -MACNV_LX_EINVAL;
+	rc = tnv_vk_pages(rec->slab_id, rec->slab_offset + offset, size, &pages, &npages);
+	if (rc != 0)
+		return rc;
+	rc = status_to_lx(tinynv_vk_vm_map_sysmem(((struct tnv_vk_vm *)vm)->vm, va, size, pages,
+	                                          npages, pte_kind));
+	free(pages);
+	return rc;
+}
+
+static int tnv_vk_map_sparse(void *ctx, void *vm, uint64_t va, uint64_t size)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_vm_map_sparse(((struct tnv_vk_vm *)vm)->vm, va, size));
+}
+
+static int tnv_vk_unmap(void *ctx, void *vm, uint64_t va, uint64_t size)
+{
+	(void)ctx;
+	return status_to_lx(tinynv_vk_vm_unmap(((struct tnv_vk_vm *)vm)->vm, va, size));
+}
+
+static int tnv_vk_chan_create(void *ctx, void *vm, uint32_t engine_mask, void **chan_out)
+{
+	tinynv_vk_chan_handle_t ch = NULL;
+	tinynv_status_t st;
+
+	(void)ctx;
+	st = tinynv_vk_chan_open(((struct tnv_vk_vm *)vm)->vm, engine_mask, &ch);
+	if (st != TINYNV_OK) {
+		fprintf(stderr, "[macnvd] Vulkan channel create failed: %s\n", tinynv_last_error());
+		return status_to_lx(st);
+	}
+	*chan_out = ch;
+	return 0;
+}
+
+static int tnv_vk_chan_destroy(void *ctx, void *chan)
+{
+	tinynv_status_t st;
+
+	(void)ctx;
+	st = tinynv_vk_chan_close_nowait((tinynv_vk_chan_handle_t)chan);
+	if (st != TINYNV_OK)
+		fprintf(stderr, "[macnvd] Vulkan channel close failed: %s\n", tinynv_last_error());
+	return status_to_lx(st);
+}
+
+static bool tnv_vk_chan_idle(void *ctx, void *chan)
+{
+	(void)ctx;
+	return tinynv_vk_chan_is_idle((tinynv_vk_chan_handle_t)chan) == TINYNV_OK;
+}
+
+static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
+                         uint32_t nwaits, const struct macnv_vk_push *pushes, uint32_t npushes,
+                         const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
+{
+	tinynv_status_t st;
+
+	(void)ctx;
+	if (nwaits > MACNV_VK_MAX_SYNC_OPS || nsignals > MACNV_VK_MAX_SYNC_OPS ||
+	    npushes > MACNV_VK_MAX_PUSHES)
+		return -MACNV_LX_EINVAL;
+	for (uint32_t i = 0; i < nwaits; i++)
+		g_vk_submit.waits[i] =
+			(tinynv_vk_sem_op_t){.sem_slot = waits[i].slot, .value = waits[i].value};
+	for (uint32_t i = 0; i < nsignals; i++)
+		g_vk_submit.signals[i] = (tinynv_vk_sem_op_t){.sem_slot = signals[i].slot,
+		                                              .value = signals[i].value};
+	for (uint32_t i = 0; i < npushes; i++)
+		g_vk_submit.pushes[i] = (tinynv_vk_push_t){.va = pushes[i].va,
+		                                           .size_bytes = pushes[i].size_bytes,
+		                                           .flags = pushes[i].flags};
+	st = tinynv_vk_submit_nowait((tinynv_vk_chan_handle_t)chan, g_vk_submit.waits, nwaits,
+	                             g_vk_submit.pushes, npushes, g_vk_submit.signals, nsignals);
+	/* no room on the ring yet is not a failure: the caller queues the exec */
+	if (st != TINYNV_OK && st != TINYNV_ERR_NOT_READY)
+		fprintf(stderr, "[macnvd] Vulkan submit failed: %s\n", tinynv_last_error());
+	return status_to_lx(st);
+}
+
+static const struct macnvd_vk_ops g_tinynv_vk_ops = {
+	.ctx = &g_tnv,
+	.get_info = tnv_vk_get_info,
+	.timestamp = tnv_vk_timestamp,
+	.vm_create = tnv_vk_vm_create,
+	.vm_destroy = tnv_vk_vm_destroy,
+	.sem_alloc = tnv_vk_sem_alloc,
+	.sem_free = tnv_vk_sem_free,
+	.sem_read = tnv_vk_sem_read,
+	.sem_write = tnv_vk_sem_write,
+	.vram_alloc = tnv_vk_vram_alloc,
+	.vram_free = tnv_vk_vram_free,
+	.vram_forget = tnv_vk_vram_forget,
+	.gart_alloc = tnv_vk_gart_alloc,
+	.gart_free = tnv_vk_gart_free,
+	.gart_forget = tnv_vk_gart_forget,
+	.map_vram = tnv_vk_map_vram,
+	.map_gart = tnv_vk_map_gart,
+	.map_sparse = tnv_vk_map_sparse,
+	.unmap = tnv_vk_unmap,
+	.chan_create = tnv_vk_chan_create,
+	.chan_destroy = tnv_vk_chan_destroy,
+	.chan_idle = tnv_vk_chan_idle,
+	.submit = tnv_vk_submit,
+};
+
+const struct macnvd_vk_ops *macnvd_tinynv_vk_ops(void)
+{
+	return &g_tinynv_vk_ops;
+}
