@@ -1,0 +1,125 @@
+/*
+ * macnv CLI: src/cli/macnv_paths.h
+ *
+ * Executable-relative (or $MACNV_HOME) prefix resolution, SDK asset discovery,
+ * per-user directories, and install.json manifest persistence shared across
+ * all `macnv` subcommands.
+ */
+#ifndef MACNV_CLI_PATHS_H
+#define MACNV_CLI_PATHS_H
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace macnv::cli
+{
+
+enum class LayoutMode : uint8_t {
+	Installed = 0, /* <prefix>/bin/macnv -> <prefix>/{libexec/macnv,lib,include,share/macnv} */
+	InTree = 1, /* <repo>/build/macnv -> <repo>/build/{macnvd,lib*.dylib}, <repo>/share/macnv */
+};
+
+struct InstallPaths {
+	LayoutMode mode = LayoutMode::InTree;
+	std::string exe_path;
+	std::string root;          /* <prefix> in Installed mode; <repo> in InTree mode */
+	std::string bin_dir;       /* <prefix>/bin or <repo>/build */
+	std::string libexec_dir;   /* <prefix>/libexec/macnv or <repo>/build */
+	std::string lib_dir;       /* <prefix>/lib or <repo>/build */
+	std::string share_dir;     /* <prefix>/share/macnv or <repo>/share/macnv */
+	std::string include_dir;   /* <prefix>/include or <repo>/include */
+	std::string apps_dir;      /* <prefix>/apps; in-tree: <default_install_prefix()>/apps */
+	std::string cuda_sysroot;  /* <share_dir>/cuda-sysroot (matches macnv-nvcc) */
+	std::string firmware_dir;  /* <share_dir>/firmware (prefix-bundled GSP firmware) */
+	std::string manifest_path; /* <share_dir>/install.json or <repo>/build/install.json */
+};
+
+struct RuntimeRecord {
+	std::string name;
+	std::string version;
+	std::vector<std::string> files; /* relative paths under prefix */
+};
+
+struct InstallManifest {
+	std::string version;
+	std::string installed_at;
+	std::string source_root;
+	std::vector<RuntimeRecord> runtimes;
+};
+
+/* Pure layout detector from a canonical executable path (for unit testing). */
+InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_path);
+
+/*
+ * Installed layout rooted at an explicit prefix (as selected by $MACNV_HOME); exe_path is kept
+ * as given. Trailing slashes on prefix are ignored.
+ */
+InstallPaths resolve_install_paths_from_prefix(const std::string &prefix,
+                                               const std::string &exe_path);
+
+/*
+ * Resolve from the current process: $MACNV_HOME (when it names an existing macnv prefix, i.e. a
+ * directory holding share/macnv, libexec/macnv or lib/libmacnv_wire.<ext>) wins; otherwise the
+ * layout is detected from the running executable (_NSGetExecutablePath + realpath).
+ */
+InstallPaths resolve_current_install_paths();
+
+/*
+ * Rewrite a Homebrew Cellar-rooted Installed layout onto its version-stable
+ * <prefix>/opt/<formula>[/libexec] symlink so LaunchAgents survive
+ * `brew upgrade`. Returns `paths` unchanged unless mode is Installed, root is
+ * <prefix>/Cellar/<formula>/<ver>[/libexec], and the opt/ path exists and
+ * resolves (realpath) to the same directory as root.
+ */
+InstallPaths resolve_stable_service_paths(const InstallPaths &paths);
+
+/*
+ * Resolve executables and SDK assets. Library finders honour the same environment overrides as
+ * <macnv/discover.h> (MACNV_CUDA_LIB, MACNV_CUDART_LIB, MACNV_CUBLAS_LIB, MACNV_METAL_LIB,
+ * MACNV_WIRE_LIB) and return "" when nothing exists. find_libexec_binary always returns its
+ * primary candidate (<libexec_dir>/<name>) when no candidate exists, so callers can report it.
+ */
+std::string find_libexec_binary(const InstallPaths &p, const std::string &name);
+std::string find_wire_library(const InstallPaths &p);
+std::string find_cuda_library(const InstallPaths &p);
+std::string find_cudart_library(const InstallPaths &p);
+std::string find_cublas_library(const InstallPaths &p);
+std::string find_metal_library(const InstallPaths &p);
+/* <bin_dir>/macnv-nvcc (Installed) or <repo>/scripts/macnv-nvcc.sh (InTree); "" if absent. */
+std::string find_nvcc_binary(const InstallPaths &p);
+/* $MACNV_CUDA_SYSROOT, else p.cuda_sysroot when it is a directory; "" otherwise. */
+std::string find_cuda_sysroot(const InstallPaths &p);
+/*
+ * First existing firmware directory in macnvd's own search order: $MACNV_FW_DIR,
+ * $XDG_DATA_HOME/macnv/firmware (else ~/.local/share/macnv/firmware), then p.firmware_dir.
+ * Returns "" when none exists.
+ */
+std::string find_firmware_dir(const InstallPaths &p);
+
+/* <share_dir>/VERSION, else install.json "version", else the compiled-in MACNV_VERSION. */
+std::string read_macnv_version(const InstallPaths &p);
+
+/* $MACNV_SOCKET when set and non-empty, else /tmp/macnvd.sock. */
+std::string default_socket_path();
+
+/* Per-user directories. user_home_dir(): $HOME, else the passwd entry, else /tmp. */
+std::string user_home_dir();
+/* $MACNV_HOME when absolute, else ~/.local/macnv: the default install prefix (install.sh). */
+std::string default_install_prefix();
+std::string user_log_dir();           /* ~/Library/Logs/macnv */
+std::string user_state_dir();         /* $XDG_STATE_HOME/macnv (absolute) or ~/.local/state/macnv */
+std::string user_launch_agents_dir(); /* ~/Library/LaunchAgents */
+
+/* Read/write install.json. Returns 0 on success or negated errno. */
+int load_install_manifest(const std::string &path, InstallManifest &out,
+                          std::string *err = nullptr);
+int save_install_manifest(const std::string &path, const InstallManifest &m,
+                          std::string *err = nullptr);
+
+/* Returns true iff rel_path is non-empty, relative, and contains no '..'/'.' segments or NULs. */
+bool is_safe_relative_path(const std::string &rel_path);
+
+} /* namespace macnv::cli */
+
+#endif /* MACNV_CLI_PATHS_H */

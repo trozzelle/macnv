@@ -1,0 +1,1364 @@
+/*
+ * macnv CLI unit tests: tests/test_macnv_cli.cpp
+ *
+ * Offline verification of the `macnv` command modules in an isolated temporary
+ * HOME: install-layout resolution (installed, in-tree, $MACNV_HOME), `sdk`
+ * prefix/env/info/register/unregister, `exec` validation and environment,
+ * `version --json`, `app` lifecycle and recipe dispatch, `doctor` checks over
+ * injected host probes, the `setup` wizard, `uninstall` planning and removal,
+ * LaunchAgent plist rendering, `runtime` components (including GSP firmware pin
+ * parity with macnvd's manifest), and `nvcc` architecture auto-detection.
+ */
+
+#include "cli/json.h"
+#include "cli/macnv_app.h"
+#include "cli/macnv_doctor.h"
+#include "cli/macnv_nvcc.h"
+#include "cli/macnv_paths.h"
+#include "cli/macnv_runtime.h"
+#include "cli/macnv_sdk.h"
+#include "cli/macnv_service.h"
+#include "cli/macnv_setup.h"
+#include "cli/macnv_uninstall.h"
+#include "macnv/wire.h"
+#include "macnv_firmware.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace macnv::cli;
+
+namespace
+{
+
+int g_failures = 0;
+int g_reported_failures = 0;
+
+/* One status line per test: PASS unless a CHECK failed since the previous report. */
+void report(const char *name)
+{
+	std::printf("  [%s] %s\n", g_failures == g_reported_failures ? "PASS" : "FAIL", name);
+	g_reported_failures = g_failures;
+}
+
+#define CHECK(cond, ...)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond);       \
+			std::fprintf(stderr, __VA_ARGS__);                                         \
+			std::fprintf(stderr, "\n");                                                \
+			++g_failures;                                                              \
+		}                                                                                  \
+	} while (0)
+
+bool contains(const std::string &hay, const std::string &needle)
+{
+	return hay.find(needle) != std::string::npos;
+}
+
+/* Scratch directory under /tmp, removed without following symlinks. */
+class TempDir
+{
+public:
+	explicit TempDir(const char *tag)
+	{
+		std::string tmpl = std::string("/tmp/macnv_cli_") + tag + "_XXXXXX";
+		if (::mkdtemp(tmpl.data()) != nullptr)
+			path_ = tmpl;
+	}
+	~TempDir()
+	{
+		if (path_.rfind("/tmp/macnv_cli_", 0u) == 0u)
+			(void)remove_path_tree_nofollow(path_);
+	}
+	TempDir(const TempDir &) = delete;
+	TempDir &operator=(const TempDir &) = delete;
+	const std::string &path() const
+	{
+		return path_;
+	}
+
+private:
+	std::string path_;
+};
+
+/* Sets (or unsets, for nullptr) an environment variable for one scope. */
+class ScopedEnv
+{
+public:
+	ScopedEnv(const char *name, const char *value) : name_(name)
+	{
+		if (const char *old = std::getenv(name)) {
+			had_ = true;
+			old_ = old;
+		}
+		if (value)
+			::setenv(name, value, 1);
+		else
+			::unsetenv(name);
+	}
+	~ScopedEnv()
+	{
+		if (had_)
+			::setenv(name_.c_str(), old_.c_str(), 1);
+		else
+			::unsetenv(name_.c_str());
+	}
+	ScopedEnv(const ScopedEnv &) = delete;
+	ScopedEnv &operator=(const ScopedEnv &) = delete;
+
+private:
+	std::string name_;
+	std::string old_;
+	bool had_ = false;
+};
+
+void write_file(const std::string &path, const std::string &content, mode_t mode = 0644)
+{
+	fs::create_directories(fs::path(path).parent_path());
+	{
+		std::ofstream ofs(path, std::ios::out | std::ios::trunc | std::ios::binary);
+		ofs << content;
+	}
+	::chmod(path.c_str(), mode);
+}
+
+std::string read_file(const std::string &path)
+{
+	std::ifstream ifs(path, std::ios::binary);
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	return oss.str();
+}
+
+bool exists(const std::string &path)
+{
+	struct stat st = {};
+	return ::lstat(path.c_str(), &st) == 0;
+}
+
+/* Run fn with stdout redirected to a temporary file; returns what it printed. */
+std::string capture_stdout(const std::function<int()> &fn, int &rc)
+{
+	std::fflush(stdout);
+	FILE *tmp = std::tmpfile();
+	const int saved = ::dup(STDOUT_FILENO);
+	::dup2(::fileno(tmp), STDOUT_FILENO);
+	rc = fn();
+	std::fflush(stdout);
+	::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+	std::string out;
+	std::rewind(tmp);
+	char buf[4096];
+	size_t n;
+	while ((n = std::fread(buf, 1u, sizeof(buf), tmp)) > 0u)
+		out.append(buf, n);
+	std::fclose(tmp);
+	return out;
+}
+
+/* Read back everything written to a tmpfile() FILE*. */
+std::string drain(FILE *f)
+{
+	std::fflush(f);
+	std::rewind(f);
+	std::string out;
+	char buf[4096];
+	size_t n;
+	while ((n = std::fread(buf, 1u, sizeof(buf), f)) > 0u)
+		out.append(buf, n);
+	return out;
+}
+
+JsonValue parse_json(const std::string &text)
+{
+	JsonValue v;
+	std::string err;
+	const int rc = json_parse(text, v, &err);
+	CHECK(rc == 0, "invalid JSON (%s): %s", err.c_str(), text.c_str());
+	return v;
+}
+
+const JsonValue &field(const JsonValue &obj, const char *key)
+{
+	static const JsonValue kNull;
+	const JsonValue *v = obj.find(key);
+	return v ? *v : kNull;
+}
+
+/* CUDA ELF header: magic, then e_machine (offset 18) = EM_CUDA (190). */
+std::string fake_cubin()
+{
+	std::string s(64u, '\0');
+	s[0] = '\x7f';
+	s[1] = 'E';
+	s[2] = 'L';
+	s[3] = 'F';
+	s[18] = static_cast<char>(190);
+	return s;
+}
+
+/* A staged installed prefix: core binaries, libraries, discovery dirs, VERSION, kernels. */
+InstallPaths make_fake_prefix(const std::string &root)
+{
+	write_file(root + "/bin/macnv", "#!/bin/sh\nexit 0\n", 0755);
+	write_file(root + "/bin/macnv-stat", "#!/bin/sh\nexit 0\n", 0755);
+	write_file(root + "/bin/macnv-nvcc", "#!/bin/sh\nexit 0\n", 0755);
+	write_file(root + "/libexec/macnv/macnvd", "#!/bin/sh\nexit 0\n", 0755);
+	for (const char *lib : {"libmacnv_wire", "libcuda", "libcudart", "libcublas"})
+		write_file(root + "/lib/" + lib + ".dylib", "lib");
+	fs::create_directories(root + "/lib/pkgconfig");
+	fs::create_directories(root + "/lib/cmake/macnv");
+	write_file(root + "/share/macnv/VERSION", "9.8.7\n");
+	for (const auto &k : expected_device_kernels())
+		write_file(root + "/share/macnv/kernels/" + k, fake_cubin());
+	return resolve_install_paths_from_exe(root + "/bin/macnv");
+}
+
+/* ------------------------------------------------------------------------- */
+
+void test_path_layouts()
+{
+	TempDir t("paths");
+	const std::string prefix = t.path() + "/prefix";
+	const InstallPaths inst = make_fake_prefix(prefix);
+	CHECK(inst.mode == LayoutMode::Installed, "bin/macnv inside a prefix is Installed");
+	CHECK(inst.root == prefix, "root %s", inst.root.c_str());
+	CHECK(inst.libexec_dir == prefix + "/libexec/macnv", "libexec %s",
+	      inst.libexec_dir.c_str());
+	CHECK(inst.lib_dir == prefix + "/lib", "lib %s", inst.lib_dir.c_str());
+	CHECK(inst.apps_dir == prefix + "/apps", "apps %s", inst.apps_dir.c_str());
+	CHECK(inst.cuda_sysroot == prefix + "/share/macnv/cuda-sysroot", "sysroot %s",
+	      inst.cuda_sysroot.c_str());
+
+	const std::string repo = t.path() + "/repo";
+	fs::create_directories(repo + "/build");
+	const InstallPaths tree = resolve_install_paths_from_exe(repo + "/build/macnv");
+	CHECK(tree.mode == LayoutMode::InTree, "build/macnv is InTree");
+	CHECK(tree.root == repo, "in-tree root %s", tree.root.c_str());
+	CHECK(tree.lib_dir == repo + "/build", "in-tree lib %s", tree.lib_dir.c_str());
+	CHECK(tree.share_dir == repo + "/share/macnv", "in-tree share %s", tree.share_dir.c_str());
+	CHECK(tree.cuda_sysroot == repo + "/share/macnv/cuda-sysroot", "in-tree sysroot %s",
+	      tree.cuda_sysroot.c_str());
+	{
+		/* Opt-in apps install into the target prefix, never into the build tree. */
+		const std::string target = t.path() + "/target";
+		ScopedEnv macnv_home("MACNV_HOME", target.c_str());
+		const InstallPaths dev = resolve_install_paths_from_exe(repo + "/build/macnv");
+		CHECK(dev.apps_dir == target + "/apps", "in-tree apps %s", dev.apps_dir.c_str());
+		CHECK(app_target_prefix(dev) == target, "in-tree app prefix %s",
+		      app_target_prefix(dev).c_str());
+	}
+
+	/* A bin/ directory that is not a staged prefix must not be treated as one. */
+	fs::create_directories(t.path() + "/loose/bin");
+	const InstallPaths loose = resolve_install_paths_from_exe(t.path() + "/loose/bin/macnv");
+	CHECK(loose.mode == LayoutMode::InTree, "bare bin/ is not an installed prefix");
+
+	const InstallPaths slashed = resolve_install_paths_from_prefix(prefix + "//", "/x/macnv");
+	CHECK(slashed.root == prefix && slashed.exe_path == "/x/macnv", "trailing slashes: %s",
+	      slashed.root.c_str());
+
+	{
+		ScopedEnv home("MACNV_HOME", prefix.c_str());
+		const InstallPaths cur = resolve_current_install_paths();
+		CHECK(cur.mode == LayoutMode::Installed && cur.root == prefix,
+		      "MACNV_HOME prefix wins: %s", cur.root.c_str());
+	}
+	{
+		const std::string not_prefix = t.path() + "/empty";
+		fs::create_directories(not_prefix);
+		ScopedEnv home("MACNV_HOME", not_prefix.c_str());
+		const InstallPaths cur = resolve_current_install_paths();
+		CHECK(cur.root != not_prefix, "MACNV_HOME without a prefix layout is ignored");
+	}
+	report("path_layouts");
+}
+
+void test_sdk_json_and_env()
+{
+	TempDir t("sdkenv");
+	const std::string prefix = t.path() + "/pre'fix";
+	const InstallPaths p = make_fake_prefix(prefix);
+
+	JsonValue sdk = build_sdk_json(p);
+	CHECK(field(sdk, "schema_version").as_int() == 1, "schema_version");
+	CHECK(field(sdk, "version").as_string() == "9.8.7", "version %s",
+	      field(sdk, "version").as_string().c_str());
+	CHECK(field(sdk, "prefix").as_string() == prefix, "prefix");
+	CHECK(field(sdk, "nvcc").as_string() == prefix + "/bin/macnv-nvcc", "nvcc");
+	CHECK(field(sdk, "pkgconfig_dir").as_string() == prefix + "/lib/pkgconfig", "pkgconfig");
+	CHECK(field(sdk, "cmake_dir").as_string() == prefix + "/lib/cmake/macnv", "cmake");
+	const JsonValue &libs = field(sdk, "libs");
+	CHECK(field(libs, "cuda").as_string() == prefix + "/lib/libcuda.dylib", "libs.cuda");
+	CHECK(field(libs, "wire").is_string() && field(libs, "cublas").is_string(), "libs");
+	CHECK(libs.find("metal") == nullptr, "libs.metal only when the Metal fabric is installed");
+	write_file(prefix + "/lib/libmacnv_metal.dylib", "metal");
+	sdk = build_sdk_json(p);
+	CHECK(field(field(sdk, "libs"), "metal").as_string() ==
+	              prefix + "/lib/libmacnv_metal.dylib",
+	      "libs.metal once installed");
+
+	const std::string env = format_sdk_env(p);
+	CHECK(contains(env, "export MACNV_HOME='" + t.path() + "/pre'\\''fix'\n"),
+	      "POSIX-quoted MACNV_HOME: %s", env.c_str());
+	CHECK(contains(env,
+	               "export PKG_CONFIG_PATH='" + t.path() +
+	                       "/pre'\\''fix/lib/pkgconfig'${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"),
+	      "PKG_CONFIG_PATH: %s", env.c_str());
+	CHECK(contains(env, "export CMAKE_PREFIX_PATH="), "CMAKE_PREFIX_PATH");
+	CHECK(contains(env, "export MACNV_SOCKET="), "MACNV_SOCKET");
+	CHECK(contains(env, "export MACNV_CUDA_LIB=") && contains(env, "export MACNV_METAL_LIB="),
+	      "library exports: %s", env.c_str());
+	const std::string fish = format_sdk_env(p, SdkShell::Fish);
+	CHECK(contains(fish, "set -gx MACNV_HOME '" + t.path() + "/pre\\'fix'\n"),
+	      "fish-quoted MACNV_HOME: %s", fish.c_str());
+	CHECK(contains(fish, "$PKG_CONFIG_PATH\n"), "fish PKG_CONFIG_PATH append");
+
+	int rc = -1;
+	std::string out = capture_stdout([&] { return cmd_sdk(p, {"prefix"}); }, rc);
+	CHECK(rc == 0 && out == prefix + "\n", "sdk prefix: rc=%d out=%s", rc, out.c_str());
+	out = capture_stdout([&] { return cmd_sdk(p, {"env", "--shell", "fish"}); }, rc);
+	CHECK(rc == 0 && contains(out, "set -gx MACNV_HOME"), "sdk env --shell fish");
+	CHECK(cmd_sdk(p, {"env", "--shell", "tcsh"}) == 2, "unknown shell is a usage error");
+	CHECK(cmd_sdk(p, {"bogus"}) == 2, "unknown sdk subcommand");
+	CHECK(cmd_sdk(p, {}) == 2, "sdk without subcommand");
+	report("sdk_json_and_env");
+}
+
+void test_sdk_register_unregister()
+{
+	TempDir t("sdkreg");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	SdkRegistrationEnv env;
+	env.home_dir = t.path() + "/home";
+	env.system_sdk_json = t.path() + "/system/macnv/sdk.json";
+	const std::string user_json = env.home_dir + "/.config/macnv/sdk.json";
+	CHECK(user_sdk_json_path(env) == user_json, "user sdk.json path");
+
+	SdkRegisterResult r = register_sdk(p, {}, env);
+	CHECK(r.exit_code == 0 && r.sdk_json_written && r.sdk_json_path == user_json,
+	      "register: %s", r.message.c_str());
+	JsonValue written = parse_json(read_file(user_json));
+	CHECK(field(written, "prefix").as_string() == p.root, "written prefix");
+	CHECK(field(field(written, "libs"), "cudart").is_string(), "written libs.cudart");
+	for (const auto &entry : fs::directory_iterator(env.home_dir + "/.config/macnv"))
+		CHECK(entry.path().filename() == "sdk.json", "no temp file left: %s",
+		      entry.path().c_str());
+
+	SdkDiscoveryStatus ds = inspect_sdk_discovery(p, env);
+	CHECK(ds.user_sdk_json == user_json && ds.user_sdk_matches_prefix &&
+	              ds.sdk_json_matches_prefix,
+	      "discovery after register");
+
+	/* Another prefix's registration is left alone unless --all. */
+	write_file(user_json, "{\"schema_version\": 1, \"prefix\": \"/opt/other\"}\n");
+	ds = inspect_sdk_discovery(p, env);
+	CHECK(!ds.sdk_json_matches_prefix && !ds.user_sdk_matches_prefix, "foreign sdk.json");
+	r = unregister_sdk(p, {}, env);
+	CHECK(r.exit_code == 0 && !r.sdk_json_removed && exists(user_json),
+	      "unregister keeps a foreign sdk.json");
+	SdkRegisterOptions all;
+	all.all = true;
+	r = unregister_sdk(p, all, env);
+	CHECK(r.exit_code == 0 && r.sdk_json_removed && !exists(user_json), "unregister --all");
+
+	/* Never write through a symlink. */
+	const std::string victim = t.path() + "/victim.txt";
+	write_file(victim, "keep");
+	fs::create_directories(env.home_dir + "/.config/macnv");
+	fs::create_symlink(victim, user_json);
+	r = register_sdk(p, {}, env);
+	CHECK(r.exit_code == 1 && read_file(victim) == "keep", "symlinked sdk.json refused: %s",
+	      r.message.c_str());
+	::unlink(user_json.c_str());
+
+	/* --system targets the system pointer. */
+	SdkRegisterOptions sys;
+	sys.system = true;
+	r = register_sdk(p, sys, env);
+	CHECK(r.exit_code == 0 && exists(env.system_sdk_json) && !exists(user_json),
+	      "register --system");
+	ds = inspect_sdk_discovery(p, env);
+	CHECK(ds.system_sdk_matches_prefix && ds.sdk_json_matches_prefix &&
+	              ds.user_sdk_json.empty(),
+	      "system pointer is followed without a user pointer");
+	r = unregister_sdk(p, sys, env);
+	CHECK(r.exit_code == 0 && r.sdk_json_removed && !exists(env.system_sdk_json),
+	      "unregister --system");
+
+	/* In-tree checkouts need --force. */
+	const InstallPaths tree = resolve_install_paths_from_exe(t.path() + "/repo/build/macnv");
+	r = register_sdk(tree, {}, env);
+	CHECK(r.exit_code == 1 && !exists(user_json), "in-tree register refused without --force");
+	SdkRegisterOptions force;
+	force.force = true;
+	r = register_sdk(tree, force, env);
+	CHECK(r.exit_code == 0 && exists(user_json), "in-tree register --force");
+	::unlink(user_json.c_str());
+
+	/* End to end through `macnv sdk` with $HOME pointing at the scratch home. */
+	ScopedEnv home("HOME", env.home_dir.c_str());
+	int rc = -1;
+	std::string out = capture_stdout([&] { return cmd_sdk(p, {"register"}); }, rc);
+	CHECK(rc == 0 && exists(user_json), "sdk register: %s", out.c_str());
+	out = capture_stdout([&] { return cmd_sdk(p, {"unregister"}); }, rc);
+	CHECK(rc == 0 && !exists(user_json), "sdk unregister: %s", out.c_str());
+	CHECK(cmd_sdk(p, {"register", "--all"}) == 2, "register rejects --all");
+	CHECK(cmd_sdk(p, {"unregister", "--force"}) == 2, "unregister rejects --force");
+	report("sdk_register_unregister");
+}
+
+void test_sdk_info_json()
+{
+	TempDir t("sdkinfo");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	SdkRegistrationEnv env;
+	env.home_dir = t.path() + "/home";
+	env.system_sdk_json = t.path() + "/system/sdk.json";
+	(void)register_sdk(p, {}, env);
+
+	JsonValue info = parse_json(format_sdk_info_json(p, env, nullptr, "/tmp/x.sock"));
+	CHECK(field(info, "layout").as_string() == "installed", "layout");
+	CHECK(field(info, "socket").as_string() == "/tmp/x.sock", "socket override");
+	CHECK(field(field(info, "daemon"), "online").is_bool() &&
+	              !field(field(info, "daemon"), "online").as_bool(),
+	      "offline daemon");
+	CHECK(field(field(info, "discovery"), "sdk_json_matches_prefix").as_bool(),
+	      "discovery matches after register");
+	CHECK(field(info, "cuda_sysroot").is_null(), "no sysroot staged");
+
+	struct macnv_telemetry_resp telem = {};
+	telem.pci_vendor_id = 0x10de;
+	telem.pci_device_id = 0x2204;
+	std::snprintf(telem.gpu_name, sizeof(telem.gpu_name), "NVIDIA GeForce RTX 3090");
+	std::snprintf(telem.sm_arch, sizeof(telem.sm_arch), "sm_86");
+	telem.vram_total_bytes = 24ull << 30;
+	info = parse_json(format_sdk_info_json(p, env, &telem, "/tmp/x.sock"));
+	const JsonValue &d = field(info, "daemon");
+	CHECK(field(d, "online").as_bool() && field(d, "pci_id").as_string() == "10de:2204" &&
+	              field(d, "sm_arch").as_string() == "sm_86" &&
+	              field(d, "vram_total_bytes").as_int() == static_cast<int64_t>(24ull << 30),
+	      "online daemon fields");
+	const std::string human = format_sdk_info_human(p, env, &telem, "/tmp/x.sock");
+	CHECK(contains(human, "NVIDIA GeForce RTX 3090") && contains(human, "10de:2204"),
+	      "human info: %s", human.c_str());
+
+	ScopedEnv home("HOME", env.home_dir.c_str());
+	int rc = -1;
+	const std::string sock = t.path() + "/absent.sock";
+	const std::string out = capture_stdout(
+		[&] { return cmd_sdk(p, {"info", "--json", "--socket", sock}); }, rc);
+	info = parse_json(out);
+	CHECK(rc == 0 && !field(field(info, "daemon"), "online").as_bool() &&
+	              field(field(info, "daemon"), "socket").as_string() == sock,
+	      "sdk info --json offline: %s", out.c_str());
+	CHECK(cmd_sdk(p, {"info", "--socket"}) == 2, "--socket needs a value");
+	report("sdk_info_json");
+}
+
+void test_exec_env_and_validation()
+{
+	TempDir t("exec");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+
+	CHECK(cmd_exec(p, {}) == 2, "exec without runtime");
+	CHECK(cmd_exec(p, {"bogus", "--", "/usr/bin/true"}) == 2, "unknown runtime");
+	CHECK(cmd_exec(p, {"cuda"}) == 2, "missing command");
+	CHECK(cmd_exec(p, {"cuda", "--"}) == 2, "missing command after --");
+	int rc = -1;
+	(void)capture_stdout([&] { return cmd_exec(p, {"--help"}); }, rc);
+	CHECK(rc == 0, "exec --help");
+
+	std::vector<std::pair<std::string, std::string>> env;
+	std::string err;
+	auto value_of = [&](const char *name) -> std::string {
+		for (const auto &kv : env) {
+			if (kv.first == name)
+				return kv.second;
+		}
+		return "<unset>";
+	};
+	{
+		ScopedEnv dyld("DYLD_LIBRARY_PATH", "/prev/lib");
+		ScopedEnv sock("MACNV_SOCKET", "/tmp/mine.sock");
+		CHECK(build_exec_env(p, "nv", env, err) == 0, "nv alias: %s", err.c_str());
+		CHECK(value_of("MACNV_HOME") == p.root, "MACNV_HOME");
+		CHECK(value_of("MACNV_CUDA_LIB") == p.lib_dir + "/libcuda.dylib", "MACNV_CUDA_LIB");
+		CHECK(value_of("MACNV_CUDART_LIB") == p.lib_dir + "/libcudart.dylib", "CUDART");
+		CHECK(value_of("MACNV_CUBLAS_LIB") == p.lib_dir + "/libcublas.dylib", "CUBLAS");
+		CHECK(value_of("MACNV_WIRE_LIB") == p.lib_dir + "/libmacnv_wire.dylib", "WIRE");
+		CHECK(value_of("MACNV_METAL_LIB") == "<unset>", "no Metal library yet");
+		CHECK(value_of("MACNV_SOCKET") == "<unset>", "a caller's MACNV_SOCKET is kept");
+		CHECK(value_of("DYLD_LIBRARY_PATH") == p.lib_dir + ":/prev/lib", "DYLD %s",
+		      value_of("DYLD_LIBRARY_PATH").c_str());
+	}
+	CHECK(build_exec_env(p, "metal", env, err) == -ENOENT, "metal needs libmacnv_metal");
+	write_file(p.lib_dir + "/libmacnv_metal.dylib", "metal");
+	CHECK(build_exec_env(p, "metal", env, err) == 0 &&
+	              value_of("MACNV_METAL_LIB") == p.lib_dir + "/libmacnv_metal.dylib",
+	      "metal runtime");
+	CHECK(build_exec_env(p, "rocm", env, err) == -EINVAL, "unknown runtime rejected");
+	::unlink((p.lib_dir + "/libcuda.dylib").c_str());
+	CHECK(build_exec_env(p, "cuda", env, err) == -ENOENT, "cuda needs libcuda");
+	CHECK(cmd_exec(p, {"cuda", "--", "/usr/bin/true"}) == 1, "missing libcuda is a failure");
+	write_file(p.lib_dir + "/libcuda.dylib", "lib");
+
+	/* The child really runs with the environment applied. (DYLD_* is checked through
+	 * build_exec_env above: SIP strips it before a protected /bin/sh starts.) */
+	const std::string out_file = t.path() + "/child.env";
+	std::fflush(stdout);
+	const pid_t pid = ::fork();
+	if (pid == 0) {
+		const int crc =
+			cmd_exec(p, {"cuda", "--", "/bin/sh", "-c",
+		                     "printf '%s|%s|%s' \"$MACNV_CUDA_LIB\" \"$MACNV_HOME\" "
+		                     "\"$MACNV_WIRE_LIB\" > '" +
+		                             out_file + "'"});
+		_exit(crc);
+	}
+	int ws = 0;
+	while (::waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+	CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0, "exec child status");
+	CHECK(read_file(out_file) == p.lib_dir + "/libcuda.dylib|" + p.root + "|" + p.lib_dir +
+	                                     "/libmacnv_wire.dylib",
+	      "child environment: %s", read_file(out_file).c_str());
+	report("exec_env_and_validation");
+}
+
+void test_version_json()
+{
+	TempDir t("version");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	int rc = -1;
+	std::string out = capture_stdout([&] { return cmd_version(p, {"--json"}); }, rc);
+	JsonValue v = parse_json(out);
+	CHECK(rc == 0 && field(v, "version").as_string() == "9.8.7" &&
+	              field(v, "prefix").as_string() == p.root &&
+	              field(v, "layout").as_string() == "installed" &&
+	              field(v, "build_id").is_string(),
+	      "version --json: %s", out.c_str());
+	out = capture_stdout([&] { return cmd_version(p, {}); }, rc);
+	CHECK(rc == 0 && out.rfind("macnv 9.8.7 (build ", 0u) == 0u, "version text: %s",
+	      out.c_str());
+	CHECK(cmd_version(p, {"--bogus"}) == 2, "unknown version flag");
+	report("version_json");
+}
+
+void test_app_list_and_lifecycle()
+{
+	TempDir t("app");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string recipes = p.libexec_dir + "/recipes";
+	const std::string args_file = t.path() + "/run.args";
+	write_file(recipes + "/llama/run.sh",
+	           "printf '%s\\n' \"$@\" > '" + args_file + "'\nexit 3\n");
+	write_file(recipes + "/llama/install.sh",
+	           "printf '%s\\n' \"$@\" > '" + args_file + "'\nexit 0\n");
+	fs::create_directories(recipes + "/sd");
+
+	CHECK(is_known_app_recipe("llama") && is_known_app_recipe("sd"), "known apps");
+	CHECK(!is_known_app_recipe("loom"), "unknown app");
+	CHECK(app_target_prefix(p) == p.root, "installed prefix hosts apps");
+	CHECK(find_app_recipe_dir(p, "llama") == recipes + "/llama", "installed recipe dir");
+	CHECK(!is_app_installed(p, "llama"), "llama not installed yet");
+	CHECK(cmd_app(p, {"run", "llama", "-m", "m.gguf"}) == 1, "run fails fast when missing");
+	CHECK(cmd_app(p, {"bench", "sd"}) == 2, "sd has no bench");
+	CHECK(cmd_app(p, {"run", "loom"}) == 2, "unknown app is a usage error");
+	CHECK(cmd_app(p, {"run"}) == 2, "missing app name");
+	CHECK(cmd_app(p, {"frobnicate", "llama"}) == 2, "unknown app subcommand");
+
+	write_file(p.root + "/apps/llama/bin/llama-server", "#!/bin/sh\n", 0755);
+	CHECK(is_app_installed(p, "llama") && !is_app_installed(p, "sd"), "llama installed");
+	int rc = -1;
+	const std::string out = capture_stdout([&] { return cmd_app(p, {"list", "--json"}); }, rc);
+	const JsonValue list = parse_json(out);
+	CHECK(rc == 0 && field(list, "prefix").as_string() == p.root, "app list --json prefix");
+	const auto &apps = field(list, "apps").as_array();
+	CHECK(apps.size() == 2u, "two apps");
+	if (apps.size() == 2u) {
+		CHECK(field(apps[0], "name").as_string() == "llama" &&
+		              field(apps[0], "installed").as_bool() &&
+		              field(apps[0], "recipe_dir").as_string() == recipes + "/llama",
+		      "llama entry");
+		CHECK(field(apps[1], "name").as_string() == "sd" &&
+		              !field(apps[1], "installed").as_bool(),
+		      "sd entry");
+	}
+
+	/* run/serve/bench go to run.sh with the prefix and mode; install to install.sh. */
+	auto run_child = [&](const std::vector<std::string> &argv) {
+		std::fflush(stdout);
+		const pid_t pid = ::fork();
+		if (pid == 0)
+			_exit(cmd_app(p, argv));
+		int ws = 0;
+		while (::waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+		return WIFEXITED(ws) ? WEXITSTATUS(ws) : -1;
+	};
+	CHECK(run_child({"bench", "llama", "-m", "m.gguf", "--", "-r", "2"}) == 3,
+	      "run.sh exit status is forwarded");
+	CHECK(read_file(args_file) == "--prefix\n" + p.root + "\nbench\n-m\nm.gguf\n--\n-r\n2\n",
+	      "run.sh args: %s", read_file(args_file).c_str());
+	CHECK(run_child({"install", "llama", "--cuda-only"}) == 0, "install.sh runs");
+	CHECK(read_file(args_file) == "--prefix\n" + p.root + "\n--cuda-only\n",
+	      "install.sh args: %s", read_file(args_file).c_str());
+
+	(void)capture_stdout([&] { return cmd_app(p, {"remove", "llama"}); }, rc);
+	CHECK(rc == 0 && !exists(p.root + "/apps/llama") && exists(p.lib_dir + "/libcuda.dylib"),
+	      "remove deletes only apps/llama");
+	(void)capture_stdout([&] { return cmd_app(p, {"remove", "llama"}); }, rc);
+	CHECK(rc == 0, "removing an absent app succeeds");
+	report("app_list_and_lifecycle");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Fake host for doctor and setup                                            */
+/* ------------------------------------------------------------------------- */
+
+constexpr const char *kCodesignOutput =
+	"Identifier=org.tinygrad.tinygpu\nTeamIdentifier=9YG3G8543N\n";
+constexpr const char *kDextActiveLine = "*\t*\t9YG3G8543N\torg.tinygrad.tinygpu.driver2\t"
+					"TinyGPU\t[activated enabled]\n";
+
+struct FakeHost {
+	std::string macos = "15.4.1";
+	std::string sip = "System Integrity Protection status: enabled.\n";
+	std::string ioreg;
+	bool codesign_ok = true;
+	bool dext_active = true;
+	bool firmware_ok = true;
+	int firmware_err = -ENOENT;
+	bool daemon_up = false;
+	int daemon_queries = 0;
+	std::vector<std::string> fw_chips_checked;
+
+	DoctorProbes probes()
+	{
+		DoctorProbes pr;
+		pr.run_cmd = [this](const std::vector<std::string> &argv, std::string &out) {
+			out.clear();
+			const std::string &bin = argv[0];
+			if (bin == "/usr/bin/sw_vers") {
+				out = macos + "\n";
+				return 0;
+			}
+			if (bin == "/usr/bin/csrutil") {
+				out = sip;
+				return 0;
+			}
+			if (bin == "/usr/bin/codesign") {
+				if (!codesign_ok)
+					return 1;
+				if (argv[1] == "-dv")
+					out = kCodesignOutput;
+				return 0;
+			}
+			if (bin == "/usr/bin/systemextensionsctl") {
+				out = "1 extension(s)\n";
+				if (dext_active)
+					out += kDextActiveLine;
+				return 0;
+			}
+			if (bin == "/usr/sbin/ioreg") {
+				out = ioreg;
+				return 0;
+			}
+			return 127;
+		};
+		pr.query_daemon = [this](const std::string &, struct macnv_telemetry_resp *t) {
+			++daemon_queries;
+			if (!daemon_up)
+				return -MACNV_LX_ECONNREFUSED;
+			std::memset(t, 0, sizeof(*t));
+			t->pci_vendor_id = 0x10de;
+			t->pci_device_id = 0x2204;
+			std::snprintf(t->gpu_name, sizeof(t->gpu_name), "NVIDIA GeForce RTX 3090");
+			std::snprintf(t->sm_arch, sizeof(t->sm_arch), "sm_86");
+			t->sensor_valid_mask = MACNV_SENSOR_VRAM_VALID | MACNV_SENSOR_TEMP_VALID;
+			t->vram_total_bytes = 24ull << 30;
+			t->vram_free_bytes = 20ull << 30;
+			t->gpu_temp_mc = 41500;
+			return 0;
+		};
+		pr.file_exists = [](const std::string &path) { return exists(path); };
+		pr.is_arm64 = [] { return true; };
+		pr.verify_firmware = [this](const std::string &, const std::string &chip,
+		                            std::string &err) {
+			fw_chips_checked.push_back(chip);
+			if (firmware_ok)
+				return 0;
+			err = "fake firmware failure for " + chip;
+			return firmware_err;
+		};
+		pr.inspect_discovery = [](const InstallPaths &) { return SdkDiscoveryStatus{}; };
+		return pr;
+	}
+};
+
+const char *kIoregNvidia =
+	"+-o GPU@0  <class IOPCIDevice>\n"
+	"    |   \"compatible\" = <\"pci10de,1612\",\"pci10de,2204\",\"pciclass,030000\">\n"
+	"+-o HDMI@0,1  <class IOPCIDevice>\n"
+	"    |   \"compatible\" = <\"pci10de,1612\",\"pci10de,1aef\",\"pciclass,040300\">\n";
+const char *kIoregAmd =
+	"+-o GPU@1  <class IOPCIDevice>\n"
+	"    |   \"compatible\" = <\"pci1002,0e3b\",\"pci1002,7551\",\"pciclass,030000\">\n";
+
+CheckStatus status_of(const std::vector<DoctorCheck> &checks, const char *name)
+{
+	const DoctorCheck *c = find_doctor_check(checks, name);
+	CHECK(c != nullptr, "missing check %s", name);
+	return c ? c->status : CheckStatus::Fail;
+}
+
+void test_doctor_checks()
+{
+	CHECK(find_pci_display_devices(kIoregNvidia, "10de") == std::vector<std::string>{"2204"},
+	      "HDMI audio function is not a GPU");
+	CHECK(find_pci_display_devices(std::string(kIoregNvidia) + kIoregAmd, "1002") ==
+	              std::vector<std::string>{"7551"},
+	      "AMD display device");
+	CHECK(firmware_chip_for_device("2204") == "ga102" &&
+	              firmware_chip_for_device("2684") == "ad102" &&
+	              firmware_chip_for_device("2b85") == "gb202" &&
+	              firmware_chip_for_device("1b06").empty() &&
+	              firmware_chip_for_device("zz").empty(),
+	      "device -> firmware chip");
+	CHECK(macos_version_supported("15.0") && macos_version_supported("26.1\n") &&
+	              !macos_version_supported("14.6.1") && !macos_version_supported(""),
+	      "macOS 15.0+");
+
+	TempDir t("doctor");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string app = t.path() + "/TinyGPU.app";
+	write_file(app + "/Contents/MacOS/TinyGPU", "bin", 0755);
+	fs::create_directories(t.path() + "/fw/nvidia");
+	ScopedEnv tg("MACNV_TINYGPU_APP", app.c_str());
+	ScopedEnv fw("MACNV_FW_DIR", (t.path() + "/fw").c_str());
+
+	FakeHost host;
+	host.ioreg = std::string(kIoregNvidia) + kIoregAmd;
+	auto checks = run_doctor_checks(p, "/tmp/none.sock", host.probes());
+	const std::vector<std::string> order = {"host",     "tinygpu_app",  "nvidia_gpu",
+	                                        "firmware", "cuda_sysroot", "prefix",
+	                                        "macnvd",   "sdk_discovery"};
+	CHECK(checks.size() == order.size(), "check count %zu", checks.size());
+	for (size_t i = 0u; i < checks.size() && i < order.size(); ++i)
+		CHECK(checks[i].name == order[i], "check %zu is %s", i, checks[i].name.c_str());
+	CHECK(status_of(checks, "host") == CheckStatus::Pass, "host pass");
+	CHECK(status_of(checks, "tinygpu_app") == CheckStatus::Pass, "tinygpu pass");
+	const DoctorCheck *gpu = find_doctor_check(checks, "nvidia_gpu");
+	CHECK(gpu && gpu->status == CheckStatus::Warn && contains(gpu->detail, "10de:2204") &&
+	              contains(gpu->detail, "hardware-verified") &&
+	              contains(gpu->detail, "1002:7551") && contains(gpu->fix, "pci:10de:2204"),
+	      "co-attached AMD advisory: %s", gpu ? gpu->detail.c_str() : "");
+	CHECK(host.fw_chips_checked == std::vector<std::string>{"ga102"},
+	      "firmware verified for the attached GPU's chip only");
+	CHECK(status_of(checks, "firmware") == CheckStatus::Pass, "firmware pass");
+	CHECK(status_of(checks, "cuda_sysroot") == CheckStatus::Warn, "no sysroot");
+	CHECK(status_of(checks, "prefix") == CheckStatus::Pass, "prefix pass");
+	CHECK(status_of(checks, "macnvd") == CheckStatus::Warn, "daemon offline");
+	CHECK(status_of(checks, "sdk_discovery") == CheckStatus::Warn, "unregistered prefix");
+	JsonValue j = parse_json(format_doctor_json(checks));
+	CHECK(field(j, "ok").as_bool() && field(j, "checks").as_array().size() == order.size(),
+	      "doctor json ok");
+	CHECK(contains(format_doctor_human(checks), "[WARN] macnvd: Not reachable"),
+	      "human output");
+
+	/* Live daemon, sole Ampere card, verified-but-experimental, firmware mismatch. */
+	host.daemon_up = true;
+	host.ioreg = "    |   \"compatible\" = <\"pci10de,2484\",\"pciclass,030000\">\n";
+	host.firmware_ok = false;
+	host.firmware_err = -EBADMSG;
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	const DoctorCheck *d = find_doctor_check(checks, "macnvd");
+	CHECK(d && d->status == CheckStatus::Pass && contains(d->detail, "sm_86") &&
+	              contains(d->detail, "VRAM 4096/24576 MiB"),
+	      "live daemon detail: %s", d ? d->detail.c_str() : "");
+	gpu = find_doctor_check(checks, "nvidia_gpu");
+	CHECK(gpu && gpu->status == CheckStatus::Warn && contains(gpu->detail, "experimental"),
+	      "experimental Ampere card");
+	CHECK(status_of(checks, "firmware") == CheckStatus::Fail, "SHA-256 mismatch fails");
+	j = parse_json(format_doctor_json(checks));
+	CHECK(!field(j, "ok").as_bool(), "doctor json not ok on failure");
+
+	/* No GPU: every chip is checked; missing firmware only warns. */
+	host.ioreg.clear();
+	host.firmware_err = -ENOENT;
+	host.fw_chips_checked.clear();
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	CHECK(host.fw_chips_checked.size() == 3u, "all chips checked without a GPU");
+	CHECK(status_of(checks, "firmware") == CheckStatus::Warn, "missing firmware warns");
+	CHECK(status_of(checks, "nvidia_gpu") == CheckStatus::Warn, "no GPU warns");
+
+	/* Old macOS, SIP disabled, unsigned app, missing core artifact. */
+	host.macos = "14.6.1";
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	CHECK(status_of(checks, "host") == CheckStatus::Fail, "macOS 14 fails");
+	host.macos = "15.1";
+	host.sip = "System Integrity Protection status: disabled.\n";
+	host.codesign_ok = false;
+	::unlink((p.lib_dir + "/libcublas.dylib").c_str());
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	CHECK(status_of(checks, "host") == CheckStatus::Warn, "SIP disabled warns");
+	CHECK(status_of(checks, "tinygpu_app") == CheckStatus::Fail, "bad signature fails");
+	const DoctorCheck *pre = find_doctor_check(checks, "prefix");
+	CHECK(pre && pre->status == CheckStatus::Fail && contains(pre->detail, "libcublas"),
+	      "missing libcublas");
+	{
+		ScopedEnv bad("MACNV_TINYGPU_APP", "relative/TinyGPU.app");
+		checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+		CHECK(status_of(checks, "tinygpu_app") == CheckStatus::Fail, "relative override");
+	}
+
+	/* The real command prints parseable JSON offline. */
+	int rc = -1;
+	const std::string sock = t.path() + "/absent.sock";
+	const std::string out =
+		capture_stdout([&] { return cmd_doctor(p, {"--json", "--socket", sock}); }, rc);
+	j = parse_json(out);
+	CHECK((rc == 0 || rc == 1) && field(j, "checks").as_array().size() == order.size(),
+	      "doctor --json: rc=%d", rc);
+	CHECK(cmd_doctor(p, {"--bogus"}) == 2, "unknown doctor flag");
+	report("doctor_checks");
+}
+
+void test_setup_flow()
+{
+	SetupOptions o;
+	std::string err;
+	CHECK(parse_setup_args({"--yes", "--skip-service", "--skip-firmware", "--skip-tinygpu",
+	                        "--non-interactive", "--dry-run", "--no-register", "--no-wait",
+	                        "--wait-secs", "30", "--device", "pci:10de:2204", "--socket",
+	                        "/tmp/s.sock"},
+	                       o, err) == 0,
+	      "setup flags: %s", err.c_str());
+	CHECK(o.assume_yes && o.skip_service && o.skip_firmware && o.skip_tinygpu &&
+	              o.non_interactive && o.dry_run && o.no_register && o.no_wait &&
+	              o.wait_secs == 30u && o.device_spec == "pci:10de:2204" &&
+	              o.socket_path == "/tmp/s.sock",
+	      "setup options parsed");
+	SetupOptions o2;
+	CHECK(parse_setup_args({"--no-service"}, o2, err) == 0 && o2.skip_service, "--no-service");
+	CHECK(parse_setup_args({"--wait-secs", "9999"}, o2, err) == -EINVAL, "wait-secs bound");
+	CHECK(parse_setup_args({"--device", "gpu0"}, o2, err) == -EINVAL, "bad device");
+	CHECK(parse_setup_args({"--bogus"}, o2, err) == -EINVAL, "unknown flag");
+	CHECK(cmd_setup(InstallPaths{}, {"--bogus"}) == 2, "cmd_setup usage error");
+
+	TempDir t("setup");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string app = t.path() + "/TinyGPU.app";
+	fs::create_directories(t.path() + "/fw");
+	ScopedEnv tg("MACNV_TINYGPU_APP", app.c_str());
+	ScopedEnv fw("MACNV_FW_DIR", (t.path() + "/fw").c_str());
+
+	FakeHost host;
+	host.ioreg = kIoregNvidia;
+	host.dext_active = false;
+	host.firmware_ok = false;
+	int installs = 0, activations = 0, opens = 0, fw_installs = 0, registers = 0, services = 0;
+	std::string service_device;
+	auto make_hooks = [&](FILE *out) {
+		SetupHooks h;
+		h.doctor_probes = host.probes();
+		h.is_stdin_tty = [] { return false; };
+		h.confirm = [](const std::string &, bool) { return false; };
+		h.install_tinygpu = [&](const InstallPaths &) {
+			++installs;
+			write_file(app + "/Contents/MacOS/TinyGPU", "bin", 0755);
+			return 0;
+		};
+		h.activate_tinygpu_dext = [&](const std::string &) {
+			++activations;
+			return 4;
+		};
+		h.open_driver_ext_settings = [&] {
+			++opens;
+			return 0;
+		};
+		h.install_firmware = [&](const InstallPaths &) {
+			++fw_installs;
+			host.firmware_ok = true;
+			return 0;
+		};
+		h.register_sdk = [&](const InstallPaths &) {
+			++registers;
+			return 0;
+		};
+		h.install_service = [&](const InstallPaths &, const std::string &,
+		                        const std::string &dev) {
+			++services;
+			service_device = dev;
+			host.daemon_up = true;
+			return 0;
+		};
+		/* The user approves the extension while setup waits. */
+		h.sleep_secs = [&](uint32_t) { host.dext_active = true; };
+		h.out = out;
+		h.err = out;
+		return h;
+	};
+
+	FILE *log = std::tmpfile();
+	SetupOptions dry;
+	dry.dry_run = true;
+	SetupResult r = run_setup(p, dry, make_hooks(log));
+	std::string text = drain(log);
+	CHECK(r.exit_code == 0 && installs + fw_installs + registers + services == 0,
+	      "dry run changes nothing: %s", text.c_str());
+	CHECK(contains(text, "would run: macnv runtime install tinygpu") &&
+	              contains(text, "would run: macnv runtime install firmware-all") &&
+	              contains(text, "would run: macnv sdk register"),
+	      "dry run plan: %s", text.c_str());
+	std::fclose(log);
+
+	log = std::tmpfile();
+	SetupOptions nonint;
+	nonint.non_interactive = true;
+	r = run_setup(p, nonint, make_hooks(log));
+	text = drain(log);
+	CHECK(r.exit_code == 1 && installs == 0 && contains(text, "--yes"),
+	      "non-interactive without --yes stops before installing: %s", text.c_str());
+	std::fclose(log);
+
+	log = std::tmpfile();
+	SetupOptions yes;
+	yes.assume_yes = true;
+	yes.device_spec = "pci:10de:2204";
+	r = run_setup(p, yes, make_hooks(log));
+	text = drain(log);
+	CHECK(r.exit_code == 0, "guided setup succeeds: %s", text.c_str());
+	CHECK(r.tinygpu_installed && r.dext_active && r.egpu_detected && r.firmware_ready &&
+	              r.sdk_registered && r.service_installed && r.daemon_running,
+	      "every step done: %s", text.c_str());
+	CHECK(installs == 1 && activations == 0 && opens == 1 && fw_installs == 1 &&
+	              registers == 1 && services == 1 && service_device == "pci:10de:2204",
+	      "hooks: install=%d activate=%d open=%d fw=%d reg=%d svc=%d", installs, activations,
+	      opens, fw_installs, registers, services);
+	std::fclose(log);
+
+	/* Re-run: everything is in place, so setup only reports. */
+	log = std::tmpfile();
+	r = run_setup(p, yes, make_hooks(log));
+	text = drain(log);
+	CHECK(r.exit_code == 0 && installs == 1 && fw_installs == 1 && services == 1 &&
+	              contains(text, "already running"),
+	      "idempotent re-run: %s", text.c_str());
+	std::fclose(log);
+	report("setup_flow");
+}
+
+/* ------------------------------------------------------------------------- */
+
+void test_uninstall()
+{
+	UninstallOptions o;
+	std::string err;
+	CHECK(parse_uninstall_args({"--dry-run", "--purge", "-y"}, o, err) == 0 && o.dry_run &&
+	              o.purge && o.assume_yes,
+	      "uninstall flags");
+	CHECK(parse_uninstall_args({"--force"}, o, err) == -EINVAL, "unknown uninstall flag");
+
+	const std::string h = "/srv/homes/qa"; /* a home outside the system trees */
+	CHECK(!is_safe_uninstall_prefix("/", h) && !is_safe_uninstall_prefix("/opt", h) &&
+	              !is_safe_uninstall_prefix("/usr/local", h) &&
+	              !is_safe_uninstall_prefix(h, h) &&
+	              !is_safe_uninstall_prefix(h + "/.local", h) &&
+	              !is_safe_uninstall_prefix(h + "/Documents", h) &&
+	              !is_safe_uninstall_prefix("/opt/macnv/../etc", h) &&
+	              !is_safe_uninstall_prefix("/Library/macnv", h) &&
+	              !is_safe_uninstall_prefix("relative", h),
+	      "unsafe prefixes rejected");
+	CHECK(is_safe_uninstall_prefix("/opt/macnv", h) &&
+	              is_safe_uninstall_prefix(h + "/.local/macnv", h),
+	      "standard prefixes accepted");
+
+	TempDir t("uninstall");
+	const std::string home = t.path() + "/home";
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	fs::create_directories(home + "/.local/bin");
+	fs::create_symlink(p.root + "/bin/macnv", home + "/.local/bin/macnv");
+	fs::create_symlink("/usr/bin/true", home + "/.local/bin/macnv-stat");
+	SdkRegistrationEnv senv;
+	senv.home_dir = home;
+	senv.system_sdk_json = t.path() + "/sys/sdk.json";
+	(void)register_sdk(p, {}, senv);
+	fs::create_directories(home + "/.config/macnv");
+	fs::create_directories(home + "/Library/Logs/macnv");
+
+	int service_calls = 0;
+	std::vector<std::vector<std::string>> commands;
+	auto hooks_for = [&](FILE *out, bool tty) {
+		UninstallHooks hk = make_default_uninstall_hooks();
+		hk.is_stdin_tty = [tty] { return tty; };
+		hk.confirm = [](const std::string &, bool) { return true; };
+		hk.pkg_receipt_exists = [](const std::string &) { return false; };
+		hk.uninstall_service = [&](const InstallPaths &) {
+			++service_calls;
+			return 0;
+		};
+		hk.run_cmd = [&](const std::vector<std::string> &argv) {
+			commands.push_back(argv);
+			return 0;
+		};
+		hk.is_dir_writable = [](const std::string &) { return true; };
+		hk.home_dir = [home] { return home; };
+		hk.effective_uid = [] { return 501u; };
+		hk.is_under_sudo = [] { return false; };
+		hk.sdk_env = [senv] { return senv; };
+		hk.out = out;
+		hk.err = out;
+		return hk;
+	};
+
+	FILE *log = std::tmpfile();
+	UninstallOptions dry;
+	dry.dry_run = true;
+	dry.purge = true;
+	UninstallResult r = run_uninstall(p, dry, hooks_for(log, false));
+	std::string text = drain(log);
+	CHECK(r.exit_code == 0 && r.origin == InstallOrigin::Prefix && exists(p.root) &&
+	              service_calls == 0,
+	      "dry run keeps everything: %s", text.c_str());
+	CHECK(contains(text, "Remove symlink " + home + "/.local/bin/macnv\n") &&
+	              !contains(text, "macnv-stat") && contains(text, "2. Remove " + p.root) &&
+	              contains(text, home + "/.config/macnv/sdk.json") &&
+	              contains(text, "Dry run") && contains(text, "TinyGPU.app"),
+	      "dry run plan: %s", text.c_str());
+	std::fclose(log);
+
+	log = std::tmpfile();
+	r = run_uninstall(p, UninstallOptions{}, hooks_for(log, false));
+	CHECK(r.exit_code == 1 && exists(p.root), "no terminal and no --yes refuses");
+	std::fclose(log);
+
+	log = std::tmpfile();
+	UninstallOptions go;
+	go.assume_yes = true;
+	go.purge = true;
+	r = run_uninstall(p, go, hooks_for(log, false));
+	text = drain(log);
+	CHECK(r.exit_code == 0 && r.prefix_removed && r.service_removed && r.user_data_purged &&
+	              r.registrations_removed,
+	      "uninstall: %s", text.c_str());
+	CHECK(!exists(p.root) && !exists(home + "/.local/bin/macnv") &&
+	              exists(home + "/.local/bin/macnv-stat") && !exists(home + "/.config/macnv") &&
+	              !exists(home + "/Library/Logs/macnv"),
+	      "prefix, own symlink, and purged dirs removed; foreign symlink kept");
+	std::fclose(log);
+
+	/* Homebrew and in-tree get guidance only. */
+	log = std::tmpfile();
+	const InstallPaths brew = resolve_install_paths_from_prefix(
+		"/opt/homebrew/Cellar/macnv/1.0.0/libexec", "/opt/homebrew/bin/macnv");
+	r = run_uninstall(brew, go, hooks_for(log, false));
+	text = drain(log);
+	CHECK(r.exit_code == 0 && r.origin == InstallOrigin::Homebrew &&
+	              contains(text, "brew uninstall macnv") && commands.empty(),
+	      "Homebrew guidance: %s", text.c_str());
+	std::fclose(log);
+	log = std::tmpfile();
+	r = run_uninstall(resolve_install_paths_from_exe(t.path() + "/repo/build/macnv"), go,
+	                  hooks_for(log, false));
+	CHECK(r.exit_code == 1 && r.origin == InstallOrigin::InTree, "in-tree refused");
+	std::fclose(log);
+
+	/* .pkg registrations owned by /opt/macnv under a re-rooted system tree. */
+	const std::string sys = t.path() + "/sysroot";
+	write_file(sys + "/usr/local/lib/pkgconfig/macnv-cuda.pc", "prefix=/opt/macnv\nName: x\n");
+	write_file(sys + "/usr/local/lib/pkgconfig/macnv-wire.pc", "prefix=/opt/other\n");
+	write_file(sys + "/usr/local/lib/pkgconfig/other.pc", "prefix=/opt/macnv\n");
+	fs::create_directories(sys + "/usr/local/lib/cmake/macnv");
+	fs::create_symlink("/opt/macnv/lib/cmake/macnv/macnvConfig.cmake",
+	                   sys + "/usr/local/lib/cmake/macnv/macnvConfig.cmake");
+	write_file(sys + "/Library/Application Support/macnv/sdk.json",
+	           "{\"schema_version\": 1, \"prefix\": \"/opt/macnv\"}\n");
+	const auto regs = collect_owned_pkg_registrations("/opt/macnv", sys);
+	CHECK(regs == (std::vector<std::string>{"/usr/local/lib/pkgconfig/macnv-cuda.pc",
+	                                        "/usr/local/lib/cmake/macnv",
+	                                        "/Library/Application Support/macnv"}),
+	      "owned .pkg registrations (%zu)", regs.size());
+
+	int rc = -1;
+	(void)capture_stdout([&] { return cmd_uninstall(p, {"--help"}); }, rc);
+	CHECK(rc == 0, "uninstall --help");
+	CHECK(cmd_uninstall(p, {"--bogus"}) == 2, "uninstall usage error");
+	report("uninstall");
+}
+
+void test_service_plist_and_flags()
+{
+	ServiceInstallConfig cfg;
+	std::string err;
+	CHECK(parse_service_install_args({"--socket", "/tmp/a&b.sock", "--device", "pci:10de:2204",
+	                                  "--slabs", "4", "--max-slabs", "12", "--slab-mib", "128",
+	                                  "--model", "/models/m.gguf", "--listen", "0.0.0.0:9000",
+	                                  "--", "-c", "8192"},
+	                                 cfg, err) == 0,
+	      "service flags: %s", err.c_str());
+	CHECK(cfg.server_kind == ServiceServerKind::LlamaServer && cfg.slabs == 4u &&
+	              cfg.max_slabs == 12u && cfg.slab_mib == 128u && cfg.listen_port == 9000u &&
+	              cfg.listen_host == "0.0.0.0" && cfg.extra_server_args.size() == 2u,
+	      "parsed service config");
+	ServiceInstallConfig bad;
+	CHECK(parse_service_install_args({"--slabs", "0"}, bad, err) == -EINVAL, "slabs range");
+	CHECK(parse_service_install_args({"--slabs", "8", "--max-slabs", "4"}, bad, err) == -EINVAL,
+	      "max-slabs >= slabs");
+	CHECK(parse_service_install_args({"--server", "llama"}, bad, err) == -EINVAL,
+	      "llama server needs --model");
+	CHECK(parse_service_install_args({"--socket", "rel.sock"}, bad, err) == -EINVAL,
+	      "socket must be absolute");
+
+	TempDir t("plist");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string daemon = render_macnvd_plist(p, cfg, "/logs");
+	CHECK(contains(daemon, "<string>com.macnv.macnvd</string>") &&
+	              contains(daemon, "<string>" + p.libexec_dir + "/macnvd</string>") &&
+	              contains(daemon, "<string>/tmp/a&amp;b.sock</string>") &&
+	              contains(daemon, "<string>pci:10de:2204</string>") &&
+	              contains(daemon, "<string>/logs/macnvd.log</string>"),
+	      "macnvd plist: %s", daemon.c_str());
+	const std::string llama = render_llama_server_plist(p, cfg, "/logs");
+	CHECK(contains(llama, "<string>com.macnv.llama-server</string>") &&
+	              contains(llama, "<string>exec</string>") &&
+	              contains(llama, "<string>cuda</string>") &&
+	              contains(llama, p.root + "/apps/llama/bin/llama-server") &&
+	              contains(llama, "<string>9000</string>") &&
+	              contains(llama, "<string>8192</string>"),
+	      "llama-server plist: %s", llama.c_str());
+	CHECK(xml_escape("<a&'\">") == "&lt;a&amp;&apos;&quot;&gt;", "xml_escape: %s",
+	      xml_escape("<a&'\">").c_str());
+	report("service_plist_and_flags");
+}
+
+void test_runtime_components()
+{
+	/* The CLI's firmware pins must match macnvd's manifest exactly. */
+	size_t count = 0u;
+	const struct macnv_fw_entry *manifest = macnv_firmware_manifest(&count);
+	CHECK(count == firmware_pins().size(), "pin count %zu vs %zu", count,
+	      firmware_pins().size());
+	for (size_t i = 0u; i < count && i < firmware_pins().size(); ++i) {
+		const FirmwarePin &pin = firmware_pins()[i];
+		CHECK(std::strcmp(manifest[i].chip_dir, pin.chip_dir) == 0 &&
+		              std::strcmp(manifest[i].name, pin.name) == 0 &&
+		              std::strcmp(manifest[i].sha256, pin.sha256) == 0,
+		      "pin %zu differs (%s/%s)", i, pin.chip_dir, pin.name);
+	}
+
+	TempDir t("runtime");
+	write_file(t.path() + "/abc", "abc");
+	CHECK(sha256_file_hex(t.path() + "/abc") ==
+	              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+	      "SHA-256 test vector");
+	CHECK(sha256_file_hex(t.path() + "/missing").empty(), "unreadable file has no digest");
+
+	std::string err;
+	CHECK(verify_cubin_file(t.path() + "/abc", err) == -ENOEXEC, "short file is no cubin");
+	write_file(t.path() + "/k.cubin", fake_cubin());
+	CHECK(verify_cubin_file(t.path() + "/k.cubin", err) == 0, "cubin: %s", err.c_str());
+	std::string elf = fake_cubin();
+	elf[18] = 62; /* x86-64 */
+	write_file(t.path() + "/x.o", elf);
+	CHECK(verify_cubin_file(t.path() + "/x.o", err) == -ENOEXEC, "non-CUDA ELF rejected");
+
+	const std::string fw = t.path() + "/fw";
+	CHECK(verify_firmware_chip(fw, "ga102", err) == -ENOENT, "missing firmware");
+	CHECK(verify_firmware_chip(fw, "gk110", err) == -EINVAL, "unknown chip");
+	CHECK(!firmware_files_present(fw), "no firmware present");
+	for (const auto &pin : firmware_pins())
+		write_file(fw + "/nvidia/" + pin.chip_dir + "/gsp/" + pin.name, "not firmware");
+	CHECK(firmware_files_present(fw), "every pinned file present");
+	CHECK(verify_firmware_chip(fw, "ad102", err) == -EBADMSG && contains(err, "SHA-256"),
+	      "tampered firmware: %s", err.c_str());
+	CHECK(macnv_firmware_verify_chip(fw.c_str(), "ad102", nullptr, 0u) == -EBADMSG,
+	      "macnvd's verifier agrees");
+
+	const std::string home = t.path() + "/home";
+	const std::string app = t.path() + "/TinyGPU.app";
+	write_file(app + "/Contents/MacOS/TinyGPU", "bin", 0755);
+	ScopedEnv h("HOME", home.c_str());
+	ScopedEnv x("XDG_DATA_HOME", nullptr);
+	ScopedEnv tg("MACNV_TINYGPU_APP", (app + "/Contents/MacOS/TinyGPU").c_str());
+	CHECK(tinygpu_app_path() == app, "MACNV_TINYGPU_APP executable form");
+	CHECK(user_firmware_root() == home + "/.local/share/macnv/firmware", "user firmware root");
+
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	write_file(p.cuda_sysroot + "/include/cuda_runtime.h", "/* */\n");
+	write_file(p.cuda_sysroot + "/include/cuda.h", "#define CUDA_VERSION 12080\n");
+	for (const auto &pin : firmware_pins())
+		write_file(user_firmware_root() + "/nvidia/" + pin.chip_dir + "/gsp/" + pin.name,
+		           "x");
+
+	int rc = -1;
+	std::string out = capture_stdout([&] { return cmd_runtime(p, {"list", "--json"}); }, rc);
+	JsonValue list = parse_json(out);
+	CHECK(rc == 0 && field(list, "mode").as_string() == "installed", "runtime list --json");
+	const auto &rts = field(list, "runtimes").as_array();
+	CHECK(rts.size() == 4u, "four runtime components");
+	for (const auto &rt : rts) {
+		const std::string &name = field(rt, "name").as_string();
+		CHECK(is_known_runtime(name), "known %s", name.c_str());
+		CHECK(field(rt, "installed").as_bool(), "%s installed", name.c_str());
+		if (name == "cuda-headers")
+			CHECK(field(rt, "version").as_string() == "12.8", "CUDA 12.8 headers");
+		if (name == "firmware-all")
+			CHECK(field(rt, "version").as_string() == "570.144", "firmware version");
+	}
+	write_file(p.share_dir + "/kernels/gemm.sm_86.cubin", "garbage");
+	out = capture_stdout([&] { return cmd_runtime(p, {"list", "--json"}); }, rc);
+	list = parse_json(out);
+	for (const auto &rt : field(list, "runtimes").as_array()) {
+		if (field(rt, "name").as_string() == "cublas")
+			CHECK(!field(rt, "installed").as_bool(),
+			      "corrupt kernel => cublas missing");
+	}
+
+	/* cublas restage from a source checkout. */
+	const std::string src = t.path() + "/checkout";
+	for (const auto &k : expected_device_kernels())
+		write_file(src + "/share/macnv/kernels/" + k, fake_cubin());
+	out = capture_stdout([&] { return cmd_runtime(p, {"install", "cublas", "--source", src}); },
+	                     rc);
+	CHECK(rc == 0 && verify_cubin_file(p.share_dir + "/kernels/gemm.sm_86.cubin", err) == 0,
+	      "cublas restaged: %s", out.c_str());
+
+	CHECK(cmd_runtime(p, {"install"}) == 2, "install needs a component");
+	CHECK(cmd_runtime(p, {"install", "hip"}) == 2, "unknown component");
+	CHECK(cmd_runtime(p, {"remove", "tinygpu"}) == 1, "tinygpu is never removed");
+	CHECK(cmd_runtime(p, {"remove", "cublas"}) == 1, "core kernels are never removed");
+	CHECK(cmd_runtime(p, {"remove", "bogus"}) == 2, "unknown removal");
+	CHECK(cmd_runtime(p, {"remove", "cuda-headers", "tinygpu"}) == 1 && exists(p.cuda_sysroot),
+	      "mixed removal is all-or-nothing");
+	(void)capture_stdout([&] { return cmd_runtime(p, {"remove", "cuda-headers"}); }, rc);
+	CHECK(rc == 0 && !exists(p.cuda_sysroot), "cuda-headers removed");
+	(void)capture_stdout([&] { return cmd_runtime(p, {"remove", "firmware-all"}); }, rc);
+	CHECK(rc == 0 && !exists(user_firmware_root() + "/nvidia"), "firmware-all removed");
+	CHECK(cmd_runtime(p, {"remove", "firmware-all"}) == 1, "removing it twice fails");
+	CHECK(cmd_runtime(p, {"frob"}) == 2, "unknown runtime subcommand");
+	report("runtime_components");
+}
+
+void test_nvcc_plan()
+{
+	CHECK(is_valid_sm_arch("sm_86") && is_valid_sm_arch("sm_120") &&
+	              is_valid_sm_arch("sm_90a") && !is_valid_sm_arch("sm_8") &&
+	              !is_valid_sm_arch("compute_86") && !is_valid_sm_arch("sm_86;rm"),
+	      "sm arch syntax");
+	CHECK(nvcc_args_select_arch({"-arch=sm_86"}) && nvcc_args_select_arch({"-arch", "sm_86"}) &&
+	              nvcc_args_select_arch({"-gencode", "arch=compute_86,code=sm_86"}) &&
+	              !nvcc_args_select_arch({"-c", "k.cu"}) &&
+	              !nvcc_args_select_arch({"--", "-arch=sm_86"}),
+	      "explicit architecture detection");
+
+	TempDir t("nvcc");
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	ScopedEnv arch("MACNV_CUDA_ARCH", nullptr);
+	ScopedEnv home("MACNV_HOME", nullptr);
+	int probes = 0;
+	std::string live = "sm_89";
+	const NvccProbeFn probe = [&](const std::string &, struct macnv_telemetry_resp *tr) {
+		++probes;
+		std::snprintf(tr->sm_arch, sizeof(tr->sm_arch), "%s", live.c_str());
+		return 0;
+	};
+	NvccPlan plan;
+	std::string err;
+	auto env_of = [&](const char *name) -> std::string {
+		for (const auto &kv : plan.env) {
+			if (kv.first == name)
+				return kv.second;
+		}
+		return "<unset>";
+	};
+	CHECK(build_nvcc_plan(p, {"-cubin", "k.cu"}, probe, plan, err) == 0, "plan: %s",
+	      err.c_str());
+	CHECK(plan.driver == p.bin_dir + "/macnv-nvcc" && plan.argv.size() == 3u &&
+	              plan.argv[0] == plan.driver && plan.argv[2] == "k.cu",
+	      "driver and forwarded args");
+	CHECK(probes == 1 && env_of("MACNV_CUDA_ARCH") == "sm_89" && plan.detected_arch == "sm_89",
+	      "live arch exported");
+	CHECK(env_of("MACNV_HOME") == p.root, "MACNV_HOME for an installed prefix");
+	CHECK(build_nvcc_plan(p, {"-arch=sm_86", "k.cu"}, probe, plan, err) == 0 && probes == 1 &&
+	              env_of("MACNV_CUDA_ARCH") == "<unset>",
+	      "explicit -arch skips the probe");
+	CHECK(build_nvcc_plan(p, {"--help"}, probe, plan, err) == 0 && probes == 1,
+	      "--help skips the probe");
+	{
+		ScopedEnv set("MACNV_CUDA_ARCH", "sm_120");
+		CHECK(build_nvcc_plan(p, {"k.cu"}, probe, plan, err) == 0 && probes == 1 &&
+		              env_of("MACNV_CUDA_ARCH") == "<unset>",
+		      "MACNV_CUDA_ARCH wins");
+	}
+	live = "bogus";
+	CHECK(build_nvcc_plan(p, {"k.cu"}, probe, plan, err) == 0 &&
+	              env_of("MACNV_CUDA_ARCH") == "<unset>",
+	      "malformed live arch ignored");
+	const NvccProbeFn offline = [](const std::string &, struct macnv_telemetry_resp *) {
+		return -MACNV_LX_ECONNREFUSED;
+	};
+	CHECK(build_nvcc_plan(p, {"k.cu"}, offline, plan, err) == 0 &&
+	              env_of("MACNV_CUDA_ARCH") == "<unset>",
+	      "offline daemon leaves arch to macnv-nvcc");
+	::unlink((p.bin_dir + "/macnv-nvcc").c_str());
+	CHECK(build_nvcc_plan(p, {"k.cu"}, probe, plan, err) == -ENOENT &&
+	              contains(err, "macnv-nvcc"),
+	      "missing driver");
+	CHECK(cmd_nvcc(p, {"k.cu"}) == 1, "cmd_nvcc without a driver fails");
+	report("nvcc_plan");
+}
+
+} /* namespace */
+
+int main()
+{
+	std::printf("Running macnv CLI tests...\n");
+	/* Isolate every test from the real user environment and daemon. */
+	TempDir root("main");
+	const std::string home = root.path() + "/home";
+	fs::create_directories(home);
+	::setenv("HOME", home.c_str(), 1);
+	::setenv("MACNV_SOCKET", (root.path() + "/no-daemon.sock").c_str(), 1);
+	for (const char *name :
+	     {"MACNV_HOME", "MACNV_CUDA_LIB", "MACNV_CUDART_LIB", "MACNV_CUBLAS_LIB",
+	      "MACNV_WIRE_LIB", "MACNV_METAL_LIB", "MACNV_FW_DIR", "MACNV_FW_DEST",
+	      "MACNV_CUDA_SYSROOT", "MACNV_CUDA_ARCH", "MACNV_TINYGPU_APP", "XDG_DATA_HOME",
+	      "XDG_STATE_HOME", "DYLD_LIBRARY_PATH"})
+		::unsetenv(name);
+
+	test_path_layouts();
+	test_sdk_json_and_env();
+	test_sdk_register_unregister();
+	test_sdk_info_json();
+	test_exec_env_and_validation();
+	test_version_json();
+	test_app_list_and_lifecycle();
+	test_doctor_checks();
+	test_setup_flow();
+	test_uninstall();
+	test_service_plist_and_flags();
+	test_runtime_components();
+	test_nvcc_plan();
+
+	if (g_failures != 0) {
+		std::fprintf(stderr, "%d macnv CLI check(s) failed\n", g_failures);
+		return 1;
+	}
+	std::printf("All macnv CLI tests passed.\n");
+	return 0;
+}
