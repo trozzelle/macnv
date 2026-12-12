@@ -4,6 +4,8 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-12
+
 First release of macnv.
 
 ### Added
@@ -11,10 +13,10 @@ First release of macnv.
 - **Wire v3 protocol (`<macnv/wire.h>`, `libmacnv_wire`):** header-attached `SCM_RIGHTS` framing with a uniform Slab Bundle prefix, canonical Linux errno status codes, `NOREPLY` launch pipelining with latched errors, a 344-byte telemetry layout carrying the live `sm_arch`, and power get/set operations.
 - **NVIDIA-safe multi-device selection:** `--device auto|index:N|pci:10de:XXXX` (`MACNV_DEVICE`); the scan uses read-only config reads and never resets or maps non-NVIDIA devices.
 - **External, SHA-256-pinned GSP firmware:** `scripts/fetch-firmware.sh` fetches the pinned `linux-firmware` `570.144` set for Ampere (`ga102`), Ada (`ad102`), and Blackwell (`gb202`); firmware is verified again at load and never committed or linked.
-- **CUDA Driver API (`libcuda`):** contexts, device memory, copies and memsets, `.cubin` modules, launches, streams, events with hardware GPU timestamps (`cuEventElapsedTime`), CUDA Graph capture and replay, and pinned `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2`.
-- **CUDA Runtime API (`libcudart`):** fat-binary/ELF64 extraction and demangling, pinned `cudaHostAlloc` / `cudaHostGetDevicePointer`, streams, hardware-timed events, CUDA Graphs, and `cudaMemcpy2DAsync` through a staged `copy2d.sm_<XY>.cubin`.
-- **cuBLAS v2 (`libcublas`):** FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, loading `gemm.sm_<XY>.cubin` for the live GPU (prebuilt for `sm_86` and `sm_120`).
-- **`macnv-nvcc` compiler driver:** `-cubin` device-only and `-c` split host+device modes, with device compilation over SSH or in a local container and live SM-architecture detection; `macnv-fetch-cuda-headers` stages CUDA Toolkit headers locally.
+- **CUDA Driver API (`libcuda`):** contexts, device memory, copies and memsets, `.cubin` modules, launches, streams, events with hardware GPU timestamps (`cuEventElapsedTime`), CUDA Graph capture and replay, `cuDeviceGetByPCIBusId`, and pinned `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2`.
+- **CUDA Runtime API (`libcudart`):** fat-binary/ELF64 extraction and demangling, pinned `cudaHostAlloc` / `cudaHostGetDevicePointer`, `cudaDeviceGetByPCIBusId`, streams, hardware-timed events, CUDA Graphs, and `cudaMemcpy2DAsync` through a staged `copy2d.sm_<XY>.cubin`.
+- **cuBLAS v2 (`libcublas`):** FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, loading `gemm.sm_<XY>.cubin` for the live GPU (prebuilt for `sm_86` and `sm_120`), plus fail-closed `cublasLt` link-compatibility entry points (`libcublasLt.dylib` symlink and `libcudadevrt.a` stub for CMake CUDA consumers).
+- **`macnv-nvcc` compiler driver:** `-cubin` device-only, `-c` split host+device, `-dlink`, and host link modes with CMake `FindCUDAToolkit` and `enable_language(CUDA)` discovery, response-file expansion, device compilation over SSH or in a local container, and live SM-architecture detection; `macnv-fetch-cuda-headers` stages CUDA Toolkit headers locally and patches CCCL `__APPLE__` semaphore visibility for Clang host compilation.
 - **Persistent DART slab pools:** a daemon-private pool for driver DMA and a client-exportable pool for pinned memory (`--slabs`, `--max-slabs`, `--max-slabs-per-client`, `--slab-mib`), staying within `TinyGPU.app`'s 128-mapping session limit.
 - **Zero-copy Metal fabric (`libmacnv_metal`):** wraps pinned slabs as `MTLBuffer`s with `newBufferWithBytesNoCopy:`, an N-slot single-producer/single-consumer cross-GPU ring with ARM64 outer-shareable barriers, a header-only CUDA adapter (`<macnv/metal_cuda.h>`), and Metal compute helpers.
 - **Power manager:** `POWER_GET`/`POWER_SET` with atomic `power.json` persistence and startup replay, degrading to read-only telemetry when GSP-RM exposes no writable power-limit RPC.
@@ -28,8 +30,9 @@ First release of macnv.
 - Pinned slabs serve one client process at a time and stay retained for that process until it exits (`kqueue` `NOTE_EXIT` with a fail-closed polling fallback), are zeroed before reuse, and are bounded by a per-process quota. `libcuda` maps slabs `VM_INHERIT_NONE` and revokes them to `PROT_NONE` when its daemon connection drops.
 
 ### Hardware status
-- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: `macnvd` bring-up and clean unload, `libcuda`, `libcudart`, `libcublas` (numerical parity against a CPU reference), CUDA Graphs, GPU event timing, persistent pinned slabs, zero-copy Apple Silicon Metal ↔ RTX 3090 ring and cuBLAS SGEMM round trips, and read-only power telemetry.
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: `macnvd` bring-up and clean unload, `libcuda`, `libcudart`, `libcublas` (numerical parity against a CPU reference), CUDA Graphs, GPU event timing, persistent pinned slabs, zero-copy Apple Silicon Metal ↔ RTX 3090 ring and cuBLAS SGEMM round trips, read-only power telemetry, and end-to-end CMake builds of the `llama` (`llama.cpp` `b11379`) and `sd` (`stable-diffusion.cpp` `master-1203-da1c031`) recipes including `test-backend-ops` on `CUDA0` (1,300/1,300 checks across `ADD`, `RMS_NORM`, `SOFT_MAX`, `GET_ROWS`, `ROPE`, `MUL_MAT`) and `MTL0` (`ADD`, 82/82 checks) in the same binary.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
-- **Offline only so far:** the unified CLI, recipes, and packaging tooling are covered by offline tests; live recipe builds and benchmarks on the RTX 3090 are unrun until recorded in a release entry.
+- **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/commits/main
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/trozzelle/macnv/releases/tag/v0.1.0
