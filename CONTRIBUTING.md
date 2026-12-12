@@ -33,7 +33,7 @@ make fuzz FUZZ_SECONDS=10               # libFuzzer + ASan/UBSan smoke run (requ
 
 CI runs the build and test steps on `macos-15`, and `make lint`, `make format-check`, PR title validation, and a libFuzzer smoke run on `ubuntu-24.04`.
 
-To run the local lint, format, and fuzz targets, install `shellcheck`, `actionlint`, `ruff`, `lychee`, and `clang-format` / `clang` with libFuzzer (included with Homebrew `llvm@22`). Keep C and C++ formatting stable across `clang-format` 22 and 23.
+To run the local lint, format, and fuzz targets, install `shellcheck`, `actionlint`, `ruff`, `lychee`, and `clang-format` / `clang` with libFuzzer (included with Homebrew `llvm@22`). Keep C and C++ formatting stable across `clang-format` 22 and 23. An opt-in `.pre-commit-config.yaml` runs the same lint and format checks before each commit (`pre-commit install`).
 
 Live hardware gates are separate binaries that need a running `macnvd`, for example `test_macnv_cuda_live`, `test_macnv_phase2_live`, and `test_macnv_phase3_live`.
 
