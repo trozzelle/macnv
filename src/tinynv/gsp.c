@@ -538,6 +538,7 @@ static int rm_alloc_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32
   // returning one and working anyway; making it fatal today would break a boot that currently comes up, and finding
   // that out costs a card window. So this reports and carries on, and the caller's own failure - if there is one - is
   // still the thing that stops the run.
+  gsp->last_alloc_status = head.status;
   if (head.status)
     fprintf(stderr, "tinynv: gsp-rm returned status %#x allocating class %#x under parent %#x\n", head.status, cls, parent);
   uint32_t made = cls == TINYNV_CLASS_ROOT ? client : head.hObject;
@@ -566,6 +567,35 @@ static int rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, uint
 
 static int rm_control(tinynv_gpu_t *g, uint32_t object, uint32_t cmd, void *params, size_t params_len) {
   return rm_control_as(g, TINYNV_RM_PRIV_ROOT, object, cmd, params, params_len);
+}
+
+uint32_t tinynv_gsp_next_handle(tinynv_gpu_t *g) {
+  return next_handle(&g->gsp);
+}
+
+int tinynv_gsp_rm_alloc_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t handle,
+                           uint32_t cls, void *params, size_t params_len, uint32_t *out) {
+  return rm_alloc_as(g, client, parent, handle, cls, params, params_len, out);
+}
+
+int tinynv_gsp_rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, uint32_t cmd,
+                             void *params, size_t params_len) {
+  return rm_control_as(g, client, object, cmd, params, params_len);
+}
+
+int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t object) {
+  if (!object) return 0;
+  tinynv_rm_free_t req;
+  memset(&req, 0, sizeof(req));
+  req.hRoot = client;
+  req.hObjectParent = parent;
+  req.hObjectOld = object;
+  if (rpc_call(g, TINYNV_MSG_FUNCTION_FREE, &req, sizeof(req), NULL, 0, "object free")) return -1;
+  g->gsp.last_ctrl_status = req.status;
+  if (req.status)
+    return tinynv_fail("GSP-RM free(%#x/%#x/%#x) failed with status %#x", client, parent, object,
+                       req.status);
+  return 0;
 }
 
 // A field is valid when its timestamp is neither zero (not reported here) nor an odd sequence in the high range (a

@@ -236,6 +236,7 @@ TINYNV_AT(tinynv_unloading_guest_driver_t, newLevel, 4);
 
 #define TINYNV_MSG_FUNCTION_GSP_RM_CONTROL 76
 #define TINYNV_MSG_FUNCTION_GSP_RM_ALLOC 103
+#define TINYNV_MSG_FUNCTION_FREE 10u
 
 #define TINYNV_CLASS_ROOT 0x0
 #define TINYNV_CLASS_DEVICE 0x80
@@ -245,6 +246,16 @@ TINYNV_AT(tinynv_unloading_guest_driver_t, newLevel, 4);
 // Freeing one object. NVOS00_PARAMETERS in NVIDIA's nvos.h, and the whole of it: an object is named by the client it
 // belongs to, its parent, and itself. Nothing else crosses, which is why a guest can ask for a free without either side
 // keeping a translation table - the handles mean the same thing on both.
+typedef struct {
+  uint32_t hRoot;
+  uint32_t hObjectParent;
+  uint32_t hObjectOld;
+  uint32_t status;
+} tinynv_rm_free_t;
+TINYNV_SIZE(tinynv_rm_free_t, 16);
+TINYNV_AT(tinynv_rm_free_t, hObjectParent, 4);
+TINYNV_AT(tinynv_rm_free_t, hObjectOld, 8);
+TINYNV_AT(tinynv_rm_free_t, status, 12);
 // Sensors, as the card reports them.
 //
 // GSP-RM writes this structure into host memory we allocate and hand it, then refreshes it on a timer of our choosing.
@@ -435,6 +446,11 @@ TINYNV_AT(tinynv_copy_pdes_t, levels, 40);
 #define TINYNV_CLASS_GPFIFO_BLACKWELL   0xc96f
 #define TINYNV_CLASS_COMPUTE_BLACKWELL  0xcec0
 #define TINYNV_CLASS_DMA_COPY_BLACKWELL 0xcab5
+#define TINYNV_CLASS_3D_AMPERE    0xc797u
+#define TINYNV_CLASS_3D_ADA       0xc997u
+#define TINYNV_CLASS_3D_BLACKWELL 0xce97u
+#define TINYNV_CLASS_2D_FERMI     0x902du
+#define TINYNV_CLASS_I2M_KEPLER   0xa140u
 // NVB0B5_ALLOCATION_PARAMETERS (clb0b5sw.h): which copy engine this object drives. VERSION_1 makes engineType an
 // NV2080_ENGINE_TYPE ordinal - COPY0 is 0x9, COPY1 0xa, and so on. Passing NULL params defaults to CE0, which is
 // why the copy channel in the graphics group has always worked without them and why a channel on any OTHER copy

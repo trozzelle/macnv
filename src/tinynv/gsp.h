@@ -84,6 +84,7 @@ typedef struct {
   // RM's own status from the last control call. rm_control_as reports but does not enforce it, so a caller that
   // actually depends on a control having worked has to look here.
   uint32_t last_ctrl_status;
+  uint32_t last_alloc_status;
   tinynv_queue_t ce_copy_q;
   uint64_t gr_size, patch_size; // how big the graphics context and its patch buffer must be, per the firmware
   uint64_t reserved_va;   // the range whose page tables gsp-rm was given
@@ -179,5 +180,12 @@ int tinynv_gsp_sensors_init(tinynv_gpu_t *g, uint64_t poll_mask, uint32_t freq_m
 int tinynv_gsp_sensors_read(tinynv_gpu_t *g, tinynv_rusd_t *out);
 
 void tinynv_gsp_fini(tinynv_gpu_t *g);
+
+uint32_t tinynv_gsp_next_handle(tinynv_gpu_t *g);
+int tinynv_gsp_rm_alloc_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t handle,
+                           uint32_t cls, void *params, size_t params_len, uint32_t *out);
+int tinynv_gsp_rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, uint32_t cmd,
+                             void *params, size_t params_len);
+int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t object);
 
 #endif

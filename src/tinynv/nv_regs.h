@@ -2556,4 +2556,11 @@ static inline uint64_t nv_get128(const uint64_t w[2], int lo, int hi) {
 #define TINYNV_QMD_BOTH_TARGET_SM_CONFIG_SHARED_MEM_SIZE {{1175,1180}, {657,662}}
 #define TINYNV_QMD_BOTH_TARGET_SM_CONFIG_SHARED_MEM_SIZE_V3_ABSENT 0
 
+// Virtual-function PTIMER clock (nanoseconds; TIME_0 low 32 bits, TIME_1 high 32 bits)
+#define NV_VIRTUAL_FUNCTION_TIME_0 0xbb0080ull
+#define NV_VIRTUAL_FUNCTION_TIME_1 0xbb0084ull
+
+// MMU v3 sparse zero-page PCF (programmed with VALID=0)
+#define TINYNV_PCF_SPARSE 0x1u
+
 #endif

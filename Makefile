@@ -129,6 +129,7 @@ BIN_MACNV := $(BUILD_DIR)/macnv
 
 ASAN_TESTS := \
 	$(ASAN_DIR)/test_tinynv_init_pci \
+	$(ASAN_DIR)/test_tinynv_vk \
 	$(ASAN_DIR)/test_tinygpu_select \
 	$(ASAN_DIR)/test_macnv_firmware \
 	$(ASAN_DIR)/test_macnv_wire \
@@ -281,6 +282,10 @@ endif
 # ---------------------------------------------------------------------------
 
 $(ASAN_DIR)/test_tinynv_init_pci: tests/test_tinynv_init_pci.c $(ASAN_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
+
+$(ASAN_DIR)/test_tinynv_vk: tests/test_tinynv_vk.c $(ASAN_DIR)/libtinynv.a
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $< $(ASAN_DIR)/libtinynv.a -o $@
 
