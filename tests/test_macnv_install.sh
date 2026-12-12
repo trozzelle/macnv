@@ -140,6 +140,7 @@ grep -q 'https://github.com/trozzelle/macnv/releases/download/v0.1.0-test/macnv-
 grep -q "sha256 \"${SHA}\"" "$RENDERED" || fail "rendered formula missing lowercase sha256"
 grep -q 'depends_on macos: :sequoia' "$RENDERED" || fail "rendered formula missing depends_on macos: :sequoia"
 grep -q 'depends_on arch: :arm64' "$RENDERED" || fail "rendered formula missing depends_on arch: :arm64"
+grep -q '^  preserve_rpath$' "$RENDERED" || fail "rendered formula missing preserve_rpath"
 grep -q 'license "MIT"' "$RENDERED" || fail "rendered formula must declare license \"MIT\""
 grep -q 'class Macnv < Formula' "$RENDERED" || fail "rendered formula missing class Macnv"
 for exe in macnv macnv-stat macnv-nvcc; do
@@ -148,6 +149,8 @@ done
 grep -q 'lib/"pkgconfig"' "$RENDERED" || fail "rendered formula missing pkg-config registration"
 grep -q 'lib/"cmake/macnv"' "$RENDERED" || fail "rendered formula missing CMake registration"
 grep -q 'macnv setup' "$RENDERED" || fail "rendered formula caveats missing macnv setup"
+grep -q 'macnv-stat --help' "$RENDERED" || fail "rendered formula test missing macnv-stat smoke check"
+grep -q 'macnvd --help' "$RENDERED" || fail "rendered formula test missing macnvd smoke check"
 if command -v ruby >/dev/null 2>&1; then
   ruby -c "$RENDERED" >/dev/null || fail "rendered formula failed ruby -c"
 fi

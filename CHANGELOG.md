@@ -4,6 +4,11 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Fixed
+- **Homebrew Mach-O relocation and Hardened Runtime signature preservation:** separated macOS dylib (`@loader_path`) and executable (`@executable_path/../lib`, `@executable_path/../../lib`, `@executable_path`) `LC_RPATH` entries so no two entries resolve to the same directory, added `preserve_rpath` to `packaging/homebrew/macnv.rb.in` so Homebrew leaves `@rpath` dylib install names and Developer ID signatures intact (preventing ad-hoc re-signing that broke Hardened Runtime library validation on `macnvd` and `macnv-stat`), and strengthened `brew test`, `scripts/install-prefix.sh`, and release CI verification to enforce unique resolved `LC_RPATH`s and execute `macnv-stat --help` and `macnvd --help`.
+
 ## [0.1.0] - 2026-12-12
 
 First release of macnv.
@@ -34,5 +39,6 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/trozzelle/macnv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/trozzelle/macnv/releases/tag/v0.1.0
