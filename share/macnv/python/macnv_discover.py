@@ -135,7 +135,11 @@ def _read_small_file(path: str) -> str | None:
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_CONFIG_BYTES:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or st.st_size > MAX_CONFIG_BYTES
+        ):
             return None
         chunks = []
         total = 0
@@ -211,7 +215,11 @@ def discover(
                     version = pver
 
     if not source:
-        scfg = system_config_path if system_config_path is not None else DEFAULT_SYSTEM_CONFIG
+        scfg = (
+            system_config_path
+            if system_config_path is not None
+            else DEFAULT_SYSTEM_CONFIG
+        )
         if scfg:
             parsed = _parse_sdk_json(scfg)
             if parsed is not None:
@@ -354,7 +362,9 @@ def main(argv: list[str] | None = None) -> int:
     if want_json:
         print(json.dumps(data, indent=2))
     else:
-        print(f"prefix={inst.prefix} socket={inst.socket_path} online={data['daemon_online']}")
+        print(
+            f"prefix={inst.prefix} socket={inst.socket_path} online={data['daemon_online']}"
+        )
     return 0
 
 

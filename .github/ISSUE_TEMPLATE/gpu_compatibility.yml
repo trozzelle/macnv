@@ -1,0 +1,50 @@
+name: GPU Compatibility Report
+description: Report hardware bring-up and CUDA test results for an NVIDIA Ampere, Ada, or Blackwell GPU
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing macnv on your NVIDIA GPU! Fetch and verify the GSP firmware first (`macnv runtime install firmware-all`), and select the card with `--device pci:10de:XXXX` if multiple GPUs are present. `macnvd` only opens NVIDIA (`0x10de`) devices.
+
+  - type: input
+    id: gpu_model
+    attributes:
+      label: GPU model, PCI ID, and `sm_XY` target
+      description: Include the exact model, PCI ID (`10de:XXXX`), and output of `macnv-stat --sm-arch` if `macnvd` initialized.
+      placeholder: "e.g., GeForce RTX 4090 (10de:2684, sm_89)"
+    validations:
+      required: true
+
+  - type: input
+    id: host
+    attributes:
+      label: Mac model, macOS version, and Thunderbolt enclosure/cable
+      placeholder: "e.g., MacBook Pro M4 Max, macOS 15.4, TB5 dock + 0.8m passive TB5 cable"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: surfaces
+    attributes:
+      label: Verified surfaces
+      description: Check every surface you tested and confirmed working.
+      options:
+        - label: "`macnvd` boots GSP and initializes the GPU cleanly"
+        - label: "`macnv status` telemetry & sensors"
+        - label: "`macnv power` limit control (or read-only fallback)"
+        - label: "CUDA Driver API (`libcuda`: context, memory, kernel launch)"
+        - label: "CUDA Runtime API (`libcudart`: streams, events, CUDA Graphs)"
+        - label: "cuBLAS (`libcublas` SGEMM / FP16 / BF16 GEMM)"
+        - label: "Pinned host memory slabs (`cuMemHostAlloc` / `cudaHostAlloc`)"
+        - label: "Zero-copy Metal <-> NVIDIA fabric (`libmacnv_metal`)"
+        - label: "`macnv-nvcc` device or split host+device build"
+        - label: "Opt-in recipe (`llama` or `sd`)"
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Command outputs (`macnv doctor --json`, `macnv status`, and errors if any)
+      description: Paste relevant outputs or daemon logs.
+    validations:
+      required: true

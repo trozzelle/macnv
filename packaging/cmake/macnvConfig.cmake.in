@@ -1,0 +1,104 @@
+# macnvConfig.cmake — relocatable CMake package configuration for the macnv SDK.
+#
+# Provides imported targets:
+#   macnv::wire    — Wire v3 daemon client transport (libmacnv_wire)
+#   macnv::cuda    — CUDA Driver API over macnvd (libcuda)
+#   macnv::cudart  — CUDA Runtime API over libcuda (libcudart)
+#   macnv::cublas  — cuBLAS v2 API over libcuda (libcublas)
+#   macnv::metal   — zero-copy Apple Silicon Metal and cross-GPU ring fabric (libmacnv_metal)
+#
+# Provides variables:
+#   MACNV_PREFIX
+#   MACNV_VERSION
+#   MACNV_INCLUDE_DIR
+#   MACNV_LIB_DIR
+#   MACNV_NVCC
+#   MACNV_KERNEL_DIR
+#   MACNV_CUDA_SYSROOT
+
+get_filename_component(_macnv_cmake_file "${CMAKE_CURRENT_LIST_FILE}" REALPATH)
+get_filename_component(_macnv_cmake_dir "${_macnv_cmake_file}" DIRECTORY)
+get_filename_component(MACNV_PREFIX "${_macnv_cmake_dir}/../../.." ABSOLUTE)
+unset(_macnv_cmake_file)
+unset(_macnv_cmake_dir)
+
+set(MACNV_VERSION "@MACNV_VERSION@")
+set(MACNV_INCLUDE_DIR "${MACNV_PREFIX}/include")
+set(MACNV_LIB_DIR "${MACNV_PREFIX}/lib")
+
+if(EXISTS "${MACNV_PREFIX}/bin/macnv-nvcc")
+  set(MACNV_NVCC "${MACNV_PREFIX}/bin/macnv-nvcc")
+endif()
+
+if(EXISTS "${MACNV_PREFIX}/share/macnv/kernels")
+  set(MACNV_KERNEL_DIR "${MACNV_PREFIX}/share/macnv/kernels")
+endif()
+
+if(EXISTS "${MACNV_PREFIX}/share/macnv/cuda-sysroot/include")
+  set(MACNV_CUDA_SYSROOT "${MACNV_PREFIX}/share/macnv/cuda-sysroot")
+endif()
+
+if(APPLE)
+  set(_macnv_ext "dylib")
+else()
+  set(_macnv_ext "so")
+endif()
+
+if(NOT TARGET macnv::wire AND EXISTS "${MACNV_LIB_DIR}/libmacnv_wire.${_macnv_ext}")
+  add_library(macnv::wire SHARED IMPORTED)
+  set_target_properties(macnv::wire PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libmacnv_wire.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${MACNV_LIB_DIR}"
+  )
+endif()
+
+if(NOT TARGET macnv::cuda AND EXISTS "${MACNV_LIB_DIR}/libcuda.${_macnv_ext}")
+  add_library(macnv::cuda SHARED IMPORTED)
+  set_target_properties(macnv::cuda PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcuda.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${MACNV_LIB_DIR}"
+  )
+  if(TARGET macnv::wire)
+    set_property(TARGET macnv::cuda APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::wire)
+  endif()
+endif()
+
+if(NOT TARGET macnv::cudart AND EXISTS "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}")
+  add_library(macnv::cudart SHARED IMPORTED)
+  set_target_properties(macnv::cudart PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${MACNV_LIB_DIR}"
+  )
+  if(TARGET macnv::cuda)
+    set_property(TARGET macnv::cudart APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
+  endif()
+endif()
+
+if(NOT TARGET macnv::cublas AND EXISTS "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}")
+  add_library(macnv::cublas SHARED IMPORTED)
+  set_target_properties(macnv::cublas PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${MACNV_LIB_DIR}"
+  )
+  if(TARGET macnv::cuda)
+    set_property(TARGET macnv::cublas APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
+  endif()
+endif()
+
+if(NOT TARGET macnv::metal AND EXISTS "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}")
+  add_library(macnv::metal SHARED IMPORTED)
+  set_target_properties(macnv::metal PROPERTIES
+    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}"
+    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
+    INTERFACE_LINK_LIBRARIES "-framework Metal;-framework Foundation"
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${MACNV_LIB_DIR}"
+  )
+endif()
+
+unset(_macnv_ext)
+
+set(macnv_FOUND TRUE)

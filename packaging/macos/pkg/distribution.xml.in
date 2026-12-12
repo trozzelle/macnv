@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>macnv @VERSION@</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <allowed-os-versions>
+        <os-version min="15.0"/>
+    </allowed-os-versions>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="license.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <choices-outline>
+        <line choice="com.macnv.pkg.core"/>
+    </choices-outline>
+    <choice id="com.macnv.pkg.core"
+            title="macnv @VERSION@"
+            description="Userspace NVIDIA GPU driver daemon, CLI, and relocatable CUDA SDK (/opt/macnv)">
+        <pkg-ref id="com.macnv.pkg.core"/>
+    </choice>
+    <pkg-ref id="com.macnv.pkg.core" version="@VERSION@" onConclusion="none">@COMPONENT_PKG@</pkg-ref>
+</installer-gui-script>

@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to macnv are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+First release of macnv.
+
+### Added
+- **`macnvd` userspace driver daemon:** owns an NVIDIA GPU through stock Apple-signed `TinyGPU.app` with SIP enabled, using the vendored MIT-licensed `libtinynv` (`src/tinynv/`, derived from `Davinchy/macuda` and `tinygrad`) to boot GSP-RM `570.144`. Multi-client Wire v3 server on a `0600` Unix socket with same-UID peer checks, a 128-client cap, single-GPU lockfile, per-client resource isolation with crash-safe disconnect teardown, and clean GSP unload on `SIGINT`/`SIGTERM`.
+- **Wire v3 protocol (`<macnv/wire.h>`, `libmacnv_wire`):** header-attached `SCM_RIGHTS` framing with a uniform Slab Bundle prefix, canonical Linux errno status codes, `NOREPLY` launch pipelining with latched errors, a 344-byte telemetry layout carrying the live `sm_arch`, and power get/set operations.
+- **NVIDIA-safe multi-device selection:** `--device auto|index:N|pci:10de:XXXX` (`MACNV_DEVICE`); the scan uses read-only config reads and never resets or maps non-NVIDIA devices.
+- **External, SHA-256-pinned GSP firmware:** `scripts/fetch-firmware.sh` fetches the pinned `linux-firmware` `570.144` set for Ampere (`ga102`), Ada (`ad102`), and Blackwell (`gb202`); firmware is verified again at load and never committed or linked.
+- **CUDA Driver API (`libcuda`):** contexts, device memory, copies and memsets, `.cubin` modules, launches, streams, events with hardware GPU timestamps (`cuEventElapsedTime`), CUDA Graph capture and replay, and pinned `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2`.
+- **CUDA Runtime API (`libcudart`):** fat-binary/ELF64 extraction and demangling, pinned `cudaHostAlloc` / `cudaHostGetDevicePointer`, streams, hardware-timed events, CUDA Graphs, and `cudaMemcpy2DAsync` through a staged `copy2d.sm_<XY>.cubin`.
+- **cuBLAS v2 (`libcublas`):** FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, loading `gemm.sm_<XY>.cubin` for the live GPU (prebuilt for `sm_86` and `sm_120`).
+- **`macnv-nvcc` compiler driver:** `-cubin` device-only and `-c` split host+device modes, with device compilation over SSH or in a local container and live SM-architecture detection; `macnv-fetch-cuda-headers` stages CUDA Toolkit headers locally.
+- **Persistent DART slab pools:** a daemon-private pool for driver DMA and a client-exportable pool for pinned memory (`--slabs`, `--max-slabs`, `--max-slabs-per-client`, `--slab-mib`), staying within `TinyGPU.app`'s 128-mapping session limit.
+- **Zero-copy Metal fabric (`libmacnv_metal`):** wraps pinned slabs as `MTLBuffer`s with `newBufferWithBytesNoCopy:`, an N-slot single-producer/single-consumer cross-GPU ring with ARM64 outer-shareable barriers, a header-only CUDA adapter (`<macnv/metal_cuda.h>`), and Metal compute helpers.
+- **Power manager:** `POWER_GET`/`POWER_SET` with atomic `power.json` persistence and startup replay, degrading to read-only telemetry when GSP-RM exposes no writable power-limit RPC.
+- **Unified `macnv` CLI:** `setup`, `uninstall`, `daemon`, `status`/`stat`, `doctor`, `power`, `gpu`, `service`, `logs`, `runtime`, `nvcc`, `exec`, `sdk`, `app`, and `version`, with the `com.macnv.macnvd` LaunchAgent and a FIFO Metal/CUDA GPU scheduler.
+- **Relocatable SDK prefix:** public headers under `include/macnv/`, `pkg-config` modules (`macnv-wire`, `macnv-cuda`, `macnv-cudart`, `macnv-cublas`, `macnv-metal`), `macnvConfig.cmake` (`macnv::wire`, `macnv::cuda`, `macnv::cudart`, `macnv::cublas`, `macnv::metal`), and 4-tier discovery through `sdk.json`, `<macnv/discover.h>`, and `macnv_discover.py`.
+- **Opt-in recipes:** `llama` (llama.cpp CUDA backend, plus an NVIDIA + Apple GPU layer split) and `sd` (stable-diffusion.cpp CUDA backend), installed under `<prefix>/apps/`.
+- **Installers, CI, and release pipeline:** `./install.sh`, a checksum-verified release installer, Developer ID signed and notarized `.pkg` (`/opt/macnv`), Homebrew formula rendering, SHA-pinned GitHub Actions CI and release workflows, ADRs, Code of Conduct, and issue/PR templates.
+
+### Security
+- Pinned slabs serve one client process at a time and stay retained for that process until it exits (`kqueue` `NOTE_EXIT` with a fail-closed polling fallback), are zeroed before reuse, and are bounded by a per-process quota. `libcuda` maps slabs `VM_INHERIT_NONE` and revokes them to `PROT_NONE` when its daemon connection drops.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: `macnvd` bring-up and clean unload, `libcuda`, `libcudart`, `libcublas` (numerical parity against a CPU reference), CUDA Graphs, GPU event timing, persistent pinned slabs, zero-copy Apple Silicon Metal ↔ RTX 3090 ring and cuBLAS SGEMM round trips, and read-only power telemetry.
+- **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
+- **Offline only so far:** the unified CLI, recipes, and packaging tooling are covered by offline tests; live recipe builds and benchmarks on the RTX 3090 are unrun until recorded in a release entry.
+
+[Unreleased]: https://github.com/trozzelle/macnv/commits/main
