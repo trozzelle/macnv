@@ -3,10 +3,12 @@
  * Runs 100% offline under ASan/UBSan using a synthetic PCI/MMIO/VRAM mock.
  */
 #include "dev.h"
+#include "gsp.h"
 #include "mmu.h"
 #include "nv_regs.h"
 #include "nv_structs.h"
 #include "submit.h"
+#include "tinynv.h"
 #include "vk.h"
 
 #include <assert.h>
@@ -14,6 +16,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Evaluated in every build, unlike assert: most checks here call the code under test. */
+#define CHECK(x)                                                                                   \
+	do {                                                                                       \
+		if (!(x)) {                                                                        \
+			fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x);      \
+			abort();                                                                   \
+		}                                                                                  \
+	} while (0)
 
 typedef struct {
 	uint32_t time_hi_seq[4];
@@ -100,29 +111,42 @@ static void test_ptimer_rollover_retry(void)
 	assert(ns == ((0x11ull << 32) | 0x00000020ull));
 }
 
+/* --- A GPU with nothing behind it: video memory is a host buffer, the MMU acknowledges every invalidate unless told to
+ * stall, the doorbell is counted, and host DMA is plain host memory with made-up bus addresses. --- */
+
+#define MOCK_VRAM_BYTES (64ull << 20)
+
 typedef struct {
 	uint8_t *vram;
 	size_t vram_size;
 	uint32_t inv_count;
-} mock_mmu_hw_t;
+	int stall; /* invalidates never complete: every waiting call times out after a second */
+	uint32_t doorbells, last_token;
+	uint32_t dma_allocs, dma_frees;
+} mock_hw_t;
 
 static uint32_t mmu_mock_mmio_rd32(tinynv_mmio_t *m, uint64_t off)
 {
-	(void)m;
-	(void)off;
-	return 0; /* bit 31 clear -> invalidate acknowledged immediately */
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
+	if (off == NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE && hw->stall)
+		return 1u << 31; /* TRIGGER still set: not acknowledged */
+	return 0;
 }
 
 static void mmu_mock_mmio_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
 {
-	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	if (off == NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE && (v & (1u << 31)))
 		hw->inv_count++;
+	if (off == TINYNV_DOORBELL) {
+		hw->doorbells++;
+		hw->last_token = v;
+	}
 }
 
 static uint32_t mmu_mock_vram_rd32(tinynv_mmio_t *m, uint64_t off)
 {
-	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + 4 <= hw->vram_size);
 	uint32_t v = 0;
 	memcpy(&v, hw->vram + off, 4);
@@ -131,143 +155,737 @@ static uint32_t mmu_mock_vram_rd32(tinynv_mmio_t *m, uint64_t off)
 
 static void mmu_mock_vram_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
 {
-	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + 4 <= hw->vram_size);
 	memcpy(hw->vram + off, &v, 4);
 }
 
 static void mmu_mock_vram_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_t n)
 {
-	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
 	memcpy(dst, hw->vram + off, n);
 }
 
 static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *src, size_t n)
 {
-	mock_mmu_hw_t *hw = (mock_mmu_hw_t *)m->ctx;
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
 	memcpy(hw->vram + off, src, n);
 }
 
-static void init_mock_mm(tinynv_mm_t *mm, tinynv_dev_t *dev, mock_mmu_hw_t *hw, int mmu_ver)
+static int mock_dma_alloc(tinynv_pci_t *p, size_t size, tinynv_dma_t *out)
 {
-	memset(dev, 0, sizeof(*dev));
-	memset(hw, 0, sizeof(*hw));
-	hw->vram_size = 8ull << 20;
-	hw->vram = calloc(1, hw->vram_size);
-	assert(hw->vram != NULL);
+	mock_hw_t *hw = (mock_hw_t *)p->ctx;
+	size_t sz = (size + 0xfffu) & ~(size_t)0xfffu;
+	memset(out, 0, sizeof(*out));
+	out->va = calloc(1, sz);
+	out->size = sz;
+	out->npages = sz / 0x1000u;
+	out->pages = calloc(out->npages, sizeof(*out->pages));
+	if (!out->va || !out->pages)
+		return -1;
+	for (size_t i = 0; i < out->npages; i++)
+		out->pages[i] =
+			0x40000000000ull + (uint64_t)hw->dma_allocs * 0x1000000ull + i * 0x1000u;
+	hw->dma_allocs++;
+	return 0;
+}
 
+static void mock_dma_free(tinynv_pci_t *p, tinynv_dma_t *dma)
+{
+	mock_hw_t *hw = (mock_hw_t *)p->ctx;
+	hw->dma_frees++;
+	free(dma->va);
+	free(dma->pages);
+	memset(dma, 0, sizeof(*dma));
+}
+
+typedef struct {
+	tinynv_gpu_t *g;
+	tinynv_pci_t pci;
+	mock_hw_t hw;
+} mock_gpu_t;
+
+/* large_bar 0 puts page tables in their own reserved region, as on a card behind Thunderbolt. */
+static void mock_gpu_init(mock_gpu_t *m, int mmu_ver, int large_bar)
+{
+	memset(m, 0, sizeof(*m));
+	m->hw.vram_size = MOCK_VRAM_BYTES;
+	m->hw.vram = calloc(1, m->hw.vram_size);
+	CHECK(m->hw.vram != NULL);
+	m->pci.ctx = &m->hw;
+	m->pci.dma_alloc = mock_dma_alloc;
+	m->pci.dma_free = mock_dma_free;
+
+	m->g = calloc(1, sizeof(*m->g));
+	CHECK(m->g != NULL);
+	tinynv_dev_t *dev = &m->g->dev;
+	dev->pci = &m->pci;
 	dev->mmu_ver = mmu_ver;
-	dev->large_bar = 1;
-	dev->vram_size = (256ull << 20) + TINYNV_FW_RESERVE_TOP;
-	dev->mmio.ctx = hw;
+	dev->large_bar = large_bar;
+	dev->vram_size = MOCK_VRAM_BYTES + TINYNV_FW_RESERVE_TOP;
+	dev->mmio.ctx = &m->hw;
 	dev->mmio.size = 0x1000000ull;
 	dev->mmio.rd32 = mmu_mock_mmio_rd32;
 	dev->mmio.wr32 = mmu_mock_mmio_wr32;
-	dev->vram.ctx = hw;
-	dev->vram.size = hw->vram_size;
+	dev->vram.ctx = &m->hw;
+	dev->vram.size = m->hw.vram_size;
 	dev->vram.rd32 = mmu_mock_vram_rd32;
 	dev->vram.wr32 = mmu_mock_vram_wr32;
 	dev->vram.rd_block = mmu_mock_vram_rd_block;
 	dev->vram.wr_block = mmu_mock_vram_wr_block;
-
-	assert(tinynv_mm_init(mm, dev) == 0);
+	CHECK(tinynv_mm_init(&m->g->mm, dev) == 0);
 }
 
-static uint64_t read_leaf_pte(tinynv_mm_t *mm, uint64_t root, uint64_t va)
+static void mock_gpu_fini(mock_gpu_t *m)
 {
-	tinynv_pt_t levels[TINYNV_MAX_PT_LEVELS];
-	int nlevels = 0;
-	assert(tinynv_mm_page_tables(mm, root, va, TINYNV_MAP_PAGE, levels, &nlevels) == 0);
-	tinynv_pt_t leaf = levels[nlevels - 1];
-	uint32_t idx = (uint32_t)((va / mm->pte_covers[leaf.lv]) % mm->pte_cnt[leaf.lv]);
-	uint64_t pte = 0;
-	nv_rd_block(&mm->dev->vram, leaf.paddr + (uint64_t)idx * 8, &pte, 8);
-	return pte;
+	tinynv_tlsf_free_all(m->g->mm.boot.alloc);
+	tinynv_tlsf_free_all(m->g->mm.ptable.alloc);
+	tinynv_tlsf_free_all(m->g->mm.pa.alloc);
+	tinynv_tlsf_free_all(m->g->mm.va);
+	free(m->g);
+	free(m->hw.vram);
 }
 
-static void test_mmu_pte_kind_sparse_and_multi_root(int mmu_ver)
+/* Page-table memory in use, wherever page tables come from on this configuration. */
+static uint64_t pt_bytes_used(const tinynv_mm_t *mm)
 {
-	tinynv_dev_t dev;
-	tinynv_mm_t mm;
-	mock_mmu_hw_t hw;
-	init_mock_mm(&mm, &dev, &hw, mmu_ver);
+	return tinynv_tlsf_used(mm->ptable.alloc) + tinynv_tlsf_used(mm->pa.alloc);
+}
 
-	uint64_t vm_root = tinynv_mm_vm_root_alloc(&mm);
-	assert(vm_root != TINYNV_BAD_ADDR && vm_root != mm.root_page_table);
+static int lookup(tinynv_mm_t *mm, uint64_t root, uint64_t va, int *lv, uint64_t w[2])
+{
+	return tinynv_pt_lookup(mm, root, va, lv, w);
+}
+
+static uint64_t pte_addr(tinynv_mm_t *mm, const uint64_t w[2])
+{
+	return (mm->dev->mmu_ver == 2 ? NV_GET_E(w, NV_MMU_VER2_PTE, ADDRESS_SYS)
+	                              : NV_GET_E(w, NV_MMU_VER3_PTE, ADDRESS_SYS))
+	       << 12;
+}
+
+static uint64_t pte_kind(tinynv_mm_t *mm, const uint64_t w[2])
+{
+	return mm->dev->mmu_ver == 2 ? NV_GET_E(w, NV_MMU_VER2_PTE, KIND)
+	                             : NV_GET_E(w, NV_MMU_VER3_PTE, KIND);
+}
+
+static uint64_t pte_aperture(tinynv_mm_t *mm, const uint64_t w[2])
+{
+	return mm->dev->mmu_ver == 2 ? NV_GET_E(w, NV_MMU_VER2_PTE, APERTURE)
+	                             : NV_GET_E(w, NV_MMU_VER3_PTE, APERTURE);
+}
+
+/* A page at `va` backed by physical `pa`, at the given level. */
+static void expect_page(tinynv_mm_t *mm, uint64_t root, uint64_t va, uint64_t pa, int want_lv)
+{
+	int lv = -1;
+	uint64_t w[2];
+	int kind = lookup(mm, root, va, &lv, w);
+	if (kind != TINYNV_PT_PAGE || pte_addr(mm, w) != pa || (want_lv >= 0 && lv != want_lv))
+		fprintf(stderr,
+		        "v%d va %#llx: kind %d at level %d -> %#llx, want a page at level %d -> "
+		        "%#llx\n",
+		        mm->dev->mmu_ver, (unsigned long long)va, kind, lv,
+		        (unsigned long long)pte_addr(mm, w), want_lv, (unsigned long long)pa);
+	CHECK(kind == TINYNV_PT_PAGE);
+	CHECK(pte_addr(mm, w) == pa);
+	if (want_lv >= 0)
+		CHECK(lv == want_lv);
+}
+
+static void expect_kind(tinynv_mm_t *mm, uint64_t root, uint64_t va, int kind, int want_lv)
+{
+	int lv = -1;
+	CHECK(lookup(mm, root, va, &lv, NULL) == kind);
+	if (want_lv >= 0)
+		CHECK(lv == want_lv);
+}
+
+static int leaf_lv(const tinynv_mm_t *mm)
+{
+	return mm->levels - 1;
+}
+
+static int dual_lv(const tinynv_mm_t *mm)
+{
+	return mm->levels - 2;
+}
+
+static void map4k(tinynv_mm_t *mm, uint64_t root, uint64_t va, uint64_t pa, tinynv_pt_budget_t *b)
+{
+	tinynv_paddr_range_t r = {.paddr = pa, .size = 0x1000ull};
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, 0x1000ull, &r, 1, 0, TINYNV_PTE_KIND_GENERIC, 1,
+	                              b) == 0);
+}
+
+/* page kinds, sysmem vs vram, sparse, multi-root isolation and zero page-table leakage. */
+static void test_mmu_pte_kind_sparse_and_multi_root(int mmu_ver, int large_bar)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, large_bar);
+	tinynv_mm_t *mm = &m.g->mm;
+
+	uint8_t cuda_root_before[4096], cuda_root_after[4096];
+	nv_rd_block(&mm->dev->vram, mm->root_page_table, cuda_root_before,
+	            sizeof(cuda_root_before));
+	const uint64_t used_before = pt_bytes_used(mm);
+
+	uint64_t vm_root = tinynv_mm_vm_root_alloc(mm);
+	CHECK(vm_root != TINYNV_BAD_ADDR && vm_root != mm->root_page_table);
+	tinynv_pt_budget_t budget = {.limit = 64};
 
 	/* 1. Map 4 KiB pitch (pte_kind=0) in sysmem, verify KIND==0 & APERTURE==2 */
 	const uint64_t va_pitch = 0x400000ull; /* 4 MiB */
 	tinynv_paddr_range_t r1 = {.paddr = 0x200000ull, .size = 0x1000ull};
-	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_pitch, 0x1000ull, &r1, 1,
-	                               TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, 0, 1) == 0);
-	uint64_t w1[2] = {read_leaf_pte(&mm, vm_root, va_pitch), 0};
-	if (mmu_ver == 2) {
-		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, VALID) == 1);
-		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, KIND) == 0);
-		assert(NV_GET_E(w1, NV_MMU_VER2_PTE, APERTURE) == 2);
-	} else {
-		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, VALID) == 1);
-		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, KIND) == 0);
-		assert(NV_GET_E(w1, NV_MMU_VER3_PTE, APERTURE) == 2);
-	}
+	CHECK(tinynv_mm_map_range_ext(mm, vm_root, va_pitch, 0x1000ull, &r1, 1,
+	                              TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED,
+	                              TINYNV_PTE_KIND_PITCH, 1, &budget) == 0);
+	uint64_t w1[2];
+	CHECK(lookup(mm, vm_root, va_pitch, NULL, w1) == TINYNV_PT_PAGE);
+	CHECK(pte_kind(mm, w1) == 0 && pte_aperture(mm, w1) == 2 &&
+	      pte_addr(mm, w1) == 0x200000ull);
 
-	/* 2. Rebind same VA as tiled VRAM (pte_kind=6) with allow_overwrite=1 */
+	/* 2. Rebind same VA as generic VRAM (pte_kind=6) with allow_overwrite=1 */
 	tinynv_paddr_range_t r2 = {.paddr = 0x300000ull, .size = 0x1000ull};
-	uint32_t inv_before = hw.inv_count;
-	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0, 6, 1) == 0);
-	assert(hw.inv_count > inv_before);
-	uint64_t w2[2] = {read_leaf_pte(&mm, vm_root, va_pitch), 0};
-	if (mmu_ver == 2) {
-		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, VALID) == 1);
-		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, KIND) == 6);
-		assert(NV_GET_E(w2, NV_MMU_VER2_PTE, APERTURE) == 0);
-	} else {
-		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, VALID) == 1);
-		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, KIND) == 6);
-		assert(NV_GET_E(w2, NV_MMU_VER3_PTE, APERTURE) == 0);
-	}
+	uint32_t inv_before = m.hw.inv_count;
+	CHECK(tinynv_mm_map_range_ext(mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0,
+	                              TINYNV_PTE_KIND_GENERIC, 1, &budget) == 0);
+	CHECK(m.hw.inv_count > inv_before);
+	uint64_t w2[2];
+	CHECK(lookup(mm, vm_root, va_pitch, NULL, w2) == TINYNV_PT_PAGE);
+	CHECK(pte_kind(mm, w2) == 6 && pte_aperture(mm, w2) == 0 &&
+	      pte_addr(mm, w2) == 0x300000ull);
 
-	/* 3. Map 2 MiB sparse range, then bind a 64 KiB tiled sub-range inside it */
+	/* only pitch and generic are accepted, on both MMU generations */
+	const uint8_t bad_kinds[] = {0x01, 0x05, 0x10, 0x16, 0xdb, 0xff};
+	for (size_t i = 0; i < sizeof(bad_kinds); i++)
+		CHECK(tinynv_mm_map_range_ext(mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0,
+		                              bad_kinds[i], 1, &budget) == TINYNV_MM_EINVAL);
+	CHECK(pte_kind(mm, w2) == 6);
+
+	/* 3. Map 2 MiB sparse range: one dual-level entry, not 512 leaves */
 	const uint64_t va_sparse = 0x800000ull; /* 8 MiB (2 MiB-aligned) */
-	assert(tinynv_mm_map_sparse(&mm, vm_root, va_sparse, 0x200000ull) == 0);
-	uint64_t wsp[2] = {read_leaf_pte(&mm, vm_root, va_sparse), 0};
+	CHECK(tinynv_mm_map_sparse(mm, vm_root, va_sparse, 0x200000ull, &budget) == 0);
+	uint64_t wsp[2];
+	int lv = -1;
+	CHECK(lookup(mm, vm_root, va_sparse, &lv, wsp) == TINYNV_PT_SPARSE);
+	CHECK(lv == dual_lv(mm));
 	if (mmu_ver == 2) {
-		assert(NV_GET_E(wsp, NV_MMU_VER2_PTE, VALID) == 0);
-		assert(NV_GET_E(wsp, NV_MMU_VER2_PTE, VOL) == 1);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER2_DUAL_PDE, IS_PTE) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER2_DUAL_PDE, APERTURE_BIG) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER2_DUAL_PDE, APERTURE_SMALL) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER2_DUAL_PDE, VOL_BIG) == 1);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER2_DUAL_PDE, VOL_SMALL) == 1);
 	} else {
-		assert(NV_GET_E(wsp, NV_MMU_VER3_PTE, VALID) == 0);
-		assert(NV_GET_E(wsp, NV_MMU_VER3_PTE, PCF) == TINYNV_PCF_SPARSE);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER3_DUAL_PDE, IS_PTE) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER3_DUAL_PDE, APERTURE_BIG) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER3_DUAL_PDE, APERTURE_SMALL) == 0);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER3_DUAL_PDE, PCF_BIG) == TINYNV_PDE_PCF_SPARSE);
+		CHECK(NV_GET_E(wsp, NV_MMU_VER3_DUAL_PDE, PCF_SMALL) == TINYNV_PDE_PCF_SPARSE);
 	}
 
+	/* 4. Bind 64 KiB inside it: the sparse entry becomes a table of sparse leaves around the binding */
 	tinynv_paddr_range_t r_sub = {.paddr = 0x400000ull, .size = 0x10000ull};
-	assert(tinynv_mm_map_range_ext(&mm, vm_root, va_sparse + 0x10000ull, 0x10000ull, &r_sub, 1,
-	                               0, 6, 1) == 0);
-	uint64_t wsub[2] = {read_leaf_pte(&mm, vm_root, va_sparse + 0x10000ull), 0};
-	if (mmu_ver == 2) {
-		assert(NV_GET_E(wsub, NV_MMU_VER2_PTE, VALID) == 1);
-		assert(NV_GET_E(wsub, NV_MMU_VER2_PTE, KIND) == 6);
-	} else {
-		assert(NV_GET_E(wsub, NV_MMU_VER3_PTE, VALID) == 1);
-		assert(NV_GET_E(wsub, NV_MMU_VER3_PTE, KIND) == 6);
+	CHECK(tinynv_mm_map_range_ext(mm, vm_root, va_sparse + 0x10000ull, 0x10000ull, &r_sub, 1, 0,
+	                              TINYNV_PTE_KIND_GENERIC, 1, &budget) == 0);
+	expect_page(mm, vm_root, va_sparse + 0x10000ull, 0x400000ull, leaf_lv(mm));
+	expect_page(mm, vm_root, va_sparse + 0x1f000ull, 0x40f000ull, leaf_lv(mm));
+	uint64_t wl[2];
+	CHECK(lookup(mm, vm_root, va_sparse, &lv, wl) == TINYNV_PT_SPARSE && lv == leaf_lv(mm));
+	if (mmu_ver == 2)
+		CHECK(NV_GET_E(wl, NV_MMU_VER2_PTE, VALID) == 0 &&
+		      NV_GET_E(wl, NV_MMU_VER2_PTE, VOL) == 1);
+	else
+		CHECK(NV_GET_E(wl, NV_MMU_VER3_PTE, VALID) == 0 &&
+		      NV_GET_E(wl, NV_MMU_VER3_PTE, PCF) == TINYNV_PCF_SPARSE);
+	expect_kind(mm, vm_root, va_sparse + 0x20000ull, TINYNV_PT_SPARSE, leaf_lv(mm));
+	expect_kind(mm, vm_root, va_sparse + 0x1ff000ull, TINYNV_PT_SPARSE, leaf_lv(mm));
+
+	/* 5. Unmap everything and free the VM root: every page table goes back, and the CUDA root
+	 * page was never written. */
+	CHECK(tinynv_mm_unmap_range(mm, vm_root, va_pitch, 0x1000ull, &budget) == 0);
+	CHECK(tinynv_mm_unmap_range(mm, vm_root, va_sparse, 0x200000ull, &budget) == 0);
+	expect_kind(mm, vm_root, va_sparse + 0x10000ull, TINYNV_PT_EMPTY, -1);
+	CHECK(tinynv_mm_unmap_all(mm, vm_root, &budget) == 0);
+	CHECK(budget.tables == 0);
+	tinynv_mm_vm_root_free(mm, vm_root);
+	CHECK(pt_bytes_used(mm) == used_before);
+	nv_rd_block(&mm->dev->vram, mm->root_page_table, cuda_root_after, sizeof(cuda_root_after));
+	CHECK(memcmp(cuda_root_before, cuda_root_after, sizeof(cuda_root_before)) == 0);
+
+	mock_gpu_fini(&m);
+}
+
+/* an unmap starting in an empty 2 MiB entry must still reach a live table beside it, and must
+ * not orphan the tables it empties. */
+static void test_unmap_exact_stale_and_orphan(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	const uint64_t used_before = pt_bytes_used(mm);
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+
+	map4k(mm, root, 6ull << 20, 0x500000ull, &b);
+	map4k(mm, root, 8ull << 20, 0x501000ull, &b);
+	map4k(mm, root, 10ull << 20, 0x502000ull, &b); /* outside the unmap: must survive */
+	const uint64_t tables_mapped = b.tables;
+
+	CHECK(tinynv_mm_unmap_range(mm, root, 5ull << 20, 4ull << 20, &b) == 0);
+	expect_kind(mm, root, 6ull << 20, TINYNV_PT_EMPTY, -1);
+	expect_kind(mm, root, 8ull << 20, TINYNV_PT_EMPTY, -1);
+	expect_page(mm, root, 10ull << 20, 0x502000ull, leaf_lv(mm));
+	/* [6 MiB, 8 MiB) was covered whole, so its leaf table is gone; the one at 8 MiB was only
+	 * partly covered and stays. */
+	CHECK(b.tables == tables_mapped - 1);
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	CHECK(b.tables == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	CHECK(pt_bytes_used(mm) == used_before);
+	mock_gpu_fini(&m);
+}
+
+/* unmapping part of a 2 MiB page keeps the rest of it, with its kind and aperture. */
+static void test_unmap_partial_huge(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+
+	const uint64_t va = 8ull << 20, pa = 4ull << 20;
+	tinynv_paddr_range_t r = {.paddr = pa, .size = 2ull << 20};
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, 2ull << 20, &r, 1, 0, TINYNV_PTE_KIND_GENERIC,
+	                              1, &b) == 0);
+	expect_page(mm, root, va, pa, dual_lv(mm));
+
+	CHECK(tinynv_mm_unmap_range(mm, root, va, 0x10000ull, &b) == 0);
+	expect_kind(mm, root, va, TINYNV_PT_EMPTY, leaf_lv(mm));
+	expect_kind(mm, root, va + 0xf000ull, TINYNV_PT_EMPTY, leaf_lv(mm));
+	expect_page(mm, root, va + 0x10000ull, pa + 0x10000ull, leaf_lv(mm));
+	expect_page(mm, root, va + 0x1ff000ull, pa + 0x1ff000ull, leaf_lv(mm));
+	uint64_t w[2];
+	CHECK(lookup(mm, root, va + 0x80000ull, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_kind(mm, w) == TINYNV_PTE_KIND_GENERIC && pte_aperture(mm, w) == 0);
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+}
+
+/* rebinding and sparse-binding inside a 2 MiB page split it instead of failing. */
+static void test_rebind_and_sparse_inside_huge(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+
+	const uint64_t va = 16ull << 20, pa = 6ull << 20;
+	tinynv_paddr_range_t r = {.paddr = pa, .size = 2ull << 20};
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, 2ull << 20, &r, 1, 0, TINYNV_PTE_KIND_GENERIC,
+	                              1, &b) == 0);
+
+	tinynv_paddr_range_t rb = {.paddr = 10ull << 20, .size = 0x10000ull};
+	CHECK(tinynv_mm_map_range_ext(mm, root, va + 0x20000ull, 0x10000ull, &rb, 1, 0,
+	                              TINYNV_PTE_KIND_PITCH, 1, &b) == 0);
+	expect_page(mm, root, va + 0x20000ull, 10ull << 20, leaf_lv(mm));
+	expect_page(mm, root, va + 0x2f000ull, (10ull << 20) + 0xf000ull, leaf_lv(mm));
+	expect_page(mm, root, va + 0x1f000ull, pa + 0x1f000ull, leaf_lv(mm));
+	expect_page(mm, root, va + 0x30000ull, pa + 0x30000ull, leaf_lv(mm));
+
+	CHECK(tinynv_mm_map_sparse(mm, root, va + 0x80000ull, 0x10000ull, &b) == 0);
+	expect_kind(mm, root, va + 0x80000ull, TINYNV_PT_SPARSE, leaf_lv(mm));
+	expect_kind(mm, root, va + 0x8f000ull, TINYNV_PT_SPARSE, leaf_lv(mm));
+	expect_page(mm, root, va + 0x90000ull, pa + 0x90000ull, leaf_lv(mm));
+	expect_page(mm, root, va + 0x7f000ull, pa + 0x7f000ull, leaf_lv(mm));
+
+	/* Mapping the whole 2 MiB again collapses it back to one page and retires the leaf table. */
+	uint64_t tables = b.tables;
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, 2ull << 20, &r, 1, 0, TINYNV_PTE_KIND_GENERIC,
+	                              1, &b) == 0);
+	expect_page(mm, root, va + 0x80000ull, pa,
+	            dual_lv(mm)); /* one 2 MiB entry, naming its base */
+	CHECK(b.tables == tables - 1);
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+}
+
+/* sparse is written at the highest aligned level, so a gigabyte costs O(1) tables, and the
+ * per-tree budget is enforced. */
+static void test_sparse_high_level_and_budget(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	const uint64_t used_before = pt_bytes_used(mm);
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+
+	CHECK(tinynv_mm_map_sparse(mm, root, 1ull << 30, 1ull << 30, &b) == 0);
+	CHECK(b.tables <= 3); /* was 514 with 4 KiB leaves */
+	uint64_t w[2];
+	int lv = -1;
+	CHECK(lookup(mm, root, (1ull << 30) + 0x12345000ull, &lv, w) == TINYNV_PT_SPARSE);
+	CHECK(lv == mm->levels - 3);
+	if (mmu_ver == 2)
+		CHECK(NV_GET_E(w, NV_MMU_VER2_PDE, IS_PTE) == 0 &&
+		      NV_GET_E(w, NV_MMU_VER2_PDE, APERTURE) == 0 &&
+		      NV_GET_E(w, NV_MMU_VER2_PDE, VOL) == 1);
+	else
+		CHECK(NV_GET_E(w, NV_MMU_VER3_PDE, IS_PTE) == 0 &&
+		      NV_GET_E(w, NV_MMU_VER3_PDE, APERTURE) == 0 &&
+		      NV_GET_E(w, NV_MMU_VER3_PDE, PCF) == TINYNV_PDE_PCF_SPARSE);
+
+	/* The whole client range, with ragged 4 KiB ends, still costs a handful of tables. */
+	CHECK(tinynv_mm_map_sparse(mm, root, TINYNV_VK_VA_START + 0x1000ull,
+	                           TINYNV_VK_VA_END - TINYNV_VK_VA_START - 0x2000ull, &b) == 0);
+	CHECK(b.tables <= 12);
+	expect_kind(mm, root, TINYNV_VK_VA_START, TINYNV_PT_EMPTY, leaf_lv(mm));
+	expect_kind(mm, root, TINYNV_VK_VA_START + 0x1000ull, TINYNV_PT_SPARSE, leaf_lv(mm));
+	expect_kind(mm, root, 300ull << 30, TINYNV_PT_SPARSE, -1);
+	expect_kind(mm, root, TINYNV_VK_VA_END - 0x1000ull, TINYNV_PT_EMPTY, leaf_lv(mm));
+
+	/* Budget: a tree at its limit cannot grow another table. */
+	b.limit = b.tables;
+	CHECK(tinynv_mm_map_sparse(mm, root, (600ull << 30) + 0x1000ull, 0x1000ull, &b) ==
+	      TINYNV_MM_ENOMEM);
+	b.limit = 64;
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	CHECK(b.tables == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	CHECK(pt_bytes_used(mm) == used_before);
+	mock_gpu_fini(&m);
+}
+
+/* A VM the way tinynv_vk_vm_create leaves one, without the GSP-RM objects (rm_root 0). */
+static tinynv_vk_vm_t *fake_vm(mock_gpu_t *m)
+{
+	tinynv_vk_vm_t *vm = calloc(1, sizeof(*vm));
+	CHECK(vm != NULL);
+	vm->gpu = m->g;
+	vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
+	vm->root_page_table = tinynv_mm_vm_root_alloc(&m->g->mm);
+	CHECK(vm->root_page_table != TINYNV_BAD_ADDR);
+	CHECK(m->pci.dma_alloc(&m->pci, TINYNV_VK_SEM_PAGE_BYTES, &vm->sem_dma) == 0);
+	vm->sem_cpu = (uint64_t *)vm->sem_dma.va;
+	tinynv_paddr_range_t *r = calloc(vm->sem_dma.npages, sizeof(*r));
+	CHECK(r != NULL);
+	for (size_t i = 0; i < vm->sem_dma.npages; i++)
+		r[i] = (tinynv_paddr_range_t){.paddr = vm->sem_dma.pages[i], .size = 0x1000ull};
+	CHECK(tinynv_mm_map_range_ext(&m->g->mm, vm->root_page_table, TINYNV_VK_SEM_VA,
+	                              vm->sem_dma.size, r, (int)vm->sem_dma.npages,
+	                              TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, 0, 1,
+	                              &vm->pt_budget) == 0);
+	free(r);
+	return vm;
+}
+
+/* A channel the way tinynv_vk_chan_create leaves one, without the GSP-RM objects. */
+static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t slot)
+{
+	tinynv_mm_t *mm = &m->g->mm;
+	tinynv_vk_chan_t *ch = calloc(1, sizeof(*ch));
+	CHECK(ch != NULL);
+	ch->vm = vm;
+	ch->slot = slot;
+	ch->entries = TINYNV_VK_RING_ENTRIES;
+	ch->notifier_paddr = ch->ramfc_paddr = ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
+	ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
+	ch->fence_slot = TINYNV_VK_FENCE_SLOT(slot);
+	ch->token = 0x40001234u;
+	vm->chan_slots |= 1ull << slot;
+
+	const uint64_t slot_va = TINYNV_VK_CHAN_VA_BASE + (uint64_t)slot * TINYNV_VK_CHAN_VA_STRIDE;
+	ch->fifo_paddr = tinynv_mm_palloc(mm, 0x4000ull, 0x1000ull, 1, TINYNV_REGION_PTABLE);
+	CHECK(ch->fifo_paddr != TINYNV_BAD_ADDR);
+	ch->fifo_va = slot_va;
+	tinynv_paddr_range_t fr = {.paddr = ch->fifo_paddr, .size = 0x4000ull};
+	CHECK(tinynv_mm_map_range_ext(mm, vm->root_page_table, ch->fifo_va, 0x4000ull, &fr, 1, 0, 0,
+	                              1, &vm->pt_budget) == 0);
+	ch->gpput_paddr = ch->fifo_paddr + TINYNV_VK_RING_ENTRIES * 8ull + TINYNV_GPFIFO_GPPUT_OFF;
+	ch->gpget_paddr = ch->fifo_paddr + TINYNV_VK_RING_ENTRIES * 8ull + TINYNV_GPFIFO_GPGET_OFF;
+
+	CHECK(m->pci.dma_alloc(&m->pci, TINYNV_VK_SCRATCH_BYTES, &ch->scratch_dma) == 0);
+	ch->scratch_va = slot_va + 0x10000ull;
+	tinynv_paddr_range_t *r = calloc(ch->scratch_dma.npages, sizeof(*r));
+	CHECK(r != NULL);
+	for (size_t i = 0; i < ch->scratch_dma.npages; i++)
+		r[i] = (tinynv_paddr_range_t){.paddr = ch->scratch_dma.pages[i], .size = 0x1000ull};
+	CHECK(tinynv_mm_map_range_ext(mm, vm->root_page_table, ch->scratch_va, ch->scratch_dma.size,
+	                              r, (int)ch->scratch_dma.npages,
+	                              TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, 0, 1,
+	                              &vm->pt_budget) == 0);
+	free(r);
+	return ch;
+}
+
+/* a VM refuses to close under an open channel, and a BO refuses to be freed while mapped -
+ * across overwrite, split and partial unmap. */
+static void test_lifetimes(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 3);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_INVALID);
+	CHECK(vm->chan_slots == (1ull << 3)); /* still alive */
+	ch->busy = 1;
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_ERR_INVALID);
+	ch->busy = 0;
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(vm->chan_slots == 0);
+
+	tinynv_vk_bo_t *bo = NULL, *bo2 = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x20000ull, 0, &bo) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x20000ull, 0, &bo2) == TINYNV_OK);
+	const uint64_t va = 16ull << 20;
+	CHECK(tinynv_vk_vm_map_bo_internal(vm, va, 0x20000ull, bo, 0, 6) == TINYNV_OK);
+	CHECK(bo->map_count == 1);
+	CHECK(tinynv_vk_bo_free(bo) == TINYNV_ERR_INVALID);
+
+	/* sparse in the middle splits the binding: two ranges still map the BO */
+	CHECK(tinynv_vk_vm_map_sparse_internal(vm, va + 0x8000ull, 0x8000ull) == TINYNV_OK);
+	CHECK(bo->map_count == 2 && vm->nbinds == 2);
+	/* unmapping one piece leaves the other */
+	CHECK(tinynv_vk_vm_unmap_internal(vm, va, 0x8000ull) == TINYNV_OK);
+	CHECK(bo->map_count == 1);
+	CHECK(tinynv_vk_bo_free(bo) == TINYNV_ERR_INVALID);
+	/* overwriting the last piece with another BO releases it */
+	CHECK(tinynv_vk_vm_map_bo_internal(vm, va + 0x10000ull, 0x10000ull, bo2, 0, 0) ==
+	      TINYNV_OK);
+	CHECK(bo->map_count == 0 && bo2->map_count == 1);
+	CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
+
+	/* closing the VM drops what it still maps */
+	CHECK(tinynv_vk_bo_free(bo2) == TINYNV_ERR_INVALID);
+	uint32_t frees = m.hw.dma_frees;
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	CHECK(m.hw.dma_frees == frees + 1); /* the semaphore page */
+	CHECK(bo2->map_count == 0);
+	CHECK(tinynv_vk_bo_free(bo2) == TINYNV_OK);
+	CHECK(!m.g->mm.wedged);
+	mock_gpu_fini(&m);
+}
+
+/* when the MMU does not acknowledge, teardown leaks what the GPU may still reach and wedges
+ * the device instead of handing it back. */
+static void test_teardown_wedges_on_unmap_failure(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 3, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	tinynv_dma_t scratch = ch->scratch_dma, sem = vm->sem_dma;
+	const uint64_t fifo = ch->fifo_paddr;
+	const uint32_t frees = m.hw.dma_frees;
+
+	m.hw.stall = 1;
+	const uint64_t used = pt_bytes_used(mm);
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(mm->wedged == 1);
+	CHECK(mm->leaked_n >= 2 && mm->leaked_bytes >= TINYNV_VK_SCRATCH_BYTES + 0x4000ull);
+	CHECK(m.hw.dma_frees == frees);   /* the scratch buffer was not freed */
+	CHECK(pt_bytes_used(mm) == used); /* nor was the ring */
+	CHECK(tinynv_tlsf_block_size(mm->ptable.alloc, fifo) ||
+	      tinynv_tlsf_block_size(mm->pa.alloc, fifo));
+
+	const uint64_t leaked_n = mm->leaked_n;
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER);
+	CHECK(mm->leaked_n > leaked_n);
+	CHECK(m.hw.dma_frees == frees); /* nor the semaphore page */
+	CHECK(tinynv_mm_palloc(mm, 0x1000ull, 0x1000ull, 0, TINYNV_REGION_VRAM) == TINYNV_BAD_ADDR);
+
+	m.hw.stall = 0;
+	mock_dma_free(&m.pci, &scratch);
+	mock_dma_free(&m.pci, &sem);
+	mock_gpu_fini(&m);
+}
+
+/* the channels' fence slots are not client slots, and unallocated slots are refused
+ * everywhere a client names one. */
+static void test_sem_slot_isolation(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 5);
+	CHECK(ch->fence_slot == TINYNV_VK_USER_SEM_SLOTS + 5u);
+	CHECK(TINYNV_VK_USER_SEM_SLOTS == 1984u && TINYNV_VK_SEM_SLOTS == 2048u);
+
+	uint32_t s = 0, n = 0;
+	while (tinynv_vk_vm_sem_alloc(vm, 7, &s) == TINYNV_OK) {
+		CHECK(s < TINYNV_VK_USER_SEM_SLOTS);
+		n++;
 	}
+	CHECK(n == TINYNV_VK_USER_SEM_SLOTS);
+	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &s) == TINYNV_ERR_OOM);
+	CHECK(tinynv_vk_vm_sem_free(vm, 17) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_sem_free(vm, 17) == TINYNV_ERR_INVALID); /* twice */
 
-	/* 4. Default CUDA root_page_table must remain completely untouched */
-	uint64_t cuda_root_e0 = 0;
-	nv_rd_block(&dev.vram, mm.root_page_table, &cuda_root_e0, 8);
-	assert(cuda_root_e0 == 0);
+	uint64_t v = 0;
+	const uint32_t bad[] = {17u, ch->fence_slot, TINYNV_VK_USER_SEM_SLOTS, TINYNV_VK_SEM_SLOTS,
+	                        0xffffffffu};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+		CHECK(tinynv_vk_sem_read(vm, bad[i], &v) == TINYNV_ERR_INVALID);
+		CHECK(tinynv_vk_sem_write(vm, bad[i], 99) == TINYNV_ERR_INVALID);
+		CHECK(tinynv_vk_sem_destroy(vm, bad[i]) == TINYNV_ERR_INVALID);
+		tinynv_vk_sem_op_t op = {.sem_slot = bad[i], .value = 1};
+		CHECK(tinynv_vk_submit(ch, &op, 1, NULL, 0, NULL, 0) == TINYNV_ERR_INVALID);
+		CHECK(tinynv_vk_submit(ch, NULL, 0, NULL, 0, &op, 1) == TINYNV_ERR_INVALID);
+	}
+	CHECK(tinynv_vk_vm_sem_read(vm, ch->fence_slot) == 0); /* untouched */
+	CHECK(m.hw.doorbells == 0);
+	CHECK(tinynv_vk_sem_write(vm, 18, 1234) == TINYNV_OK);
+	CHECK(tinynv_vk_sem_read(vm, 18, &v) == TINYNV_OK && v == 1234);
 
-	/* 5. Unmap ranges and free VM root (verifies zero page-table leak on reuse) */
-	assert(tinynv_mm_unmap_range(&mm, vm_root, va_pitch, 0x1000ull) == 0);
-	assert(tinynv_mm_unmap_range(&mm, vm_root, va_sparse, 0x200000ull) == 0);
-	tinynv_mm_vm_root_free(&mm, vm_root);
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
 
-	tinynv_tlsf_free_all(mm.boot.alloc);
-	tinynv_tlsf_free_all(mm.ptable.alloc);
-	tinynv_tlsf_free_all(mm.pa.alloc);
-	tinynv_tlsf_free_all(mm.va);
-	free(hw.vram);
+/* argument errors are TINYNV_ERR_INVALID, exhaustion TINYNV_ERR_OOM. */
+static void test_error_codes(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 3, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_bo_t *bo = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 3, &bo) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo) == TINYNV_OK);
+	const uint64_t va = 32ull << 20;
+
+	CHECK(tinynv_vk_vm_map_bo(vm, va + 1, 0x1000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_map_bo(vm, 0x1000ull, 0x1000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_map_bo(vm, va, 0x20000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
+	const uint8_t bad_kinds[] = {0x01, 0x10, 0x16, 0xff};
+	for (size_t i = 0; i < sizeof(bad_kinds); i++)
+		CHECK(tinynv_vk_vm_map_bo(vm, va, 0x1000ull, bo, 0, bad_kinds[i]) ==
+		      TINYNV_ERR_INVALID);
+	uint64_t page = 0x1001ull;
+	CHECK(tinynv_vk_vm_map_sysmem(vm, va, 0x1000ull, &page, 1, 0) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_map_sparse(vm, TINYNV_VK_VA_END, 0x1000ull) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_unmap(vm, TINYNV_VK_SEM_VA, 0x1000ull) == TINYNV_ERR_INVALID);
+	tinynv_vk_chan_handle_t ch = NULL;
+	CHECK(tinynv_vk_chan_open(vm, 0, &ch) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_chan_open(vm, 1u << 9, &ch) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vram_alloc(NULL, 0x1000ull, 0, NULL) == TINYNV_ERR_INVALID);
+
+	/* nothing changed the semaphore page's mapping */
+	expect_kind(&m.g->mm, vm->root_page_table, TINYNV_VK_SEM_VA, TINYNV_PT_PAGE, -1);
+
+	/* a VM at its page-table budget gets OOM, and nothing is recorded as mapped */
+	vm->pt_budget.limit = vm->pt_budget.tables;
+	CHECK(tinynv_vk_vm_map_bo(vm, 200ull << 30, 0x1000ull, bo, 0, 0) == TINYNV_ERR_OOM);
+	CHECK(bo->map_count == 0);
+	vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
+
+	/* promotion entry counts are bounded before anything is sent */
+	uint16_t ids[1] = {0};
+	uint64_t z[1] = {0};
+	CHECK(tinynv_gsp_promote_grctx(m.g, 1, 2, 3, ids, z, z, z, 0, 0) != 0);
+	CHECK(tinynv_gsp_promote_grctx(m.g, 1, 2, 3, ids, z, z, z, TINYNV_MAX_PROMOTE_ENTRIES + 1,
+	                               0) != 0);
+
+	CHECK(tinynv_vk_vm_close(vm) == TINYNV_OK);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+/* client waits are strict unsigned 64-bit >=, not circular. */
+static void test_strict_geq_encoding(void)
+{
+	uint32_t words[16];
+	tinynv_cmdbuf_t cb = {.words = words, .n = 0, .cap = 16};
+	CHECK(tinynv_cmd_wait_strict(&cb, 0x123456789000ull, 0xfedcba9876543210ull) == 0);
+	CHECK(cb.n == 6u);
+	CHECK(words[1] == 0x56789000u && words[2] == 0x1234u);
+	CHECK(words[3] == 0x76543210u && words[4] == 0xfedcba98u);
+	uint64_t flags[2] = {words[5], 0};
+	CHECK(NV_GET_E(flags, NVC56F_SEM_EXECUTE, OPERATION) ==
+	      NVC56F_SEM_EXECUTE_OPERATION_ACQ_STRICT_GEQ);
+	CHECK(NVC56F_SEM_EXECUTE_OPERATION_ACQ_STRICT_GEQ == 2);
+	CHECK(NV_GET_E(flags, NVC56F_SEM_EXECUTE, PAYLOAD_SIZE) ==
+	      NVC56F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT);
+	cb.n = 0;
+	CHECK(tinynv_cmd_wait(&cb, 0x1000ull, 1) == 0);
+	flags[0] = words[5];
+	CHECK(NV_GET_E(flags, NVC56F_SEM_EXECUTE, OPERATION) ==
+	      NVC56F_SEM_EXECUTE_OPERATION_ACQ_CIRC_GEQ);
+}
+
+/* What a finished GPU leaves behind: every fence released, every entry consumed. */
+static void gpu_retire(mock_gpu_t *m, tinynv_vk_chan_t *ch, int advance_get)
+{
+	tinynv_vk_vm_sem_write(ch->vm, ch->fence_slot, ch->fence_seq);
+	if (advance_get)
+		nv_wr32(&m->g->dev.vram, ch->gpget_paddr, (uint32_t)(ch->put % ch->entries));
+}
+
+/* GPFIFO ring and scratch wrap: entries land at put % entries, the scratch buffer starts over only
+ * after everything retired, and a ring whose read pointer lags is drained by the fence. */
+static void test_gpfifo_ring_and_scratch_wrap(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 1);
+	uint32_t sa = 0, sb = 0, sc = 0;
+	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &sa) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &sb) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &sc) == TINYNV_OK);
+
+	tinynv_vk_sem_op_t wait = {.sem_slot = sa, .value = 1};
+	tinynv_vk_sem_op_t sig[2] = {{.sem_slot = sb, .value = 2}, {.sem_slot = sc, .value = 3}};
+	tinynv_vk_push_t push[3] = {
+		{.va = 0x10000000ull, .size_bytes = 64, .flags = 0},
+		{.va = 0x10001000ull, .size_bytes = 128, .flags = TINYNV_VK_PUSH_NO_PREFETCH},
+		{.va = 0x10002000ull, .size_bytes = 4, .flags = 0},
+	};
+	const uint32_t per_submit = 1 + 3 + 1, dw = 6 + 3 * 8;
+	int wrapped = 0;
+	for (uint32_t i = 0; i < 1500; i++) {
+		const int lagging =
+			i >= 1000; /* the read pointer stops moving; the fence still retires */
+		uint32_t pos = ch->scratch_pos;
+		uint64_t put = ch->put;
+		CHECK(tinynv_vk_chan_submit_internal(ch, &wait, 1, push, 3, sig, 2, NULL, NULL) ==
+		      TINYNV_OK);
+		CHECK(ch->put == put + per_submit);
+		if (ch->scratch_pos != pos + dw) {
+			CHECK(ch->scratch_pos == dw); /* started over */
+			wrapped++;
+		}
+		for (uint32_t k = 0; k < 3; k++) {
+			uint64_t e = 0;
+			nv_rd_block(&m.g->dev.vram,
+			            ch->fifo_paddr + ((put + 1 + k) % ch->entries) * 8, &e, 8);
+			CHECK(e ==
+			      tinynv_ring_entry_flags(push[k].va, push[k].size_bytes / 4, k == 1));
+		}
+		CHECK(nv_rd32(&m.g->dev.vram, ch->gpput_paddr) == ch->put % ch->entries);
+		gpu_retire(&m, ch, !lagging);
+	}
+	CHECK(ch->put > 4u * ch->entries);
+	CHECK(wrapped >= 2);
+	CHECK(m.hw.doorbells == 1500 && m.hw.last_token == ch->token);
+	CHECK(ch->fence_seq == 1500);
+
+	CHECK(tinynv_vk_chan_destroy(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
 }
 
 static void test_vk_sem_slots_and_va_layout(void)
@@ -277,6 +895,9 @@ static void test_vk_sem_slots_and_va_layout(void)
 	assert(TINYNV_VK_VA_END == (1ull << 39));
 	assert(TINYNV_VK_SEM_VA >= TINYNV_VK_VA_END);
 	assert(TINYNV_VK_CHAN_VA_BASE >= TINYNV_VK_SEM_VA + TINYNV_VK_SEM_PAGE_BYTES);
+	assert(TINYNV_VK_GLOBAL_CTX_VA >=
+	       TINYNV_VK_CHAN_VA_BASE + TINYNV_VK_MAX_CHANS * TINYNV_VK_CHAN_VA_STRIDE);
+	assert(TINYNV_VK_GLOBAL_CTX_VA % (2ull << 20) == 0);
 	assert(TINYNV_VK_SEM_SLOTS == (TINYNV_VK_SEM_PAGE_BYTES / 8u));
 
 	/* Exercise semaphore slot bitmap allocator and CPU read/write helpers offline */
@@ -287,8 +908,8 @@ static void test_vk_sem_slots_and_va_layout(void)
 	vm.sem_cpu = backing;
 
 	uint32_t s0 = 0, s1 = 0;
-	assert(tinynv_vk_vm_sem_alloc(&vm, 42ull, &s0) == 0);
-	assert(tinynv_vk_vm_sem_alloc(&vm, 99ull, &s1) == 0);
+	CHECK(tinynv_vk_vm_sem_alloc(&vm, 42ull, &s0) == 0);
+	CHECK(tinynv_vk_vm_sem_alloc(&vm, 99ull, &s1) == 0);
 	assert(s0 != s1);
 	assert(tinynv_vk_vm_sem_read(&vm, s0) == 42ull);
 	assert(tinynv_vk_vm_sem_read(&vm, s1) == 99ull);
@@ -297,15 +918,15 @@ static void test_vk_sem_slots_and_va_layout(void)
 	tinynv_vk_vm_sem_write(&vm, s0, 1234ull);
 	assert(tinynv_vk_vm_sem_read(&vm, s0) == 1234ull);
 
-	tinynv_vk_vm_sem_free(&vm, s0);
+	CHECK(tinynv_vk_vm_sem_free(&vm, s0) == 0);
 	uint32_t s2 = 0;
-	assert(tinynv_vk_vm_sem_alloc(&vm, 7ull, &s2) == 0);
+	CHECK(tinynv_vk_vm_sem_alloc(&vm, 7ull, &s2) == 0);
 	assert(s2 == s0);
 	assert(tinynv_vk_vm_sem_read(&vm, s2) == 7ull);
 
 	/* Engine mask validation: 0 and unknown bits must be rejected */
-	assert(tinynv_vk_validate_engines(0) != 0);
-	assert(tinynv_vk_validate_engines(1u << 10) != 0);
+	assert(tinynv_vk_validate_engines(0) == TINYNV_ERR_INVALID);
+	assert(tinynv_vk_validate_engines(1u << 10) == TINYNV_ERR_INVALID);
 	assert(tinynv_vk_validate_engines(TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE |
 	                                  TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF |
 	                                  TINYNV_VK_ENGINE_COPY) == 0);
@@ -327,21 +948,33 @@ static void test_ring_entry_flags_and_submit_encoding(void)
 	/* Verify 64-bit host semaphore wait and release method word counts */
 	uint32_t words[128];
 	tinynv_cmdbuf_t cb = {.words = words, .n = 0, .cap = 128};
-	assert(tinynv_cmd_wait(&cb, TINYNV_VK_SEM_VA + 8ull, 5ull) == 0);
+	CHECK(tinynv_cmd_wait(&cb, TINYNV_VK_SEM_VA + 8ull, 5ull) == 0);
 	assert(cb.n == 6u);
 	uint32_t n_after_wait = cb.n;
-	assert(tinynv_cmd_release(&cb, TINYNV_VK_SEM_VA + 16ull, 9ull) == 0);
-	assert(cb.n > n_after_wait);
+	CHECK(tinynv_cmd_release(&cb, TINYNV_VK_SEM_VA + 16ull, 9ull) == 0);
+	assert(cb.n == n_after_wait + 8u);
 }
 
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
 	test_ptimer_rollover_retry();
-	test_mmu_pte_kind_sparse_and_multi_root(2);
-	test_mmu_pte_kind_sparse_and_multi_root(3);
+	for (int ver = 2; ver <= 3; ver++) {
+		test_mmu_pte_kind_sparse_and_multi_root(ver, 0);
+		test_mmu_pte_kind_sparse_and_multi_root(ver, 1);
+		test_unmap_exact_stale_and_orphan(ver);
+		test_unmap_partial_huge(ver);
+		test_rebind_and_sparse_inside_huge(ver);
+		test_sparse_high_level_and_budget(ver);
+	}
 	test_vk_sem_slots_and_va_layout();
 	test_ring_entry_flags_and_submit_encoding();
+	test_strict_geq_encoding();
+	test_lifetimes();
+	test_sem_slot_isolation();
+	test_error_codes();
+	test_gpfifo_ring_and_scratch_wrap();
+	test_teardown_wedges_on_unmap_failure();
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

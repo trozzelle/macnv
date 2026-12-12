@@ -32,6 +32,8 @@ typedef struct { uint32_t *words, n, cap; } tinynv_cmdbuf_t;
 
 int tinynv_cmd_method(tinynv_cmdbuf_t *c, uint32_t subc, uint32_t mthd, const uint32_t *vals, uint32_t n);
 int tinynv_cmd_wait(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
+// The same wait with a strict unsigned 64-bit >=, for timeline values that must never be compared circularly.
+int tinynv_cmd_wait_strict(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
 int tinynv_cmd_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
 // The same thing on a copy channel, where the host method's RELEASE_WFI does not mean the copy engine has drained.
 int tinynv_cmd_copy_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);

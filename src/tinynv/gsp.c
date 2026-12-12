@@ -591,7 +591,7 @@ int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uin
   req.hObjectParent = parent;
   req.hObjectOld = object;
   if (rpc_call(g, TINYNV_MSG_FUNCTION_FREE, &req, sizeof(req), NULL, 0, "object free")) return -1;
-  g->gsp.last_ctrl_status = req.status;
+  g->gsp.last_free_status = req.status;
   if (req.status)
     return tinynv_fail("GSP-RM free(%#x/%#x/%#x) failed with status %#x", client, parent, object,
                        req.status);
@@ -616,8 +616,10 @@ int tinynv_gsp_set_page_directory(tinynv_gpu_t *g, uint32_t client, uint32_t dev
 }
 
 int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevice, uint32_t channel,
-                             const uint64_t *vas, const uint64_t *paddrs, const uint64_t *sizes,
-                             int n, int by_phys) {
+                             const uint16_t *ids, const uint64_t *vas, const uint64_t *paddrs,
+                             const uint64_t *sizes, int n, int by_phys) {
+  if (n <= 0 || n > TINYNV_MAX_PROMOTE_ENTRIES)
+    return tinynv_fail("a context promotion carries 1 to %d buffers, not %d", TINYNV_MAX_PROMOTE_ENTRIES, n);
   tinynv_promote_ctx_t *prom = calloc(1, sizeof(*prom));
   if (!prom) return tinynv_fail("out of memory for Vulkan context promotion");
   prom->engineType = 1;
@@ -625,7 +627,7 @@ int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevic
   prom->hObject = channel;
   prom->entryCount = (uint32_t)n;
   for (int i = 0; i < n; i++) {
-    prom->promoteEntry[i].bufferId = (uint16_t)i;
+    prom->promoteEntry[i].bufferId = ids[i];
     prom->promoteEntry[i].gpuVirtAddr = by_phys ? 0 : vas[i];
     prom->promoteEntry[i].bInitialize = (uint8_t)by_phys;
     prom->promoteEntry[i].gpuPhysAddr = by_phys ? paddrs[i] : 0;
@@ -1220,6 +1222,7 @@ int tinynv_gsp_open_client(tinynv_gpu_t *g) {
   gsp->max_sm_per_tpc = il[TINYNV_GR_INFO_NUM_SM_PER_TPC].data;
   gsp->max_warps_per_sm = il[TINYNV_GR_INFO_MAX_WARPS_PER_SM].data;
   gsp->sm_version = il[TINYNV_GR_INFO_SM_VERSION].data;
+  gsp->tpc_count = il[TINYNV_GR_INFO_SHADER_PIPE_SUB_COUNT].data;   // the enabled count, unlike the maxima above
   free(info);
 
   // A page of device memory with no processor mapping, allocated before anything else this client does. What it holds is

@@ -586,6 +586,7 @@ static inline uint64_t nv_get128(const uint64_t w[2], int lo, int hi) {
 #define NVC6C0_LAUNCH_DMA_REDUCTION_ENABLE_LO 1
 #define NVC6C0_LAUNCH_DMA_REDUCTION_ENABLE_HI 1
 #define NVC56F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT 1
+#define NVC56F_SEM_EXECUTE_OPERATION_ACQ_STRICT_GEQ 2
 #define NVC56F_SEM_EXECUTE_OPERATION_ACQ_CIRC_GEQ 3
 #define NVC56F_SEM_EXECUTE_OPERATION_RELEASE 1
 #define NVC56F_SEM_EXECUTE_RELEASE_WFI_EN 1
@@ -2562,5 +2563,7 @@ static inline uint64_t nv_get128(const uint64_t w[2], int lo, int hi) {
 
 // MMU v3 sparse zero-page PCF (programmed with VALID=0)
 #define TINYNV_PCF_SPARSE 0x1u
+// MMU v3 sparse PDE / dual-PDE half: NV_MMU_VER3_PDE_PCF_SPARSE_ATS_NOT_ALLOWED (programmed with APERTURE=INVALID)
+#define TINYNV_PDE_PCF_SPARSE 0x3u
 
 #endif

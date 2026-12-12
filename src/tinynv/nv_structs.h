@@ -613,6 +613,10 @@ TINYNV_AT(tinynv_set_page_directory_t, params, 16);
 // before any channel is created, because the answer decides how a kernel is launched.
 #define TINYNV_CTRL_CMD_STATIC_KGR_GET_INFO 0x20800a2au
 #define TINYNV_GR_INFO_COUNT 58
+// What is actually enabled after floorsweeping, unlike the per-die maxima below. Read off an RTX 3090 (GA102, 82 SMs):
+// SHADER_PIPE_COUNT (7) answers 7 - the enabled GPCs - and SHADER_PIPE_SUB_COUNT (9) answers 41, the enabled TPCs,
+// which at 2 SMs each is the 82 that index 34 also reports.
+#define TINYNV_GR_INFO_SHADER_PIPE_SUB_COUNT 9
 #define TINYNV_GR_INFO_NUM_GPCS 20
 #define TINYNV_GR_INFO_NUM_TPC_PER_GPC 23
 #define TINYNV_GR_INFO_NUM_SM_PER_TPC 32

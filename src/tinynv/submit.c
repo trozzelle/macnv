@@ -94,6 +94,14 @@ int tinynv_cmd_wait(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
                                    NV_FLAG(NVC56F_SEM_EXECUTE_OPERATION, NVC56F_SEM_EXECUTE_OPERATION_ACQ_CIRC_GEQ));
 }
 
+// "Acquire when greater or equal", unsigned and NOT circular. A timeline semaphore is a full 64-bit value that only
+// moves forward, so a wait for N must be satisfied by every value >= N and by nothing below it - including values more
+// than 2**63 apart, which a circular comparison would read as "behind". The CPU side compares the same way.
+int tinynv_cmd_wait_strict(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
+  return semaphore(c, addr, value, NV_FLAG(NVC56F_SEM_EXECUTE_PAYLOAD_SIZE, NVC56F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT) |
+                                   NV_FLAG(NVC56F_SEM_EXECUTE_OPERATION, NVC56F_SEM_EXECUTE_OPERATION_ACQ_STRICT_GEQ));
+}
+
 // The gpu's clock, written when the front end REACHES this method rather than when the engine drains. That difference
 // is the whole reason this exists separately from the release below: a release-with-timestamp always carries
 // RELEASE_WFI, so it times the END of a batch however it is placed, and using one at the head of a batch to ask "when

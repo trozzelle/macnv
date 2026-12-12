@@ -85,6 +85,9 @@ typedef struct {
   // actually depends on a control having worked has to look here.
   uint32_t last_ctrl_status;
   uint32_t last_alloc_status;
+  // RM's own status from the last FREE, kept apart from last_ctrl_status so a teardown cannot overwrite the answer to
+  // the control call a caller is about to look at.
+  uint32_t last_free_status;
   tinynv_queue_t ce_copy_q;
   uint64_t gr_size, patch_size; // how big the graphics context and its patch buffer must be, per the firmware
   uint64_t reserved_va;   // the range whose page tables gsp-rm was given
@@ -115,6 +118,9 @@ typedef struct {
   // multiProcessorCount, so 192 would be thirteen percent optimistic in exactly the direction that hurts. The enabled
   // count comes from the SM-count control or from the floorsweeping masks, not from here. (Session A, 2026-09-14.)
   uint32_t max_gpcs, max_tpc_per_gpc, max_sm_per_tpc, max_warps_per_sm, sm_version;
+  // The enabled TPC count (STATIC_KGR_GET_INFO's SHADER_PIPE_SUB_COUNT): what is left after floorsweeping. 0 when the
+  // firmware did not report it.
+  uint32_t tpc_count;
 
   tinynv_vmap_t scratch;  // one page of device memory this client takes before anything else
   tinynv_vmap_t staging;  // host memory every copy in either direction passes through
@@ -190,8 +196,10 @@ int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uin
 
 int tinynv_gsp_set_page_directory(tinynv_gpu_t *g, uint32_t client, uint32_t device,
                                   uint32_t vaspace, uint64_t root_page_table);
+// Promote `n` (1..TINYNV_MAX_PROMOTE_ENTRIES) graphics context buffers for a channel, each named by its bufferId in
+// `ids`: by physical address (so the engine initialises them) or by virtual address (so it can reach them).
 int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevice, uint32_t channel,
-                             const uint64_t *vas, const uint64_t *paddrs, const uint64_t *sizes,
-                             int n, int by_phys);
+                             const uint16_t *ids, const uint64_t *vas, const uint64_t *paddrs,
+                             const uint64_t *sizes, int n, int by_phys);
 
 #endif
