@@ -68,8 +68,9 @@ int main(void)
 
 	char json[2048];
 	snprintf(json, sizeof(json),
-		 "{\"schema_version\":1,\"version\":\"0.1.0-u\",\"prefix\":\"%s\",\"socket\":\"%s\"}\n",
-		 p2, sockp);
+	         "{\"schema_version\":1,\"version\":\"0.1.0-u\",\"prefix\":\"%s\",\"socket\":\"%"
+	         "s\"}\n",
+	         p2, sockp);
 	write_file(ucfg, json);
 
 	/* Reject traversal path in system sdk.json */
@@ -77,11 +78,11 @@ int main(void)
 
 	const char *search[] = {p3};
 	struct macnv_discover_opts opts = {
-		.user_config_path    = ucfg,
-		.system_config_path  = scfg,
-		.search_prefixes     = search,
+		.user_config_path = ucfg,
+		.system_config_path = scfg,
+		.search_prefixes = search,
 		.search_prefix_count = 1,
-		.ignore_env          = true,
+		.ignore_env = true,
 	};
 
 	struct macnv_discovery d;

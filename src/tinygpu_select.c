@@ -96,7 +96,7 @@ static int read_cfg32(int fd, uint32_t dev_id, uint64_t offset, uint32_t *out)
 		.arg0 = offset,
 		.arg1 = 4,
 	};
-	tgpu_resp_t resp = { 0 };
+	tgpu_resp_t resp = {0};
 	char msg[64];
 	int rc = raw_rpc(fd, &req, &resp);
 
@@ -195,8 +195,8 @@ static bool is_nvidia_gpu_class(uint16_t vendor_id, uint32_t class_code)
  */
 static int probe_count(int sock_fd, uint32_t *count, bool *multi_dev)
 {
-	tgpu_req_t req = { .cmd = CMD_PROBE };
-	tgpu_resp_t resp = { 0 };
+	tgpu_req_t req = {.cmd = CMD_PROBE};
+	tgpu_resp_t resp = {0};
 	int rc = raw_rpc(sock_fd, &req, &resp);
 
 	if (rc != 0)
@@ -206,9 +206,8 @@ static int probe_count(int sock_fd, uint32_t *count, bool *multi_dev)
 	*multi_dev = false;
 	if (resp.status == 0) {
 		if (resp.resp0 > 1u) {
-			*count = resp.resp0 > MACNV_TINYGPU_MAX_DEVICES
-					 ? MACNV_TINYGPU_MAX_DEVICES
-					 : (uint32_t)resp.resp0;
+			*count = resp.resp0 > MACNV_TINYGPU_MAX_DEVICES ? MACNV_TINYGPU_MAX_DEVICES
+			                                                : (uint32_t)resp.resp0;
 			*multi_dev = true;
 		}
 		return 0;
@@ -225,9 +224,9 @@ static int probe_count(int sock_fd, uint32_t *count, bool *multi_dev)
 }
 
 int macnv_tinygpu_select_fd(int sock_fd, const struct macnv_device_selector *sel,
-			    struct macnv_tinygpu_selected *out)
+                            struct macnv_tinygpu_selected *out)
 {
-	struct macnv_device_selector effective = { .kind = MACNV_DEV_MATCH_AUTO };
+	struct macnv_device_selector effective = {.kind = MACNV_DEV_MATCH_AUTO};
 	struct {
 		uint16_t vendor_id;
 		uint16_t device_id;
@@ -293,15 +292,15 @@ int macnv_tinygpu_select_fd(int sock_fd, const struct macnv_device_selector *sel
 	}
 
 	fprintf(stderr,
-		"[macnv] No matching NVIDIA GPU (vendor 0x10de, display/compute class 0x03) found "
-		"(probed %u device(s), read-only):\n",
-		count);
+	        "[macnv] No matching NVIDIA GPU (vendor 0x10de, display/compute class 0x03) found "
+	        "(probed %u device(s), read-only):\n",
+	        count);
 	for (uint32_t i = 0; i < count; i++) {
 		if (!found[i].valid)
 			continue;
 		fprintf(stderr, "  dev_id=%u: PCI %04x:%04x rev 0x%02x class 0x%06x\n", i,
-			found[i].vendor_id, found[i].device_id, found[i].revision_id,
-			found[i].class_code);
+		        found[i].vendor_id, found[i].device_id, found[i].revision_id,
+		        found[i].class_code);
 	}
 	return -ENODEV;
 }

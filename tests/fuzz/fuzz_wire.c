@@ -57,23 +57,23 @@ static void fuzz_stream(const uint8_t *data, size_t size)
 	}
 
 	if (size > 0) {
-		struct iovec iov = { .iov_base = (void *)(uintptr_t)data, .iov_len = size };
+		struct iovec iov = {.iov_base = (void *)(uintptr_t)data, .iov_len = size};
 		union {
 			struct cmsghdr align;
-			uint8_t        buf[CMSG_SPACE(sizeof(int) * FUZZ_MAX_ATTACH_FDS)];
+			uint8_t buf[CMSG_SPACE(sizeof(int) * FUZZ_MAX_ATTACH_FDS)];
 		} cbuf;
 		struct msghdr msg;
 		memset(&msg, 0, sizeof(msg));
-		msg.msg_iov    = &iov;
+		msg.msg_iov = &iov;
 		msg.msg_iovlen = 1;
 		if (nfds > 0) {
 			memset(&cbuf, 0, sizeof(cbuf));
-			msg.msg_control    = cbuf.buf;
+			msg.msg_control = cbuf.buf;
 			msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * nfds);
 			struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-			cm->cmsg_level     = SOL_SOCKET;
-			cm->cmsg_type      = SCM_RIGHTS;
-			cm->cmsg_len       = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
+			cm->cmsg_level = SOL_SOCKET;
+			cm->cmsg_type = SCM_RIGHTS;
+			cm->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
 			memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
 		}
 		(void)sendmsg(sv[0], &msg, 0);
@@ -84,24 +84,27 @@ static void fuzz_stream(const uint8_t *data, size_t size)
 
 	for (;;) {
 		struct macnv_msg_hdr h;
-		uint8_t             *payload = NULL;
-		int                  rfds[MACNV_MAX_WIRE_SLABS];
-		uint32_t             nf = 0;
+		uint8_t *payload = NULL;
+		int rfds[MACNV_MAX_WIRE_SLABS];
+		uint32_t nf = 0;
 		int rc = macnv_wire_recv(sv[1], &h, &payload, rfds, &nf, MACNV_MAX_WIRE_SLABS);
 		if (rc != 0) {
 			if (payload != NULL || nf != 0)
 				abort(); /* failure must not hand out resources */
 			break;
 		}
-		if (nf > MACNV_MAX_WIRE_SLABS || ((h.flags & MACNV_FLAG_HAS_SLAB_FDS) != 0) != (nf > 0))
+		if (nf > MACNV_MAX_WIRE_SLABS ||
+		    ((h.flags & MACNV_FLAG_HAS_SLAB_FDS) != 0) != (nf > 0))
 			abort();
 		if (nf > 0) {
 			struct macnv_slab_desc descs[MACNV_MAX_WIRE_SLABS];
-			const uint8_t         *op = NULL;
-			uint32_t               op_len = 0;
+			const uint8_t *op = NULL;
+			uint32_t op_len = 0;
 			if (macnv_wire_unpack_slab_bundle(payload, h.payload_len, nf, descs,
-							  MACNV_MAX_WIRE_SLABS, &op, &op_len) == 0 &&
-			    (op < payload || op_len > h.payload_len || op + op_len != payload + h.payload_len))
+			                                  MACNV_MAX_WIRE_SLABS, &op,
+			                                  &op_len) == 0 &&
+			    (op < payload || op_len > h.payload_len ||
+			     op + op_len != payload + h.payload_len))
 				abort();
 		}
 		for (uint32_t i = 0; i < nf; i++)
@@ -122,10 +125,10 @@ static void fuzz_bundle(const uint8_t *data, size_t size)
 		size = MACNV_MAX_PAYLOAD_BYTES;
 
 	struct macnv_slab_desc descs[MACNV_MAX_WIRE_SLABS];
-	const uint8_t         *op     = NULL;
-	uint32_t               op_len = 0;
+	const uint8_t *op = NULL;
+	uint32_t op_len = 0;
 	if (macnv_wire_unpack_slab_bundle(data, (uint32_t)size, nfds, descs, MACNV_MAX_WIRE_SLABS,
-					  &op, &op_len) != 0)
+	                                  &op, &op_len) != 0)
 		return;
 	if (nfds == 0 || nfds > MACNV_MAX_WIRE_SLABS || op < data || op_len > size ||
 	    op + op_len != data + size)
@@ -166,7 +169,7 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		uint8_t *buf = (uint8_t *)malloc(MACNV_MAX_PAYLOAD_BYTES + 4096u);
-		size_t   n   = buf ? fread(buf, 1, MACNV_MAX_PAYLOAD_BYTES + 4096u, f) : 0;
+		size_t n = buf ? fread(buf, 1, MACNV_MAX_PAYLOAD_BYTES + 4096u, f) : 0;
 		fclose(f);
 		if (buf)
 			(void)LLVMFuzzerTestOneInput(buf, n);
@@ -176,7 +179,7 @@ int main(int argc, char **argv)
 	if (files_run == 0) {
 		/* Built-in deterministic smoke corpus when libFuzzer is unavailable. */
 		uint32_t rng = 0x51a7f00du;
-		uint8_t  buf[256];
+		uint8_t buf[256];
 		for (int iter = 0; iter < 512; iter++) {
 			size_t len = (size_t)(rng % sizeof(buf));
 			for (size_t j = 0; j < len; j++) {

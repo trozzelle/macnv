@@ -80,8 +80,9 @@ struct macnv_client {
 	struct htab events;  /* id = event id, drv = driver event */
 	struct htab graphs;  /* id = graph id, drv = driver graph, aux = capture stream id */
 	struct htab slabs;   /* id = handle, drv = driver handle, aux = devptr, aux2 = alloc_size */
-	uint16_t sent_slab_mask;  /* slabs whose fd went out on a fully sent reply */
-	uint16_t fd_offered_mask; /* slabs whose fd went out on a reply, even one that then failed */
+	uint16_t sent_slab_mask; /* slabs whose fd went out on a fully sent reply */
+	uint16_t
+		fd_offered_mask; /* slabs whose fd went out on a reply, even one that then failed */
 	/* Exit-watch entry, allocated up front for a known peer so retention never needs memory. */
 	struct peer_watch *watch;
 };

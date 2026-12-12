@@ -28,19 +28,19 @@
 
 struct mock_alloc {
 	uint64_t devptr;
-	size_t   size;
+	size_t size;
 	uint8_t *buf;
-	bool     in_use;
+	bool in_use;
 };
 
 struct mock_server {
-	int               listen_fd;
-	char              sock_path[108];
-	pthread_t         tid;
-	pthread_mutex_t   mu;
+	int listen_fd;
+	char sock_path[108];
+	pthread_t tid;
+	pthread_mutex_t mu;
 	struct mock_alloc allocs[MAX_MOCK_ALLOCS];
-	uint64_t          next_devptr;
-	uint64_t          next_handle;
+	uint64_t next_devptr;
+	uint64_t next_handle;
 
 	/* Observed state for assertions */
 	uint32_t htod_calls;
@@ -48,13 +48,13 @@ struct mock_server {
 	uint32_t launch_calls;
 	uint32_t graph_destroy_calls;
 	uint32_t event_query_count;
-	bool     event_ready;
-	int32_t  event_elapsed_status;
-	int64_t  event_elapsed_ns;
+	bool event_ready;
+	int32_t event_elapsed_status;
+	int64_t event_elapsed_ns;
 
 	struct macnv_cuda_launch_req last_launch;
-	uint8_t                      last_launch_params[256];
-	uint32_t                     last_launch_params_len;
+	uint8_t last_launch_params[256];
+	uint32_t last_launch_params_len;
 };
 
 static struct mock_alloc *find_alloc(struct mock_server *s, uint64_t ptr, size_t len, size_t *off)
@@ -72,31 +72,31 @@ static struct mock_alloc *find_alloc(struct mock_server *s, uint64_t ptr, size_t
 }
 
 static int send_reply(int fd, uint16_t op, uint32_t req_id, int32_t status, const void *payload,
-		      uint32_t payload_len)
+                      uint32_t payload_len)
 {
 	struct macnv_msg_hdr hdr = {
-		.magic       = MACNV_WIRE_MAGIC,
-		.version     = MACNV_WIRE_VERSION,
-		.op          = op,
-		.flags       = 0u,
-		.req_id      = req_id,
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = op,
+		.flags = 0u,
+		.req_id = req_id,
 		.payload_len = payload_len,
-		.status      = status,
+		.status = status,
 	};
 	return macnv_wire_send(fd, &hdr, payload, NULL, 0u);
 }
 
 static void *mock_server_thread(void *arg)
 {
-	struct mock_server *s   = (struct mock_server *)arg;
-	int                 cfd = accept(s->listen_fd, NULL, NULL);
+	struct mock_server *s = (struct mock_server *)arg;
+	int cfd = accept(s->listen_fd, NULL, NULL);
 	if (cfd < 0)
 		return NULL;
 
 	for (;;) {
 		struct macnv_msg_hdr hdr;
-		uint8_t             *payload = NULL;
-		int                  rc      = macnv_wire_recv(cfd, &hdr, &payload, NULL, NULL, 0u);
+		uint8_t *payload = NULL;
+		int rc = macnv_wire_recv(cfd, &hdr, &payload, NULL, NULL, 0u);
 		if (rc != 0)
 			break;
 
@@ -105,23 +105,23 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_INFO: {
 			struct macnv_cuda_info_resp resp;
 			memset(&resp, 0, sizeof(resp));
-			resp.vendor_id             = 0x10deu;
-			resp.device_id             = 0x2684u;
-			resp.cc_major              = 8u;
-			resp.cc_minor              = 9u;
-			resp.sm_count              = 128u;
-			resp.warp_size             = 32u;
+			resp.vendor_id = 0x10deu;
+			resp.device_id = 0x2684u;
+			resp.cc_major = 8u;
+			resp.cc_minor = 9u;
+			resp.sm_count = 128u;
+			resp.warp_size = 32u;
 			resp.max_threads_per_block = 1024u;
-			resp.max_shared_per_block  = 49152u;
-			resp.max_shared_per_sm     = 102400u;
-			resp.total_mem             = 24ull * 1024ull * 1024ull * 1024ull;
+			resp.max_shared_per_block = 49152u;
+			resp.max_shared_per_sm = 102400u;
+			resp.total_mem = 24ull * 1024ull * 1024ull * 1024ull;
 			snprintf(resp.name, sizeof(resp.name), "Mock RTX 4090");
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
 			break;
 		}
 		case MACNV_OP_CUDA_MEM_INFO: {
 			struct macnv_cuda_mem_info_resp resp = {
-				.free_bytes  = 20ull * 1024ull * 1024ull * 1024ull,
+				.free_bytes = 20ull * 1024ull * 1024ull * 1024ull,
 				.total_bytes = 24ull * 1024ull * 1024ull * 1024ull,
 			};
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
@@ -149,8 +149,8 @@ static void *mock_server_thread(void *arg)
 			uint64_t dp = s->next_devptr;
 			s->next_devptr += ((req.nbytes + 0xffffull) & ~0xffffull);
 			s->allocs[slot].devptr = dp;
-			s->allocs[slot].size   = (size_t)req.nbytes;
-			s->allocs[slot].buf    = buf;
+			s->allocs[slot].size = (size_t)req.nbytes;
+			s->allocs[slot].buf = buf;
 			s->allocs[slot].in_use = true;
 			struct macnv_cuda_malloc_resp resp = {.devptr = dp};
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
@@ -162,7 +162,7 @@ static void *mock_server_thread(void *arg)
 			for (size_t i = 0; i < MAX_MOCK_ALLOCS; ++i) {
 				if (s->allocs[i].in_use && s->allocs[i].devptr == req.devptr) {
 					free(s->allocs[i].buf);
-					s->allocs[i].buf    = NULL;
+					s->allocs[i].buf = NULL;
 					s->allocs[i].in_use = false;
 					break;
 				}
@@ -174,8 +174,9 @@ static void *mock_server_thread(void *arg)
 			struct macnv_cuda_memcpy_htod_req req;
 			memcpy(&req, payload, sizeof(req));
 			s->htod_calls++;
-			size_t             off = 0;
-			struct mock_alloc *a   = find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &off);
+			size_t off = 0;
+			struct mock_alloc *a =
+				find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &off);
 			if (!a) {
 				send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL, 0u);
 				break;
@@ -188,8 +189,9 @@ static void *mock_server_thread(void *arg)
 			struct macnv_cuda_memcpy_dtoh_req req;
 			memcpy(&req, payload, sizeof(req));
 			s->dtoh_calls++;
-			size_t             off = 0;
-			struct mock_alloc *a   = find_alloc(s, req.src_devptr, (size_t)req.nbytes, &off);
+			size_t off = 0;
+			struct mock_alloc *a =
+				find_alloc(s, req.src_devptr, (size_t)req.nbytes, &off);
 			if (!a) {
 				send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL, 0u);
 				break;
@@ -200,9 +202,11 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_MEMCPY_DTOD: {
 			struct macnv_cuda_memcpy_dtod_req req;
 			memcpy(&req, payload, sizeof(req));
-			size_t             doff = 0, soff = 0;
-			struct mock_alloc *da = find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &doff);
-			struct mock_alloc *sa = find_alloc(s, req.src_devptr, (size_t)req.nbytes, &soff);
+			size_t doff = 0, soff = 0;
+			struct mock_alloc *da =
+				find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &doff);
+			struct mock_alloc *sa =
+				find_alloc(s, req.src_devptr, (size_t)req.nbytes, &soff);
 			if (!da || !sa) {
 				send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL, 0u);
 				break;
@@ -214,8 +218,9 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_MEMSET: {
 			struct macnv_cuda_memset_req req;
 			memcpy(&req, payload, sizeof(req));
-			size_t             off = 0;
-			struct mock_alloc *a   = find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &off);
+			size_t off = 0;
+			struct mock_alloc *a =
+				find_alloc(s, req.dst_devptr, (size_t)req.nbytes, &off);
 			if (!a) {
 				send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL, 0u);
 				break;
@@ -246,7 +251,7 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_EVENT_QUERY: {
 			s->event_query_count++;
 			struct macnv_cuda_event_query_resp resp = {
-				.ready    = s->event_ready ? 1u : 0u,
+				.ready = s->event_ready ? 1u : 0u,
 				.reserved = 0u,
 			};
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
@@ -255,13 +260,13 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_EVENT_ELAPSED: {
 			if (s->event_elapsed_status != 0) {
 				send_reply(cfd, hdr.op, hdr.req_id, s->event_elapsed_status, NULL,
-					   0u);
+				           0u);
 			} else {
 				struct macnv_cuda_event_elapsed_resp resp = {
 					.elapsed_ns = (uint64_t)s->event_elapsed_ns,
 				};
 				send_reply(cfd, hdr.op, hdr.req_id, 0, &resp,
-					   (uint32_t)sizeof(resp));
+				           (uint32_t)sizeof(resp));
 			}
 			break;
 		}
@@ -279,18 +284,18 @@ static void *mock_server_thread(void *arg)
 		case MACNV_OP_CUDA_GET_KERNEL: {
 			struct macnv_cuda_get_kernel_resp resp;
 			memset(&resp, 0, sizeof(resp));
-			resp.kernel_id        = 0xBEEF0001ull;
-			resp.num_params       = 3u;
-			resp.param_base       = 0x160u;
-			resp.static_smem      = 1024u;
-			resp.regs             = 32u;
-			resp.max_threads      = 512u;
+			resp.kernel_id = 0xBEEF0001ull;
+			resp.num_params = 3u;
+			resp.param_base = 0x160u;
+			resp.static_smem = 1024u;
+			resp.regs = 32u;
+			resp.max_threads = 512u;
 			resp.params[0].offset = 0u;
-			resp.params[0].size   = 8u; /* uint64_t ptr */
+			resp.params[0].size = 8u; /* uint64_t ptr */
 			resp.params[1].offset = 8u;
-			resp.params[1].size   = 4u; /* uint32_t n */
+			resp.params[1].size = 4u; /* uint32_t n */
 			resp.params[2].offset = 12u;
-			resp.params[2].size   = 4u; /* float alpha */
+			resp.params[2].size = 4u; /* float alpha */
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
 			break;
 		}
@@ -332,7 +337,7 @@ static void start_mock_server(struct mock_server *s)
 	s->next_handle = 100ull;
 
 	snprintf(s->sock_path, sizeof(s->sock_path), "/tmp/test_macnv_libcuda_%d.sock",
-		 (int)getpid());
+	         (int)getpid());
 	unlink(s->sock_path);
 
 	s->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -358,7 +363,7 @@ static void stop_mock_server(struct mock_server *s)
 	for (size_t i = 0; i < MAX_MOCK_ALLOCS; ++i) {
 		if (s->allocs[i].in_use) {
 			free(s->allocs[i].buf);
-			s->allocs[i].buf    = NULL;
+			s->allocs[i].buf = NULL;
 			s->allocs[i].in_use = false;
 		}
 	}
@@ -391,13 +396,13 @@ static void test_init_and_device(void)
 
 	int val = 0;
 	assert(cuDeviceGetAttribute(&val, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       val == 8);
 	assert(cuDeviceGetAttribute(&val, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       val == 9);
 	assert(cuDeviceGetAttribute(&val, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       val == 128);
 	assert(cuDeviceGetAttribute(&val, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == CUDA_SUCCESS &&
 	       val == 32);
@@ -454,8 +459,8 @@ static void test_memory_and_chunking(struct mock_server *s)
 
 	/* >16 MiB (20 MiB) HtoD + DtoH round-trip */
 	const size_t big_sz = 20u * 1024u * 1024u;
-	uint8_t     *src    = (uint8_t *)malloc(big_sz);
-	uint8_t     *dst    = (uint8_t *)calloc(1, big_sz);
+	uint8_t *src = (uint8_t *)malloc(big_sz);
+	uint8_t *dst = (uint8_t *)calloc(1, big_sz);
 	assert(src && dst);
 	for (size_t i = 0; i < big_sz; ++i)
 		src[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
@@ -515,7 +520,7 @@ static void test_modules_and_launch(struct mock_server *s)
 {
 	/* PTX refusal */
 	const char *ptx = ".version 8.0\n.target sm_89\n";
-	CUmodule    mod = NULL;
+	CUmodule mod = NULL;
 	assert(cuModuleLoadData(&mod, ptx) == CUDA_ERROR_NOT_SUPPORTED);
 
 	/* Minimal valid ELF64 header (64 bytes) */
@@ -531,7 +536,7 @@ static void test_modules_and_launch(struct mock_server *s)
 	assert(cuModuleLoadData(&mod, elf64) == CUDA_SUCCESS && mod != NULL);
 
 	CUdeviceptr gptr = 0;
-	size_t      gsz  = 0;
+	size_t gsz = 0;
 	assert(cuModuleGetGlobal_v2(&gptr, &gsz, mod, "g_const") == CUDA_SUCCESS);
 	assert(gptr == 0xCAFE0000ull && gsz == 256u);
 
@@ -544,12 +549,12 @@ static void test_modules_and_launch(struct mock_server *s)
 	assert(cuFuncGetAttribute(&attr, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
 	       attr == 1024);
 	assert(cuFuncGetAttribute(&attr, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       attr == 512);
 	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 32768) ==
 	       CUDA_SUCCESS);
 	assert(cuFuncGetAttribute(&attr, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       attr == 32768);
 	assert(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, -1) ==
 	       CUDA_ERROR_INVALID_VALUE);
@@ -561,14 +566,14 @@ static void test_modules_and_launch(struct mock_server *s)
 	       CUDA_ERROR_INVALID_VALUE);
 	int blocks = 0;
 	assert(cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(&blocks, fn, 256, 0, 0) ==
-		       CUDA_SUCCESS &&
+	               CUDA_SUCCESS &&
 	       blocks >= 1);
 
 	/* Launch via kernelParams (NOREPLY) + sync */
-	uint64_t arg_ptr   = 0x100020000ull;
-	uint32_t arg_n     = 4096u;
-	float    arg_alpha = 2.5f;
-	void    *kparams[3] = {&arg_ptr, &arg_n, &arg_alpha};
+	uint64_t arg_ptr = 0x100020000ull;
+	uint32_t arg_n = 4096u;
+	float arg_alpha = 2.5f;
+	void *kparams[3] = {&arg_ptr, &arg_n, &arg_alpha};
 
 	assert(cuLaunchKernel(fn, 16, 1, 1, 256, 1, 1, 0, NULL, kparams, NULL) == CUDA_SUCCESS);
 	assert(cuStreamSynchronize(NULL) == CUDA_SUCCESS);
@@ -578,9 +583,9 @@ static void test_modules_and_launch(struct mock_server *s)
 	assert(s->last_launch.kernel_id == 0xBEEF0001ull);
 	assert(s->last_launch.gx == 16u && s->last_launch.bx == 256u);
 	assert(s->last_launch_params_len == 16u);
-	uint64_t got_ptr   = 0;
-	uint32_t got_n     = 0;
-	float    got_alpha = 0.0f;
+	uint64_t got_ptr = 0;
+	uint32_t got_n = 0;
+	float got_alpha = 0.0f;
 	memcpy(&got_ptr, s->last_launch_params + 0, 8);
 	memcpy(&got_n, s->last_launch_params + 8, 4);
 	memcpy(&got_alpha, s->last_launch_params + 12, 4);
@@ -591,24 +596,24 @@ static void test_modules_and_launch(struct mock_server *s)
 	uint8_t packed[16];
 	memset(packed, 0xCC, sizeof(packed));
 	size_t packed_sz = sizeof(packed);
-	void  *extra[]   = {
-                CU_LAUNCH_PARAM_BUFFER_POINTER,
-                packed,
-                CU_LAUNCH_PARAM_BUFFER_SIZE,
-                &packed_sz,
-                CU_LAUNCH_PARAM_END,
-        };
+	void *extra[] = {
+		CU_LAUNCH_PARAM_BUFFER_POINTER,
+		packed,
+		CU_LAUNCH_PARAM_BUFFER_SIZE,
+		&packed_sz,
+		CU_LAUNCH_PARAM_END,
+	};
 	CUlaunchConfig cfg = {
-		.gridDimX       = 4,
-		.gridDimY       = 1,
-		.gridDimZ       = 1,
-		.blockDimX      = 128,
-		.blockDimY      = 1,
-		.blockDimZ      = 1,
+		.gridDimX = 4,
+		.gridDimY = 1,
+		.gridDimZ = 1,
+		.blockDimX = 128,
+		.blockDimY = 1,
+		.blockDimZ = 1,
 		.sharedMemBytes = 512,
-		.hStream        = NULL,
-		.attrs          = (CUlaunchAttribute *)&packed,
-		.numAttrs       = 1,
+		.hStream = NULL,
+		.attrs = (CUlaunchAttribute *)&packed,
+		.numAttrs = 1,
 	};
 	assert(cuLaunchKernelEx(&cfg, fn, NULL, extra) == CUDA_SUCCESS);
 	assert(cuStreamSynchronize(NULL) == CUDA_SUCCESS);
@@ -627,7 +632,7 @@ static void test_modules_and_launch(struct mock_server *s)
 static void test_streams_events_graphs(struct mock_server *s)
 {
 	CUstream st = NULL;
-	CUevent  ev = NULL;
+	CUevent ev = NULL;
 	assert(cuStreamCreate(&st, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS && st != NULL);
 	assert(cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS && ev != NULL);
 
@@ -638,7 +643,6 @@ static void test_streams_events_graphs(struct mock_server *s)
 	assert(cuEventSynchronize(ev) == CUDA_SUCCESS);
 	assert(cuEventQuery(ev) == CUDA_SUCCESS);
 
-
 	/* Hardware event elapsed timing (positive, negative, not-ready, disabled/invalid) */
 	CUevent ev2 = NULL;
 	assert(cuEventCreate(&ev2, CU_EVENT_DEFAULT) == CUDA_SUCCESS && ev2 != NULL);
@@ -646,7 +650,7 @@ static void test_streams_events_graphs(struct mock_server *s)
 
 	float elapsed_ms = 0.0f;
 	s->event_elapsed_status = 0;
-	s->event_elapsed_ns     = 2500000; /* 2.5 ms */
+	s->event_elapsed_ns = 2500000; /* 2.5 ms */
 	assert(cuEventElapsedTime(&elapsed_ms, ev, ev2) == CUDA_SUCCESS);
 	assert(elapsed_ms > 2.49f && elapsed_ms < 2.51f);
 
@@ -673,7 +677,7 @@ static void test_streams_events_graphs(struct mock_server *s)
 	assert(cuStreamIsCapturing(st, &cap) == CUDA_SUCCESS &&
 	       cap == CU_STREAM_CAPTURE_STATUS_ACTIVE);
 
-	CUgraph     g  = NULL;
+	CUgraph g = NULL;
 	CUgraphExec ge = NULL;
 	assert(cuStreamEndCapture(st, &g) == CUDA_SUCCESS && g != NULL);
 	assert(cuStreamIsCapturing(st, &cap) == CUDA_SUCCESS &&

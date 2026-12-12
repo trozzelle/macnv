@@ -42,7 +42,7 @@
 #define FUZZ_MAX_PAGES 1024u
 #define MMU ((uint64_t)MACNV_SLAB_MMU_PAGE_SIZE)
 #define RETAINED_FOR(pid) ((1ULL << 63) | (uint64_t)(pid)) /* model: slab retained for pid */
-#define PID_OF(owner) ((int32_t)(((owner) + 1u) / 2u)) /* model: owners 1, 2 share process 1 */
+#define PID_OF(owner) ((int32_t)(((owner) + 1u) / 2u))     /* model: owners 1, 2 share process 1 */
 
 struct fuzz_in {
 	const uint8_t *data;
@@ -292,7 +292,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 				1u + ((size_t)in_u16(&in) * scale) % (cfg.slab_size_bytes * 2u);
 			uint64_t owner = in_u8(&in) % 4u;
 			struct macnv_slab_alloc_info a;
-			if (macnv_slab_pool_alloc_owned(pool, owner, PID_OF(owner), want, &a) != 0) {
+			if (macnv_slab_pool_alloc_owned(pool, owner, PID_OF(owner), want, &a) !=
+			    0) {
 				if (a.cpu_addr != NULL)
 					abort();
 				break;

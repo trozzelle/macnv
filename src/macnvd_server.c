@@ -240,14 +240,14 @@ static int bind_listen_socket(const char *path)
 }
 
 int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_server_config *cfg,
-			 struct macnvd_server **out)
+                         struct macnvd_server **out)
 {
 	if (!dev || !cfg || !out)
 		return -EINVAL;
 	*out = NULL;
 
-	const char *sock_path =
-		(cfg->socket_path && cfg->socket_path[0]) ? cfg->socket_path : MACNV_DEFAULT_SOCK_PATH;
+	const char *sock_path = (cfg->socket_path && cfg->socket_path[0]) ? cfg->socket_path
+	                                                                  : MACNV_DEFAULT_SOCK_PATH;
 	if (strlen(sock_path) >= PATH_MAX)
 		return -ENAMETOOLONG;
 
@@ -335,7 +335,7 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 }
 
 static void handle_telemetry(struct macnvd_server *srv, int peer_fd,
-			     const struct macnv_msg_hdr *hdr)
+                             const struct macnv_msg_hdr *hdr)
 {
 	struct macnv_telemetry_resp t;
 	uint32_t others = (srv->npeers > 0) ? (srv->npeers - 1u) : 0u;
@@ -454,8 +454,8 @@ int macnvd_server_run(struct macnvd_server *srv)
 
 			struct macnv_msg_hdr hdr;
 			uint8_t *payload = NULL;
-			int rrc = macnv_wire_recv(srv->peers[pidx].fd, &hdr, &payload, NULL, NULL,
-						  0);
+			int rrc =
+				macnv_wire_recv(srv->peers[pidx].fd, &hdr, &payload, NULL, NULL, 0);
 			if (rrc != 0) {
 				drop_peer(srv, pidx);
 				continue;
@@ -465,7 +465,7 @@ int macnvd_server_run(struct macnvd_server *srv)
 				handle_telemetry(srv, srv->peers[pidx].fd, &hdr);
 			} else {
 				macnvd_cuda_handle(srv->dev, srv->peers[pidx].fd,
-						   &srv->peers[pidx].client, &hdr, payload);
+				                   &srv->peers[pidx].client, &hdr, payload);
 			}
 			free(payload);
 		}

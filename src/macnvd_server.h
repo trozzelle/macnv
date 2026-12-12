@@ -23,10 +23,10 @@ extern "C" {
 #define MACNVD_MAX_CLIENTS 128u
 struct macnvd_server_config {
 	const char *socket_path;
-	const char *lock_path;     /* NULL -> default lockfile; "" -> skip lockfile (tests) */
-	int preacquired_lock_fd;   /* >= 0 transfers an already-locked fd; -1 acquires lock_path */
+	const char *lock_path;   /* NULL -> default lockfile; "" -> skip lockfile (tests) */
+	int preacquired_lock_fd; /* >= 0 transfers an already-locked fd; -1 acquires lock_path */
 	bool install_signal_handlers;
-	int stop_pipe_rd_fd;       /* optional caller-owned wakeup pipe (-1 if unused) */
+	int stop_pipe_rd_fd; /* optional caller-owned wakeup pipe (-1 if unused) */
 };
 
 struct macnvd_server;
@@ -38,7 +38,7 @@ int macnvd_default_lock_path(char *out, size_t out_sz);
 
 /* Create/bind/listen server on socket_path (0600) backed by an initialized dev. */
 int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_server_config *cfg,
-			 struct macnvd_server **out);
+                         struct macnvd_server **out);
 
 /* Run poll() loop until SIGINT/SIGTERM or stop_pipe becomes readable. */
 int macnvd_server_run(struct macnvd_server *srv);

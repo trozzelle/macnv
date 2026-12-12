@@ -28,7 +28,7 @@
 			const char *_n = NULL;                                                     \
 			cuGetErrorName(_r, &_n);                                                   \
 			fprintf(stderr, "FAIL %s:%d: %s -> %d (%s)\n", __FILE__, __LINE__, #expr,  \
-				(int)_r, _n ? _n : "?");                                           \
+			        (int)_r, _n ? _n : "?");                                           \
 			exit(1);                                                                   \
 		}                                                                                  \
 	} while (0)
@@ -161,7 +161,7 @@ int main(int argc, char **argv)
 		float want = copy1d_mode ? ha[i] : (ha[i] + hb[i]);
 		if (fabsf(ho[i] - want) > 1e-5f) {
 			fprintf(stderr, "FAIL graph mismatch at %u: got %f want %f\n", i, ho[i],
-				want);
+			        want);
 			return 1;
 		}
 	}

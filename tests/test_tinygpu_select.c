@@ -19,22 +19,22 @@
 
 static int failures;
 
-#define CHECK(cond)                                                                           \
-	do {                                                                                  \
-		if (!(cond)) {                                                                \
-			fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
-			failures++;                                                           \
-		}                                                                             \
+#define CHECK(cond)                                                                                \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+			failures++;                                                                \
+		}                                                                                  \
 	} while (0)
 
 /* ---- mock TinyGPU server ------------------------------------------------------------- */
 
 enum probe_mode {
-	PROBE_COUNT,	 /* status 0, resp0 = number of devices */
-	PROBE_LEGACY,	 /* status 1, resp0 0: stock single-device server */
-	PROBE_ZERO,	 /* status 0, resp0 0: single-device server that reports no count */
-	PROBE_ERROR,	 /* status 1 with an error message: no device could be opened */
-	PROBE_HANGUP,	 /* the server drops the connection on the first request */
+	PROBE_COUNT,  /* status 0, resp0 = number of devices */
+	PROBE_LEGACY, /* status 1, resp0 0: stock single-device server */
+	PROBE_ZERO,   /* status 0, resp0 0: single-device server that reports no count */
+	PROBE_ERROR,  /* status 1 with an error message: no device could be opened */
+	PROBE_HANGUP, /* the server drops the connection on the first request */
 };
 
 struct mock_dev {
@@ -65,7 +65,7 @@ static int io_all(int fd, void *buf, size_t len, int sending)
 {
 	for (size_t off = 0; off < len;) {
 		ssize_t n = sending ? send(fd, (char *)buf + off, len - off, 0)
-				    : recv(fd, (char *)buf + off, len - off, 0);
+		                    : recv(fd, (char *)buf + off, len - off, 0);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -77,7 +77,7 @@ static int io_all(int fd, void *buf, size_t len, int sending)
 
 static int reply(int fd, uint8_t status, uint64_t r0, uint64_t r1)
 {
-	tgpu_resp_t rp = { .status = status, .resp0 = r0, .resp1 = r1 };
+	tgpu_resp_t rp = {.status = status, .resp0 = r0, .resp1 = r1};
 
 	return io_all(fd, &rp, sizeof(rp), 1);
 }
@@ -92,11 +92,11 @@ static int reply_error(int fd, const char *msg)
 /* Reply carrying a descriptor for a shared-memory file described as the server does. */
 static int reply_dma(int fd, uint64_t size)
 {
-	uint64_t table[6] = { 0x80000000ull, 0x2000, 0x90000000ull, 0x1000, 0, 0 };
+	uint64_t table[6] = {0x80000000ull, 0x2000, 0x90000000ull, 0x1000, 0, 0};
 	char path[] = "/tmp/macnv_mock_dma_XXXXXX";
-	tgpu_resp_t rp = { .status = 0, .resp0 = size };
-	char cbuf[CMSG_SPACE(sizeof(int))] = { 0 };
-	struct iovec iov = { .iov_base = &rp, .iov_len = sizeof(rp) };
+	tgpu_resp_t rp = {.status = 0, .resp0 = size};
+	char cbuf[CMSG_SPACE(sizeof(int))] = {0};
+	struct iovec iov = {.iov_base = &rp, .iov_len = sizeof(rp)};
 	struct msghdr msg = {
 		.msg_iov = &iov,
 		.msg_iovlen = 1,
@@ -138,7 +138,7 @@ static void *mock_main(void *arg)
 			break;
 		n = atomic_load(&m->nrec);
 		if (n < MOCK_MAX_REC) {
-			m->rec[n] = (struct rec){ .cmd = rq.cmd, .dev_id = rq.dev_id };
+			m->rec[n] = (struct rec){.cmd = rq.cmd, .dev_id = rq.dev_id};
 			atomic_store(&m->nrec, n + 1);
 		}
 		if (m->mode == PROBE_HANGUP) {
@@ -173,7 +173,8 @@ static void *mock_main(void *arg)
 			if (rq.cmd == CMD_MMIO_WRITE) {
 				uint8_t sink[64];
 
-				if (rq.arg1 > sizeof(sink) || io_all(m->fd, sink, (size_t)rq.arg1, 0))
+				if (rq.arg1 > sizeof(sink) ||
+				    io_all(m->fd, sink, (size_t)rq.arg1, 0))
 					break;
 				continue;
 			}
@@ -290,10 +291,10 @@ static size_t count_cmd(const struct mock *m, size_t from, uint8_t cmd)
 
 /* ---- fixtures --------------------------------------------------------------------------- */
 
-#define AMD_GPU	 { 0x1002, 0x7551, 0x030000, 0xc0, 0 }
-#define NV_GPU	 { 0x10de, 0x2204, 0x030000, 0xa1, 0 }
-#define NV_GPU2	 { 0x10de, 0x2684, 0x030200, 0xa1, 0 }
-#define NV_AUDIO { 0x10de, 0x1aef, 0x040300, 0xa1, 0 }
+#define AMD_GPU {0x1002, 0x7551, 0x030000, 0xc0, 0}
+#define NV_GPU {0x10de, 0x2204, 0x030000, 0xa1, 0}
+#define NV_GPU2 {0x10de, 0x2684, 0x030200, 0xa1, 0}
+#define NV_AUDIO {0x10de, 0x1aef, 0x040300, 0xa1, 0}
 
 /* Select against a fresh mock; returns the selection result and leaves the recording in m. */
 static int run_select(struct mock *m, const char *spec, struct macnv_tinygpu_selected *sel)
@@ -348,7 +349,7 @@ static void test_parse(void)
 static void test_select_mixed_server(void)
 {
 	/* dev 0 is an AMD card, dev 1 an NVIDIA card */
-	struct mock m = { .mode = PROBE_COUNT, .ndev = 2, .dev = { AMD_GPU, NV_GPU } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 2, .dev = {AMD_GPU, NV_GPU}};
 	struct macnv_tinygpu_selected sel;
 	int rc;
 
@@ -381,21 +382,19 @@ static void test_select_mixed_server(void)
 
 static void test_select_amd_only(void)
 {
-	struct mock m = { .mode = PROBE_COUNT, .ndev = 1, .dev = { AMD_GPU } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 1, .dev = {AMD_GPU}};
 	struct macnv_tinygpu_selected sel;
 
 	CHECK(run_select(&m, "auto", &sel) == -ENODEV);
 	CHECK(run_select(&m, "index:0", &sel) == -ENODEV);
 	/* the selector rejects an AMD ID outright, so it can never be asked for */
-	CHECK(macnv_parse_device_selector("pci:1002:7551", &(struct macnv_device_selector){ 0 }) ==
+	CHECK(macnv_parse_device_selector("pci:1002:7551", &(struct macnv_device_selector){0}) ==
 	      -EINVAL);
 }
 
 static void test_select_class_and_ids(void)
 {
-	struct mock m = { .mode = PROBE_COUNT,
-			  .ndev = 3,
-			  .dev = { NV_AUDIO, NV_GPU, NV_GPU2 } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 3, .dev = {NV_AUDIO, NV_GPU, NV_GPU2}};
 	struct macnv_tinygpu_selected sel;
 
 	/* the audio function of an NVIDIA card is not a GPU */
@@ -408,7 +407,7 @@ static void test_select_class_and_ids(void)
 
 static void test_select_absent_slot_keeps_stream_in_sync(void)
 {
-	struct mock m = { .mode = PROBE_COUNT, .ndev = 2, .dev = { AMD_GPU, NV_GPU } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 2, .dev = {AMD_GPU, NV_GPU}};
 	struct macnv_tinygpu_selected sel;
 
 	m.dev[0].absent = 1; /* its config reads fail with a message that must be consumed */
@@ -418,7 +417,7 @@ static void test_select_absent_slot_keeps_stream_in_sync(void)
 static void test_select_legacy_servers(void)
 {
 	struct macnv_tinygpu_selected sel;
-	struct mock m = { .mode = PROBE_LEGACY, .ndev = 1, .dev = { NV_GPU } };
+	struct mock m = {.mode = PROBE_LEGACY, .ndev = 1, .dev = {NV_GPU}};
 
 	CHECK(run_select(&m, "auto", &sel) == 0);
 	CHECK(sel.dev_id == 0 && !sel.multi_device_server && sel.probed_count == 1);
@@ -445,7 +444,7 @@ static void test_select_legacy_servers(void)
 
 static void test_select_transport_failure(void)
 {
-	struct mock m = { .mode = PROBE_HANGUP, .ndev = 1, .dev = { NV_GPU } };
+	struct mock m = {.mode = PROBE_HANGUP, .ndev = 1, .dev = {NV_GPU}};
 	struct macnv_tinygpu_selected sel;
 
 	CHECK(run_select(&m, "auto", &sel) == -EIO);
@@ -454,7 +453,7 @@ static void test_select_transport_failure(void)
 
 static void test_pci_routes_selected_device(void)
 {
-	struct mock m = { .mode = PROBE_COUNT, .ndev = 2, .dev = { AMD_GPU, NV_GPU } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 2, .dev = {AMD_GPU, NV_GPU}};
 	struct macnv_tinygpu_selected sel;
 	tinynv_pci_t pci;
 	tinynv_mmio_t win;
@@ -514,7 +513,7 @@ static void test_pci_routes_selected_device(void)
 
 static void test_pci_open_failures(void)
 {
-	struct mock m = { .mode = PROBE_COUNT, .ndev = 1, .dev = { AMD_GPU } };
+	struct mock m = {.mode = PROBE_COUNT, .ndev = 1, .dev = {AMD_GPU}};
 	struct macnv_tinygpu_selected sel;
 	tinynv_pci_t pci;
 	int fd = -1;

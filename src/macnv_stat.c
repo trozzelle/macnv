@@ -187,10 +187,10 @@ int main(int argc, char **argv)
 				printf(",\"error\":%d}\n", rc);
 			} else if (!opt_sm_arch) {
 				fprintf(stderr,
-					"macnv-stat: macnvd unreachable at %s (err %d)\n"
-					"  hint: start macnvd (e.g. macnvd --socket %s) "
-					"or verify TinyGPU.app is running\n",
-					sock, rc, sock);
+				        "macnv-stat: macnvd unreachable at %s (err %d)\n"
+				        "  hint: start macnvd (e.g. macnvd --socket %s) "
+				        "or verify TinyGPU.app is running\n",
+				        sock, rc, sock);
 			}
 			return 1;
 		}
