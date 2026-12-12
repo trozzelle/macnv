@@ -93,6 +93,41 @@ assert_fails() {
   fi
 }
 
+assert_succeeds() {
+  local label="$1"
+  shift
+  local err=""
+  if err="$("$@" 2>&1 >/dev/null)"; then
+    PASS=$((PASS + 1))
+  else
+    printf 'FAIL [%s]: expected zero exit, stderr:\n%s\n' "$label" "$err" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+# Expects a non-zero exit whose stderr contains $2 and never reports an unbound variable.
+assert_fails_with() {
+  local label="$1"
+  local needle="$2"
+  shift 2
+  local err="" rc=0
+  err="$("$@" 2>&1 >/dev/null)" || rc=$?
+  if (( rc != 0 )) && [[ "$err" == *"$needle"* && "$err" != *"unbound variable"* ]]; then
+    PASS=$((PASS + 1))
+  else
+    printf 'FAIL [%s]: rc=%d, expected %q in stderr:\n%s\n' "$label" "$rc" "$needle" "$err" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_empty_dir() {
+  local label="$1"
+  local dir="$2"
+  local entries=""
+  entries="$(ls -A "$dir")"
+  assert_eq "$label" "$entries" ""
+}
+
 # 1. --print-arch priority: explicit > MACNV_CUDA_ARCH > macnv-stat
 got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" FAKE_STAT_ARCH=sm_86 \
   "$NVCC_SCRIPT" --print-arch)"
@@ -454,7 +489,7 @@ det_out="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOME="$TMP_ROOT/pfx" \
 assert_contains "cmake determine TOP" "$det_out" "#\$ TOP=$TMP_ROOT/pfx"
 assert_contains "cmake determine NVVMIR_LIBRARY_DIR" "$det_out" "#\$ NVVMIR_LIBRARY_DIR=$SYSROOT_DIR/nvvm/libdevice"
 assert_contains "cmake determine INCLUDES" "$det_out" "#\$ INCLUDES=\"-I$SYSROOT_DIR/include\""
-assert_contains "cmake determine LIBRARIES" "$det_out" "#\$ LIBRARIES=-L$TMP_ROOT/pfx/lib"
+assert_contains "cmake determine LIBRARIES" "$det_out" "#\$ LIBRARIES=\"-L$TMP_ROOT/pfx/lib\""
 
 PROBE_CXX="$TMP_ROOT/probe-clang++"
 cat > "$PROBE_CXX" <<'EOF'
@@ -504,6 +539,215 @@ assert_contains "fetch-cuda-headers patches CCCL __APPLE__ semaphore_init" \
   "$patched_ts" $'_LIBCUDACXX_THREAD_ABI_VISIBILITY\nbool __libcpp_semaphore_init('
 assert_contains "fetch-cuda-headers patches CCCL __APPLE__ semaphore_destroy" \
   "$patched_ts" $'_LIBCUDACXX_THREAD_ABI_VISIBILITY\nbool __libcpp_semaphore_destroy('
+
+# 9. Stock macOS /bin/bash (3.2 with set -u) regressions: link mode, -Xcompiler pairs,
+#    options-file errors, mount-root safety and --dry-run outside the device pass.
+BASH32=/bin/bash
+TMP_PHYS="$(cd "$TMP_ROOT" && pwd -P)"
+
+LINK_CXX="$TMP_ROOT/link-clang++"
+cat > "$LINK_CXX" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode=link
+out=""
+prev=""
+for a in "$@"; do
+  if [[ "$prev" == "-o" ]]; then
+    out="$a"
+  fi
+  if [[ "$a" == "--cuda-host-only" ]]; then
+    mode=compile
+  fi
+  prev="$a"
+done
+printf '%s:' "$mode" >> "$MOCK_CXX_LOG"
+printf ' %s' "$@" >> "$MOCK_CXX_LOG"
+printf '\n' >> "$MOCK_CXX_LOG"
+if [[ "$mode" == link && -n "${MOCK_LINK_FAIL:-}" ]]; then
+  exit 7
+fi
+printf 'MOCK_%s\n' "$mode" > "$out"
+EOF
+chmod +x "$LINK_CXX"
+
+LINK_TMP="$TMP_ROOT/link-tmpdir"
+LINK_LOG="$TMP_ROOT/link.log"
+LINK_PROJ="$TMP_ROOT/linkproj"
+LINK_OBJ="$TMP_ROOT/main.cu.o"
+mkdir -p "$LINK_TMP" "$LINK_PROJ"
+cp "$SAMPLE_CU" "$LINK_PROJ/kernel.cu"
+printf 'MOCK_OBJ\n' > "$LINK_OBJ"
+link_env=(
+  env -i PATH="$STUB_BIN:/usr/bin:/bin" TMPDIR="$LINK_TMP"
+  MACNV_HOME="$TMP_ROOT/pfx" MACNV_HOST_CXX="$LINK_CXX" MACNV_MACOS_SDK="$SDK_DIR"
+  MACNV_CUDA_SYSROOT="$SYSROOT_DIR" MACNV_CONTAINER_BIN="$MOCK_CONTAINER" MOCK_CXX_LOG="$LINK_LOG"
+)
+
+# Linking objects only (CMakeTestCUDACompiler) leaves no .cu inputs to compile.
+: > "$LINK_LOG"
+assert_succeeds "bash32 link mode with object inputs only" \
+  "${link_env[@]}" "$BASH32" "$NVCC_SCRIPT" -arch=sm_86 "$LINK_OBJ" -o "$TMP_ROOT/link/app1" -lcudadevrt
+link_log="$(cat "$LINK_LOG")"
+assert_contains "object link passes the object" "$link_log" "link: "
+assert_contains "object link passes main.cu.o" "$link_log" "$LINK_OBJ"
+assert_contains "object link adds -lcudart" "$link_log" "-lcudart"
+assert_not_contains "object link drops -lcudadevrt" "$link_log" "-lcudadevrt"
+assert_eq "object link writes the executable" "$(cat "$TMP_ROOT/link/app1")" "MOCK_link"
+assert_empty_dir "object link leaves no temporary directory" "$LINK_TMP"
+
+# Compile-and-link of a .cu source forwards compile flags and removes its temporary objects.
+: > "$LINK_LOG"
+assert_succeeds "bash32 link mode with a .cu input" \
+  "${link_env[@]}" "$BASH32" "$NVCC_SCRIPT" -arch=sm_86 -DLINKFLAG=1 -I"$INC_DIR" \
+  -Xcompiler=-fno-rtti "$LINK_PROJ/kernel.cu" -o "$TMP_ROOT/link/app2" -lcudadevrt
+compile_line="$(grep '^compile:' "$LINK_LOG" || true)"
+link_line="$(grep '^link:' "$LINK_LOG" || true)"
+assert_contains "link-mode compile forwards -D" "$compile_line" "-DLINKFLAG=1"
+assert_contains "link-mode compile forwards -I" "$compile_line" "-I$INC_DIR"
+assert_contains "link-mode compile forwards -Xcompiler" "$compile_line" "-fno-rtti"
+assert_not_contains "link-mode compile drops link flags" "$compile_line" "-lcudadevrt"
+assert_not_contains "link-mode compile drops the final output" "$compile_line" "app2"
+assert_contains "link-mode link uses the compiled object" "$link_line" "/obj_0.o"
+assert_eq "cu link writes the executable" "$(cat "$TMP_ROOT/link/app2")" "MOCK_link"
+assert_empty_dir "cu link removes its temporary objects" "$LINK_TMP"
+
+# A failing linker propagates its status and still removes the temporary objects.
+link_rc=0
+"${link_env[@]}" MOCK_LINK_FAIL=1 "$BASH32" "$NVCC_SCRIPT" -arch=sm_86 \
+  "$LINK_PROJ/kernel.cu" -o "$TMP_ROOT/link/app3" >/dev/null 2>&1 || link_rc=$?
+assert_eq "failing link propagates linker status" "$link_rc" "7"
+assert_empty_dir "failing link removes its temporary objects" "$LINK_TMP"
+
+# --dry-run in link, -dlink and CMakeCUDACompilerId modes prints commands without running them.
+: > "$LINK_LOG"
+got="$("${link_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 -DLINKFLAG=1 \
+  "$LINK_PROJ/kernel.cu" "$LINK_OBJ" -o "$TMP_ROOT/link/dry-app")"
+assert_contains "link dry-run prints the device pass" "$got" "[device] "
+assert_contains "link dry-run prints the host pass" "$got" "[host] "
+assert_contains "link dry-run forwards compile flags" "$got" "-DLINKFLAG=1"
+assert_contains "link dry-run prints the link" "$got" "[link] $LINK_CXX"
+assert_contains "link dry-run links object inputs" "$got" "$LINK_OBJ"
+assert_eq "link dry-run runs no compiler" "$(cat "$LINK_LOG")" ""
+assert_eq "link dry-run writes no executable" "$([[ -e "$TMP_ROOT/link/dry-app" ]] && echo yes || echo no)" "no"
+assert_empty_dir "link dry-run creates no temporary directory" "$LINK_TMP"
+
+got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOST_CXX="$FAKE_CXX" MACNV_MACOS_SDK="$SDK_DIR" \
+  "$BASH32" "$NVCC_SCRIPT" --dry-run -dlink -arch=sm_86 "$LINK_OBJ" -o "$TMP_ROOT/dlink/dlink.o")"
+assert_contains "dlink dry-run prints the command" "$got" "[dlink] $FAKE_CXX"
+assert_eq "dlink dry-run writes nothing" "$([[ -e "$TMP_ROOT/dlink" ]] && echo yes || echo no)" "no"
+
+ID_DIR="$TMP_ROOT/compiler-id"
+mkdir -p "$ID_DIR"
+printf 'int main(void) { return 0; }\n' > "$ID_DIR/CMakeCUDACompilerId.cu"
+got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOST_CXX="$FAKE_CXX" MACNV_MACOS_SDK="$SDK_DIR" \
+  MACNV_CUDA_SYSROOT="$SYSROOT_DIR" "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 \
+  "$ID_DIR/CMakeCUDACompilerId.cu" -o "$ID_DIR/a.out")"
+assert_contains "compiler-id dry-run prints the command" "$got" "[host] $FAKE_CXX"
+assert_eq "compiler-id dry-run writes nothing" "$([[ -e "$ID_DIR/a.out" ]] && echo yes || echo no)" "no"
+
+# CMake extracts the implicit link line from the compiler-id verbose output; the quoted
+# -L"<prefix>/lib" must survive a prefix containing spaces.
+if command -v cmake >/dev/null 2>&1; then
+  SPACE_PFX="$TMP_PHYS/pfx with space"
+  mkdir -p "$SPACE_PFX/lib"
+  id_verbose="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOME="$SPACE_PFX" \
+    MACNV_HOST_CXX="$LINK_CXX" MOCK_CXX_LOG="$LINK_LOG" MACNV_MACOS_SDK="$SDK_DIR" \
+    MACNV_CUDA_SYSROOT="$SYSROOT_DIR" "$BASH32" "$NVCC_SCRIPT" -v -arch=sm_86 \
+    "$ID_DIR/CMakeCUDACompilerId.cu" -o "$ID_DIR/a.out")"
+  printf '%s\n' "$id_verbose" > "$ID_DIR/nvcc-verbose.txt"
+  cat > "$ID_DIR/parse.cmake" <<'EOF'
+file(READ "${NVCC_OUT}" CMAKE_CUDA_COMPILER_PRODUCED_OUTPUT)
+include("${CMAKE_ROOT}/Modules/CMakeParseImplicitLinkInfo.cmake")
+include("${CMAKE_ROOT}/Modules/Internal/CMakeNVCCParseImplicitInfo.cmake")
+cmake_nvcc_parse_implicit_info(CUDA CMAKE_CUDA_)
+message("DIRS=${CMAKE_CUDA_HOST_IMPLICIT_LINK_DIRECTORIES}")
+message("LIBS=${CMAKE_CUDA_HOST_IMPLICIT_LINK_LIBRARIES}")
+EOF
+  parse_out="$(cmake -DNVCC_OUT="$ID_DIR/nvcc-verbose.txt" -P "$ID_DIR/parse.cmake" 2>&1 || true)"
+  assert_contains "cmake parses implicit link dir with spaces" "$parse_out" "DIRS=$SPACE_PFX/lib"
+  assert_contains "cmake parses implicit cudart" "$parse_out" "cudart"
+fi
+
+# -Xcompiler pairs split across arguments never reach the Linux nvcc pass.
+XC_SDK="$TMP_ROOT/XcSdk.sdk"
+XC_FW="$TMP_ROOT/XcFrameworks"
+got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" \
+  MACNV_HOST_CXX="$FAKE_CXX" MACNV_CUDA_SYSROOT="$SYSROOT_DIR" MACNV_MACOS_SDK="$SDK_DIR" \
+  "$BASH32" "$NVCC_SCRIPT" --dry-run -c -arch=sm_86 \
+  -Xcompiler=-isysroot -Xcompiler="$XC_SDK" -Xcompiler=-F -Xcompiler="$XC_FW" \
+  -Xcompiler=-iframework -Xcompiler="$XC_FW/sys" -Xcompiler=-Wall "$SAMPLE_CU" -o "$OUT_OBJ")"
+xc_dev="$(printf '%s\n' "$got" | sed -n '1p')"
+xc_host="$(printf '%s\n' "$got" | sed -n '2p')"
+assert_not_contains "split -Xcompiler -isysroot value skipped on device" "$xc_dev" "XcSdk.sdk"
+assert_not_contains "split -Xcompiler -F/-iframework values skipped on device" "$xc_dev" "XcFrameworks"
+assert_contains "device keeps -Xcompiler after a skipped pair" "$xc_dev" "-Xcompiler -Wall"
+assert_contains "host keeps split -isysroot pair" "$xc_host" "-isysroot $XC_SDK"
+assert_contains "host keeps split -F pair" "$xc_host" "-F $XC_FW"
+assert_contains "host keeps split -iframework pair" "$xc_host" "-iframework $XC_FW/sys"
+
+assert_succeeds "bash32 whitespace-only -Xcompiler segment" \
+  env -i PATH="$STUB_BIN:/usr/bin:/bin" \
+  MACNV_HOST_CXX="$FAKE_CXX" MACNV_CUDA_SYSROOT="$SYSROOT_DIR" MACNV_MACOS_SDK="$SDK_DIR" \
+  "$BASH32" "$NVCC_SCRIPT" --dry-run -c -arch=sm_86 -Xcompiler "-Wall, " "$SAMPLE_CU" -o "$OUT_OBJ"
+
+# Options files: parse errors, missing files and a trailing flag fail cleanly.
+BAD_RSP="$TMP_ROOT/unterminated.rsp"
+EMPTY_RSP="$TMP_ROOT/empty.rsp"
+printf -- '-I"%s -DUNTERMINATED\n' "$INC_DIR" > "$BAD_RSP"
+printf '  \n' > "$EMPTY_RSP"
+optf_env=(env -i PATH="$STUB_BIN:/usr/bin:/bin" MACNV_HOST_CXX="$FAKE_CXX"
+  MACNV_CUDA_SYSROOT="$SYSROOT_DIR" MACNV_MACOS_SDK="$SDK_DIR")
+assert_fails_with "unterminated quote in options file" "cannot parse options file" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c --options-file "$BAD_RSP" "$SAMPLE_CU" -o "$OUT_OBJ"
+assert_fails_with "missing --options-file path" "options file not found" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c --options-file "$TMP_ROOT/none.rsp" "$SAMPLE_CU" -o "$OUT_OBJ"
+assert_fails_with "missing --options-file= path" "options file not found" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c "--options-file=$TMP_ROOT/none.rsp" "$SAMPLE_CU" -o "$OUT_OBJ"
+assert_fails_with "missing -optf path" "options file not found" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c -optf "$TMP_ROOT/none.rsp" "$SAMPLE_CU" -o "$OUT_OBJ"
+assert_fails_with "trailing --options-file" "missing file after --options-file" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c "$SAMPLE_CU" -o "$OUT_OBJ" --options-file
+assert_fails_with "empty options file alone" "usage:" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --options-file "$EMPTY_RSP"
+assert_succeeds "bash32 empty options file with other args" \
+  "${optf_env[@]}" "$BASH32" "$NVCC_SCRIPT" --dry-run -c -arch=sm_86 --options-file "$EMPTY_RSP" \
+  "$SAMPLE_CU" -o "$OUT_OBJ"
+
+# Mount roots: a dotfiles repository in $HOME (given logically, via a symlink or with trailing
+# slashes) and $TMPDIR are never mounted wholesale.
+FAKE_HOME="$TMP_ROOT/home"
+mkdir -p "$FAKE_HOME/.git" "$FAKE_HOME/src"
+cp "$SAMPLE_CU" "$FAKE_HOME/src/kernel.cu"
+ln -s "$FAKE_HOME" "$TMP_ROOT/home-link"
+for fake_home in "$FAKE_HOME" "$TMP_ROOT/home-link" "$TMP_ROOT/home-link//"; do
+  got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" HOME="$fake_home" \
+    "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 "$FAKE_HOME/src/kernel.cu" -o "$OUT_CUBIN")"
+  assert_contains "HOME=$fake_home mounts the source directory" "$got" \
+    "-v $TMP_PHYS/home/src:/work/_stage/0:ro"
+  assert_not_contains "HOME=$fake_home never mounts home" "$got" "-v $TMP_PHYS/home:"
+done
+
+FAKE_TMPDIR="$TMP_ROOT/tmpd"
+mkdir -p "$FAKE_TMPDIR"
+: > "$FAKE_TMPDIR/CMakeLists.txt"
+cp "$SAMPLE_CU" "$FAKE_TMPDIR/kernel.cu"
+got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" TMPDIR="$FAKE_TMPDIR/" \
+  "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 "$FAKE_TMPDIR/kernel.cu" -o "$OUT_CUBIN")"
+assert_contains "TMPDIR source is mounted as a single file" "$got" \
+  "-v $TMP_PHYS/tmpd/kernel.cu:/work/_stage/0/kernel.cu:ro"
+assert_not_contains "TMPDIR is never mounted" "$got" "-v $TMP_PHYS/tmpd:"
+
+# An earlier -I<project>/sub mount does not stop <project>/sub/kernel.cu mounting <project>.
+PROJ="$TMP_ROOT/proj"
+mkdir -p "$PROJ/sub"
+: > "$PROJ/CMakeLists.txt"
+cp "$SAMPLE_CU" "$PROJ/sub/kernel.cu"
+got="$(env -i PATH="$STUB_BIN:/usr/bin:/bin" \
+  "$BASH32" "$NVCC_SCRIPT" --dry-run -arch=sm_86 -I"$PROJ/sub" "$PROJ/sub/kernel.cu" -o "$OUT_CUBIN")"
+assert_contains "-I subdirectory keeps its own mount" "$got" "-v $TMP_PHYS/proj/sub:/work/_stage/0/sub:ro"
+assert_contains "source mounts its project root" "$got" "-v $TMP_PHYS/proj:/work/_stage/1:ro"
+assert_contains "source compiles from the project mount" "$got" " _stage/1/sub/kernel.cu "
 
 printf 'test_macnv_nvcc: %d passed, %d failed\n' "$PASS" "$FAIL"
 if (( FAIL > 0 )); then

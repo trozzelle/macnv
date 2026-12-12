@@ -1118,7 +1118,8 @@ int main(void)
 	test_fp16_bf16_and_splitk(&srv, h, dA, dB, dC);
 	test_stream_capture_safety(&srv, dA, dB, dC, dAp, dBp, dCp);
 	test_batched_and_trsm(&srv, h, dA, dB, dC, dAp, dBp, dCp);
-	/* cuBLASLt compatibility surface: handle lifecycle succeeds, matmul ops fail closed. */
+	/* cuBLASLt compatibility surface: handle and descriptor lifecycle succeeds so callers can
+	 * reach their capability probe; heuristic queries and matmul fail closed. */
 	{
 		typedef struct cublasLtContext *cublasLtHandle_t;
 		typedef struct cublasLtMatmulDescStruct *cublasLtMatmulDesc_t;
@@ -1129,9 +1130,13 @@ int main(void)
 		extern cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *,
 		                                               cublasComputeType_t, cudaDataType);
 		extern cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t);
+		extern cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t, int,
+		                                                     const void *, size_t);
 		extern cublasStatus_t cublasLtMatrixLayoutCreate(
 			cublasLtMatrixLayout_t *, cudaDataType, uint64_t, uint64_t, int64_t);
 		extern cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t);
+		extern cublasStatus_t cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t, int,
+		                                                       const void *, size_t);
 		extern cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *);
 		extern cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t);
 		extern cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
@@ -1146,28 +1151,62 @@ int main(void)
 		cublasLtHandle_t lt = NULL;
 		assert(cublasLtCreate(NULL) == CUBLAS_STATUS_INVALID_VALUE);
 		assert(cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS && lt != NULL);
-		cublasLtMatmulDesc_t md = (cublasLtMatmulDesc_t)(uintptr_t)1;
-		cublasLtMatrixLayout_t ml = (cublasLtMatrixLayout_t)(uintptr_t)1;
-		cublasLtMatmulPreference_t mp = (cublasLtMatmulPreference_t)(uintptr_t)1;
+
+		assert(cublasLtMatmulDescCreate(NULL, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatrixLayoutCreate(NULL, CUDA_R_32F, 4, 4, 4) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatmulPreferenceCreate(NULL) == CUBLAS_STATUS_INVALID_VALUE);
+
+		cublasLtMatmulDesc_t md = NULL;
+		cublasLtMatrixLayout_t la = NULL;
+		cublasLtMatrixLayout_t lb = NULL;
+		cublasLtMatmulPreference_t mp = NULL;
 		assert(cublasLtMatmulDescCreate(&md, CUBLAS_COMPUTE_32F, CUDA_R_32F) ==
-		               CUBLAS_STATUS_NOT_SUPPORTED &&
-		       md == NULL);
-		assert(cublasLtMatmulDescDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
-		assert(cublasLtMatrixLayoutCreate(&ml, CUDA_R_32F, 4, 4, 4) ==
-		               CUBLAS_STATUS_NOT_SUPPORTED &&
-		       ml == NULL);
-		assert(cublasLtMatrixLayoutDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
-		assert(cublasLtMatmulPreferenceCreate(&mp) == CUBLAS_STATUS_NOT_SUPPORTED &&
-		       mp == NULL);
-		assert(cublasLtMatmulPreferenceDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
+		               CUBLAS_STATUS_SUCCESS &&
+		       md != NULL);
+		assert(cublasLtMatrixLayoutCreate(&la, CUDA_R_32F, 4, 4, 4) ==
+		               CUBLAS_STATUS_SUCCESS &&
+		       la != NULL);
+		assert(cublasLtMatrixLayoutCreate(&lb, CUDA_R_32F, 4, 4, 4) ==
+		               CUBLAS_STATUS_SUCCESS &&
+		       lb != NULL && lb != la);
+		assert(cublasLtMatmulPreferenceCreate(&mp) == CUBLAS_STATUS_SUCCESS && mp != NULL);
+
+		const int32_t attr_val = 1;
+		assert(cublasLtMatmulDescSetAttribute(md, 0, &attr_val, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatrixLayoutSetAttribute(la, 0, &attr_val, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatmulDescSetAttribute(NULL, 0, &attr_val, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatmulDescSetAttribute(md, 0, NULL, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatrixLayoutSetAttribute(NULL, 0, &attr_val, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatrixLayoutSetAttribute(la, 0, NULL, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		/* A descriptor of the wrong kind is rejected and left intact. */
+		assert(cublasLtMatmulDescSetAttribute((cublasLtMatmulDesc_t)(void *)la, 0,
+		                                      &attr_val, sizeof(attr_val)) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+		assert(cublasLtMatmulDescDestroy((cublasLtMatmulDesc_t)(void *)la) ==
+		       CUBLAS_STATUS_INVALID_VALUE);
+
 		int found = 99;
-		assert(cublasLtMatmulAlgoGetHeuristic(lt, NULL, NULL, NULL, NULL, NULL, NULL, 1,
-		                                      NULL,
+		assert(cublasLtMatmulAlgoGetHeuristic(lt, md, la, lb, lb, lb, mp, 1, NULL,
 		                                      &found) == CUBLAS_STATUS_NOT_SUPPORTED &&
 		       found == 0);
-		assert(cublasLtMatmul(lt, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-		                      NULL, NULL, NULL, NULL, 0u,
-		                      NULL) == CUBLAS_STATUS_NOT_SUPPORTED);
+		assert(cublasLtMatmul(lt, md, NULL, NULL, la, NULL, lb, NULL, NULL, lb, NULL, lb,
+		                      NULL, NULL, 0u, NULL) == CUBLAS_STATUS_NOT_SUPPORTED);
+
+		assert(cublasLtMatmulPreferenceDestroy(mp) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatrixLayoutDestroy(lb) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatrixLayoutDestroy(la) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatmulDescDestroy(md) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatmulDescDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatrixLayoutDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
+		assert(cublasLtMatmulPreferenceDestroy(NULL) == CUBLAS_STATUS_SUCCESS);
 		assert(cublasLtDestroy(lt) == CUBLAS_STATUS_SUCCESS);
 		assert(cublasLtDestroy(NULL) == CUBLAS_STATUS_INVALID_VALUE);
 	}

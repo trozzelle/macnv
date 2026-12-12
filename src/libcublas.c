@@ -1238,7 +1238,9 @@ cublasStatus_t cublasStrsmBatched(cublasHandle_t handle, cublasSideMode_t side,
 }
 
 /* ------------------------------------------------------------------------- */
-/* cuBLASLt link-compatibility entry points (fail closed on matmul ops)      */
+/* cuBLASLt link-compatibility entry points. Handle and descriptor lifecycle  */
+/* succeeds so callers can probe capability; heuristic queries and matmul     */
+/* fail closed with CUBLAS_STATUS_NOT_SUPPORTED so they take their fallback.  */
 /* ------------------------------------------------------------------------- */
 
 typedef struct cublasLtContext *cublasLtHandle_t;
@@ -1277,7 +1279,45 @@ struct cublasLtContext {
 	uint32_t magic;
 };
 
+struct cublasLtMatmulDescStruct {
+	uint32_t magic;
+};
+
+struct cublasLtMatrixLayoutStruct {
+	uint32_t magic;
+};
+
+struct cublasLtMatmulPreferenceStruct {
+	uint32_t magic;
+};
+
 #define CUBLASLT_HANDLE_MAGIC 0x4C54424Cu
+#define CUBLASLT_MATMUL_DESC_MAGIC 0x4C544D44u
+#define CUBLASLT_MATRIX_LAYOUT_MAGIC 0x4C544D4Cu
+#define CUBLASLT_MATMUL_PREF_MAGIC 0x4C544D50u
+
+/* Destroying NULL is a no-op; a non-NULL object must carry the expected magic tag. */
+static cublasStatus_t lt_object_destroy(uint32_t *obj, uint32_t magic)
+{
+	if (!obj)
+		return CUBLAS_STATUS_SUCCESS;
+	if (*obj != magic)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	*obj = 0u;
+	free(obj);
+	return CUBLAS_STATUS_SUCCESS;
+}
+
+/* Attributes are accepted but not retained: no matmul algorithm is ever selected. */
+static cublasStatus_t lt_object_set_attribute(const uint32_t *obj, uint32_t magic, const void *buf,
+                                              size_t sizeInBytes)
+{
+	if (!obj || *obj != magic)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	if (!buf || sizeInBytes == 0u)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	return CUBLAS_STATUS_SUCCESS;
+}
 
 cublasStatus_t cublasLtCreate(cublasLtHandle_t *lighthandle)
 {
@@ -1307,25 +1347,29 @@ cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *matmulDesc,
 {
 	(void)computeType;
 	(void)scaleType;
-	if (matmulDesc)
-		*matmulDesc = NULL;
-	return CUBLAS_STATUS_NOT_SUPPORTED;
+	if (!matmulDesc)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	struct cublasLtMatmulDescStruct *desc =
+		(struct cublasLtMatmulDescStruct *)calloc(1u, sizeof(*desc));
+	*matmulDesc = desc;
+	if (!desc)
+		return CUBLAS_STATUS_ALLOC_FAILED;
+	desc->magic = CUBLASLT_MATMUL_DESC_MAGIC;
+	return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t matmulDesc)
 {
-	(void)matmulDesc;
-	return CUBLAS_STATUS_SUCCESS;
+	return lt_object_destroy(matmulDesc ? &matmulDesc->magic : NULL,
+	                         CUBLASLT_MATMUL_DESC_MAGIC);
 }
 
 cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc, int attr,
                                               const void *buf, size_t sizeInBytes)
 {
-	(void)matmulDesc;
 	(void)attr;
-	(void)buf;
-	(void)sizeInBytes;
-	return CUBLAS_STATUS_NOT_SUPPORTED;
+	return lt_object_set_attribute(matmulDesc ? &matmulDesc->magic : NULL,
+	                               CUBLASLT_MATMUL_DESC_MAGIC, buf, sizeInBytes);
 }
 
 cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *matLayout, cudaDataType type,
@@ -1335,38 +1379,47 @@ cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t *matLayout, cud
 	(void)rows;
 	(void)cols;
 	(void)ld;
-	if (matLayout)
-		*matLayout = NULL;
-	return CUBLAS_STATUS_NOT_SUPPORTED;
+	if (!matLayout)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	struct cublasLtMatrixLayoutStruct *layout =
+		(struct cublasLtMatrixLayoutStruct *)calloc(1u, sizeof(*layout));
+	*matLayout = layout;
+	if (!layout)
+		return CUBLAS_STATUS_ALLOC_FAILED;
+	layout->magic = CUBLASLT_MATRIX_LAYOUT_MAGIC;
+	return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t matLayout)
 {
-	(void)matLayout;
-	return CUBLAS_STATUS_SUCCESS;
+	return lt_object_destroy(matLayout ? &matLayout->magic : NULL,
+	                         CUBLASLT_MATRIX_LAYOUT_MAGIC);
 }
 
 cublasStatus_t cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t matLayout, int attr,
                                                 const void *buf, size_t sizeInBytes)
 {
-	(void)matLayout;
 	(void)attr;
-	(void)buf;
-	(void)sizeInBytes;
-	return CUBLAS_STATUS_NOT_SUPPORTED;
+	return lt_object_set_attribute(matLayout ? &matLayout->magic : NULL,
+	                               CUBLASLT_MATRIX_LAYOUT_MAGIC, buf, sizeInBytes);
 }
 
 cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *pref)
 {
-	if (pref)
-		*pref = NULL;
-	return CUBLAS_STATUS_NOT_SUPPORTED;
+	if (!pref)
+		return CUBLAS_STATUS_INVALID_VALUE;
+	struct cublasLtMatmulPreferenceStruct *p =
+		(struct cublasLtMatmulPreferenceStruct *)calloc(1u, sizeof(*p));
+	*pref = p;
+	if (!p)
+		return CUBLAS_STATUS_ALLOC_FAILED;
+	p->magic = CUBLASLT_MATMUL_PREF_MAGIC;
+	return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t pref)
 {
-	(void)pref;
-	return CUBLAS_STATUS_SUCCESS;
+	return lt_object_destroy(pref ? &pref->magic : NULL, CUBLASLT_MATMUL_PREF_MAGIC);
 }
 
 cublasStatus_t
