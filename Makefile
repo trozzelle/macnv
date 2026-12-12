@@ -146,7 +146,7 @@ ASAN_TESTS := \
 	$(ASAN_DIR)/test_macnv_gpu_cli \
 	$(ASAN_DIR)/test_macnv_cli
 ifeq ($(UNAME_S),Darwin)
-ASAN_TESTS += $(ASAN_DIR)/test_macnv_metal_offline
+ASAN_TESTS += $(ASAN_DIR)/test_macnv_metal_offline $(ASAN_DIR)/test_macnv_metal_adapters
 endif
 
 .PHONY: FORCE all macnv macnvd macnv-probe macnv-stat install install-prefix dist test test-asan test-asan-bins \
@@ -310,6 +310,10 @@ ifeq ($(UNAME_S),Darwin)
 $(ASAN_DIR)/test_macnv_metal_offline: tests/test_macnv_metal_offline.c $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) tests/test_macnv_metal_offline.c $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o -framework Metal -framework Foundation -lpthread $(CXX_STDLIB) -o $@
+
+$(ASAN_DIR)/test_macnv_metal_adapters: tests/test_macnv_metal_adapters.c include/macnv/metal_cuda.h $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o,$^) -framework Metal -framework Foundation -lpthread $(CXX_STDLIB) -o $@
 endif
 
 $(ASAN_DIR)/test_macnv_power: tests/test_macnv_power.c $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnvd_power.o

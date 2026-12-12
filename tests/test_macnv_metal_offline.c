@@ -2,16 +2,14 @@
  * macnv metal offline tests (Apple Silicon, no NVIDIA GPU required): Metal context and
  * device info, wrap validation, 256 KiB shm_open + MAP_SHARED zero-copy MTLBuffers mutated
  * in place by an MSL compute kernel, the FORCE_STAGED A/B baseline, ring attachment with the
- * -EBUSY destroy guard, strict MTLBuffer-release-before-backing_free ordering, destroy waiting for
- * asynchronous dispatches (also after the context was destroyed first), and the header-only CUDA
- * adapter against mock driver functions
- * (success and every rollback path).
+ * -EBUSY destroy guard, strict MTLBuffer-release-before-backing_free ordering, and destroy waiting
+ * for asynchronous dispatches (also after the context was destroyed first). The header-only CUDA
+ * adapter is covered by test_macnv_metal_adapters.c.
  *
  * Link with macnv_metal.mm, macnv_metal_ring.c, -framework Metal -framework Foundation.
  */
 
 #include "macnv/metal.h"
-#include "macnv/metal_cuda.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -627,218 +625,6 @@ static int test_ctx_destroy_before_buf_destroy(void)
 	return 0;
 }
 
-/* ---- Mock CUDA driver for the header-only adapter ---- */
-
-enum mock_alloc_mode {
-	MOCK_ALLOC_OK,
-	MOCK_ALLOC_FAIL,
-	MOCK_ALLOC_MISALIGNED,
-	MOCK_ALLOC_PROT_NONE
-};
-
-struct mock_cuda {
-	enum mock_alloc_mode alloc_mode;
-	int fail_get_dptr;
-	bool zero_dptr;
-	uint64_t dptr;
-	void *raw_base;
-	size_t raw_size;
-	void *alloc_ptr;
-	size_t alloc_size;
-	unsigned int alloc_flags;
-	unsigned int get_dptr_flags;
-	int alloc_calls;
-	int get_dptr_calls;
-	int free_calls;
-	void *freed_ptr;
-	void *probe_mtl_buffer; /* when set, host_free samples its retain count */
-	unsigned long retain_in_free;
-};
-
-static struct mock_cuda g_cu;
-
-static void mock_cuda_reset(void)
-{
-	memset(&g_cu, 0, sizeof(g_cu));
-	g_cu.dptr = 0x00007f0000200000ULL;
-}
-
-static int mock_host_alloc(void **pp, size_t bytesize, unsigned int flags)
-{
-	g_cu.alloc_calls++;
-	g_cu.alloc_size = bytesize;
-	g_cu.alloc_flags = flags;
-	if (g_cu.alloc_mode == MOCK_ALLOC_FAIL)
-		return 2; /* CUDA_ERROR_OUT_OF_MEMORY */
-
-	size_t map_size = g_cu.alloc_mode == MOCK_ALLOC_MISALIGNED ? bytesize + PAGE : bytesize;
-	int prot = g_cu.alloc_mode == MOCK_ALLOC_PROT_NONE ? PROT_NONE : PROT_READ | PROT_WRITE;
-	void *base = mmap(NULL, map_size, prot, MAP_SHARED | MAP_ANON, -1, 0);
-	if (base == MAP_FAILED)
-		return 2;
-	g_cu.raw_base = base;
-	g_cu.raw_size = map_size;
-	g_cu.alloc_ptr = g_cu.alloc_mode == MOCK_ALLOC_MISALIGNED ? (uint8_t *)base + 4096u : base;
-	*pp = g_cu.alloc_ptr;
-	return 0;
-}
-
-static int mock_host_get_device_pointer(uint64_t *pdptr, void *p, unsigned int flags)
-{
-	g_cu.get_dptr_calls++;
-	g_cu.get_dptr_flags = flags;
-	if (g_cu.fail_get_dptr != 0 || p != g_cu.alloc_ptr)
-		return g_cu.fail_get_dptr != 0 ? g_cu.fail_get_dptr : 1;
-	*pdptr = g_cu.zero_dptr ? 0u : g_cu.dptr;
-	return 0;
-}
-
-static int mock_host_free(void *p)
-{
-	g_cu.free_calls++;
-	g_cu.freed_ptr = p;
-	if (g_cu.probe_mtl_buffer)
-		g_cu.retain_in_free = objc_retain_count(g_cu.probe_mtl_buffer);
-	if (p == g_cu.alloc_ptr && g_cu.raw_base) {
-		munmap(g_cu.raw_base, g_cu.raw_size);
-		g_cu.raw_base = NULL;
-	}
-	return 0;
-}
-
-static const struct macnv_metal_cuda_fns k_cuda_fns = {
-	.host_alloc = mock_host_alloc,
-	.host_get_device_pointer = mock_host_get_device_pointer,
-	.host_free = mock_host_free,
-};
-
-static int test_cuda_adapter_success(void)
-{
-	macnv_metal_ctx_t *ctx = NULL;
-	CHECK(macnv_metal_ctx_create(&ctx) == 0);
-	macnv_metal_pipeline_t *pipe = NULL;
-	CHECK(macnv_metal_pipeline_compile_msl(ctx, k_affine_msl, "affine_u32", &pipe, NULL, 0u) ==
-	      0);
-
-	mock_cuda_reset();
-	macnv_metal_buf_t *buf = NULL;
-	const unsigned int portable = 0x01u; /* CU_MEMHOSTALLOC_PORTABLE */
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, 20000u, portable,
-	                             MACNV_METAL_FLAG_ZERO_COPY_ONLY, &buf) == 0);
-	CHECK(buf != NULL);
-	CHECK(g_cu.alloc_calls == 1 && g_cu.alloc_size == 2u * PAGE);
-	CHECK(g_cu.alloc_flags == (portable | MACNV_METAL_CUDA_HOSTALLOC_DEVICEMAP));
-	CHECK(g_cu.get_dptr_calls == 1 && g_cu.get_dptr_flags == 0u);
-
-	struct macnv_metal_buf_info bi;
-	CHECK(macnv_metal_buf_get_info(buf, &bi) == 0);
-	CHECK(bi.cpu_ptr == g_cu.alloc_ptr && bi.nv_gpuva == g_cu.dptr);
-	CHECK(bi.size == 2u * PAGE && bi.is_zero_copy == true);
-
-	uint32_t *u32 = bi.cpu_ptr;
-	const uint32_t elems = (uint32_t)(bi.size / sizeof(uint32_t));
-	for (uint32_t i = 0u; i < elems; i++)
-		u32[i] = i;
-	uint32_t bias = 2u;
-	CHECK(macnv_metal_dispatch_1d(ctx, pipe, buf, 0u, &bias, sizeof(bias), elems, true) == 0);
-	for (uint32_t i = 0u; i < elems; i++)
-		CHECK(u32[i] == i * 3u + 2u);
-
-	/* Destroy releases the MTLBuffer first, then host_free exactly once. */
-	objc_send_void(bi.mtl_buffer, "retain");
-	unsigned long before = objc_retain_count(bi.mtl_buffer);
-	g_cu.probe_mtl_buffer = bi.mtl_buffer;
-	CHECK(macnv_metal_buf_destroy(buf) == 0);
-	CHECK(g_cu.free_calls == 1 && g_cu.freed_ptr == bi.cpu_ptr);
-	CHECK(g_cu.retain_in_free == before - 1u);
-	objc_send_void(bi.mtl_buffer, "release");
-
-	/* Exact page multiple is not rounded further; staged flag is forwarded. */
-	mock_cuda_reset();
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, MACNV_METAL_FLAG_FORCE_STAGED,
-	                             &buf) == 0);
-	CHECK(g_cu.alloc_size == PAGE && g_cu.alloc_flags == MACNV_METAL_CUDA_HOSTALLOC_DEVICEMAP);
-	CHECK(macnv_metal_buf_get_info(buf, &bi) == 0);
-	CHECK(bi.is_zero_copy == false);
-	CHECK(macnv_metal_buf_destroy(buf) == 0);
-	CHECK(g_cu.free_calls == 1);
-
-	macnv_metal_pipeline_destroy(pipe);
-	macnv_metal_ctx_destroy(ctx);
-	return 0;
-}
-
-static int test_cuda_adapter_rollback(void)
-{
-	macnv_metal_ctx_t *ctx = NULL;
-	CHECK(macnv_metal_ctx_create(&ctx) == 0);
-	macnv_metal_buf_t *buf = (macnv_metal_buf_t *)(uintptr_t)0x1u;
-
-	/* Argument validation touches no driver function. */
-	mock_cuda_reset();
-	struct macnv_metal_cuda_fns partial = k_cuda_fns;
-	partial.host_free = NULL;
-	CHECK(macnv_metal_cuda_alloc(NULL, &k_cuda_fns, PAGE, 0u, 0u, &buf) == -EINVAL);
-	CHECK(buf == NULL);
-	CHECK(macnv_metal_cuda_alloc(ctx, NULL, PAGE, 0u, 0u, &buf) == -EINVAL);
-	CHECK(macnv_metal_cuda_alloc(ctx, &partial, PAGE, 0u, 0u, &buf) == -EINVAL);
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, 0u, 0u, 0u, &buf) == -EINVAL);
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, SIZE_MAX, 0u, 0u, &buf) == -EINVAL);
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 0u, NULL) == -EINVAL);
-	CHECK(g_cu.alloc_calls == 0 && g_cu.free_calls == 0);
-
-	/* host_alloc failure: nothing to free. */
-	mock_cuda_reset();
-	g_cu.alloc_mode = MOCK_ALLOC_FAIL;
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 0u, &buf) == -ENOMEM);
-	CHECK(buf == NULL && g_cu.alloc_calls == 1 && g_cu.get_dptr_calls == 0);
-	CHECK(g_cu.free_calls == 0);
-
-	/* Device-pointer failure and a NULL device pointer both free the allocation. */
-	mock_cuda_reset();
-	g_cu.fail_get_dptr = 1; /* CUDA_ERROR_INVALID_VALUE */
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 0u, &buf) == -EIO);
-	CHECK(buf == NULL && g_cu.free_calls == 1 && g_cu.freed_ptr == g_cu.alloc_ptr);
-	CHECK(g_cu.raw_base == NULL);
-
-	mock_cuda_reset();
-	g_cu.zero_dptr = true;
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 0u, &buf) == -EIO);
-	CHECK(buf == NULL && g_cu.free_calls == 1 && g_cu.raw_base == NULL);
-
-	/* Wrap rejects a misaligned host pointer: rolled back with -EINVAL. */
-	mock_cuda_reset();
-	g_cu.alloc_mode = MOCK_ALLOC_MISALIGNED;
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 0u, &buf) == -EINVAL);
-	CHECK(buf == NULL && g_cu.free_calls == 1 && g_cu.freed_ptr == g_cu.alloc_ptr);
-	CHECK(g_cu.raw_base == NULL);
-
-	/* Metal refuses zero-copy: -EXDEV, rolled back; ALLOW_STAGED then succeeds. */
-	mock_cuda_reset();
-	g_cu.alloc_mode = MOCK_ALLOC_PROT_NONE;
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, MACNV_METAL_FLAG_ZERO_COPY_ONLY,
-	                             &buf) == -EXDEV);
-	CHECK(buf == NULL && g_cu.free_calls == 1 && g_cu.raw_base == NULL);
-
-	mock_cuda_reset();
-	g_cu.alloc_mode = MOCK_ALLOC_PROT_NONE;
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, MACNV_METAL_FLAG_ALLOW_STAGED,
-	                             &buf) == 0);
-	struct macnv_metal_buf_info bi;
-	CHECK(macnv_metal_buf_get_info(buf, &bi) == 0);
-	CHECK(bi.is_zero_copy == false && g_cu.free_calls == 0);
-	CHECK(macnv_metal_buf_destroy(buf) == 0);
-	CHECK(g_cu.free_calls == 1 && g_cu.raw_base == NULL);
-
-	/* Invalid Metal flags are rejected by wrap after allocation and rolled back. */
-	mock_cuda_reset();
-	CHECK(macnv_metal_cuda_alloc(ctx, &k_cuda_fns, PAGE, 0u, 1u << 7, &buf) == -EINVAL);
-	CHECK(buf == NULL && g_cu.alloc_calls == 1 && g_cu.free_calls == 1);
-
-	macnv_metal_ctx_destroy(ctx);
-	return 0;
-}
-
 int main(void)
 {
 	static const struct {
@@ -854,8 +640,6 @@ int main(void)
 		{"strict_teardown_order", test_strict_teardown_order},
 		{"async_dispatch_destroy_waits", test_async_dispatch_destroy_waits},
 		{"ctx_destroy_before_buf_destroy", test_ctx_destroy_before_buf_destroy},
-		{"cuda_adapter_success", test_cuda_adapter_success},
-		{"cuda_adapter_rollback", test_cuda_adapter_rollback},
 	};
 	const size_t n = sizeof(suites) / sizeof(suites[0]);
 
