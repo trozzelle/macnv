@@ -38,6 +38,7 @@ The following ran on an NVIDIA GeForce RTX 3090 attached over Thunderbolt to an 
 - persistent pinned DART slabs (`cuMemHostAlloc`, `cuMemHostGetDevicePointer_v2`, `cudaHostGetDevicePointer`) and slab reclamation after an abrupt client exit;
 - zero-copy Apple Silicon Metal ↔ RTX 3090: a 4-slot cross-GPU ring round trip and a Metal → cuBLAS SGEMM → Metal round trip inside one shared slab, both bit-exact against a CPU reference;
 - power telemetry over `POWER_GET` and the read-only `POWER_SET` path (see [Power telemetry](#power-telemetry)).
+- opt-in `llama` (`llama.cpp` `b11379`, CUDA `sm_86` + Metal) and `sd` (`stable-diffusion.cpp` `master-1203-da1c031`, CUDA `sm_86`) recipes: end-to-end CMake builds via `macnv-nvcc`, plus `test-backend-ops` on `CUDA0` (`ADD`, `RMS_NORM`, `SOFT_MAX`, `GET_ROWS`, `ROPE`, `MUL_MAT` — 1,300/1,300 checks) and `MTL0` (`ADD` — 82/82 checks) in the same binary.
 
 ### Firmware
 
@@ -71,7 +72,7 @@ If an AMD (`0x1002`) or other non-NVIDIA card is also attached through `TinyGPU.
 
 ### Power telemetry
 
-On the RTX 3090 with GSP-RM `570.144`, GSP-RM exposes the enforced power limit and live board power read-only and no writable power-limit RPC. `macnv power show` and `macnv-stat` therefore report live power and the enforced limit, with the default, minimum, and maximum bounds shown as unknown (`0` on the wire), and `macnv power set` answers `EOPNOTSUPP`. Fan RPM and PWM are not reported. If a future GPU or firmware exposes a writable limit, `macnvd` validates requests against the reported bounds and refuses a cap above the default unless `--allow-over-default` is given.
+On the RTX 3090 with GSP-RM `570.144`, NVIDIA's MIT-licensed `open-gpu-kernel-modules` `570.144` interface exposes only read-only RUSD power limits (`enforcedmW`, live board power) and publishes no MIT command ID or struct for writable power limits or fan RPM/PWM. `macnv power show` and `macnv-stat` therefore report live power and the enforced limit, with the default, minimum, and maximum bounds shown as unknown (`0` on the wire), and `macnv power set` answers `EOPNOTSUPP`. Fan RPM and PWM are not reported. If a future MIT-documented firmware interface exposes writable limits, `macnvd` validates requests against the reported bounds and refuses a cap above the default unless `--allow-over-default` is given.
 
 ## 3. Thunderbolt enclosures
 

@@ -414,6 +414,15 @@ static void test_init_and_device(void)
 	char bus[32];
 	assert(cuDeviceGetPCIBusId(bus, (int)sizeof(bus), dev) == CUDA_SUCCESS);
 	assert(strlen(bus) > 0);
+	CUdevice by_pci = -1;
+	assert(cuDeviceGetByPCIBusId(&by_pci, bus) == CUDA_SUCCESS && by_pci == 0);
+	assert(cuDeviceGetByPCIBusId(&by_pci, "00000000:00:00.0") == CUDA_SUCCESS && by_pci == 0);
+	assert(cuDeviceGetByPCIBusId(&by_pci, "00:00.0") == CUDA_SUCCESS && by_pci == 0);
+	assert(cuDeviceGetByPCIBusId(&by_pci, "00:00") == CUDA_SUCCESS && by_pci == 0);
+	assert(cuDeviceGetByPCIBusId(&by_pci, "0000:01:00.0") == CUDA_ERROR_INVALID_DEVICE);
+	assert(cuDeviceGetByPCIBusId(&by_pci, "not-a-pci-id") == CUDA_ERROR_INVALID_VALUE);
+	assert(cuDeviceGetByPCIBusId(NULL, bus) == CUDA_ERROR_INVALID_VALUE);
+	assert(cuDeviceGetByPCIBusId(&by_pci, NULL) == CUDA_ERROR_INVALID_VALUE);
 
 	int peer = -1;
 	assert(cuDeviceCanAccessPeer(&peer, 0, 0) == CUDA_SUCCESS && peer == 0);

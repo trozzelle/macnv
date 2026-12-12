@@ -204,6 +204,22 @@ shell_quote() {
   fi
 }
 
+# Prints one dry-run command line: an optional "[label]" followed by the shell-quoted argv.
+print_dry_run_cmd() {
+  local label="$1"
+  shift
+  local sep="" a=""
+  if [[ -n "$label" ]]; then
+    printf '%s' "$label"
+    sep=" "
+  fi
+  for a in "$@"; do
+    printf '%s%s' "$sep" "$(shell_quote "$a")"
+    sep=" "
+  done
+  printf '\n'
+}
+
 resolve_host_cxx() {
   if [[ -n "${MACNV_HOST_CXX:-}" ]]; then
     if [[ -x "$MACNV_HOST_CXX" ]]; then
@@ -295,21 +311,134 @@ explicit_arch=""
 out_path=""
 saw_cubin=0
 saw_c=0
+saw_v=0
+saw_version=0
+saw_dlink=0
+saw_cmake_determine=0
 saw_opt=0
 saw_x=0
 saw_std=0
 saw_input=0
+saw_link_obj=0
+saw_cmake_compiler_id=0
 expect_arg=""
 pending_flag=""
 
 nvcc_extra_args=()
 host_extra_args=()
 host_inputs=()
+link_inputs=()
+link_flags=()
+xcompiler_probe_args=()
 stage_host_paths=()
 stage_rel_names=()
 stage_is_dir=()
 stage_idx=0
 REGISTERED_PATH=""
+# Original compile arguments (minus inputs, outputs, mode and link flags), forwarded when host
+# link mode compiles .cu inputs to temporary objects.
+compile_fwd_args=()
+pair_fwd=0
+# Script-global so a split macOS-only pair (-Xcompiler=-isysroot -Xcompiler=<sdk>) is skipped
+# on the Linux nvcc pass even when its value arrives in a later -Xcompiler argument.
+xcompiler_skip_next_nvcc=0
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "$p" == */ && "$p" != / ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
+# Home and temporary directories (as given and fully resolved): neither they nor any of their
+# ancestors may be bind-mounted wholesale into the container.
+protected_mount_paths=()
+add_protected_mount_path() {
+  local p=""
+  [[ -n "$1" ]] || return 0
+  p="$(strip_trailing_slashes "$1")"
+  [[ "$p" == /* ]] || return 0
+  protected_mount_paths+=("$p")
+  if [[ -d "$p" ]]; then
+    protected_mount_paths+=("$(cd "$p" && pwd -P)")
+  fi
+}
+add_protected_mount_path "${HOME:-}"
+add_protected_mount_path "${TMPDIR:-}"
+
+# Account homes, volume roots and the per-user temporary tree under /var/folders/<a>/<b>/<T>.
+UNSAFE_MOUNT_ROOT_RE='^/(Users/[^/]+|Volumes/[^/]+|(private/)?var/folders(/[^/]+){0,3})$'
+
+is_safe_mount_root() {
+  local p="$1" q=""
+  case "$p" in
+    ""|/|/tmp|/private|/private/tmp|/Users|/var|/private/var|/Volumes|/Library|/System|/opt|/usr) return 1 ;;
+  esac
+  if [[ "$p" =~ $UNSAFE_MOUNT_ROOT_RE ]]; then
+    return 1
+  fi
+  if (( ${#protected_mount_paths[@]} > 0 )); then
+    for q in "${protected_mount_paths[@]}"; do
+      if [[ "$p" == "$q" || "$q" == "$p/"* ]]; then
+        return 1
+      fi
+    done
+  fi
+  return 0
+}
+
+find_project_root() {
+  local dir="$1"
+  local cur="$dir"
+  local best=""
+  local depth=0
+  while (( depth < 8 )) && is_safe_mount_root "$cur"; do
+    if [[ -e "$cur/.git" || -f "$cur/CMakeLists.txt" ]]; then
+      best="$cur"
+    fi
+    local parent
+    parent="$(dirname "$cur")"
+    [[ "$parent" != "$cur" ]] || break
+    cur="$parent"
+    depth=$((depth + 1))
+  done
+  if [[ -n "$best" ]]; then
+    printf '%s\n' "$best"
+  elif is_safe_mount_root "$dir"; then
+    printf '%s\n' "$dir"
+  else
+    printf ''
+  fi
+}
+
+# Points REGISTERED_PATH at host path $1 inside an existing directory mount whose host path is
+# $2 or one of its ancestors; returns non-zero when no such mount exists.
+reuse_stage_mount() {
+  local abs="$1"
+  local cover="$2"
+  local i=0 base=""
+  for ((i = 0; i < ${#stage_host_paths[@]}; i++)); do
+    (( stage_is_dir[i] )) || continue
+    base="${stage_host_paths[$i]}"
+    if [[ "$cover" == "$base" || "$cover" == "$base/"* ]]; then
+      if [[ "$abs" == "$base" ]]; then
+        REGISTERED_PATH="${stage_rel_names[$i]}"
+      else
+        REGISTERED_PATH="${stage_rel_names[$i]}/${abs#"$base/"}"
+      fi
+      return 0
+    fi
+  done
+  return 1
+}
+
+add_stage_mount() {
+  stage_host_paths+=("$1")
+  stage_is_dir+=("$2")
+  stage_rel_names+=("$3")
+  stage_idx=$((stage_idx + 1))
+}
 
 register_path_arg() {
   local raw="$1"
@@ -321,26 +450,118 @@ register_path_arg() {
   else
     [[ -f "$abs" ]] || { echo "macnv-nvcc: input file not found: $raw" >&2; exit 1; }
   fi
+
+  # In local container/docker mode, mount a source file's project or parent directory so
+  # relative #include "..." directives (e.g. "common.cuh", "../ggml-impl.h") resolve. The root
+  # is resolved before reusing mounts so an earlier, narrower -I<project>/sub mount cannot
+  # hide the rest of the project.
+  if (( ! is_dir )) && [[ -z "${MACNV_NVCC_SSH:-}" ]]; then
+    local root_dir
+    root_dir="$(find_project_root "$(dirname "$abs")")"
+    if [[ -n "$root_dir" && "$abs" == "$root_dir/"* ]]; then
+      if ! reuse_stage_mount "$abs" "$root_dir"; then
+        local rel_root="_stage/${stage_idx}"
+        add_stage_mount "$root_dir" 1 "$rel_root"
+        REGISTERED_PATH="${rel_root}/${abs#"$root_dir/"}"
+      fi
+      return 0
+    fi
+  fi
+
+  # Reuse an already-mounted directory tree when possible (preserves relative #include paths
+  # and avoids redundant container bind mounts).
+  if reuse_stage_mount "$abs" "$abs"; then
+    return 0
+  fi
+
   local rel
   rel="_stage/${stage_idx}/$(basename "$abs")"
-  stage_host_paths+=("$abs")
-  stage_rel_names+=("$rel")
-  stage_is_dir+=("$is_dir")
-  stage_idx=$((stage_idx + 1))
+  add_stage_mount "$abs" "$is_dir" "$rel"
   REGISTERED_PATH="$rel"
 }
 
-append_xcompiler_host_flags() {
-  local raw="$1"
+is_macos_only_host_flag() {
+  case "$1" in
+    -isysroot|-isysroot=*|-mmacosx-version-min=*|-arch|arm64|x86_64|-fobjc-*|-iframework|-iframework=*|-F*|-mcpu=*|-Wno-gnu-*|-Wno-c++11-extensions|-Wno-unused-command-line-argument|-Wunreachable-code-*|-Wextra-semi|-Wmissing-prototypes)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Arguments that only select inputs, outputs, the driver mode or final link flags; all other
+# arguments are forwarded when host link mode compiles .cu inputs to temporary objects.
+is_link_only_arg() {
+  case "$1" in
+    -lineinfo)
+      return 1
+      ;;
+    -h|--help|-V|--version|__cmake_determine_cuda|--print-arch|--dry-run|-dlink|--device-link|-o|-o*|-cubin|--cubin|-c|--compile)
+      return 0
+      ;;
+    -arch|-arch=*|--arch|--arch=*|--gpu-architecture|--gpu-architecture=*)
+      return 0
+      ;;
+    -L|-L*|-l|-l*|-Xlinker|-Xlinker=*|-framework|-Wl,*|-F*|-ccbin|-ccbin=*|--compiler-bindir|--compiler-bindir=*)
+      return 0
+      ;;
+    -*)
+      return 1
+      ;;
+    *.o|*.a|*.dylib|*.so|*.cu|*.hip|*.c|*.cc|*.cpp)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+append_xcompiler_flags() {
+  local flag_name="$1"
+  local raw="$2"
   local -a parts=()
-  local tok=""
+  local -a subparts=()
+  local -a nvcc_keep=()
+  local tok="" sub=""
   IFS=',' read -r -a parts <<< "$raw"
   if (( ${#parts[@]} > 0 )); then
     for tok in "${parts[@]}"; do
-      if [[ -n "$tok" ]]; then
-        host_extra_args+=("$tok")
+      if [[ -z "$tok" ]]; then
+        continue
+      fi
+      # Split whitespace-separated flags inside a single -Xcompiler "..." argument (used by ggml-cuda).
+      read -r -a subparts <<< "$tok"
+      (( ${#subparts[@]} > 0 )) || continue
+      for sub in "${subparts[@]}"; do
+        [[ -n "$sub" ]] || continue
+        host_extra_args+=("$sub")
+        xcompiler_probe_args+=("$sub")
+        if (( xcompiler_skip_next_nvcc )); then
+          xcompiler_skip_next_nvcc=0
+          continue
+        fi
+        case "$sub" in
+          -isysroot|-arch|-iframework|-F)
+            xcompiler_skip_next_nvcc=1
+            continue
+            ;;
+        esac
+        if ! is_macos_only_host_flag "$sub"; then
+          nvcc_keep+=("$sub")
+        fi
+      done
+    done
+  fi
+  if (( ${#nvcc_keep[@]} > 0 )); then
+    local joined=""
+    local k=""
+    for k in "${nvcc_keep[@]}"; do
+      if [[ -n "$joined" ]]; then
+        joined+=",${k}"
+      else
+        joined="$k"
       fi
     done
+    nvcc_extra_args+=("$flag_name" "$joined")
   fi
 }
 
@@ -359,7 +580,127 @@ append_opt_flag() {
   saw_opt=1
 }
 
-for arg in "$@"; do
+resolve_cuda_version_tuple() {
+  local arch="$1"
+  local sysroot="$2"
+  if [[ -f "$sysroot/include/cuda_runtime_api.h" ]]; then
+    local ver_num=""
+    ver_num="$(awk '/^#define[[:space:]]+CUDART_VERSION[[:space:]]+[0-9]+/ { print $3; exit }' \
+      "$sysroot/include/cuda_runtime_api.h" 2>/dev/null || true)"
+    if [[ "$ver_num" =~ ^[0-9]+$ ]] && (( ver_num >= 1000 )); then
+      local maj=$((ver_num / 1000))
+      local min=$(((ver_num % 1000) / 10))
+      local patch=$((ver_num % 10))
+      printf '%d %d %d\n' "$maj" "$min" "$patch"
+      return 0
+    fi
+  fi
+  if [[ "$arch" == sm_120* ]]; then
+    printf '13 0 3\n'
+  else
+    printf '12 8 1\n'
+  fi
+}
+
+print_cmake_nvcc_verbose() {
+  local pfx="$1"
+  local sysroot="$2"
+  printf '#$ PATH=%s\n' "$PATH"
+  printf '#$ TOP=%s\n' "$pfx"
+  printf '#$ NVVMIR_LIBRARY_DIR=%s/nvvm/libdevice\n' "$sysroot"
+  printf '#$ INCLUDES="-I%s/include"\n' "$sysroot"
+  # Quoted like nvcc's own output; CMake finds the host link line by searching for this exact
+  # LIBRARIES value, so the CMakeCUDACompilerId verbose link line repeats it verbatim.
+  printf '#$ LIBRARIES="-L%s/lib"\n' "$pfx"
+}
+
+prefix_early="$(resolve_prefix)"
+sysroot_early="$(resolve_cuda_sysroot "$prefix_early")"
+sysroot_inc_abs=""
+if [[ -d "${sysroot_early}/include" ]]; then
+  sysroot_inc_abs="$(abspath "${sysroot_early}/include")"
+fi
+
+is_sysroot_include() {
+  [[ -n "$sysroot_inc_abs" ]] || return 1
+  local a
+  a="$(abspath "$1")"
+  [[ "$a" == "$sysroot_inc_abs" || "$a" == "$sysroot_inc_abs/cccl" ]]
+}
+OPTF_SENTINEL="__macnv_nvcc_options_file_end__"
+
+# Appends the shell-style tokens of an nvcc options file to expanded_args. A missing file,
+# unreadable file or unbalanced quote aborts; the trailing sentinel proves the tokenizer ran to
+# completion, because a process substitution's exit status is not observable.
+expand_options_file() {
+  local opt_file="$1"
+  local -a toks=()
+  local tok=""
+  local n=0 i=0
+  if [[ ! -f "$opt_file" ]]; then
+    echo "macnv-nvcc: options file not found: $opt_file" >&2
+    exit 1
+  fi
+  while IFS= read -r -d '' tok; do
+    toks+=("$tok")
+  done < <(python3 -c 'import shlex, sys
+path, sentinel = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        toks = shlex.split(fh.read())
+except (OSError, UnicodeDecodeError, ValueError) as exc:
+    sys.stderr.write("macnv-nvcc: cannot parse options file %s: %s\n" % (path, exc))
+    sys.exit(1)
+for t in toks + [sentinel]:
+    sys.stdout.write(t + "\0")
+' "$opt_file" "$OPTF_SENTINEL")
+  n=${#toks[@]}
+  if (( n == 0 )) || [[ "${toks[n - 1]}" != "$OPTF_SENTINEL" ]]; then
+    echo "macnv-nvcc: failed to read options file: $opt_file" >&2
+    exit 1
+  fi
+  for ((i = 0; i < n - 1; i++)); do
+    expanded_args+=("${toks[$i]}")
+  done
+}
+
+expanded_args=()
+expect_optf=0
+for _raw_arg in "$@"; do
+  if (( expect_optf )); then
+    expect_optf=0
+    expand_options_file "$_raw_arg"
+    continue
+  fi
+  case "$_raw_arg" in
+    --options-file|-optf)
+      expect_optf=1
+      ;;
+    --options-file=*|-optf=*)
+      expand_options_file "${_raw_arg#*=}"
+      ;;
+    @*)
+      if [[ -f "${_raw_arg#@}" ]]; then
+        expand_options_file "${_raw_arg#@}"
+      else
+        expanded_args+=("$_raw_arg")
+      fi
+      ;;
+    *)
+      expanded_args+=("$_raw_arg")
+      ;;
+  esac
+done
+if (( expect_optf )); then
+  echo "macnv-nvcc: missing file after --options-file" >&2
+  exit 1
+fi
+if (( ${#expanded_args[@]} == 0 )); then
+  usage >&2
+  exit 1
+fi
+
+for arg in "${expanded_args[@]}"; do
   if [[ -n "$expect_arg" ]]; then
     case "$expect_arg" in
       out)
@@ -369,14 +710,18 @@ for arg in "$@"; do
         explicit_arch="$arg"
         ;;
       inc)
-        register_path_arg "$arg" 1
-        nvcc_extra_args+=("-I${REGISTERED_PATH}")
         host_extra_args+=("-I${arg}")
+        if ! is_sysroot_include "$arg"; then
+          register_path_arg "$arg" 1
+          nvcc_extra_args+=("-I${REGISTERED_PATH}")
+        fi
         ;;
       isystem)
-        register_path_arg "$arg" 1
-        nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
-        host_extra_args+=("-isystem" "${arg}")
+        host_extra_args+=("-isystem" "$arg")
+        if ! is_sysroot_include "$arg"; then
+          register_path_arg "$arg" 1
+          nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
+        fi
         ;;
       def)
         nvcc_extra_args+=("-D${arg}")
@@ -399,16 +744,33 @@ for arg in "$@"; do
         saw_x=1
         ;;
       xcompiler)
-        nvcc_extra_args+=("$pending_flag" "$arg")
-        append_xcompiler_host_flags "$arg"
+        append_xcompiler_flags "$pending_flag" "$arg"
         ;;
       nvcc_pair)
         nvcc_extra_args+=("$pending_flag" "$arg")
         ;;
+      host_pair)
+        host_extra_args+=("$pending_flag" "$arg")
+        ;;
+      drop_pair)
+        ;;
+      link_pair)
+        link_flags+=("$pending_flag" "$arg")
+        ;;
     esac
+    if (( pair_fwd )); then
+      compile_fwd_args+=("$arg")
+    fi
     expect_arg=""
     pending_flag=""
     continue
+  fi
+
+  if is_link_only_arg "$arg"; then
+    pair_fwd=0
+  else
+    pair_fwd=1
+    compile_fwd_args+=("$arg")
   fi
 
   case "$arg" in
@@ -416,11 +778,23 @@ for arg in "$@"; do
       usage
       exit 0
       ;;
+    -V|--version)
+      saw_version=1
+      ;;
+    -v|--verbose)
+      saw_v=1
+      ;;
+    __cmake_determine_cuda)
+      saw_cmake_determine=1
+      ;;
     --print-arch)
       print_arch=1
       ;;
     --dry-run)
       dry_run=1
+      ;;
+    -dlink|--device-link)
+      saw_dlink=1
       ;;
     -o)
       expect_arg="out"
@@ -450,18 +824,23 @@ for arg in "$@"; do
       expect_arg="inc"
       ;;
     -I*)
-      register_path_arg "${arg#-I}" 1
-      nvcc_extra_args+=("-I${REGISTERED_PATH}")
+      inc_dir="${arg#-I}"
       host_extra_args+=("$arg")
+      if ! is_sysroot_include "$inc_dir"; then
+        register_path_arg "$inc_dir" 1
+        nvcc_extra_args+=("-I${REGISTERED_PATH}")
+      fi
       ;;
     -isystem)
       expect_arg="isystem"
       ;;
     -isystem=*)
       isys_dir="${arg#*=}"
-      register_path_arg "$isys_dir" 1
-      nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
       host_extra_args+=("-isystem" "$isys_dir")
+      if ! is_sysroot_include "$isys_dir"; then
+        register_path_arg "$isys_dir" 1
+        nvcc_extra_args+=("-isystem" "${REGISTERED_PATH}")
+      fi
       ;;
     -D)
       expect_arg="def"
@@ -495,16 +874,29 @@ for arg in "$@"; do
       expect_arg="std"
       ;;
     -Xcompiler=*|--compiler-options=*)
-      nvcc_extra_args+=("$arg")
-      append_xcompiler_host_flags "${arg#*=}"
+      append_xcompiler_flags "${arg%%=*}" "${arg#*=}"
       ;;
     -Xcompiler,*)
-      nvcc_extra_args+=("$arg")
-      append_xcompiler_host_flags "${arg#-Xcompiler,}"
+      append_xcompiler_flags "-Xcompiler" "${arg#-Xcompiler,}"
       ;;
     -Xcompiler|--compiler-options)
       expect_arg="xcompiler"
       pending_flag="$arg"
+      ;;
+    -MD|-MMD|-MP)
+      host_extra_args+=("$arg")
+      ;;
+    -MT|-MQ|-MF|-isysroot|-iframework)
+      expect_arg="host_pair"
+      pending_flag="$arg"
+      ;;
+    -ccbin|--compiler-bindir|-compress-mode|--compress-mode)
+      expect_arg="drop_pair"
+      ;;
+    -ccbin=*|--compiler-bindir=*|-compress-mode=*|--compress-mode=*)
+      ;;
+    -forward-unknown-to-host-compiler|--forward-unknown-to-host-compiler|-allow-unsupported-compiler|--allow-unsupported-compiler)
+      nvcc_extra_args+=("$arg")
       ;;
     -gencode=*|--generate-code=*|--ptxas-options=*|-ptxas-options=*|-Xptxas=*|-Xptxas,*|--diag-suppress=*|-diag-suppress=*|-rdc=*|--rdc=*|--relocatable-device-code=*|-maxrregcount=*|--maxrregcount=*)
       nvcc_extra_args+=("$arg")
@@ -516,18 +908,38 @@ for arg in "$@"; do
     --use_fast_math|-use_fast_math|--expt-relaxed-constexpr|-expt-relaxed-constexpr|--expt-extended-lambda|-expt-extended-lambda|--extended-lambda|-extended-lambda|-lineinfo|--lineinfo|-G|--device-debug|-fatbin|--fatbin|-ptx|--ptx|-dc|--device-c|-dw|--device-w)
       nvcc_extra_args+=("$arg")
       ;;
-    -fPIC|-fpic|-fPIE|-fpie|-fno-*|-fvisibility=*|-ffast-math|-pthread|-W*)
+    -L|-l|-Xlinker|-framework)
+      expect_arg="link_pair"
+      pending_flag="$arg"
+      ;;
+    -L*|-l*|-Wl,*|-Xlinker=*|-F*)
+      link_flags+=("$arg")
+      ;;
+    -fPIC|-fpic|-fPIE|-fpie|-fno-*|-fvisibility=*|-ffast-math|-pthread|-W*|-mmacosx-version-min=*|-mcpu=*|-march=*)
       host_extra_args+=("$arg")
       ;;
     -w|-g|-g0|-g1|-g2|-g3)
       nvcc_extra_args+=("$arg")
       host_extra_args+=("$arg")
       ;;
+    .c)
+      # ggml-cuda probes host compiler via `nvcc .c -Xcompiler --version`
+      ;;
+    *.o|*.a|*.dylib|*.so)
+      link_inputs+=("$arg")
+      saw_link_obj=1
+      ;;
     *.cu|*.hip|*.c|*.cc|*.cpp)
-      register_path_arg "$arg" 0
-      nvcc_extra_args+=("$REGISTERED_PATH")
-      host_inputs+=("$arg")
-      saw_input=1
+      if [[ "$(basename "$arg")" == CMakeCUDACompilerId.* ]]; then
+        saw_cmake_compiler_id=1
+        host_inputs+=("$arg")
+        saw_input=1
+      else
+        register_path_arg "$arg" 0
+        nvcc_extra_args+=("$REGISTERED_PATH")
+        host_inputs+=("$arg")
+        saw_input=1
+      fi
       ;;
     *)
       nvcc_extra_args+=("$arg")
@@ -545,6 +957,163 @@ resolved_arch="$(resolve_arch "$explicit_arch")"
 if (( print_arch )); then
   printf '%s\n' "$resolved_arch"
   exit 0
+fi
+
+# Handle `macnv-nvcc .c -Xcompiler --version` / `-dumpfullversion` host-compiler probes.
+if (( ! saw_input && ! saw_link_obj && ${#xcompiler_probe_args[@]} > 0 )); then
+  for _xa in "${xcompiler_probe_args[@]}"; do
+    case "$_xa" in
+      --version|-dumpversion|-dumpfullversion)
+        host_cxx="$(resolve_host_cxx)"
+        exec "$host_cxx" "${xcompiler_probe_args[@]}"
+        ;;
+    esac
+  done
+fi
+
+if (( saw_version )); then
+  read -r _maj _min _patch <<< "$(resolve_cuda_version_tuple "$resolved_arch" "$sysroot_early")"
+  printf 'nvcc: NVIDIA (R) Cuda compiler driver\n'
+  printf 'Copyright (c) 2005-2025 NVIDIA Corporation\n'
+  printf 'Built on macnv-nvcc\n'
+  printf 'Cuda compilation tools, release %s.%s, V%s.%s.%s\n' "$_maj" "$_min" "$_maj" "$_min" "$_patch"
+  printf 'Build cuda_%s.%s.r%s.%s/compiler.macnv\n' "$_maj" "$_min" "$_maj" "$_min"
+  exit 0
+fi
+
+if (( saw_cmake_determine )); then
+  print_cmake_nvcc_verbose "$prefix_early" "$sysroot_early"
+  exit 0
+fi
+
+if (( saw_dlink )); then
+  if [[ -z "$out_path" ]]; then
+    echo "macnv-nvcc: missing required -o <output> for -dlink" >&2
+    exit 1
+  fi
+  host_cxx="$(resolve_host_cxx)"
+  out_abs="$(abspath "$out_path")"
+  macos_sdk="$(resolve_macos_sdk)"
+  dlink_cmd=("$host_cxx" -mmacosx-version-min=15.0 -x c -c /dev/null -o "$out_abs")
+  if [[ -n "$macos_sdk" ]]; then
+    dlink_cmd+=(-isysroot "$macos_sdk")
+  fi
+  if (( dry_run )); then
+    print_dry_run_cmd "[dlink]" "${dlink_cmd[@]}"
+    exit 0
+  fi
+  mkdir -p "$(dirname "$out_abs")"
+  exec "${dlink_cmd[@]}"
+fi
+
+if (( saw_cmake_compiler_id )); then
+  host_cxx="$(resolve_host_cxx)"
+  macos_sdk="$(resolve_macos_sdk)"
+  read -r _maj _min _patch <<< "$(resolve_cuda_version_tuple "$resolved_arch" "$sysroot_early")"
+  id_out="${out_path:-a.out}"
+  if (( saw_v )); then
+    print_cmake_nvcc_verbose "$prefix_early" "$sysroot_early"
+    printf '#$ ptxas -arch compute_%s\n' "${resolved_arch#sm_}"
+    printf '#$ %s -o %s "-L%s/lib" -lcudart -lcuda\n' \
+      "$(shell_quote "$host_cxx")" "$(shell_quote "$id_out")" "$prefix_early"
+  fi
+  id_out_abs="$(abspath "$id_out")"
+  id_cmd=(
+    "$host_cxx" -mmacosx-version-min=15.0 -x c++
+    -D__NVCC__ -D__CUDACC__
+    "-D__CUDACC_VER_MAJOR__=${_maj}"
+    "-D__CUDACC_VER_MINOR__=${_min}"
+    "-D__CUDACC_VER_BUILD__=${_patch}"
+  )
+  if [[ -n "$macos_sdk" ]]; then
+    id_cmd+=(-isysroot "$macos_sdk")
+  fi
+  if (( saw_c )); then
+    id_cmd+=(-c)
+  fi
+  if (( ${#host_inputs[@]} > 0 )); then
+    id_cmd+=("${host_inputs[@]}")
+  fi
+  id_cmd+=(-o "$id_out_abs")
+  if (( dry_run )); then
+    print_dry_run_cmd "[host]" "${id_cmd[@]}"
+    exit 0
+  fi
+  mkdir -p "$(dirname "$id_out_abs")"
+  exec "${id_cmd[@]}"
+fi
+
+# Host executable link mode (e.g. CMakeTestCUDACompiler linking .cu.o -> executable).
+want_link_mode=0
+if (( ! saw_c && ! saw_cubin )); then
+  if (( saw_link_obj )); then
+    want_link_mode=1
+  elif (( saw_input )) && [[ -n "$out_path" ]]; then
+    case "$out_path" in
+      *.cubin|*.o|*.fatbin|*.ptx) ;;
+      *) want_link_mode=1 ;;
+    esac
+  fi
+fi
+if (( want_link_mode )); then
+  host_cxx="$(resolve_host_cxx)"
+  macos_sdk="$(resolve_macos_sdk)"
+  link_out_abs="$(abspath "${out_path:-a.out}")"
+  # The linker runs as a child (never exec) so this trap removes the temporary objects.
+  link_tmp_dir=""
+  trap 'if [[ -n "$link_tmp_dir" ]]; then rm -rf "$link_tmp_dir"; fi' EXIT
+  compiled_objs=()
+  if (( ${#host_inputs[@]} > 0 )); then
+    if (( dry_run )); then
+      obj_dir="/tmp/macnv-nvcc-link.XXXXXX"
+    else
+      link_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/macnv-nvcc-link.XXXXXX")"
+      obj_dir="$link_tmp_dir"
+    fi
+    obj_idx=0
+    for _src in "${host_inputs[@]}"; do
+      _obj="${obj_dir}/obj_${obj_idx}.o"
+      sub_cmd=("$0")
+      if (( dry_run )); then
+        sub_cmd+=(--dry-run)
+      fi
+      sub_cmd+=(-c "-arch=${resolved_arch}")
+      if (( ${#compile_fwd_args[@]} > 0 )); then
+        sub_cmd+=("${compile_fwd_args[@]}")
+      fi
+      sub_cmd+=("$_src" -o "$_obj")
+      "${sub_cmd[@]}"
+      compiled_objs+=("$_obj")
+      obj_idx=$((obj_idx + 1))
+    done
+  fi
+  link_cmd=("$host_cxx" -mmacosx-version-min=15.0)
+  if [[ -n "$macos_sdk" ]]; then
+    link_cmd+=(-isysroot "$macos_sdk")
+  fi
+  if (( ${#compiled_objs[@]} > 0 )); then
+    link_cmd+=("${compiled_objs[@]}")
+  fi
+  if (( ${#link_inputs[@]} > 0 )); then
+    link_cmd+=("${link_inputs[@]}")
+  fi
+  if (( ${#link_flags[@]} > 0 )); then
+    for _lf in "${link_flags[@]}"; do
+      case "$_lf" in
+        -lcudadevrt|-lcudart_static) continue ;;
+        *) link_cmd+=("$_lf") ;;
+      esac
+    done
+  fi
+  link_cmd+=("-L${prefix_early}/lib" "-Wl,-rpath,${prefix_early}/lib" -lcudart -lcuda -o "$link_out_abs")
+  if (( dry_run )); then
+    print_dry_run_cmd "[link]" "${link_cmd[@]}"
+    exit 0
+  fi
+  mkdir -p "$(dirname "$link_out_abs")"
+  link_rc=0
+  "${link_cmd[@]}" || link_rc=$?
+  exit "$link_rc"
 fi
 
 if (( ! saw_input )); then
@@ -567,7 +1136,7 @@ if (( ! saw_x )); then
 fi
 if (( split_mode )); then
   arch_num="${resolved_arch#sm_}"
-  cmd_args+=("--fatbin" "-gencode" "arch=compute_${arch_num},code=${resolved_arch}")
+  cmd_args+=("--fatbin" "-compress-mode=none" "-gencode" "arch=compute_${arch_num},code=${resolved_arch}")
 else
   cmd_args+=("-cubin" "-arch=${resolved_arch}")
 fi
@@ -618,7 +1187,7 @@ if (( split_mode )); then
   if [[ -n "$macos_sdk" ]]; then
     host_cmd+=(-isysroot "$macos_sdk")
   fi
-  host_cmd+=("-I${prefix}/include")
+  host_cmd+=("-I${prefix}/include" -D__CORRECT_ISO_CPP_STRING_H_PROTO)
   if [[ -d "${cuda_sysroot}/include/cccl" ]]; then
     host_cmd+=("-I${cuda_sysroot}/include/cccl")
   fi
@@ -631,7 +1200,11 @@ if (( split_mode )); then
   if (( ${#host_extra_args[@]} > 0 )); then
     host_cmd+=("${host_extra_args[@]}")
   fi
+  read -r _cuda_maj _cuda_min _cuda_patch <<< "$(resolve_cuda_version_tuple "$resolved_arch" "$cuda_sysroot")"
+  # Restore the CUDA SDK version after Darwin's -target-sdk-version=<macOS> so Clang emits
+  # CUDA 9.2+ __cudaPushCallConfiguration instead of the obsolete CUDA 7 cudaConfigureCall.
   host_cmd+=(
+    -Xclang "-target-sdk-version=${_cuda_maj}.${_cuda_min}"
     -Xclang -fcuda-include-gpubinary
     -Xclang "$fatbin_tmp"
     -c "${host_inputs[@]}"
@@ -662,11 +1235,7 @@ cleanup_all() {
 trap cleanup_all EXIT
 
 print_host_dry_run() {
-  printf '[host]'
-  for a in "${host_cmd[@]}"; do
-    printf ' %s' "$(shell_quote "$a")"
-  done
-  printf '\n'
+  print_dry_run_cmd "[host]" "${host_cmd[@]}"
 }
 
 run_host_pass() {
@@ -769,6 +1338,9 @@ fi
 cuda_image="${MACNV_CUDA_IMAGE:-$(default_cuda_image "$resolved_arch")}"
 
 run_args=(run --rm)
+if [[ "$(basename "$container_bin")" == "docker" ]]; then
+  run_args+=(--entrypoint=)
+fi
 if [[ -n "${MACNV_CUDA_PLATFORM:-}" ]]; then
   run_args+=("--platform=${MACNV_CUDA_PLATFORM}")
 fi

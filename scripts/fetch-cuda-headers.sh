@@ -245,6 +245,36 @@ else
 fi
 
 mkdir -p "$dest_abs/bin"
+# Fix CCCL's __APPLE__ semaphore definitions in staged headers (missing _LIBCUDACXX_THREAD_ABI_VISIBILITY
+# causes Clang --cuda-host-only overload errors when compiling <cooperative_groups.h> on macOS).
+_cccl_ts="$dest_abs/include/cuda/std/detail/libcxx/include/__threading_support"
+if [[ -f "$_cccl_ts" ]]; then
+  python3 - "$_cccl_ts" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as fh:
+    src = fh.read()
+pat = re.compile(
+    r'(#\s*if defined\(__APPLE__\)\s*\n)(.*?)(#\s*else\b)',
+    re.S,
+)
+def repl(m):
+    body = m.group(2)
+    if "_LIBCUDACXX_THREAD_ABI_VISIBILITY\nbool __libcpp_semaphore_init" in body:
+        return m.group(0)
+    body = re.sub(
+        r'^(bool __libcpp_semaphore_(?:init|destroy|post|wait|wait_timed)\()',
+        r'_LIBCUDACXX_THREAD_ABI_VISIBILITY\n\1',
+        body,
+        flags=re.M,
+    )
+    return m.group(1) + body + m.group(3)
+new_src = pat.sub(repl, src)
+if new_src != src:
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(new_src)
+PYEOF
+fi
 printf 'CUDA Version 12.8.0\n' > "$dest_abs/version.txt"
 printf '{"cuda":{"name":"CUDA SDK","version":"12.8.0"}}\n' > "$dest_abs/version.json"
 echo "CUDA headers staged at $dest_abs/include"

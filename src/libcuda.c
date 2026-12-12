@@ -14,6 +14,7 @@
 #include "macnv/discover.h"
 #include "macnv/wire.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -665,6 +666,78 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev)
 	if (dev != 0)
 		return CUDA_ERROR_INVALID_DEVICE;
 	snprintf(pciBusId, (size_t)len, "0000:00:00.0");
+	return CUDA_SUCCESS;
+}
+
+static int parse_pci_bus_id(const char *s, unsigned long *domain, unsigned long *bus,
+                            unsigned long *dev, unsigned long *func)
+{
+	if (!s || !s[0])
+		return -1;
+	/* Accept [domain:]bus:device[.func] with hex fields. */
+	unsigned long parts[3] = {0ul, 0ul, 0ul};
+	int nparts = 0;
+	const char *p = s;
+	while (nparts < 3) {
+		if (!isxdigit((unsigned char)*p))
+			return -1;
+		char *end = NULL;
+		errno = 0;
+		unsigned long v = strtoul(p, &end, 16);
+		if (errno != 0 || end == p)
+			return -1;
+		parts[nparts++] = v;
+		p = end;
+		if (*p == ':') {
+			if (nparts == 3)
+				return -1;
+			++p;
+		} else {
+			break;
+		}
+	}
+	if (nparts < 2)
+		return -1;
+	unsigned long fn = 0ul;
+	if (*p == '.') {
+		++p;
+		if (!isxdigit((unsigned char)*p))
+			return -1;
+		char *end = NULL;
+		errno = 0;
+		fn = strtoul(p, &end, 16);
+		if (errno != 0 || end == p)
+			return -1;
+		p = end;
+	}
+	if (*p != '\0')
+		return -1;
+	if (nparts == 3) {
+		*domain = parts[0];
+		*bus = parts[1];
+		*dev = parts[2];
+	} else {
+		*domain = 0ul;
+		*bus = parts[0];
+		*dev = parts[1];
+	}
+	*func = fn;
+	return 0;
+}
+
+CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId)
+{
+	if (!dev || !pciBusId)
+		return CUDA_ERROR_INVALID_VALUE;
+	CUresult cr = require_init();
+	if (cr != CUDA_SUCCESS)
+		return cr;
+	unsigned long domain = 0ul, bus = 0ul, slot = 0ul, func = 0ul;
+	if (parse_pci_bus_id(pciBusId, &domain, &bus, &slot, &func) != 0)
+		return CUDA_ERROR_INVALID_VALUE;
+	if (domain != 0ul || bus != 0ul || slot != 0ul || func != 0ul)
+		return CUDA_ERROR_INVALID_DEVICE;
+	*dev = 0;
 	return CUDA_SUCCESS;
 }
 
