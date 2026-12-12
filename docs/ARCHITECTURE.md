@@ -31,9 +31,10 @@ Terminology follows [CONTEXT.md](../CONTEXT.md).
 
 Inside the daemon:
 
-- **`macnvd_server`:** the `poll()` loop, socket setup, peer checks, and signal-driven shutdown.
+- **`macnvd_server`:** the `poll()` loop, socket setup, peer checks, and signal-driven shutdown. While a Vulkan client has a wait or a queued bind pending, the loop wakes every millisecond to check the GPU semaphores it depends on.
 - **`macnvd_cuda`:** Wire v3 dispatch, per-client resource tables, `NOREPLY` error latching, and disconnect teardown. It drives the GPU only through an injectable `struct macnvd_ops` table, so the whole protocol layer runs offline under ASan/UBSan against a mock.
-- **`macnvd_tinynv`:** the production `macnvd_ops` backend over `libtinynv`.
+- **`macnvd_vk`:** the Vulkan opcodes: per-client VMs, buffer objects, channels and sync objects, binds queued behind semaphore waits, and waits answered later so a waiting client never stalls the loop. It drives the GPU only through an injectable `struct macnvd_vk_ops` table, and shares each connection's client identity, slab descriptors and slab retention with `macnvd_cuda`.
+- **`macnvd_tinynv`:** the production `macnvd_ops` and `macnvd_vk_ops` backends over `libtinynv`.
 - **`macnvd_power`:** the power manager behind an injectable hardware-ops table, with `power.json` persistence.
 
 ## Wire v3
@@ -44,8 +45,9 @@ Framed little-endian binary RPC over `AF_UNIX` `SOCK_STREAM` with magic `0x4D434
 - When a reply carries slabs (`MACNV_FLAG_HAS_SLAB_FDS`), its payload begins with a uniform Slab Bundle prefix: a bundle header, one descriptor per attached file descriptor, then the operation payload.
 - Status codes are `0` or a negative canonical Linux `asm-generic` errno magnitude (`-MACNV_LX_*`), so clients decode errors identically on every host.
 - Payloads are capped at 20 MiB, at most 16 slabs travel per message, each copy chunk and module image is at most 16 MiB, and one pinned allocation is at most 256 MiB.
-- **Operation ranges:** `0x000` ping (`0x001`–`0x00F` reserved for a future DRM/NVK path), `0x010`–`0x012` telemetry and power, `0x100`–`0x11A` CUDA compute, `0x200`–`0x202` shared-memory slabs.
-- **`NOREPLY` pipelining:** requests flagged `MACNV_FLAG_NOREPLY` get no reply; `libcuda` sends kernel launches this way. A failed `NOREPLY` request latches its error on the client, and the next synchronizing request reports it (first error wins). Slab operations refuse `NOREPLY`.
+- **Operation ranges:** `0x000` ping, `0x001`–`0x00F` Vulkan, `0x010`–`0x012` telemetry and power, `0x100`–`0x11A` CUDA compute, `0x200`–`0x202` shared-memory slabs.
+- **`NOREPLY` pipelining:** requests flagged `MACNV_FLAG_NOREPLY` get no reply; `libcuda` sends kernel launches this way. A failed `NOREPLY` request latches its error on the client, and the next synchronizing request reports it (first error wins). Slab operations refuse `NOREPLY`; of the Vulkan operations only `VK_EXEC` accepts it.
+- **Vulkan:** `VK_INFO`, `VK_DEV_CREATE`/`VK_DEV_DESTROY` (an isolated GPU address space whose 16 KiB semaphore page arrives as a slab descriptor the client maps read-only), `VK_BO_ALLOC`/`VK_BO_FREE` (video memory, or host memory in a client-mappable slab), `VK_VM_BIND` (map, unmap, sparse), `VK_CHAN_CREATE`/`VK_CHAN_DESTROY`, `VK_EXEC` (raw pushbuffers with semaphore waits and signals), `VK_SYNC_CREATE`/`VK_SYNC_DESTROY`/`VK_SYNC_WAIT`/`VK_SYNC_SIGNAL`/`VK_SYNC_QUERY`, and `VK_TIMESTAMP`. A `VK_VM_BIND` with waits is answered at once and runs when they are reached, in order per address space; a `VK_SYNC_WAIT` is answered when its semaphores are reached or it times out. Objects still referenced refuse to be destroyed (`-EBUSY`), and a disconnecting client's objects are released in reverse order.
 - **Telemetry:** `struct macnv_telemetry_resp` is a fixed 344-byte layout carrying PCI IDs, compute capability, SM count, the live `sm_arch` string (for example `sm_86`), chip and marketing names, sensor validity bits, temperatures, power, clocks, utilization, VRAM, slab-pool usage, client count, and uptime. `macnv-stat --sm-arch` and `macnv-nvcc` use it to choose the device ISA.
 
 The authoritative definition is `include/macnv/wire.h` in the installed prefix.
@@ -81,7 +83,7 @@ Set it with `macnvd --device` or `MACNV_DEVICE`. If no NVIDIA device matches, `m
 
 - **Single GPU owner.** `macnvd` takes an exclusive `flock` on `$MACNV_LOCK_PATH` (`--lock-path`), else `~/.cache/macnv/macnvd.lock`, else `/tmp/macnvd-<uid>.lock`, before it contacts `TinyGPU.app` or boots the GPU. Missing parent directories are created `0700`. The lock is opened `O_CLOEXEC | O_NOFOLLOW` and must be a regular, single-link file owned by the caller.
 - **Same-user clients only.** The listen socket (`/tmp/macnvd.sock`, override `MACNV_SOCKET` or `--socket`) is created `0600`; an existing path is replaced only if it is a socket. Every accepted connection's peer UID is checked with `getpeereid()`, and the peer PID is recorded for slab retention. Concurrent clients are capped at 128. On shared Macs, put the socket in a private directory.
-- **Per-client isolation.** Device pointers, modules, kernels, streams, events, graphs, and slab allocations are tracked per client behind opaque IDs; raw daemon pointers never cross the wire. When a client disconnects, cleanly or by crash, `macnvd` drains its work and destroys everything it owned in reverse dependency order.
+- **Per-client isolation.** Device pointers, modules, kernels, streams, events, graphs, slab allocations, and Vulkan address spaces, buffer objects, channels, and sync objects are tracked per client behind opaque IDs; raw daemon pointers never cross the wire. When a client disconnects, cleanly or by crash, `macnvd` drains its work and destroys everything it owned in reverse dependency order.
 - **Clean restarts.** `SIGINT` and `SIGTERM` wake the `poll()` loop through a self-pipe; `macnvd` drains clients and unloads GSP-RM before exiting, so restarting it is safe. Killing the `TinyGPU.app` DriverKit process is not.
 
 ## Bring-up and teardown
