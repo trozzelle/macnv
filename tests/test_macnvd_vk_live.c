@@ -19,13 +19,19 @@
  *      blocked in VK_SYNC_WAIT.
  *   7. A child process holding a VM, BOs, a channel and a pending wait exits abruptly: its video
  *      memory comes back.
- *   8. Orderly teardown, with VK_DEV_DESTROY refused while the VM still holds objects, returns
+ *   8. Work that cannot finish now never holds the daemon: more execs than the ring holds, all
+ *      waiting on a timeline only this client signals, are queued rather than waited for (another
+ *      connection is served meanwhile) and drain once the client signals; a channel destroyed
+ *      with work stuck behind a semaphore nobody signals is closed, and answered, after the drain
+ *      time, while another connection is served.
+ *   9. Orderly teardown, with VK_DEV_DESTROY refused while the VM still holds objects, returns
  *      every byte of video memory taken.
  * The daemon's clean SIGTERM shutdown is the caller's to check afterwards.
  */
 #include "macnv/wire.h"
 #include "submit.h"
 
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -264,6 +270,23 @@ static int32_t sync_signal(int fd, uint32_t sync, uint64_t value)
 	return call(fd, MACNV_OP_VK_SYNC_SIGNAL, &q, sizeof(q), NULL, 0);
 }
 
+static double now_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* VK_SYNC_QUERY's status (a latched error, or 0). */
+static int32_t sync_query_status(int fd, uint32_t sync)
+{
+	struct macnv_vk_id_req q = {.id = sync};
+	struct macnv_vk_sync_query_resp r;
+
+	return call(fd, MACNV_OP_VK_SYNC_QUERY, &q, sizeof(q), &r, sizeof(r));
+}
+
 static struct macnv_vk_bind_op map_op(uint32_t bo, uint64_t va, uint64_t range, uint8_t kind)
 {
 	return (struct macnv_vk_bind_op){
@@ -347,7 +370,7 @@ int main(int argc, char **argv)
 	       info.class_copy, info.class_2d, info.class_i2m,
 	       (unsigned long long)(info.vram_total_bytes >> 20), info.sem_slots);
 
-	/* 2. VM and its read-only semaphore page */
+	/* 2. VM and its semaphore page */
 	struct macnv_vk_dev_create_req dq = {0};
 	struct macnv_vk_dev_create_resp dev;
 	int sem_fd = -1;
@@ -598,14 +621,92 @@ int main(int argc, char **argv)
 	       (unsigned long long)(child_vram >> 20), (unsigned long long)(before >> 20),
 	       (unsigned long long)(during >> 20), (unsigned long long)(after >> 20));
 
-	/* 8. Orderly teardown */
+	/* 8. Work that cannot finish now never holds the daemon */
+	const int fd2 = connect_daemon();
+	int32_t pst = -1;
+	struct macnv_vk_id_resp hc;
+	if (call(fd, MACNV_OP_VK_CHAN_CREATE, &cq, sizeof(cq), &hc, sizeof(hc)) != 0)
+		FAIL("VK_CHAN_CREATE for the deferred work");
+	const struct macnv_vk_sync_create_resp tl = sync_new(fd, vm, 0), th = sync_new(fd, vm, 0),
+					       tn = sync_new(fd, vm, 0);
+	struct macnv_vk_sync_op wtl = {.sync_id = tl.sync_id, .value = 1};
+	struct macnv_vk_exec_req xh = {.chan_id = hc.id, .nwaits = 1};
+	uint8_t *xbuf = NULL;
+	uint32_t xlen = 0;
+	if (macnv_wire_vk_pack_exec(&xh, NULL, &wtl, NULL, &xbuf, &xlen) != 0)
+		FAIL("pack VK_EXEC");
+	enum { FLOOD = 700 }; /* two ring entries each: more than a 1024-entry ring holds */
+	for (uint32_t i = 0; i < FLOOD; i++) {
+		struct macnv_msg_hdr h = {.magic = MACNV_WIRE_MAGIC,
+		                          .version = MACNV_WIRE_VERSION,
+		                          .op = MACNV_OP_VK_EXEC,
+		                          .flags = MACNV_FLAG_NOREPLY,
+		                          .req_id = ++g_req,
+		                          .payload_len = xlen};
+		if (macnv_wire_send(fd, &h, xbuf, NULL, 0) != 0)
+			FAIL("send of NOREPLY VK_EXEC %u", i);
+	}
+	free(xbuf);
+	struct macnv_vk_sync_op sth = {.sync_id = th.sync_id, .value = 1};
+	struct macnv_vk_exec_req lh = {.chan_id = hc.id, .nwaits = 1, .nsignals = 1};
+	if (macnv_wire_vk_pack_exec(&lh, NULL, &wtl, &sth, &xbuf, &xlen) != 0)
+		FAIL("pack VK_EXEC");
+	const uint32_t last = ++g_req;
+	send_raw(fd, MACNV_OP_VK_EXEC, last, xbuf, xlen);
+	free(xbuf);
+	/* the exec is queued behind a full ring, not waited for: no reply, and the loop is free */
+	struct pollfd pp = {.fd = fd, .events = POLLIN};
+	if (poll(&pp, 1, 100) != 0)
+		FAIL("the exec behind a full ring was answered before the ring drained");
+	double t8 = now_s();
+	if (macnv_wire_call(fd2, MACNV_OP_PING, 0, 1, NULL, 0, NULL, NULL, &pst) != 0 || pst != 0 ||
+	    now_s() - t8 > 0.2)
+		FAIL("another connection waited behind the queued execs");
+	/* the client's own signal releases the GPU, and that lets the queue in */
+	struct macnv_vk_sync_signal_req sq8 = {.sync_id = tl.sync_id, .value = 1};
+	const uint32_t sig_id = ++g_req;
+	t8 = now_s();
+	send_raw(fd, MACNV_OP_VK_SYNC_SIGNAL, sig_id, &sq8, sizeof(sq8));
+	if (recv_raw(fd, MACNV_OP_VK_SYNC_SIGNAL, sig_id) != 0)
+		FAIL("VK_SYNC_SIGNAL of the host timeline");
+	if (recv_raw(fd, MACNV_OP_VK_EXEC, last) != 0)
+		FAIL("the queued exec failed");
+	const double drained = now_s() - t8;
+	if (sync_wait(fd, th.sync_id, 1, 2000000000ull) != 0 || sem[th.sem_slot] != 1)
+		FAIL("the last queued exec's signal never landed");
+	if (sync_query_status(fd, tn.sync_id) != 0)
+		FAIL("a NOREPLY exec of the flood failed");
+	/* a channel whose work waits on a semaphore nobody signals */
+	struct macnv_vk_sync_op wtn = {.sync_id = tn.sync_id, .value = 1};
+	if (vk_exec(fd, hc.id, NULL, 0, &wtn, 1, NULL, 0) != 0)
+		FAIL("VK_EXEC stuck on an unsignalled semaphore");
+	struct macnv_vk_id_req dq8 = {.id = hc.id};
+	const uint32_t destroy_id = ++g_req;
+	t8 = now_s();
+	send_raw(fd, MACNV_OP_VK_CHAN_DESTROY, destroy_id, &dq8, sizeof(dq8));
+	if (macnv_wire_call(fd2, MACNV_OP_PING, 0, 2, NULL, 0, NULL, NULL, &pst) != 0 || pst != 0 ||
+	    now_s() - t8 > 0.2)
+		FAIL("another connection waited behind a channel being destroyed");
+	if (recv_raw(fd, MACNV_OP_VK_CHAN_DESTROY, destroy_id) != 0)
+		FAIL("VK_CHAN_DESTROY of the stuck channel");
+	const double closed = now_s() - t8;
+	if (closed < 1.5 || closed > 5.0)
+		FAIL("the stuck channel closed after %.2f s, not after its drain time", closed);
+	close(fd2);
+	printf("[PASS] 8. %u execs behind a full ring queued, not waited for (another connection "
+	       "served meanwhile), drained %.0f ms after the client's own signal; a channel stuck "
+	       "on "
+	       "an unsignalled semaphore closed after %.2f s while another connection was served\n",
+	       (unsigned)FLOOD + 1u, drained * 1e3, closed);
+
+	/* 9. Orderly teardown */
 	if (id_op(fd, MACNV_OP_VK_DEV_DESTROY, vm) != -MACNV_LX_EBUSY)
 		FAIL("VK_DEV_DESTROY of a VM with objects was not refused");
 	if (id_op(fd, MACNV_OP_VK_CHAN_DESTROY, gr.id) != 0 ||
 	    id_op(fd, MACNV_OP_VK_CHAN_DESTROY, ce.id) != 0)
 		FAIL("VK_CHAN_DESTROY");
-	const uint32_t syncs[] = {sa.sync_id, sb.sync_id, sc.sync_id, sd.sync_id,
-	                          se.sync_id, sf.sync_id, sg.sync_id};
+	const uint32_t syncs[] = {sa.sync_id, sb.sync_id, sc.sync_id, sd.sync_id, se.sync_id,
+	                          sf.sync_id, sg.sync_id, tl.sync_id, th.sync_id, tn.sync_id};
 	for (size_t i = 0; i < sizeof(syncs) / sizeof(syncs[0]); i++) {
 		if (id_op(fd, MACNV_OP_VK_SYNC_DESTROY, syncs[i]) != 0)
 			FAIL("VK_SYNC_DESTROY %u", syncs[i]);
@@ -630,7 +731,7 @@ int main(int argc, char **argv)
 	if (end < info.vram_free_bytes)
 		FAIL("video memory not all returned (%llu at start, %llu at the end)",
 		     (unsigned long long)info.vram_free_bytes, (unsigned long long)end);
-	printf("[PASS] 8. orderly teardown (VM destroy refused while it held objects): free video "
+	printf("[PASS] 9. orderly teardown (VM destroy refused while it held objects): free video "
 	       "memory back to %llu MiB\n",
 	       (unsigned long long)(end >> 20));
 
@@ -641,6 +742,6 @@ int main(int argc, char **argv)
 			munmap(g_slab[i], g_slab_size[i]);
 	}
 	close(fd);
-	printf("test_macnvd_vk_live: ALL 8 CHECKS PASSED\n");
+	printf("test_macnvd_vk_live: ALL 9 CHECKS PASSED\n");
 	return 0;
 }

@@ -589,20 +589,32 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 /*
  * Every object a Vulkan client names (VM, BO, channel, sync) is a non-zero 32-bit id of that
  * connection; another connection's ids are unknown to it. A VM (VK_DEV_CREATE) owns a 16 KiB
- * semaphore page of sem_slot_count 64-bit slots, at GPU address sem_va + 8 * slot in that VM. Its
- * fd comes with the reply (MACNV_FLAG_HAS_SLAB_FDS) the first time the connection is sent that
- * slab, and the client may map it read-only for lock-free status reads. A sync object
- * (VK_SYNC_CREATE) is one slot of one VM's page.
+ * semaphore page of sem_slot_count 64-bit slots, at GPU address sem_va + 8 * slot in that VM. The
+ * page lives in one of the connection's shared slabs, whose fd comes with the reply
+ * (MACNV_FLAG_HAS_SLAB_FDS) the first time the connection is sent that slab, so the client can
+ * read semaphore values without a request. The slab is mappable read-write: a client writing
+ * the page directly changes only its own VM's semaphores - the channels' own fences and every
+ * other connection's pages are elsewhere - but such writes bypass VK_SYNC_SIGNAL's rule that a
+ * value is never lowered. A sync object (VK_SYNC_CREATE) is one slot of one VM's page.
  *
  * Lifetimes, each enforced with -MACNV_LX_EBUSY: a VM is destroyed only once it holds no
  * channel, sync, BO or queued bind; a BO is freed only while no range of its VM maps it and no
- * queued bind names it; a sync is destroyed only while no pending wait or queued bind names it.
- * Every resource of a connection is released when it disconnects.
+ * queued bind names it; a sync is destroyed only while no pending wait, queued bind or queued
+ * exec names it. Every resource of a connection is released when it disconnects.
  *
- * Only VK_EXEC may be sent with MACNV_FLAG_NOREPLY. A NOREPLY VK_EXEC that fails, and a queued
- * VK_VM_BIND that fails when it runs, latches its error on the connection (first error wins);
- * the next VK_EXEC, VK_SYNC_WAIT or VK_SYNC_QUERY that expects a reply reports that error
- * instead of running. Any other Vulkan op sent with NOREPLY is not run and latches -EINVAL.
+ * Only VK_EXEC may be sent with MACNV_FLAG_NOREPLY. When a NOREPLY VK_EXEC, or a queued
+ * VK_VM_BIND with waits, fails, every pending VK_SYNC_WAIT of the connection naming one of its
+ * signals is answered with that error; if none was, the error is latched on the connection
+ * (first error wins) and the next VK_EXEC, VK_SYNC_WAIT or VK_SYNC_QUERY that expects a reply
+ * reports it instead of running. Any other Vulkan op sent with NOREPLY is not run and latches
+ * -EINVAL.
+ *
+ * The daemon never waits on the GPU for one client, so some requests are answered later than
+ * requests sent after them on the same connection: a VK_SYNC_WAIT not yet satisfied, a
+ * VK_VM_BIND queued behind the VM's earlier binds, a VK_EXEC queued for room on its channel's
+ * ring, and a VK_CHAN_DESTROY of a channel with work in flight. Replies on one connection may
+ * therefore arrive out of request order; a client with more than one request in flight must
+ * match each reply to its request by req_id.
  *
  * Per-connection limits (exceeding one is -MACNV_LX_ENOSPC; a request over a per-request limit
  * is -MACNV_LX_EINVAL):
@@ -613,6 +625,7 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_MAX_SYNCS 4096u
 #define MACNV_VK_MAX_PENDING_WAITS 64u
 #define MACNV_VK_MAX_PENDING_BINDS 256u
+#define MACNV_VK_MAX_QUEUED_EXECS 256u /* VK_EXECs waiting for ring room, over every channel */
 /* Per-request limits */
 #define MACNV_VK_MAX_BIND_OPS 4096u
 #define MACNV_VK_MAX_PUSHES 4096u
@@ -704,7 +717,13 @@ struct macnv_vk_dev_create_resp {
 	uint64_t sem_size;        /* MACNV_VK_SEM_PAGE_BYTES */
 };
 
-/* VK_DEV_DESTROY, VK_BO_FREE, VK_CHAN_DESTROY, VK_SYNC_DESTROY and VK_SYNC_QUERY */
+/*
+ * VK_DEV_DESTROY, VK_BO_FREE, VK_CHAN_DESTROY, VK_SYNC_DESTROY and VK_SYNC_QUERY. VK_CHAN_DESTROY
+ * takes the id at once, but while the channel's work (queued execs included) is still running
+ * its reply comes only once that work retired, or after a bounded drain time, when the channel
+ * is closed regardless; queued execs not yet submitted by then fail with -MACNV_LX_ECANCELED.
+ * The channel holds its VM until then.
+ */
 struct macnv_vk_id_req {
 	uint32_t id;
 	uint32_t reserved;
@@ -738,11 +757,17 @@ struct macnv_vk_bo_alloc_resp {
 };
 
 /*
- * VK_VM_BIND: this header, then ops[nops], waits[nwaits], signals[nsignals]. With no waits and no
- * bind of the VM still queued, the ops run before the reply and the reply reports them. Otherwise
- * the request is validated, queued behind the VM's earlier binds (strict FIFO per VM) and
- * answered at once; it runs once every wait is reached, and a failure then is latched. The
- * signals are set (never lowered) once every op succeeded.
+ * VK_VM_BIND: this header, then ops[nops], waits[nwaits], signals[nsignals]. Every op is checked
+ * (ids, BO ownership and bounds, address range, syncs) before the first one runs, so a request
+ * refused for its arguments changes nothing. The ops then run in order; a later failure - of the
+ * driver, or a resource limit (-MACNV_LX_ENOMEM, -MACNV_LX_ENOSPC) - stops the bind there and
+ * leaves the earlier ops applied. The signals are set (never lowered) once every op succeeded.
+ *
+ * With no waits and no bind of the VM still queued, the ops run before the reply and the reply
+ * reports them. Without waits but behind a queued bind, the request is queued (strict FIFO per
+ * VM) and its reply comes once its ops ran, reporting them. With waits, it is validated, queued
+ * and answered at once; it runs once every wait is reached, and a failure then is reported as
+ * for a NOREPLY VK_EXEC.
  */
 struct macnv_vk_vm_bind_req {
 	uint32_t vm_id;
@@ -778,7 +803,9 @@ struct macnv_vk_chan_create_req {
 /*
  * VK_EXEC: this header, then pushes[npushes], waits[nwaits], signals[nsignals]. The GPU waits for
  * every wait, runs the pushbuffers in order and then releases every signal. Waits and signals
- * name syncs of the channel's VM.
+ * name syncs of the channel's VM. When the channel's ring has no room yet - or execs sent to it
+ * earlier are still queued - the exec is queued on the channel (FIFO) and submitted once earlier
+ * work retires; its reply, if one is owed, comes then and says how the submit went.
  */
 struct macnv_vk_exec_req {
 	uint32_t chan_id;
@@ -808,8 +835,10 @@ struct macnv_vk_sync_create_resp {
 /*
  * VK_SYNC_WAIT: this header, then entries[count] (sync_id, value to reach). The reply is 0 once
  * the entries are reached (any one with MACNV_VK_WAIT_ANY, else all), or -MACNV_LX_ETIME after
- * timeout_ns (relative; 0 polls once, MACNV_VK_TIMEOUT_INFINITE never times out). The daemon
- * keeps serving every connection meanwhile.
+ * timeout_ns (relative; 0 polls once, MACNV_VK_TIMEOUT_INFINITE never times out), or the error
+ * of work sent without a reply that was to signal one of its entries and failed (see above).
+ * The daemon keeps serving every connection meanwhile; waits that become due together are
+ * answered in the order they arrived.
  */
 struct macnv_vk_sync_wait_req {
 	uint32_t count; /* 1..MACNV_VK_MAX_WAIT_ENTRIES */
@@ -937,7 +966,9 @@ int macnv_wire_connect(const char *sock_path, int *fd_out);
  * daemon's status is in *status_out (0 or -MACNV_LX_*) and the reply payload, if requested via
  * resp_out/resp_len_out, is a malloc()ed buffer (NULL when empty). Replies whose op or req_id
  * differ from the request, or that carry fds, are protocol errors (slab-returning ops must use
- * macnv_wire_send()/macnv_wire_recv() directly).
+ * macnv_wire_send()/macnv_wire_recv() directly). It and macnv_wire_call_slab() suit a
+ * connection with no other request in flight: with a deferred Vulkan reply outstanding, read
+ * replies with macnv_wire_recv() and match them by req_id.
  */
 int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const void *req,
                     uint32_t req_len, uint8_t **resp_out, uint32_t *resp_len_out,

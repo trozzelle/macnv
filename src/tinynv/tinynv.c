@@ -1640,16 +1640,18 @@ static void vk_relax(void *arg) {
 }
 
 tinynv_status_t tinynv_vk_vm_open(tinynv_device_t d, tinynv_vk_vm_handle_t *out) {
-  return tinynv_vk_vm_open_with_sem_pages(d, NULL, NULL, 0, out);
+  return tinynv_vk_vm_open_with_sem_pages(d, NULL, NULL, 0, out, NULL);
 }
 
 tinynv_status_t tinynv_vk_vm_open_with_sem_pages(tinynv_device_t d, void *sem_cpu, const uint64_t *sem_iova_4k,
-                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out) {
+                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out,
+                                                int *sem_quarantined_out) {
+  if (sem_quarantined_out) *sem_quarantined_out = 0;
   if (!d || !out) return TINYNV_ERR_INVALID;
   if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
   if (booted(d)) return TINYNV_ERR_DRIVER;
   pthread_mutex_lock(&g_lock);
-  int rc = tinynv_vk_vm_create(&d->gpu, sem_cpu, sem_iova_4k, n_4k_pages, out);
+  int rc = tinynv_vk_vm_create(&d->gpu, sem_cpu, sem_iova_4k, n_4k_pages, out, sem_quarantined_out);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
@@ -1753,7 +1755,8 @@ static int vk_chan_closing(const tinynv_vk_chan_t *ch) {
   return tinynv_fail("Vulkan channel %#x is being closed", ch->rm_channel), TINYNV_ERR_INVALID;
 }
 
-tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
+// Close a channel the caller holds, draining for up to drain_ms (0: not at all) with the lock let go between polls.
+static tinynv_status_t vk_chan_close(tinynv_vk_chan_handle_t chan, int drain_ms) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
   // Refused before the lock is let go, and latched before it is: a thread already waiting on the channel would
@@ -1767,7 +1770,24 @@ tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
   }
   chan->closing = 1;
   // drain with the lock let go between polls, and only then take the channel apart
-  rc = tinynv_vk_chan_destroy(chan, vk_relax, NULL);
+  rc = tinynv_vk_chan_destroy(chan, drain_ms, vk_relax, NULL);
+  pthread_mutex_unlock(&g_lock);
+  return (tinynv_status_t)rc;
+}
+
+tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
+  return vk_chan_close(chan, 2000);
+}
+
+tinynv_status_t tinynv_vk_chan_close_nowait(tinynv_vk_chan_handle_t chan) {
+  return vk_chan_close(chan, 0);
+}
+
+tinynv_status_t tinynv_vk_chan_is_idle(tinynv_vk_chan_handle_t chan) {
+  if (!chan) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = vk_chan_closing(chan);
+  if (!rc && !tinynv_vk_chan_idle(chan)) rc = TINYNV_ERR_NOT_READY;
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
@@ -1807,15 +1827,29 @@ tinynv_status_t tinynv_vk_sem_write(tinynv_vk_vm_handle_t vm, uint32_t slot, uin
   return (tinynv_status_t)rc;
 }
 
-tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
-                                uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
-                                const tinynv_vk_sem_op_t *signals, uint32_t nsignals) {
+static tinynv_status_t vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
+                                 const tinynv_vk_push_t *pushes, uint32_t npushes, const tinynv_vk_sem_op_t *signals,
+                                 uint32_t nsignals, int nowait) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
   int rc = vk_chan_closing(chan);
-  if (!rc) rc = tinynv_vk_chan_submit_internal(chan, waits, nwaits, pushes, npushes, signals, nsignals, vk_relax, NULL);
+  if (!rc)
+    rc = tinynv_vk_chan_submit_internal(chan, waits, nwaits, pushes, npushes, signals, nsignals, nowait, vk_relax,
+                                        NULL);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
+}
+
+tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                const tinynv_vk_sem_op_t *signals, uint32_t nsignals) {
+  return vk_submit(chan, waits, nwaits, pushes, npushes, signals, nsignals, 0);
+}
+
+tinynv_status_t tinynv_vk_submit_nowait(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                       uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                       const tinynv_vk_sem_op_t *signals, uint32_t nsignals) {
+  return vk_submit(chan, waits, nwaits, pushes, npushes, signals, nsignals, 1);
 }
 
 tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms) {

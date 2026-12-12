@@ -5,12 +5,16 @@
  *
  * Covered: the semaphore page delivered once per connection and readable through a PROT_READ
  * mapping, VRAM and GART BOs (slab fds sent once), synchronous and queued VM binds (FIFO per VM,
- * signals, failures latched), channels and exec with NOREPLY latching, sync create / destroy /
- * signal / query, deferred waits (any / all, GPU and CPU signals, timeouts, poll timeouts),
- * BUSY refusals while a resource is referenced, per-connection limits, cross-client isolation,
- * malformed requests, rollback when a reply carrying an fd cannot be sent, connections whose
- * deferred reply cannot be sent marked for dropping, and crash-safe
- * disconnect cleanup in reverse order with zero leaks and slabs retained for the peer process.
+ * signals, failures latched or handed to the waits they strand, a bind behind a queued one
+ * answered only once it ran, every op checked before the first runs), the range record at
+ * scale and at its cap, channels and exec with NOREPLY latching, execs queued for ring room and
+ * released by a host signal, channels destroyed with work in flight retired later, sync create /
+ * destroy / signal / query, deferred waits (any / all, GPU and CPU signals, timeouts, poll
+ * timeouts, arrival order), BUSY refusals while a resource is referenced, per-connection limits,
+ * cross-client isolation, malformed requests, rollback when a reply carrying an fd cannot be
+ * sent, connections whose deferred reply cannot be sent marked for dropping, and crash-safe
+ * disconnect cleanup in reverse order with zero leaks, busy channels retired side by side
+ * without blocking, and slabs retained for the peer process only once everything is released.
  */
 
 #if !defined(__APPLE__) && !defined(_GNU_SOURCE)
@@ -79,11 +83,17 @@ static void cl_open(struct cl *c)
 	CHECK_EQ(macnvd_cuda_client_create(g_cuda, getpid(), &c->cc), 0);
 }
 
-/* What the server does when a connection goes: Vulkan first, then CUDA. */
+/* What the server does when a connection goes: the Vulkan client, which takes the CUDA client
+ * with it, or the CUDA client alone. Channels it left draining are then retired as if their
+ * work had finished and their drain time had passed, so the test sees everything released. */
 static void cl_close(struct cl *c)
 {
-	macnvd_vk_client_destroy(c->vc);
-	macnvd_cuda_client_destroy(c->cc);
+	if (c->vc)
+		macnvd_vk_client_destroy(c->vc);
+	else
+		macnvd_cuda_client_destroy(c->cc);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 10ull * 1000000000ull);
 	close(c->sv[0]);
 	close(c->sv[1]);
 	memset(c, 0, sizeof(*c));
@@ -568,13 +578,15 @@ static void test_vm_bind_async(void)
 	struct macnv_vk_sync_op sig = {.sync_id = s2, .value = 1};
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
 	CHECK_EQ(vm_bind(&a, vm, &map, 1, &w, 1, &sig, 1), 0); /* queued: answered at once */
+	/* behind it, though it waits for nothing: queued, and answered only once its ops ran */
 	struct macnv_vk_bind_op un = op_plain(MACNV_VK_BIND_UNMAP, VA(16), 0x8000);
-	CHECK_EQ(vm_bind(&a, vm, &un, 1, NULL, 0, NULL, 0),
-	         0); /* behind it, though it waits for nothing */
+	const uint32_t un_id = bind_send(&a, vm, &un, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
 	CHECK_EQ(g_mvk.nlog, 0);
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK_EQ(g_mvk.nlog, 0);
+	CHECK(!readable(&a));
 
 	/* everything a queued bind names stays */
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bo), EBUSY_);
@@ -592,6 +604,7 @@ static void test_vm_bind_async(void)
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK(mvk_find("map_vram", VA(16)) >= 0);
 	CHECK(mvk_find("unmap", VA(16)) > mvk_find("map_vram", VA(16)));
+	CHECK_EQ(cl_recv(&a, un_id, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0); /* it ran */
 	CHECK_EQ(sync_query(&a, s2), 1u);
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
 	/* half the BO is still mapped */
@@ -696,6 +709,10 @@ static void test_chan_and_exec(void)
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_SYNC_QUERY, &qq, sizeof(qq), NULL, 0), EINVAL_);
 	CHECK_EQ(sync_query(&a, s), 0u);
 
+	/* the GPU reaches the wait and runs everything submitted: both channels go idle */
+	CHECK_EQ(sync_signal(&a, w, 3), 0);
+	mvk_gpu_retire();
+
 	/* the VM is busy while it has a channel */
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm2), EBUSY_); /* its sync */
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_SYNC_DESTROY, foreign), 0);
@@ -707,11 +724,11 @@ static void test_chan_and_exec(void)
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_SYNC_DESTROY, sr.sync_id), 0);
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm), EBUSY_);
 	/* a channel GSP-RM would not free is gone from the client, but keeps its VM from being torn
-	 * down: the VM's destroy reports it, and its semaphore page is kept */
+	 * down: the VM's destroy reports it (-EIO) and the VM is gone, its semaphore page kept */
 	g_mvk.fail_chan_destroy = -MACNV_LX_EIO;
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_CHAN_DESTROY, gr), -MACNV_LX_EIO);
 	const int kept = g_mvk.kept_sem_pages;
-	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm), EINVAL_);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm), -MACNV_LX_EIO);
 	CHECK_EQ(g_mvk.kept_sem_pages, kept + 1);
 	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm), EINVAL_); /* gone either way */
 
@@ -917,8 +934,7 @@ static void test_reply_send_failure(void)
 	(void)cl_send(&a, MACNV_OP_VK_DEV_CREATE, 0, &q, sizeof(q));
 	CHECK_EQ(g_mvk.live_vms, live);
 	const int retained = g_mcu.retained;
-	macnvd_vk_client_destroy(a.vc);
-	macnvd_cuda_client_destroy(a.cc);
+	macnvd_vk_client_destroy(a.vc); /* and the CUDA client with it */
 	CHECK_EQ(g_mcu.retained, retained + 1);
 	close(a.sv[1]);
 	CHECK_EQ(mvk_live_total(), 0);
@@ -1035,6 +1051,464 @@ static void test_limits(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+#define SEC_NS 1000000000ull
+
+static uint64_t elapsed_ns(uint64_t since)
+{
+	return macnvd_vk_now_ns() - since;
+}
+
+/* A VK_EXEC the ring has no room for is queued, not waited for: the daemon keeps serving the
+ * connection - the host signal the work ahead of it waits on included - and submits it, in
+ * order, once there is room. Its reply, owed or not, reports how that submit went. */
+static void test_exec_queued_for_ring_room(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t t = sync_new(&a, vm, 0), done = sync_new(&a, vm, 0),
+		       late = sync_new(&a, vm, 0);
+	const uint32_t chan = chan_new(&a, vm, MACNV_VK_ENGINE_COMPUTE);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op tw[5];
+	for (uint32_t i = 0; i < 5; i++)
+		tw[i] = (struct macnv_vk_sync_op){.sync_id = t, .value = i};
+	struct macnv_vk_sync_op sig_done = {.sync_id = done, .value = 7};
+
+	g_mvk.ring_cap = 2;
+	/* two execs waiting on a timeline only the host signals fill the ring */
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[1], 1, NULL, 0), 0);
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[2], 1, NULL, 0), 0);
+	const int submits = g_mvk.submits;
+	/* the next is queued with its reply deferred, and a NOREPLY one queues behind it */
+	const uint32_t x3 = exec_send(&a, 0, chan, &push, 1, NULL, 0, &sig_done, 1);
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, chan, &push, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.submits, submits);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a));
+	/* what a queued exec names stays, and the connection is still served */
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_SYNC_DESTROY, done), EBUSY_);
+	CHECK_EQ(sync_query(&a, t), 0u);
+
+	/* the host signal the first exec waits on: the GPU moves on, and the queued exec goes in */
+	CHECK_EQ(sync_signal(&a, t, 1), 0);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, x3, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.submits, submits + 1);
+	CHECK_EQ(g_mvk.last_signals[0].value, 7u); /* in order: x3 before the NOREPLY one */
+	CHECK_EQ(sync_signal(&a, t, 2), 0);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(g_mvk.submits, submits + 2);
+	CHECK_EQ(g_mvk.last_nsignals, 0u);
+	mvk_gpu_retire();
+	CHECK_EQ(sync_query(&a, done), 7u);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+	CHECK(!readable(&a));
+
+	/* a queued NOREPLY exec whose submit fails: the wait on its signal hears of it, and the
+	 * error, taken by that wait, is not latched for an unrelated sync point */
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[3], 1, NULL, 0), 0);
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[3], 1, NULL, 0), 0);
+	struct macnv_vk_sync_op sig_late = {.sync_id = late, .value = 1};
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, chan, &push, 1, NULL, 0, &sig_late, 1);
+	const uint32_t wid = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig_late, 1);
+	CHECK(!readable(&a));
+	g_mvk.fail_submit = -MACNV_LX_EIO;
+	CHECK_EQ(sync_signal(&a, t, 3), 0); /* runs the queue: the submit fails */
+	CHECK_EQ(wait_reply(&a, wid), -MACNV_LX_EIO);
+	CHECK_EQ(sync_query(&a, t), 3u);
+	mvk_gpu_retire();
+
+	/* the per-connection limit on queued execs */
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[4], 1, NULL, 0), 0);
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, &tw[4], 1, NULL, 0), 0);
+	for (uint32_t i = 0; i < MACNV_VK_MAX_QUEUED_EXECS; i++)
+		(void)exec_send(&a, MACNV_FLAG_NOREPLY, chan, &push, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(vk_exec(&a, chan, &push, 1, NULL, 0, NULL, 0), ENOSPC_);
+
+	/* a disconnect drops the queued execs unsubmitted */
+	const int before = g_mvk.submits;
+	g_mvk.ring_cap = 0;
+	cl_close(&a);
+	CHECK_EQ(g_mvk.submits, before);
+	CHECK_EQ(mvk_live_total(), 0);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+}
+
+/* VK_CHAN_DESTROY of a channel with work in flight takes the id at once but closes the channel,
+ * and answers, only once that work retired - submitting execs still queued on it first - or the
+ * drain time ran out, cancelling what is still queued then. */
+static void test_chan_destroy_with_work_in_flight(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t never = sync_new(&a, vm, 0), s = sync_new(&a, vm, 0);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op wn = {.sync_id = never, .value = 1};
+	const int live = g_mvk.live_chans;
+
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+	CHECK_EQ(vk_exec(&a, ch, &push, 1, &wn, 1, NULL, 0), 0);
+	struct macnv_vk_id_req q = {.id = ch};
+	const uint32_t d = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &q, sizeof(q));
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.live_chans, live + 1);
+	/* the id is gone at once; the channel still holds its VM */
+	CHECK_EQ(vk_exec(&a, ch, &push, 1, NULL, 0, NULL, 0), EINVAL_);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_CHAN_DESTROY, ch), EINVAL_);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_DEV_DESTROY, vm), EBUSY_);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
+	CHECK(!readable(&a));
+	/* its work retires: closed, and answered */
+	CHECK_EQ(sync_signal(&a, never, 1), 0);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, d, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.live_chans, live);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+
+	/* work that never retires: closed once the drain time has passed */
+	const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+	struct macnv_vk_sync_op wn5 = {.sync_id = never, .value = 5};
+	CHECK_EQ(vk_exec(&a, ch2, &push, 1, &wn5, 1, NULL, 0), 0);
+	const uint64_t t0 = macnvd_vk_now_ns();
+	q.id = ch2;
+	const uint32_t d2 = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &q, sizeof(q));
+	macnvd_vk_tick(g_vk, t0 + SEC_NS);
+	CHECK(!readable(&a));
+	macnvd_vk_tick(g_vk, t0 + 3u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, d2, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.live_chans, live);
+
+	/* execs still queued on it are submitted before it closes */
+	g_mvk.ring_cap = 1;
+	const uint32_t ch3 = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+	CHECK_EQ(vk_exec(&a, ch3, &push, 1, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_sync_op ss = {.sync_id = s, .value = 1};
+	const uint32_t x = exec_send(&a, 0, ch3, &push, 1, NULL, 0, &ss, 1);
+	q.id = ch3;
+	const uint32_t d3 = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &q, sizeof(q));
+	CHECK(!readable(&a));
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, x, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	CHECK(!readable(&a)); /* that exec is now in flight */
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, d3, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(sync_query(&a, s), 1u);
+
+	/* ... and cancelled when the drain time runs out first: an owed reply says so, a NOREPLY
+	 * exec's error is latched */
+	const uint32_t ch4 = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+	CHECK_EQ(vk_exec(&a, ch4, &push, 1, &wn5, 1, NULL, 0), 0);
+	const uint32_t x4 = exec_send(&a, 0, ch4, &push, 1, NULL, 0, NULL, 0);
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, ch4, &push, 1, NULL, 0, NULL, 0);
+	q.id = ch4;
+	const uint64_t t1 = macnvd_vk_now_ns();
+	const uint32_t d4 = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &q, sizeof(q));
+	macnvd_vk_tick(g_vk, t1 + 3u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, x4, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), -MACNV_LX_ECANCELED);
+	CHECK_EQ(cl_recv(&a, d4, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	struct macnv_vk_id_req qs = {.id = s};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_SYNC_QUERY, &qs, sizeof(qs), NULL, 0), -MACNV_LX_ECANCELED);
+	CHECK_EQ(sync_query(&a, s), 1u);
+	CHECK_EQ(g_mvk.live_chans, live);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+
+	g_mvk.ring_cap = 0;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* A client that disconnects with work stuck on its channels: nothing waits for it. Idle channels
+ * close at once, the busy ones all drain side by side and close in the same tick when the drain
+ * time runs out, and only then go its syncs, VM, BOs and CUDA client (whose slabs are retained
+ * for its process). Shutting the device down closes a channel still draining at once. */
+static void test_disconnect_retires_busy_channels(void)
+{
+	enum { BUSY = 8 };
+	struct cl a, b;
+
+	cl_open(&a);
+	cl_open(&b);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t gart = bo_new(&a, vm, MACNV_VK_BO_GART, 0x4000);
+	const uint32_t never = sync_new(&a, vm, 0);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op wn = {.sync_id = never, .value = 1};
+	struct macnv_vk_bind_op map = op_map(gart, VA(16), 0x4000, 0, 0);
+	CHECK_EQ(vm_bind(&a, vm, &map, 1, NULL, 0, NULL, 0), 0);
+	for (int i = 0; i < BUSY; i++) {
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+		CHECK_EQ(vk_exec(&a, ch, &push, 1, &wn, 1, NULL, 0), 0);
+	}
+	(void)chan_new(&a, vm, MACNV_VK_ENGINE_COPY); /* idle */
+	(void)wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &wn, 1);
+	struct macnv_vk_bind_op sp = op_plain(MACNV_VK_BIND_MAP_SPARSE, VA(64), 0x1000);
+	CHECK_EQ(vm_bind(&a, vm, &sp, 1, &wn, 1, NULL, 0), 0);
+
+	g_mvk.nlog = 0;
+	const int retained = g_mcu.retained, chans = g_mvk.live_chans;
+	const uint64_t t0 = macnvd_vk_now_ns();
+	macnvd_vk_client_destroy(a.vc);
+	CHECK(elapsed_ns(t0) < SEC_NS / 10u);
+	CHECK_EQ(g_mvk.live_chans, chans - 1); /* the idle one closed at once */
+	CHECK_EQ(g_mvk.live_vms, 1);
+	CHECK_EQ(g_mcu.retained, retained); /* the CUDA client waits for the channels */
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	/* another connection is served meanwhile */
+	struct macnv_vk_info_resp info;
+	CHECK_EQ(rpc(&b, MACNV_OP_VK_INFO, NULL, 0, &info, sizeof(info)), 0);
+	macnvd_vk_tick(g_vk, t0 + SEC_NS);
+	CHECK_EQ(g_mvk.live_chans, chans - 1);
+	/* the drain time runs out for all of them together */
+	macnvd_vk_tick(g_vk, t0 + 3u * SEC_NS);
+	CHECK_EQ(g_mvk.live_chans, chans - 1 - BUSY);
+	CHECK_EQ(mvk_count("chan_destroy"), BUSY + 1);
+	CHECK_EQ(mvk_find("map_sparse", UINT64_MAX), -1); /* the queued bind never ran */
+	CHECK(mvk_find("chan_destroy", UINT64_MAX) < mvk_find("sem_free", UINT64_MAX));
+	CHECK(mvk_find("sem_free", UINT64_MAX) < mvk_find("vm_destroy", UINT64_MAX));
+	CHECK(mvk_find("vm_destroy", UINT64_MAX) < mvk_find("gart_free", UINT64_MAX));
+	CHECK_EQ(g_mcu.retained, retained + 1);
+	CHECK_EQ(g_mvk.order_violations, 0);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+	close(a.sv[0]);
+	close(a.sv[1]);
+	cl_close(&b);
+	CHECK_EQ(mvk_live_total(), 0);
+
+	/* work that retires before the drain time is up: released as soon as it has */
+	cl_open(&a);
+	const uint32_t vm2 = dev_create(&a, NULL, NULL);
+	const uint32_t ch2 = chan_new(&a, vm2, MACNV_VK_ENGINE_COPY);
+	CHECK_EQ(vk_exec(&a, ch2, &push, 1, NULL, 0, NULL, 0), 0);
+	macnvd_vk_client_destroy(a.vc);
+	CHECK_EQ(g_mvk.live_chans, 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(g_mvk.live_chans, 1);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(mvk_live_total(), 0);
+	close(a.sv[0]);
+	close(a.sv[1]);
+
+	/* shutdown: a device destroyed while a channel is still draining closes it at once */
+	struct macnvd_vk_device *saved = g_vk;
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &g_vk), 0);
+	cl_open(&a);
+	const uint32_t vm3 = dev_create(&a, NULL, NULL);
+	const uint32_t s3 = sync_new(&a, vm3, 0);
+	const uint32_t ch3 = chan_new(&a, vm3, MACNV_VK_ENGINE_COPY);
+	struct macnv_vk_sync_op w3 = {.sync_id = s3, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch3, &push, 1, &w3, 1, NULL, 0), 0);
+	macnvd_vk_client_destroy(a.vc);
+	CHECK_EQ(g_mvk.live_chans, 1);
+	const uint64_t t1 = macnvd_vk_now_ns();
+	macnvd_vk_destroy(g_vk);
+	CHECK(elapsed_ns(t1) < SEC_NS / 10u);
+	g_vk = saved;
+	CHECK_EQ(mvk_live_total(), 0);
+	close(a.sv[0]);
+	close(a.sv[1]);
+}
+
+/* A queued bind that fails when it runs answers, with its error, every wait it was to satisfy
+ * - even one that would wait forever - and leaves the latch to failures nothing else reported. */
+static void test_failed_bind_wakes_waits(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x10000);
+	const uint32_t sa = sync_new(&a, vm, 0), sb = sync_new(&a, vm, 0),
+		       other = sync_new(&a, vm, 0);
+	struct macnv_vk_bind_op map = op_map(bo, VA(16), 0x10000, 0, 0);
+	struct macnv_vk_sync_op wa = {.sync_id = sa, .value = 1};
+	struct macnv_vk_sync_op wb = {.sync_id = sb, .value = 1};
+	struct macnv_vk_sync_op wo = {.sync_id = other, .value = 1};
+	CHECK_EQ(vm_bind(&a, vm, &map, 1, &wa, 1, &wb, 1), 0);
+	const uint32_t w1 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &wb, 1);
+	const uint32_t w2 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &wo, 1);
+	CHECK(!readable(&a));
+	g_mvk.fail_map = -MACNV_LX_EIO;
+	CHECK_EQ(sync_signal(&a, sa, 1), 0); /* runs the bind, which fails */
+	CHECK_EQ(wait_reply(&a, w1), -MACNV_LX_EIO);
+	CHECK(!readable(&a)); /* the unrelated wait is still pending */
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	CHECK_EQ(sync_query(&a, other), 0u); /* and is not handed the error either */
+	CHECK_EQ(sync_signal(&a, other, 1), 0);
+	CHECK_EQ(wait_reply(&a, w2), 0);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* Waits that become due together are answered in the order they arrived. */
+static void test_waits_answered_in_arrival_order(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t s = sync_new(&a, vm, 0), u = sync_new(&a, vm, 0);
+	struct macnv_vk_sync_op e[2] = {{.sync_id = s, .value = 1}, {.sync_id = u, .value = 9}};
+	uint32_t ids[5];
+	ids[0] = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &e[0], 1);
+	ids[1] = wait_send(&a, MACNV_VK_WAIT_ANY, MACNV_VK_TIMEOUT_INFINITE, e, 2);
+	ids[2] = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &e[0], 1);
+	ids[3] = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &e[1], 1); /* not this one */
+	ids[4] = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &e[0], 1);
+	CHECK(!readable(&a));
+	CHECK_EQ(sync_signal(&a, s, 1), 0);
+	CHECK_EQ(wait_reply(&a, ids[0]), 0);
+	CHECK_EQ(wait_reply(&a, ids[1]), 0);
+	CHECK_EQ(wait_reply(&a, ids[2]), 0);
+	CHECK_EQ(wait_reply(&a, ids[4]), 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(sync_signal(&a, u, 9), 0);
+	CHECK_EQ(wait_reply(&a, ids[3]), 0);
+	/* and the queue keeps its order once its last entry has gone */
+	ids[0] =
+		wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &(struct macnv_vk_sync_op){s, 0, 2}, 1);
+	ids[1] =
+		wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &(struct macnv_vk_sync_op){s, 0, 2}, 1);
+	CHECK_EQ(sync_signal(&a, s, 2), 0);
+	CHECK_EQ(wait_reply(&a, ids[0]), 0);
+	CHECK_EQ(wait_reply(&a, ids[1]), 0);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* Every op of a VK_VM_BIND is checked before the first one runs: a bad op k changes nothing. A
+ * failure while they run stops there, and the ops before it stay applied. */
+static void test_bind_checked_before_running(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL), vm2 = dev_create(&a, NULL, NULL);
+	const uint32_t bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x4000);
+	const uint32_t other = bo_new(&a, vm2, MACNV_VK_BO_VRAM, 0x4000);
+	const uint32_t s = sync_new(&a, vm, 0);
+	struct macnv_vk_sync_op ws = {.sync_id = s, .value = 1};
+	struct macnv_vk_bind_op ops[3] = {
+		op_map(bo, VA(16), 0x4000, 0, 0),
+		op_plain(MACNV_VK_BIND_UNMAP, VA(32), 0x1000),
+		op_map(other, VA(48), 0x1000, 0, 0), /* a BO of another VM */
+	};
+
+	g_mvk.nlog = 0;
+	CHECK_EQ(vm_bind(&a, vm, ops, 3, NULL, 0, NULL, 0), EINVAL_);
+	CHECK_EQ(vm_bind(&a, vm, ops, 3, &ws, 1, NULL, 0), EINVAL_); /* nor queued */
+	CHECK_EQ(g_mvk.nlog, 0);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+
+	/* op 1 fails in the driver: op 0 stays applied, and the failed map keeps its BO busy */
+	struct macnv_vk_bind_op two[2] = {op_map(bo, VA(16), 0x4000, 0, 0),
+	                                  op_map(bo, VA(32), 0x4000, 0, 0)};
+	g_mvk.fail_map = -MACNV_LX_EIO;
+	g_mvk.fail_map_after = 1;
+	CHECK_EQ(vm_bind(&a, vm, two, 2, NULL, 0, NULL, 0), -MACNV_LX_EIO);
+	CHECK(mvk_find("map_vram", VA(16)) >= 0 && mvk_find("map_vram", VA(32)) >= 0);
+	struct macnv_vk_bind_op un16 = op_plain(MACNV_VK_BIND_UNMAP, VA(16), 0x4000);
+	CHECK_EQ(vm_bind(&a, vm, &un16, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bo), EBUSY_);
+	struct macnv_vk_bind_op un32 = op_plain(MACNV_VK_BIND_UNMAP, VA(32), 0x4000);
+	CHECK_EQ(vm_bind(&a, vm, &un32, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bo), 0);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* The range record at its full size: a 4096-op request costs milliseconds, not a scan of every
+ * record per op; at the cap a map is refused while an exact unmap or sparse still runs; one
+ * unmap over everything releases every record; and records that overlap after a failed map
+ * keep both BOs busy until their ranges are unmapped. */
+static void test_ranges_at_scale(void)
+{
+	enum { OPS = 4096, BATCHES = 64 }; /* 2^18 records: the per-VM cap */
+	struct cl a;
+	struct macnv_vk_bind_op *ops = calloc(OPS, sizeof(*ops));
+	const uint64_t base = VA(64), page = 0x1000;
+	uint64_t last_ns = 0;
+
+	CHECK(ops != NULL);
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, page);
+	for (uint32_t batch = 0; batch < BATCHES; batch++) {
+		for (uint32_t i = 0; i < OPS; i++)
+			ops[i] = op_map(bo, base + ((uint64_t)batch * OPS + i) * page, page, 0, 0);
+		const uint64_t t0 = macnvd_vk_now_ns();
+		CHECK_EQ(vm_bind(&a, vm, ops, OPS, NULL, 0, NULL, 0), 0);
+		last_ns = elapsed_ns(t0);
+	}
+	fprintf(stderr, "test_macnvd_vk: 4096 maps at 258048 records took %.2f ms\n",
+	        (double)last_ns / 1e6);
+	CHECK(last_ns < SEC_NS / 4u);
+
+	/* at the cap */
+	const uint64_t past = base + (uint64_t)BATCHES * OPS * page;
+	struct macnv_vk_bind_op more = op_map(bo, past, page, 0, 0);
+	CHECK_EQ(vm_bind(&a, vm, &more, 1, NULL, 0, NULL, 0), ENOSPC_);
+	struct macnv_vk_bind_op un = op_plain(MACNV_VK_BIND_UNMAP, base, page);
+	CHECK_EQ(vm_bind(&a, vm, &un, 1, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_bind_op sp = op_plain(MACNV_VK_BIND_MAP_SPARSE, base + page, page);
+	CHECK_EQ(vm_bind(&a, vm, &sp, 1, NULL, 0, NULL, 0), 0);
+	for (uint32_t i = 0; i < OPS; i++)
+		ops[i] =
+			op_plain(MACNV_VK_BIND_UNMAP, base + (2u + (uint64_t)i * 64u) * page, page);
+	const uint64_t t1 = macnvd_vk_now_ns();
+	CHECK_EQ(vm_bind(&a, vm, ops, OPS, NULL, 0, NULL, 0), 0);
+	last_ns = elapsed_ns(t1);
+	fprintf(stderr, "test_macnvd_vk: 4096 unmaps at 262142 records took %.2f ms\n",
+	        (double)last_ns / 1e6);
+	CHECK(last_ns < SEC_NS / 4u);
+	CHECK_EQ(vm_bind(&a, vm, &more, 1, NULL, 0, NULL, 0), 0); /* room again */
+
+	/* one unmap over everything */
+	struct macnv_vk_bind_op all =
+		op_plain(MACNV_VK_BIND_UNMAP, base, (uint64_t)BATCHES * OPS * page + page);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bo), EBUSY_);
+	CHECK_EQ(vm_bind(&a, vm, &all, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bo), 0);
+
+	/* overlapping records after a failed map */
+	const uint32_t ba = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x10000);
+	const uint32_t bb = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x4000);
+	struct macnv_vk_bind_op ma = op_map(ba, VA(16), 0x10000, 0, 0);
+	CHECK_EQ(vm_bind(&a, vm, &ma, 1, NULL, 0, NULL, 0), 0);
+	g_mvk.fail_map = -MACNV_LX_EIO;
+	struct macnv_vk_bind_op mb = op_map(bb, VA(16) + 0x4000, 0x4000, 0, 0);
+	CHECK_EQ(vm_bind(&a, vm, &mb, 1, NULL, 0, NULL, 0), -MACNV_LX_EIO);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bb), EBUSY_);
+	struct macnv_vk_bind_op mid = op_plain(MACNV_VK_BIND_UNMAP, VA(16) + 0x4000, 0x4000);
+	CHECK_EQ(vm_bind(&a, vm, &mid, 1, NULL, 0, NULL, 0), 0); /* splits ba, drops bb */
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, bb), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, ba), EBUSY_);
+	struct macnv_vk_bind_op tail = op_plain(MACNV_VK_BIND_UNMAP, VA(16) + 0x8000, 0x8000);
+	CHECK_EQ(vm_bind(&a, vm, &tail, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, ba), EBUSY_); /* its head is still mapped */
+	struct macnv_vk_bind_op head = op_plain(MACNV_VK_BIND_UNMAP, VA(16), 0x4000);
+	CHECK_EQ(vm_bind(&a, vm, &head, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, ba), 0);
+
+	free(ops);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -1042,6 +1516,10 @@ int main(void)
 	CHECK_EQ(macnvd_cuda_create(&g_mcu_ops, &cfg, &g_cuda), 0);
 	struct macnvd_vk_ops broken = g_mvk_ops;
 	broken.submit = NULL;
+	CHECK_EQ(macnvd_vk_create(&broken, g_cuda, &g_vk), EINVAL_);
+	CHECK(g_vk == NULL);
+	broken = g_mvk_ops;
+	broken.chan_idle = NULL;
 	CHECK_EQ(macnvd_vk_create(&broken, g_cuda, &g_vk), EINVAL_);
 	CHECK(g_vk == NULL);
 	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &g_vk), 0);
@@ -1059,6 +1537,13 @@ int main(void)
 	test_reply_send_failure();
 	test_disconnect_cleanup();
 	test_limits();
+	test_exec_queued_for_ring_room();
+	test_chan_destroy_with_work_in_flight();
+	test_disconnect_retires_busy_channels();
+	test_failed_bind_wakes_waits();
+	test_waits_answered_in_arrival_order();
+	test_bind_checked_before_running();
+	test_ranges_at_scale();
 
 	macnvd_vk_destroy(g_vk);
 	g_peer_alive = false;

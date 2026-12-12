@@ -3,7 +3,10 @@
  * semaphore pages and GART BOs live in real shared-memory slab files (so a client can map the fd
  * it is sent and read the semaphores), and the smallest struct macnvd_ops a macnvd_cuda_device
  * needs, recording slab retention (left out with MVK_NO_CUDA_MOCK). Every live object is
- * counted so a test can demand zero leaks; a log of driver calls lets it check ordering.
+ * counted so a test can demand zero leaks; a log of driver calls lets it check ordering. Work
+ * submitted to a channel retires, in order per channel, once its waits are reached and the test
+ * runs the GPU (mvk_gpu_retire(), or on every driver call with gpu_auto); a ring of ring_cap
+ * entries refuses more (-EAGAIN) until earlier work retires.
  * Header-only: include it from one test file per binary.
  */
 #ifndef MACNVD_VK_MOCK_H
@@ -45,6 +48,17 @@ struct mvk_call {
 	uint64_t va;
 };
 
+struct mvk_chan;
+
+/* One submit, not yet retired. */
+struct mvk_sub {
+	struct mvk_chan *ch;
+	uint32_t nwaits, nsignals;
+	struct macnvd_vk_sem_op waits[4], signals[4];
+};
+
+#define MVK_SUBS 1024
+
 struct mvk {
 	struct mvk_slab slabs[MVK_SLABS];
 	int live_vms, live_vram, live_gart, live_chans, live_sems;
@@ -52,17 +66,16 @@ struct mvk {
 	int order_violations;
 	/* failure injection: the next call of that kind fails with this status */
 	int fail_vm_destroy, fail_chan_destroy, fail_map, fail_submit;
+	int fail_map_after; /* map, sparse and unmap calls fail_map lets through first */
 	int submits;
 	uint32_t last_nwaits, last_npushes, last_nsignals;
 	struct macnvd_vk_sem_op last_waits[4], last_signals[4];
 	struct macnv_vk_push last_pushes[4];
-	/* GPU releases of submitted work, written by mvk_gpu_retire() */
-	struct {
-		struct mvk_vm *vm;
-		uint32_t slot;
-		uint64_t value;
-	} gpu[256];
-	int ngpu;
+	/* the GPU: work submitted and not yet retired, in submission order */
+	struct mvk_sub subs[MVK_SUBS];
+	int nsubs;
+	int ring_cap; /* submits one channel may have in flight; 0: unbounded */
+	int gpu_auto; /* the GPU runs on every submit and idle check, as a real one runs alone */
 	struct mvk_call log[MVK_LOG];
 	int nlog;
 };
@@ -211,18 +224,11 @@ static int mvk_vm_destroy(void *ctx, void *p)
 		g_mvk.order_violations++; /* syncs go before their VM */
 	g_mvk.fail_vm_destroy = 0;
 	if (vm->nchans && !rc)
-		rc = -MACNV_LX_EINVAL; /* a channel that was not freed keeps its VM, as in libtinynv */
+		rc = -MACNV_LX_EIO; /* a channel that was not freed holds its VM, as in libtinynv */
 	if (rc)
 		g_mvk.kept_sem_pages++;
 	g_mvk.live_vms--;
 	mvk_log("vm_destroy", 0);
-	/* work the VM's channels left unretired goes with it */
-	int n = 0;
-	for (int i = 0; i < g_mvk.ngpu; i++) {
-		if (g_mvk.gpu[i].vm != vm)
-			g_mvk.gpu[n++] = g_mvk.gpu[i];
-	}
-	g_mvk.ngpu = n;
 	free(vm);
 	return rc;
 }
@@ -356,6 +362,10 @@ static int mvk_take_fail_map(void)
 {
 	int rc = g_mvk.fail_map;
 
+	if (rc && g_mvk.fail_map_after > 0) {
+		g_mvk.fail_map_after--;
+		return 0;
+	}
 	g_mvk.fail_map = 0;
 	return rc;
 }
@@ -407,6 +417,7 @@ static int mvk_unmap(void *ctx, void *vm, uint64_t va, uint64_t size)
 
 struct mvk_chan {
 	struct mvk_vm *vm;
+	int inflight; /* its submits not yet retired */
 };
 
 static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
@@ -418,26 +429,81 @@ static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
 	if (!ch)
 		return -MACNV_LX_ENOMEM;
 	ch->vm = vm;
+	ch->inflight = 0;
 	ch->vm->nchans++;
 	*out = ch;
 	g_mvk.live_chans++;
 	return 0;
 }
 
+/* Whether a submit's waits are all reached. */
+static int mvk_sub_ready(const struct mvk_sub *s)
+{
+	for (uint32_t i = 0; i < s->nwaits; i++) {
+		if (__atomic_load_n(&s->ch->vm->sem[s->waits[i].slot], __ATOMIC_ACQUIRE) <
+		    s->waits[i].value)
+			return 0;
+	}
+	return 1;
+}
+
+/* The GPU runs: each channel's oldest submits whose waits are reached retire, in order, their
+ * signals landing in the semaphore pages, until nothing more can. */
+static inline void mvk_gpu_retire(void)
+{
+	for (int progress = 1; progress;) {
+		progress = 0;
+		for (int i = 0; i < g_mvk.nsubs; i++) {
+			struct mvk_sub *s = &g_mvk.subs[i];
+			int first = 1;
+
+			for (int j = 0; j < i && first; j++)
+				first = g_mvk.subs[j].ch != s->ch;
+			if (!first || !mvk_sub_ready(s))
+				continue;
+			for (uint32_t k = 0; k < s->nsignals; k++)
+				__atomic_store_n(&s->ch->vm->sem[s->signals[k].slot],
+				                 s->signals[k].value, __ATOMIC_RELEASE);
+			s->ch->inflight--;
+			memmove(s, s + 1, (size_t)(g_mvk.nsubs - i - 1) * sizeof(*s));
+			g_mvk.nsubs--;
+			i--;
+			progress = 1;
+		}
+	}
+}
+
 static int mvk_chan_destroy(void *ctx, void *p)
 {
 	struct mvk_chan *ch = p;
 	int rc = g_mvk.fail_chan_destroy;
+	int n = 0;
 
 	(void)ctx;
 	g_mvk.fail_chan_destroy = 0;
 	/* one GSP-RM would not free keeps its VM, as libtinynv does */
 	if (!rc)
 		ch->vm->nchans--;
+	/* work it never retired goes with it */
+	for (int i = 0; i < g_mvk.nsubs; i++) {
+		if (g_mvk.subs[i].ch != ch)
+			g_mvk.subs[n++] = g_mvk.subs[i];
+	}
+	g_mvk.nsubs = n;
 	free(ch);
 	g_mvk.live_chans--;
 	mvk_log("chan_destroy", 0);
 	return rc;
+}
+
+static bool mvk_chan_idle(void *ctx, void *p)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (g_mvk.gpu_auto)
+		mvk_gpu_retire();
+	return ch->inflight == 0;
 }
 
 static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
@@ -451,6 +517,12 @@ static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, 
 	g_mvk.fail_submit = 0;
 	if (rc)
 		return rc;
+	if (g_mvk.gpu_auto)
+		mvk_gpu_retire();
+	if (g_mvk.ring_cap && ch->inflight >= g_mvk.ring_cap)
+		return -MACNV_LX_EAGAIN;
+	if (g_mvk.nsubs == MVK_SUBS)
+		abort();
 	g_mvk.submits++;
 	g_mvk.last_nwaits = nwaits;
 	g_mvk.last_npushes = npushes;
@@ -461,22 +533,14 @@ static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, 
 		g_mvk.last_pushes[i] = pushes[i];
 	for (uint32_t i = 0; i < nsignals && i < 4u; i++)
 		g_mvk.last_signals[i] = signals[i];
-	for (uint32_t i = 0; i < nsignals && g_mvk.ngpu < 256; i++) {
-		g_mvk.gpu[g_mvk.ngpu].vm = ch->vm;
-		g_mvk.gpu[g_mvk.ngpu].slot = signals[i].slot;
-		g_mvk.gpu[g_mvk.ngpu].value = signals[i].value;
-		g_mvk.ngpu++;
-	}
+	struct mvk_sub *s = &g_mvk.subs[g_mvk.nsubs++];
+	s->ch = ch;
+	s->nwaits = nwaits < 4u ? nwaits : 4u;
+	s->nsignals = nsignals < 4u ? nsignals : 4u;
+	memcpy(s->waits, waits, s->nwaits * sizeof(*waits));
+	memcpy(s->signals, signals, s->nsignals * sizeof(*signals));
+	ch->inflight++;
 	return 0;
-}
-
-/* The GPU finishes everything submitted: its signals land in the semaphore pages. */
-static inline void mvk_gpu_retire(void)
-{
-	for (int i = 0; i < g_mvk.ngpu; i++)
-		__atomic_store_n(&g_mvk.gpu[i].vm->sem[g_mvk.gpu[i].slot], g_mvk.gpu[i].value,
-		                 __ATOMIC_RELEASE);
-	g_mvk.ngpu = 0;
 }
 
 static const struct macnvd_vk_ops g_mvk_ops = {
@@ -501,6 +565,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.unmap = mvk_unmap,
 	.chan_create = mvk_chan_create,
 	.chan_destroy = mvk_chan_destroy,
+	.chan_idle = mvk_chan_idle,
 	.submit = mvk_submit,
 };
 

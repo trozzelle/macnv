@@ -2,9 +2,22 @@
  * macnv: macnvd_vk.h
  *
  * Daemon backend for the Wire v3 Vulkan opcodes (0x001..0x00F): per-connection VMs, BOs,
- * channels and sync objects, NOREPLY error latching for VK_EXEC, VK_VM_BIND requests queued
- * behind GPU or CPU semaphore waits, and VK_SYNC_WAIT replies deferred until the semaphores are
- * reached or the wait times out, so one waiting client never stalls the daemon's poll loop.
+ * channels and sync objects, and NOREPLY error latching for VK_EXEC.
+ *
+ * Nothing here waits on the GPU, so one client never stalls the daemon's poll loop for another:
+ * work that cannot be done at once is deferred and finished by macnvd_vk_tick(), and its reply
+ * (when one is owed) goes out then.
+ *   - VK_VM_BIND with waits, or behind a queued bind of the same VM: queued, run once its waits
+ *     are reached (in order per VM). One without waits is answered only after its ops ran.
+ *   - VK_EXEC the channel's ring has no room for (or behind a queued one): queued on its channel,
+ *     submitted in order once earlier work retires; its reply, if owed, says how that went.
+ *   - VK_SYNC_WAIT not yet satisfied: answered once it is, or when its deadline passes.
+ *   - VK_CHAN_DESTROY of a channel with work in flight, and every such channel of a client that
+ *     disconnects: retired once the work retires or a bounded drain time passes, and only then
+ *     closed and answered. A disconnected client's VMs, BOs, syncs and CUDA client are released
+ *     after its last channel, so many stuck channels drain side by side.
+ * Deferred replies make replies on one connection arrive out of request order: a client with
+ * more than one request in flight must match them by req_id.
  *
  * The backend reaches the GPU only through struct macnvd_vk_ops, so the whole protocol layer
  * runs offline against a mock (tests/test_macnvd_vk.c); the production adapter is
@@ -14,7 +27,8 @@
  * it may map (a VM's semaphore page, GART BOs) is allocated under that client's owner id and
  * peer process, a slab's fd goes out at most once per connection whichever backend sends it,
  * and the slabs are retained after disconnect until the peer process exits, exactly as for
- * MACNV_OP_SLAB_ALLOC. Destroy a connection's Vulkan client before its CUDA client.
+ * MACNV_OP_SLAB_ALLOC. A connection with a Vulkan client is torn down through
+ * macnvd_vk_client_destroy(), which destroys its CUDA client too.
  *
  * Not thread-safe: every call is made from the daemon's single poll loop.
  */
@@ -99,10 +113,14 @@ struct macnvd_vk_ops {
 	int (*map_sparse)(void *ctx, void *vm, uint64_t va, uint64_t size);
 	int (*unmap)(void *ctx, void *vm, uint64_t va, uint64_t size);
 
-	/* chan_destroy drains the channel (bounded) and always consumes it; non-zero means it was
-	 * not freed and keeps its VM from being torn down. */
+	/* chan_destroy never waits for the channel's work and always consumes it; non-zero means
+	 * it was not freed and keeps its VM from being torn down. chan_idle: whether everything
+	 * submitted to the channel has retired. */
 	int (*chan_create)(void *ctx, void *vm, uint32_t engine_mask, void **chan_out);
 	int (*chan_destroy)(void *ctx, void *chan);
+	bool (*chan_idle)(void *ctx, void *chan);
+	/* Never waits: -MACNV_LX_EAGAIN, with nothing submitted, while the channel's ring or scratch
+	 * buffer has no room until earlier work retires. */
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
 	              const struct macnv_vk_push *pushes, uint32_t npushes,
 	              const struct macnvd_vk_sem_op *signals, uint32_t nsignals);
@@ -115,28 +133,35 @@ struct macnvd_vk_ops {
 int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device *cuda,
                      struct macnvd_vk_device **out);
 
-/* Every client must already have been destroyed. */
+/*
+ * Every client must already have been destroyed. Channels still retiring after a disconnect are
+ * closed at once, without waiting for their work, and the rest of their clients released.
+ */
 void macnvd_vk_destroy(struct macnvd_vk_device *vk);
 
 /*
  * Serve one Vulkan request (0x001..0x00F) from the connection peer_fd. *cuda_slot is the
  * connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan
- * client, created on first use. Replies go to peer_fd with macnv_wire_send(), except a
- * VK_SYNC_WAIT that is not yet satisfied, which macnvd_vk_tick() answers later.
+ * client, created on first use. Replies go to peer_fd with macnv_wire_send(), except those of
+ * deferred requests (see above), which macnvd_vk_tick() sends later.
  */
 void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_client **cuda_slot,
                       struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
                       const uint8_t *payload);
 
 /*
- * Run every queued VK_VM_BIND whose waits are reached (in order, per VM), then answer every
- * pending VK_SYNC_WAIT that is satisfied (0) or past its deadline (-MACNV_LX_ETIME). now_ns is
- * macnvd_vk_now_ns() time. A client whose deferred reply could not be sent is marked broken.
+ * Finish deferred work that is due: run queued VK_VM_BINDs whose waits are reached (in order,
+ * per VM), submit queued VK_EXECs the rings have room for (in order, per channel), retire
+ * destroyed channels that went idle or ran out of drain time, answer every pending
+ * VK_SYNC_WAIT that is satisfied (0) or past its deadline (-MACNV_LX_ETIME), and release
+ * disconnected clients whose last channel is gone. now_ns is macnvd_vk_now_ns() time. A client
+ * whose deferred reply could not be sent is marked broken.
  */
 void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns);
 
-/* The poll() timeout the daemon may sleep for: -1 with nothing pending, 0 when something is
- * already due, else 1 ms (semaphores the GPU releases are polled). */
+/* The poll() timeout the daemon may sleep for: -1 with nothing deferred, 0 when a wait or a
+ * queued bind is already due, else 1 ms (semaphores the GPU releases, rings and channels
+ * draining are polled). */
 int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk);
 
 uint64_t macnvd_vk_now_ns(void);
@@ -145,10 +170,12 @@ uint64_t macnvd_vk_now_ns(void);
 bool macnvd_vk_client_broken(const struct macnvd_vk_client *c);
 
 /*
- * Release everything a client owns (crash-safe disconnect cleanup), in reverse order: pending
- * waits and queued binds are cancelled, channels drained and destroyed, syncs and VMs
- * destroyed, then BOs freed. Memory a VM that could not be torn down may still reach is never
- * reused. Call before the connection's macnvd_cuda_client_destroy().
+ * Release everything a client owns (crash-safe disconnect cleanup), then the connection's CUDA
+ * client, which the caller must not destroy itself. Never waits on the GPU. Pending waits and
+ * queued binds and execs are cancelled, and idle channels closed. Channels with work in flight
+ * are retired by macnvd_vk_tick() once it retires or the drain time passes; the client's syncs,
+ * VMs, BOs and CUDA client go after its last channel, in that order. Memory a VM that could not
+ * be torn down may still reach is never reused.
  */
 void macnvd_vk_client_destroy(struct macnvd_vk_client *c);
 

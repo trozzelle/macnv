@@ -7,6 +7,9 @@
  *   5. Vulkan: a client waiting in VK_SYNC_WAIT never holds up another client, deferred and
  *      timed-out waits answered by the loop, the semaphore page readable through its fd, and a
  *      waiting client's abrupt disconnect releasing everything it held
+ *   6. Vulkan work that cannot finish now never holds up the loop: an exec waiting for ring room
+ *      behind work on a host-signalled timeline, a channel destroyed with work stuck in flight,
+ *      and a client disconnecting with 64 stuck channels, which drain side by side
  */
 #define MVK_NO_CUDA_MOCK
 #include "macnvd_vk_mock.h"
@@ -296,6 +299,63 @@ static void send_wait(int fd, uint32_t req_id, uint32_t sync, uint64_t value, ui
 	free(buf);
 }
 
+/* A Vulkan request whose reply carries an object id first (VK_SYNC_CREATE, VK_CHAN_CREATE). */
+static uint32_t call_id(int fd, uint16_t op, uint32_t req_id, const void *p, uint32_t len)
+{
+	uint8_t *resp = NULL;
+	uint32_t rlen = 0, id = 0;
+	int32_t st = -1;
+
+	assert(macnv_wire_call(fd, op, 0, req_id, p, len, &resp, &rlen, &st) == 0);
+	assert(st == 0 && rlen >= sizeof(id));
+	memcpy(&id, resp, sizeof(id));
+	free(resp);
+	return id;
+}
+
+/* A VK_EXEC of one pushbuffer that waits for sync to reach value. */
+static void send_exec(int fd, uint32_t req_id, uint32_t chan, uint32_t sync, uint64_t value)
+{
+	struct macnv_vk_exec_req h = {.chan_id = chan, .npushes = 1, .nwaits = 1};
+	struct macnv_vk_push push = {.va = 8ull << 20, .size_bytes = 16};
+	struct macnv_vk_sync_op w = {.sync_id = sync, .value = value};
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+
+	assert(macnv_wire_vk_pack_exec(&h, &push, &w, NULL, &buf, &len) == 0);
+	send_req(fd, MACNV_OP_VK_EXEC, req_id, buf, len);
+	free(buf);
+}
+
+static void ping(int fd, uint32_t req_id)
+{
+	int32_t st = -1;
+
+	assert(macnv_wire_call(fd, MACNV_OP_PING, 0, req_id, NULL, 0, NULL, NULL, &st) == 0 &&
+	       st == 0);
+}
+
+/* A connection with a VM, one sync of it, and the VM's id. */
+static int vk_connect(const char *sockp, uint32_t *vm_out, uint32_t *sync_out)
+{
+	struct macnv_vk_dev_create_req dq = {0};
+	struct macnv_vk_dev_create_resp dr;
+	struct macnv_slab_desc sd;
+	int fd = -1, sem_fd = -1;
+	int32_t st = -1;
+
+	assert(macnv_wire_connect(sockp, &fd) == 0);
+	assert(macnv_wire_call_slab(fd, MACNV_OP_VK_DEV_CREATE, 1, &dq, sizeof(dq), &dr, sizeof(dr),
+	                            &sem_fd, &sd, &st) == 0 &&
+	       st == 0);
+	if (sem_fd >= 0)
+		close(sem_fd);
+	struct macnv_vk_sync_create_req sq = {.vm_id = dr.vm_id};
+	*sync_out = call_id(fd, MACNV_OP_VK_SYNC_CREATE, 2, &sq, sizeof(sq));
+	*vm_out = dr.vm_id;
+	return fd;
+}
+
 static uint64_t mono_ms(void)
 {
 	struct timespec ts;
@@ -486,7 +546,74 @@ int main(void)
 	       vst == 0);
 	close(vb);
 
-	/* 6. Verify build/macnv-stat if present */
+	/* 6. Vulkan work that cannot finish now never holds up the loop. The mock GPU runs on its
+	 * own, and a channel's ring takes two submits. */
+	g_mvk.ring_cap = 2;
+	g_mvk.gpu_auto = 1;
+	uint32_t vm_c = 0, t_c = 0;
+	const int vc = vk_connect(sockp, &vm_c, &t_c);
+	int vd = -1;
+	assert(macnv_wire_connect(sockp, &vd) == 0);
+	struct macnv_vk_chan_create_req ccq = {.vm_id = vm_c, .engine_mask = MACNV_VK_ENGINE_COPY};
+	const uint32_t ch_c = call_id(vc, MACNV_OP_VK_CHAN_CREATE, 3, &ccq, sizeof(ccq));
+	/* two execs waiting on a timeline only the client signals fill the ring */
+	send_exec(vc, 10, ch_c, t_c, 1);
+	assert(recv_reply(vc, MACNV_OP_VK_EXEC, 10) == 0);
+	send_exec(vc, 11, ch_c, t_c, 1);
+	assert(recv_reply(vc, MACNV_OP_VK_EXEC, 11) == 0);
+	uint64_t t6 = mono_ms();
+	send_exec(vc, 12, ch_c, t_c, 1); /* no room: queued, answered later */
+	ping(vd, 1);                     /* the loop is free */
+	assert(!fd_readable(vc));
+	/* the client's own signal lets the GPU move on, and that lets the queued exec in */
+	struct macnv_vk_sync_signal_req sg6 = {.sync_id = t_c, .value = 1};
+	send_req(vc, MACNV_OP_VK_SYNC_SIGNAL, 13, &sg6, sizeof(sg6));
+	assert(recv_reply(vc, MACNV_OP_VK_SYNC_SIGNAL, 13) == 0);
+	assert(recv_reply(vc, MACNV_OP_VK_EXEC, 12) == 0);
+	assert(mono_ms() - t6 < 1000);
+
+	/* a channel destroyed with work stuck in flight: answered once its drain time runs out,
+	 * and nobody else waits meanwhile */
+	send_exec(vc, 14, ch_c, t_c, 100);
+	assert(recv_reply(vc, MACNV_OP_VK_EXEC, 14) == 0);
+	t6 = mono_ms();
+	struct macnv_vk_id_req cdq = {.id = ch_c};
+	send_req(vc, MACNV_OP_VK_CHAN_DESTROY, 15, &cdq, sizeof(cdq));
+	ping(vd, 2);
+	assert(mono_ms() - t6 < 500);
+	assert(!fd_readable(vc));
+	assert(recv_reply(vc, MACNV_OP_VK_CHAN_DESTROY, 15) == 0);
+	const uint64_t drained = mono_ms() - t6;
+	assert(drained >= 1500 && drained < 5000);
+
+	/* a client that disconnects with 64 stuck channels: they drain side by side - one drain
+	 * time, not 64 - while the loop keeps serving */
+	uint32_t vm_e = 0, s_e = 0;
+	const int ve = vk_connect(sockp, &vm_e, &s_e);
+	struct macnv_vk_chan_create_req ecq = {.vm_id = vm_e, .engine_mask = MACNV_VK_ENGINE_COPY};
+	for (uint32_t i = 0; i < MACNV_VK_MAX_CHANS; i++) {
+		const uint32_t ch =
+			call_id(ve, MACNV_OP_VK_CHAN_CREATE, 100 + i, &ecq, sizeof(ecq));
+		send_exec(ve, 200 + i, ch, s_e, 1);
+		assert(recv_reply(ve, MACNV_OP_VK_EXEC, 200 + i) == 0);
+	}
+	assert(__atomic_load_n(&g_mvk.live_chans, __ATOMIC_ACQUIRE) == (int)MACNV_VK_MAX_CHANS);
+	close(ve);
+	t6 = mono_ms();
+	ping(vd, 3);
+	assert(mono_ms() - t6 < 500);
+	while (__atomic_load_n(&g_mvk.live_chans, __ATOMIC_ACQUIRE) != 0 &&
+	       mono_ms() - t6 < 10000) {
+		ping(vd, 4);
+		usleep(10000);
+	}
+	assert(__atomic_load_n(&g_mvk.live_chans, __ATOMIC_ACQUIRE) == 0);
+	const uint64_t retired = mono_ms() - t6;
+	assert(retired >= 1500 && retired < 5000);
+	close(vc);
+	close(vd);
+
+	/* 7. Verify build/macnv-stat if present */
 	if (access("build/macnv-stat", X_OK) == 0) {
 		char cmd[1024];
 		snprintf(cmd, sizeof(cmd), "./build/macnv-stat --socket '%s' --sm-arch", sockp);

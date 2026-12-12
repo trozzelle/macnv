@@ -917,6 +917,7 @@ static int tnv_vk_vm_create(void *ctx, uint64_t owner_id, int32_t peer_pid, void
 	uint64_t *pages = NULL;
 	size_t npages = 0;
 	tinynv_status_t st;
+	int quarantined = 0;
 	int rc;
 
 	(void)ctx;
@@ -936,12 +937,13 @@ static int tnv_vk_vm_create(void *ctx, uint64_t owner_id, int32_t peer_pid, void
 		free(rec);
 		return rc;
 	}
-	st = tinynv_vk_vm_open_with_sem_pages(g_tnv.dev, info.cpu_addr, pages, npages, &rec->vm);
+	st = tinynv_vk_vm_open_with_sem_pages(g_tnv.dev, info.cpu_addr, pages, npages, &rec->vm,
+	                                      &quarantined);
 	free(pages);
 	if (st != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] Vulkan VM create failed: %s\n", tinynv_last_error());
-		/* TINYNV_ERR_DRIVER: the GPU may still reach the page, so it is never reused */
-		if (st != TINYNV_ERR_DRIVER)
+		/* only a page the GPU was given, and may still reach, is never reused */
+		if (!quarantined)
 			(void)macnv_slab_pool_free(g_tnv.client_pool, info.cpu_addr);
 		free(rec);
 		return status_to_lx(st);
@@ -1153,10 +1155,16 @@ static int tnv_vk_chan_destroy(void *ctx, void *chan)
 	tinynv_status_t st;
 
 	(void)ctx;
-	st = tinynv_vk_chan_close((tinynv_vk_chan_handle_t)chan);
+	st = tinynv_vk_chan_close_nowait((tinynv_vk_chan_handle_t)chan);
 	if (st != TINYNV_OK)
 		fprintf(stderr, "[macnvd] Vulkan channel close failed: %s\n", tinynv_last_error());
 	return status_to_lx(st);
+}
+
+static bool tnv_vk_chan_idle(void *ctx, void *chan)
+{
+	(void)ctx;
+	return tinynv_vk_chan_is_idle((tinynv_vk_chan_handle_t)chan) == TINYNV_OK;
 }
 
 static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
@@ -1179,9 +1187,10 @@ static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *w
 		g_vk_submit.pushes[i] = (tinynv_vk_push_t){.va = pushes[i].va,
 		                                           .size_bytes = pushes[i].size_bytes,
 		                                           .flags = pushes[i].flags};
-	st = tinynv_vk_submit((tinynv_vk_chan_handle_t)chan, g_vk_submit.waits, nwaits,
-	                      g_vk_submit.pushes, npushes, g_vk_submit.signals, nsignals);
-	if (st != TINYNV_OK)
+	st = tinynv_vk_submit_nowait((tinynv_vk_chan_handle_t)chan, g_vk_submit.waits, nwaits,
+	                             g_vk_submit.pushes, npushes, g_vk_submit.signals, nsignals);
+	/* no room on the ring yet is not a failure: the caller queues the exec */
+	if (st != TINYNV_OK && st != TINYNV_ERR_NOT_READY)
 		fprintf(stderr, "[macnvd] Vulkan submit failed: %s\n", tinynv_last_error());
 	return status_to_lx(st);
 }
@@ -1208,6 +1217,7 @@ static const struct macnvd_vk_ops g_tinynv_vk_ops = {
 	.unmap = tnv_vk_unmap,
 	.chan_create = tnv_vk_chan_create,
 	.chan_destroy = tnv_vk_chan_destroy,
+	.chan_idle = tnv_vk_chan_idle,
 	.submit = tnv_vk_submit,
 };
 

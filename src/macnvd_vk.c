@@ -7,14 +7,17 @@
  * so one connection can never reach another's. Lifetimes are enforced here, before the driver is
  * asked: a VM outlives its channels, syncs, BOs and queued binds; a BO outlives every range of
  * its VM recorded as mapping it and every queued bind naming it; a sync outlives every pending
- * wait and queued bind naming it. The record of which ranges map which BO is conservative: a map
- * that failed part way leaves the BO recorded as mapped there, so its memory is never released
- * while the GPU might still reach it.
+ * wait, queued bind and queued exec naming it. The record of which ranges map which BO is
+ * conservative: a map that failed part way leaves the BO recorded as mapped there, so its memory
+ * is never released while the GPU might still reach it.
  *
- * Nothing here blocks on the GPU. A VK_VM_BIND with waits (or behind a queued one of the same
- * VM) is validated, queued and answered at once, then run by macnvd_vk_tick() once its waits are
- * reached; a VK_SYNC_WAIT that is not yet satisfied is answered by macnvd_vk_tick() when it is,
- * or when its deadline passes.
+ * Nothing here waits on the GPU. A VK_VM_BIND with waits (or behind a queued one of the same
+ * VM) is validated and queued, then run by macnvd_vk_tick() once its waits are reached; one
+ * without waits is answered once its ops ran. A VK_EXEC the channel's ring has no room for is
+ * queued on its channel and submitted by macnvd_vk_tick() once there is. A VK_SYNC_WAIT that is
+ * not yet satisfied is answered by macnvd_vk_tick() when it is, or when its deadline passes. A
+ * channel destroyed with work in flight - by VK_CHAN_DESTROY or a disconnect - is closed by
+ * macnvd_vk_tick() once that work retires or VK_CHAN_DRAIN_NS passes.
  */
 
 #include "macnvd_vk.h"
@@ -27,6 +30,8 @@
 
 /* Ranges one VM may record as mapping BOs; a client splitting ranges past it gets ENOSPC. */
 #define VK_MAX_RANGES_PER_VM (1u << 18)
+/* How long a destroyed channel's work may take to retire before the channel is closed anyway. */
+#define VK_CHAN_DRAIN_NS 2000000000ull
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -57,24 +62,49 @@ struct vk_sync {
 	uint32_t id;
 	uint32_t slot;
 	struct vk_vm *vm;
-	uint32_t refs; /* pending waits and queued binds naming it */
+	uint32_t refs; /* pending waits, queued binds and queued execs naming it */
+};
+
+/* A VK_EXEC the channel's ring had no room for: resolved, copied, holding its syncs. */
+struct vk_xjob {
+	struct vk_xjob *next;
+	uint32_t req_id;
+	bool reply; /* the client waits for its status */
+	uint32_t nwaits, npushes, nsignals;
+	struct macnvd_vk_sem_op *waits;
+	struct macnvd_vk_sem_op *signals;
+	struct macnv_vk_push *pushes;
+	struct vk_sync **syncs; /* the waits', then the signals' */
 };
 
 struct vk_chan {
 	uint32_t id;
 	struct vk_vm *vm;
 	void *drv;
+	struct vk_xjob *head, *tail; /* queued execs, in arrival order */
+	bool closing;                /* destroyed: closed by macnvd_vk_tick() once it may be */
+	uint32_t destroy_req_id;     /* the VK_CHAN_DESTROY to answer then */
+	uint64_t deadline_ns;        /* closed then even if its work has not retired */
 };
 
+/*
+ * One recorded range of a VM mapping a BO: a node of an AVL tree ordered by va (ties by
+ * address), augmented with the furthest end in each subtree, so the records overlapping a range
+ * are found in O(log n) each. Records only overlap after a map failed part way.
+ */
 struct vk_range {
-	uint64_t va;
-	uint64_t size;
+	uint64_t va, size;
+	uint64_t max_end;
 	struct vk_bo *bo;
+	struct vk_range *kid[2];
+	int height;
 };
 
 /* A queued VK_VM_BIND: the validated request, copied. */
 struct vk_job {
 	struct vk_job *next;
+	uint32_t req_id;
+	bool reply; /* it had no waits: the client waits for its status */
 	uint32_t nops, nwaits, nsignals;
 	struct macnv_vk_bind_op *ops;
 	struct macnv_vk_sync_op *waits;
@@ -86,8 +116,9 @@ struct vk_vm {
 	void *drv;
 	struct macnvd_vk_mem sem;
 	uint32_t nchans, nsyncs, nbos;
-	struct vk_range *ranges;
-	uint32_t nranges, capranges;
+	struct vk_range *ranges; /* the tree's root */
+	struct vk_range *spare;  /* nodes reserved for the op being run, linked through kid[0] */
+	uint32_t nranges, nspare;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
 };
 
@@ -110,9 +141,10 @@ struct macnvd_vk_client {
 	struct macnvd_vk_device *vk;
 	struct macnvd_vk_client *prev, *next;
 	struct macnv_client *cc; /* the connection's CUDA client: owner id, peer, slab fds */
-	int fd;
-	int32_t latched_err; /* first failed NOREPLY exec or queued bind, until a sync point */
-	bool broken;         /* a deferred reply could not be sent */
+	int fd;                  /* -1 once disconnected */
+	bool dead;               /* disconnected: on the device's retiring list */
+	int32_t latched_err;     /* first unreported failure of work sent without a reply */
+	bool broken;             /* a deferred reply could not be sent */
 	uint32_t next_id;
 	struct vk_vm *vms[MACNV_VK_MAX_VMS];
 	uint32_t nvms;
@@ -120,19 +152,24 @@ struct macnvd_vk_client {
 	uint32_t nchans;
 	struct idmap bos;
 	struct idmap syncs;
-	struct vk_wait *waits;
+	struct vk_wait *waits, **wait_tail; /* pending waits, in arrival order */
 	uint32_t nwaits;
 	uint32_t njobs;
+	uint32_t nxjobs;
 };
 
 struct macnvd_vk_device {
 	const struct macnvd_vk_ops *ops;
 	struct macnvd_cuda_device *cuda;
 	uint64_t va_start, va_end, sem_va;
-	struct macnvd_vk_client *clients;
-	uint32_t npending; /* pending waits and queued binds, over every client */
+	struct macnvd_vk_client *clients;  /* connected */
+	struct macnvd_vk_client *retiring; /* disconnected, with channels still retiring */
+	/* pending waits, queued binds and execs, and closing channels, over every client */
+	uint32_t npending;
 	struct macnvd_vk_sem_op sem_waits[MACNV_VK_MAX_SYNC_OPS];
 	struct macnvd_vk_sem_op sem_signals[MACNV_VK_MAX_SYNC_OPS];
+	struct vk_sync *exec_syncs[2u * MACNV_VK_MAX_SYNC_OPS];
+	struct vk_sync *failed_syncs[MACNV_VK_MAX_SYNC_OPS];
 };
 
 /* One request being served. */
@@ -158,7 +195,7 @@ struct vk_req {
 	struct macnvd_vk_mem gart;
 	struct vk_vm *new_vm;
 	struct vk_bo *new_bo;
-	bool deferred; /* a VK_SYNC_WAIT left pending: no reply now */
+	bool deferred; /* answered later by macnvd_vk_tick(): no reply now */
 	bool schedule; /* queued work may now be due */
 };
 
@@ -283,6 +320,17 @@ static int send_reply(int fd, const struct macnv_msg_hdr *req, uint32_t flags, i
 	return macnv_wire_send(fd, &rep, payload, fds, nfds);
 }
 
+/* The reply to a request that was deferred; nothing once the connection is gone. */
+static void deferred_reply(struct macnvd_vk_client *c, uint16_t op, uint32_t req_id, int32_t status)
+{
+	const struct macnv_msg_hdr req = {.op = op, .req_id = req_id};
+
+	if (c->broken || c->fd < 0)
+		return;
+	if (send_reply(c->fd, &req, 0, status, NULL, 0, NULL, 0) != 0)
+		c->broken = true;
+}
+
 static void latch(struct macnvd_vk_client *c, int32_t err)
 {
 	if (err != 0 && c->latched_err == 0)
@@ -314,10 +362,11 @@ static struct vk_vm *find_vm(const struct macnvd_vk_client *c, uint32_t id)
 	return NULL;
 }
 
+/* A channel the client may still name: not one it has destroyed. */
 static uint32_t find_chan(const struct macnvd_vk_client *c, uint32_t id)
 {
 	for (uint32_t i = 0; i < c->nchans; i++) {
-		if (c->chans[i]->id == id)
+		if (c->chans[i]->id == id && !c->chans[i]->closing)
 			return i;
 	}
 	return UINT32_MAX;
@@ -338,7 +387,7 @@ static bool sync_reached(const struct macnvd_vk_device *vk, const struct vk_sync
 	return vk->ops->sem_read(vk->ops->ctx, s->vm->drv, s->slot, &cur) == 0 && cur >= value;
 }
 
-/* A CPU signal never lowers the slot. */
+/* A daemon-side signal never lowers the slot. */
 static void sync_raise(const struct macnvd_vk_device *vk, const struct vk_sync *s, uint64_t value)
 {
 	uint64_t cur = 0;
@@ -348,36 +397,184 @@ static void sync_raise(const struct macnvd_vk_device *vk, const struct vk_sync *
 }
 
 /* ------------------------------------------------------------------------- */
-/* Recorded BO mappings                                                      */
+/* Recorded BO mappings: an augmented AVL tree                               */
 /* ------------------------------------------------------------------------- */
 
-/* Records that would be split in two by taking [va, va + size) out of them. */
-static uint32_t ranges_splits(const struct vk_vm *v, uint64_t va, uint64_t size)
+static int rt_height(const struct vk_range *n)
 {
-	uint32_t n = 0;
+	return n ? n->height : 0;
+}
 
-	for (uint32_t i = 0; i < v->nranges; i++) {
-		if (v->ranges[i].va < va && v->ranges[i].va + v->ranges[i].size > va + size)
-			n++;
+static uint64_t rt_end(const struct vk_range *n)
+{
+	return n->va + n->size;
+}
+
+static bool rt_less(const struct vk_range *a, const struct vk_range *b)
+{
+	return a->va != b->va ? a->va < b->va : (uintptr_t)a < (uintptr_t)b;
+}
+
+static void rt_fix(struct vk_range *n)
+{
+	const int hl = rt_height(n->kid[0]), hr = rt_height(n->kid[1]);
+
+	n->height = 1 + (hl > hr ? hl : hr);
+	n->max_end = rt_end(n);
+	for (int i = 0; i < 2; i++) {
+		if (n->kid[i] && n->kid[i]->max_end > n->max_end)
+			n->max_end = n->kid[i]->max_end;
+	}
+}
+
+/* dir 0 rotates left (the right child comes up), 1 rotates right. */
+static struct vk_range *rt_rotate(struct vk_range *n, int dir)
+{
+	struct vk_range *k = n->kid[!dir];
+
+	n->kid[!dir] = k->kid[dir];
+	k->kid[dir] = n;
+	rt_fix(n);
+	rt_fix(k);
+	return k;
+}
+
+static struct vk_range *rt_balance(struct vk_range *n)
+{
+	rt_fix(n);
+	const int bf = rt_height(n->kid[0]) - rt_height(n->kid[1]);
+	if (bf > 1) {
+		if (rt_height(n->kid[0]->kid[0]) < rt_height(n->kid[0]->kid[1]))
+			n->kid[0] = rt_rotate(n->kid[0], 0);
+		return rt_rotate(n, 1);
+	}
+	if (bf < -1) {
+		if (rt_height(n->kid[1]->kid[1]) < rt_height(n->kid[1]->kid[0]))
+			n->kid[1] = rt_rotate(n->kid[1], 1);
+		return rt_rotate(n, 0);
 	}
 	return n;
 }
 
+static struct vk_range *rt_insert(struct vk_range *root, struct vk_range *n)
+{
+	if (!root) {
+		n->kid[0] = n->kid[1] = NULL;
+		rt_fix(n);
+		return n;
+	}
+	const int d = rt_less(root, n);
+	root->kid[d] = rt_insert(root->kid[d], n);
+	return rt_balance(root);
+}
+
+static struct vk_range *rt_pop_min(struct vk_range *root, struct vk_range **min)
+{
+	if (!root->kid[0]) {
+		*min = root;
+		return root->kid[1];
+	}
+	root->kid[0] = rt_pop_min(root->kid[0], min);
+	return rt_balance(root);
+}
+
+/* Unlink n, which is in the tree under root. */
+static struct vk_range *rt_remove(struct vk_range *root, struct vk_range *n)
+{
+	if (root == n) {
+		struct vk_range *m;
+
+		if (!n->kid[0] || !n->kid[1])
+			return n->kid[0] ? n->kid[0] : n->kid[1];
+		struct vk_range *right = rt_pop_min(n->kid[1], &m);
+		m->kid[0] = n->kid[0];
+		m->kid[1] = right;
+		return rt_balance(m);
+	}
+	const int d = rt_less(root, n);
+	root->kid[d] = rt_remove(root->kid[d], n);
+	return rt_balance(root);
+}
+
+/* The first record (in va order) overlapping [va, end), or NULL. */
+static struct vk_range *rt_first(struct vk_range *n, uint64_t va, uint64_t end)
+{
+	if (!n || n->max_end <= va)
+		return NULL;
+	struct vk_range *f = rt_first(n->kid[0], va, end);
+	if (f)
+		return f;
+	if (n->va >= end)
+		return NULL;
+	if (rt_end(n) > va)
+		return n;
+	return rt_first(n->kid[1], va, end);
+}
+
+/* Records that would be split in two by taking [va, end) out of them. */
+static uint32_t rt_count_containing(const struct vk_range *n, uint64_t va, uint64_t end)
+{
+	if (!n || n->max_end <= end)
+		return 0;
+	uint32_t k = rt_count_containing(n->kid[0], va, end);
+	if (n->va < va) {
+		k += rt_end(n) > end;
+		k += rt_count_containing(n->kid[1], va, end);
+	}
+	return k;
+}
+
+/* Free a whole tree; with reachable, every BO it records is marked as one the GPU may reach. */
+static void rt_free(struct vk_range *n, bool reachable)
+{
+	while (n) {
+		struct vk_range *right = n->kid[1];
+
+		rt_free(n->kid[0], reachable);
+		if (reachable)
+			n->bo->reachable = true;
+		free(n);
+		n = right;
+	}
+}
+
+/* Room for `extra` more records, taken before the driver is asked so recording its result
+ * cannot fail. Only a map, or an unmap or sparse that splits a record, adds any. */
 static int ranges_reserve(struct vk_vm *v, uint32_t extra)
 {
-	if (v->nranges + extra <= v->capranges)
-		return 0;
-	if (v->nranges + extra > VK_MAX_RANGES_PER_VM)
+	if (extra > VK_MAX_RANGES_PER_VM - v->nranges)
 		return -MACNV_LX_ENOSPC;
-	uint32_t cap = v->capranges ? v->capranges * 2u : 16u;
-	while (cap < v->nranges + extra)
-		cap *= 2u;
-	struct vk_range *bigger = realloc(v->ranges, (size_t)cap * sizeof(*bigger));
-	if (!bigger)
-		return -MACNV_LX_ENOMEM;
-	v->ranges = bigger;
-	v->capranges = cap;
+	while (v->nspare < extra) {
+		struct vk_range *n = malloc(sizeof(*n));
+
+		if (!n)
+			return -MACNV_LX_ENOMEM;
+		n->kid[0] = v->spare;
+		v->spare = n;
+		v->nspare++;
+	}
 	return 0;
+}
+
+static struct vk_range *range_take(struct vk_vm *v)
+{
+	struct vk_range *n = v->spare;
+
+	v->spare = n->kid[0];
+	v->nspare--;
+	v->nranges++;
+	return n;
+}
+
+static void ranges_add(struct vk_vm *v, uint64_t va, uint64_t size, struct vk_bo *bo)
+{
+	struct vk_range *n = range_take(v);
+
+	n->va = va;
+	n->size = size;
+	n->bo = bo;
+	v->ranges = rt_insert(v->ranges, n);
+	bo->map_count++;
 }
 
 /* Forget [va, va + size) in the record, trimming or splitting what overlaps it, so that each
@@ -385,45 +582,151 @@ static int ranges_reserve(struct vk_vm *v, uint32_t extra)
 static void ranges_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 {
 	const uint64_t end = va + size;
+	struct vk_range *r;
 
-	for (uint32_t i = 0; i < v->nranges;) {
-		struct vk_range *r = &v->ranges[i];
-		const uint64_t r_end = r->va + r->size;
+	while ((r = rt_first(v->ranges, va, end)) != NULL) {
+		const uint64_t r_end = rt_end(r);
 
-		if (r_end <= va || r->va >= end) {
-			i++;
-		} else if (r->va >= va && r_end <= end) {
+		v->ranges = rt_remove(v->ranges, r);
+		if (r->va >= va && r_end <= end) {
 			r->bo->map_count--;
-			v->ranges[i] = v->ranges[--v->nranges];
-		} else if (r->va < va && r_end > end) {
-			v->ranges[v->nranges++] =
-				(struct vk_range){.va = end, .size = r_end - end, .bo = r->bo};
-			r->bo->map_count++;
+			v->nranges--;
+			free(r);
+			continue;
+		}
+		if (r->va < va && r_end > end) {
+			/* r keeps its head and goes back in below; its tail is a new record */
+			ranges_add(v, end, r_end - end, r->bo);
 			r->size = va - r->va;
-			i++;
 		} else if (r->va < va) {
 			r->size = va - r->va;
-			i++;
 		} else {
 			r->size = r_end - end;
 			r->va = end;
-			i++;
 		}
+		v->ranges = rt_insert(v->ranges, r);
 	}
 }
 
-static void ranges_add(struct vk_vm *v, uint64_t va, uint64_t size, struct vk_bo *bo)
+static void vm_free(struct vk_vm *v, bool reachable)
 {
-	v->ranges[v->nranges++] = (struct vk_range){.va = va, .size = size, .bo = bo};
-	bo->map_count++;
+	rt_free(v->ranges, reachable);
+	while (v->spare) {
+		struct vk_range *n = v->spare;
+
+		v->spare = n->kid[0];
+		free(n);
+	}
+	free(v);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pending waits                                                             */
+/* ------------------------------------------------------------------------- */
+
+static bool wait_satisfied(const struct macnvd_vk_device *vk, const struct vk_wait *w)
+{
+	const bool any = (w->flags & MACNV_VK_WAIT_ANY) != 0;
+
+	for (uint32_t i = 0; i < w->count; i++) {
+		bool reached = sync_reached(vk, w->e[i].sync, w->e[i].value);
+
+		if (reached && any)
+			return true;
+		if (!reached && !any)
+			return false;
+	}
+	return !any;
+}
+
+/* Unlink the wait *pp points at. */
+static struct vk_wait *wait_unlink(struct macnvd_vk_client *c, struct vk_wait **pp)
+{
+	struct vk_wait *w = *pp;
+
+	*pp = w->next;
+	if (c->wait_tail == &w->next)
+		c->wait_tail = pp;
+	return w;
+}
+
+static void wait_free(struct macnvd_vk_client *c, struct vk_wait *w)
+{
+	for (uint32_t i = 0; i < w->count; i++)
+		w->e[i].sync->refs--;
+	free(w);
+	c->nwaits--;
+	c->vk->npending--;
+}
+
+/* Answer every pending wait of the client that is satisfied or past its deadline, oldest first. */
+static void answer_waits(struct macnvd_vk_client *c, uint64_t now_ns)
+{
+	for (struct vk_wait **pp = &c->waits; *pp;) {
+		struct vk_wait *w = *pp;
+		int32_t status;
+
+		if (wait_satisfied(c->vk, w))
+			status = 0;
+		else if (now_ns >= w->deadline_ns)
+			status = -MACNV_LX_ETIME;
+		else {
+			pp = &w->next;
+			continue;
+		}
+		deferred_reply(c, MACNV_OP_VK_SYNC_WAIT, w->req_id, status);
+		wait_free(c, wait_unlink(c, pp));
+	}
+}
+
+static bool wait_names(const struct vk_wait *w, struct vk_sync *const *syncs, uint32_t n)
+{
+	for (uint32_t i = 0; i < w->count; i++) {
+		for (uint32_t k = 0; k < n; k++) {
+			if (w->e[i].sync == syncs[k])
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Work that was to signal syncs failed, so they may never be reached: every pending wait naming
+ * one of them is answered err now rather than left to hang. Returns how many were answered.
+ */
+static uint32_t fail_waits(struct macnvd_vk_client *c, struct vk_sync *const *syncs, uint32_t n,
+                           int32_t err)
+{
+	uint32_t answered = 0;
+
+	for (struct vk_wait **pp = &c->waits; *pp;) {
+		if (!wait_names(*pp, syncs, n)) {
+			pp = &(*pp)->next;
+			continue;
+		}
+		struct vk_wait *w = wait_unlink(c, pp);
+		deferred_reply(c, MACNV_OP_VK_SYNC_WAIT, w->req_id, err);
+		wait_free(c, w);
+		answered++;
+	}
+	return answered;
+}
+
+/* Work sent without a reply failed: the waits on its signals hear of it, and it is latched for
+ * the next sync point only when no wait did. */
+static void report_failure(struct macnvd_vk_client *c, struct vk_sync *const *signals, uint32_t n,
+                           int32_t err)
+{
+	if (fail_waits(c, signals, n, err) == 0)
+		latch(c, err);
 }
 
 /* ------------------------------------------------------------------------- */
 /* VM_BIND                                                                   */
 /* ------------------------------------------------------------------------- */
 
-/* Everything about a bind that can be known before it runs, so a queued one fails only if the
- * driver does. */
+/* Everything about a bind that can be known before it runs, checked for every op before the
+ * first one runs, so a queued bind fails only if the driver or a resource limit does. */
 static int bind_check(const struct vk_req *r, struct vk_vm *v,
                       const struct macnv_vk_vm_bind_view *b)
 {
@@ -456,8 +759,10 @@ static int bind_check(const struct vk_req *r, struct vk_vm *v,
 static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct macnv_vk_bind_op *op)
 {
 	const struct macnvd_vk_ops *ops = c->vk->ops;
-	struct vk_bo *bo = op->op == MACNV_VK_BIND_MAP ? idmap_get(&c->bos, op->bo_id) : NULL;
-	int rc = ranges_reserve(v, ranges_splits(v, op->va, op->range) + 1u);
+	const bool map = op->op == MACNV_VK_BIND_MAP;
+	struct vk_bo *bo = map ? idmap_get(&c->bos, op->bo_id) : NULL;
+	int rc = ranges_reserve(v, rt_count_containing(v->ranges, op->va, op->va + op->range) +
+	                                   (map ? 1u : 0u));
 
 	if (rc != 0)
 		return rc;
@@ -483,7 +788,8 @@ static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct ma
 	return rc;
 }
 
-/* Run the ops in order, stopping at the first failure; the signals go up only if all succeed. */
+/* Run the ops in order, stopping at the first failure (the earlier ones stay applied); the
+ * signals go up only if all succeed. */
 static int bind_run(struct macnvd_vk_client *c, struct vk_vm *v, const struct macnv_vk_bind_op *ops,
                     uint32_t nops, const struct macnv_vk_sync_op *signals, uint32_t nsignals)
 {
@@ -521,7 +827,7 @@ static void job_refs(struct macnvd_vk_client *c, const struct vk_job *j, int del
 }
 
 static int job_queue(struct macnvd_vk_client *c, struct vk_vm *v,
-                     const struct macnv_vk_vm_bind_view *b)
+                     const struct macnv_vk_vm_bind_view *b, uint32_t req_id, bool reply)
 {
 	const size_t ops_len = (size_t)b->hdr.nops * sizeof(*b->ops);
 	const size_t waits_len = (size_t)b->hdr.nwaits * sizeof(*b->waits);
@@ -534,6 +840,8 @@ static int job_queue(struct macnvd_vk_client *c, struct vk_vm *v,
 	if (!j)
 		return -MACNV_LX_ENOMEM;
 	j->next = NULL;
+	j->req_id = req_id;
+	j->reply = reply;
 	j->nops = b->hdr.nops;
 	j->nwaits = b->hdr.nwaits;
 	j->nsignals = b->hdr.nsignals;
@@ -557,8 +865,8 @@ static int job_queue(struct macnvd_vk_client *c, struct vk_vm *v,
 	return 0;
 }
 
-/* Unlink and free the VM's oldest queued bind. */
-static void job_pop(struct macnvd_vk_client *c, struct vk_vm *v)
+/* Unlink the VM's oldest queued bind and drop its references; the caller frees it. */
+static struct vk_job *job_pop(struct macnvd_vk_client *c, struct vk_vm *v)
 {
 	struct vk_job *j = v->head;
 
@@ -566,9 +874,9 @@ static void job_pop(struct macnvd_vk_client *c, struct vk_vm *v)
 	v->head = j->next;
 	if (!v->head)
 		v->tail = NULL;
-	free(j);
 	c->njobs--;
 	c->vk->npending--;
+	return j;
 }
 
 static bool job_ready(const struct macnvd_vk_client *c, const struct vk_job *j)
@@ -584,16 +892,29 @@ static bool job_ready(const struct macnvd_vk_client *c, const struct vk_job *j)
 /* Run every queued bind whose waits are reached, oldest first per VM. Returns whether any ran. */
 static bool run_jobs(struct macnvd_vk_client *c)
 {
+	struct macnvd_vk_device *vk = c->vk;
 	bool ran = false;
 
 	for (uint32_t i = 0; i < c->nvms; i++) {
 		struct vk_vm *v = c->vms[i];
 
 		while (v->head && job_ready(c, v->head)) {
-			const struct vk_job *j = v->head;
+			struct vk_job *j = v->head;
+			const int rc = bind_run(c, v, j->ops, j->nops, j->signals, j->nsignals);
 
-			latch(c, bind_run(c, v, j->ops, j->nops, j->signals, j->nsignals));
-			job_pop(c, v);
+			if (rc != 0) {
+				for (uint32_t k = 0; k < j->nsignals; k++)
+					vk->failed_syncs[k] =
+						find_sync(c, j->signals[k].sync_id, v);
+				/* waits on its signals hear of it; the reply, if owed, reports it */
+				const uint32_t answered =
+					fail_waits(c, vk->failed_syncs, j->nsignals, rc);
+				if (!j->reply && answered == 0)
+					latch(c, rc);
+			}
+			if (j->reply)
+				deferred_reply(c, MACNV_OP_VK_VM_BIND, j->req_id, rc);
+			free(job_pop(c, v));
 			ran = true;
 		}
 	}
@@ -601,59 +922,204 @@ static bool run_jobs(struct macnvd_vk_client *c)
 }
 
 /* ------------------------------------------------------------------------- */
-/* SYNC_WAIT                                                                 */
+/* Queued execs and closing channels                                         */
 /* ------------------------------------------------------------------------- */
 
-static bool wait_satisfied(const struct macnvd_vk_device *vk, const struct vk_wait *w)
+/* Resolve sync ops of one VM to its semaphore slots, and the syncs to syncs_out. */
+static int to_sem_ops(const struct macnvd_vk_client *c, struct vk_vm *v,
+                      const struct macnv_vk_sync_op *in, uint32_t n, struct macnvd_vk_sem_op *out,
+                      struct vk_sync **syncs_out)
 {
-	const bool any = (w->flags & MACNV_VK_WAIT_ANY) != 0;
+	for (uint32_t i = 0; i < n; i++) {
+		struct vk_sync *s = find_sync(c, in[i].sync_id, v);
 
-	for (uint32_t i = 0; i < w->count; i++) {
-		bool reached = sync_reached(vk, w->e[i].sync, w->e[i].value);
-
-		if (reached && any)
-			return true;
-		if (!reached && !any)
-			return false;
+		if (!s)
+			return -MACNV_LX_EINVAL;
+		out[i] = (struct macnvd_vk_sem_op){.slot = s->slot, .value = in[i].value};
+		syncs_out[i] = s;
 	}
-	return !any;
+	return 0;
 }
 
-static void wait_free(struct macnvd_vk_client *c, struct vk_wait *w)
+/* Queue the exec being served (resolved into vk->sem_waits, sem_signals and exec_syncs) on its
+ * channel, holding its syncs. */
+static int xjob_queue(struct vk_req *r, struct vk_chan *ch, const struct macnv_vk_exec_view *x,
+                      bool reply)
 {
-	for (uint32_t i = 0; i < w->count; i++)
-		w->e[i].sync->refs--;
-	free(w);
-	c->nwaits--;
+	struct macnvd_vk_device *vk = r->vk;
+	struct macnvd_vk_client *c = r->c;
+	const uint32_t nw = x->hdr.nwaits, np = x->hdr.npushes, ns = x->hdr.nsignals;
+	const size_t ops_len = (size_t)(nw + ns) * sizeof(struct macnvd_vk_sem_op);
+	const size_t push_len = (size_t)np * sizeof(struct macnv_vk_push);
+	struct vk_xjob *j;
+
+	if (c->nxjobs >= MACNV_VK_MAX_QUEUED_EXECS)
+		return -MACNV_LX_ENOSPC;
+	j = malloc(sizeof(*j) + ops_len + push_len + (size_t)(nw + ns) * sizeof(struct vk_sync *));
+	if (!j)
+		return -MACNV_LX_ENOMEM;
+	j->next = NULL;
+	j->req_id = r->hdr->req_id;
+	j->reply = reply;
+	j->nwaits = nw;
+	j->npushes = np;
+	j->nsignals = ns;
+	j->waits = (struct macnvd_vk_sem_op *)(j + 1);
+	j->signals = j->waits + nw;
+	j->pushes = (struct macnv_vk_push *)(j->signals + ns);
+	j->syncs = (struct vk_sync **)(j->pushes + np);
+	if (nw)
+		memcpy(j->waits, vk->sem_waits, nw * sizeof(*j->waits));
+	if (ns)
+		memcpy(j->signals, vk->sem_signals, ns * sizeof(*j->signals));
+	if (np)
+		memcpy(j->pushes, x->pushes, push_len);
+	for (uint32_t i = 0; i < nw + ns; i++) {
+		j->syncs[i] = vk->exec_syncs[i];
+		j->syncs[i]->refs++;
+	}
+	if (ch->tail)
+		ch->tail->next = j;
+	else
+		ch->head = j;
+	ch->tail = j;
+	c->nxjobs++;
+	vk->npending++;
+	return 0;
+}
+
+/* Unlink the channel's oldest queued exec and drop its references; the caller frees it. */
+static struct vk_xjob *xjob_pop(struct macnvd_vk_client *c, struct vk_chan *ch)
+{
+	struct vk_xjob *j = ch->head;
+
+	for (uint32_t i = 0; i < j->nwaits + j->nsignals; i++)
+		j->syncs[i]->refs--;
+	ch->head = j->next;
+	if (!ch->head)
+		ch->tail = NULL;
+	c->nxjobs--;
 	c->vk->npending--;
+	return j;
 }
 
-/* Answer every pending wait of the client that is satisfied or past its deadline. */
-static void answer_waits(struct macnvd_vk_client *c, uint64_t now_ns)
+/* An exec that will not be submitted, or failed to be: its reply, or else its waits and latch,
+ * report err. */
+static void xjob_fail(struct macnvd_vk_client *c, const struct vk_xjob *j, int32_t err)
 {
-	for (struct vk_wait **pp = &c->waits; *pp;) {
-		struct vk_wait *w = *pp;
-		int32_t status;
+	if (j->reply)
+		deferred_reply(c, MACNV_OP_VK_EXEC, j->req_id, err);
+	else
+		report_failure(c, j->syncs + j->nwaits, j->nsignals, err);
+}
 
-		if (wait_satisfied(c->vk, w))
-			status = 0;
-		else if (now_ns >= w->deadline_ns)
-			status = -MACNV_LX_ETIME;
-		else {
-			pp = &w->next;
-			continue;
-		}
-		if (!c->broken) {
-			const struct macnv_msg_hdr req = {.op = MACNV_OP_VK_SYNC_WAIT,
-			                                  .req_id = w->req_id};
+/* Submit the channel's queued execs, in order, while its ring has room. */
+static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
+{
+	const struct macnvd_vk_ops *ops = c->vk->ops;
 
-			if (send_reply(c->fd, &req, 0, status, NULL, 0, NULL, 0) != 0)
-				c->broken = true;
+	while (ch->head) {
+		struct vk_xjob *j = ch->head;
+		int32_t rc;
+
+		/* a sync point reports a latched error instead of running, as when it arrived */
+		if (j->reply && c->latched_err != 0) {
+			rc = c->latched_err;
+			c->latched_err = 0;
+		} else {
+			rc = ops->submit(ops->ctx, ch->drv, j->waits, j->nwaits, j->pushes,
+			                 j->npushes, j->signals, j->nsignals);
+			if (rc == -MACNV_LX_EAGAIN)
+				return;
 		}
-		*pp = w->next;
-		wait_free(c, w);
+		j = xjob_pop(c, ch);
+		if (rc != 0)
+			xjob_fail(c, j, rc);
+		else if (j->reply)
+			deferred_reply(c, MACNV_OP_VK_EXEC, j->req_id, 0);
+		free(j);
 	}
 }
+
+/* Drop the channel's queued execs unsubmitted. */
+static void chan_cancel_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
+{
+	while (ch->head) {
+		struct vk_xjob *j = xjob_pop(c, ch);
+
+		xjob_fail(c, j, -MACNV_LX_ECANCELED);
+		free(j);
+	}
+}
+
+/* Mark a channel to be closed by macnvd_vk_tick() once its work retires or the drain time
+ * passes (a channel already closing keeps its deadline). */
+static void chan_close_later(struct macnvd_vk_device *vk, struct vk_chan *ch, uint64_t now_ns)
+{
+	if (ch->closing)
+		return;
+	ch->closing = true;
+	ch->deadline_ns = now_ns + VK_CHAN_DRAIN_NS;
+	vk->npending++;
+}
+
+/* Close a channel with nothing queued; never waits for its work. */
+static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
+{
+	const struct macnvd_vk_ops *ops = c->vk->ops;
+	struct vk_chan *ch = c->chans[idx];
+	/* consumed either way; one GSP-RM would not free keeps its VM from being torn down */
+	int rc = ops->chan_destroy(ops->ctx, ch->drv);
+
+	if (ch->closing)
+		c->vk->npending--;
+	ch->vm->nchans--;
+	c->chans[idx] = c->chans[--c->nchans];
+	free(ch);
+	return rc;
+}
+
+/* Submit queued execs, and close the closing channels whose work retired or whose drain time
+ * ran out: their queued execs are cancelled, and the VK_CHAN_DESTROY answered. */
+static void chans_tick(struct macnvd_vk_client *c, uint64_t now_ns)
+{
+	const struct macnvd_vk_ops *ops = c->vk->ops;
+
+	/* backwards: releasing channel i moves the last one, already seen, into its place */
+	for (uint32_t i = c->nchans; i-- > 0;) {
+		struct vk_chan *ch = c->chans[i];
+
+		if (ch->head)
+			chan_run_execs(c, ch);
+		if (!ch->closing)
+			continue;
+		if (now_ns < ch->deadline_ns && (ch->head || !ops->chan_idle(ops->ctx, ch->drv)))
+			continue;
+		chan_cancel_execs(c, ch);
+		const uint32_t req_id = ch->destroy_req_id;
+		const int rc = chan_release(c, i);
+		deferred_reply(c, MACNV_OP_VK_CHAN_DESTROY, req_id, rc);
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Tick                                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void client_unlink(struct macnvd_vk_client *c)
+{
+	struct macnvd_vk_client **head = c->dead ? &c->vk->retiring : &c->vk->clients;
+
+	if (c->prev)
+		c->prev->next = c->next;
+	else
+		*head = c->next;
+	if (c->next)
+		c->next->prev = c->prev;
+	c->prev = c->next = NULL;
+}
+
+static void client_finish(struct macnvd_vk_client *c);
 
 void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns)
 {
@@ -663,7 +1129,16 @@ void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns)
 		/* a bind's signals can make the next one due */
 		while (c->njobs && run_jobs(c))
 			;
+		chans_tick(c, now_ns);
 		answer_waits(c, now_ns);
+	}
+	for (struct macnvd_vk_client *c = vk->retiring, *next; c; c = next) {
+		next = c->next;
+		chans_tick(c, now_ns);
+		if (c->nchans == 0) {
+			client_unlink(c);
+			client_finish(c);
+		}
 	}
 }
 
@@ -682,6 +1157,7 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 				return 0;
 		}
 	}
+	/* waits and binds not yet due, queued execs, channels draining: polled */
 	return 1;
 }
 
@@ -728,8 +1204,7 @@ static void vm_unlink(struct macnvd_vk_client *c, struct vk_vm *v)
 			break;
 		}
 	}
-	free(v->ranges);
-	free(v);
+	vm_free(v, false);
 }
 
 static int op_dev_create(struct vk_req *r)
@@ -911,8 +1386,11 @@ static int op_vm_bind(struct vk_req *r)
 		return rc;
 	if (b.hdr.nwaits == 0 && !v->head)
 		return bind_run(r->c, v, b.ops, b.hdr.nops, b.signals, b.hdr.nsignals);
-	if ((rc = job_queue(r->c, v, &b)) != 0)
+	/* one without waits queued behind another is answered once its ops ran */
+	const bool reply = b.hdr.nwaits == 0;
+	if ((rc = job_queue(r->c, v, &b, r->hdr->req_id, reply)) != 0)
 		return rc;
+	r->deferred = reply;
 	r->schedule = true;
 	return 0;
 }
@@ -949,22 +1427,10 @@ static int op_chan_create(struct vk_req *r)
 	return 0;
 }
 
-static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
-{
-	const struct macnvd_vk_ops *ops = c->vk->ops;
-	struct vk_chan *ch = c->chans[idx];
-	/* consumed either way; one GSP-RM would not free keeps its VM from being torn down */
-	int rc = ops->chan_destroy(ops->ctx, ch->drv);
-
-	ch->vm->nchans--;
-	c->chans[idx] = c->chans[--c->nchans];
-	free(ch);
-	return rc;
-}
-
 static int op_chan_destroy(struct vk_req *r)
 {
 	struct macnv_vk_id_req q;
+	struct vk_chan *ch;
 	uint32_t idx;
 	int rc;
 
@@ -972,27 +1438,23 @@ static int op_chan_destroy(struct vk_req *r)
 		return rc;
 	if (q.reserved != 0 || (idx = find_chan(r->c, q.id)) == UINT32_MAX)
 		return -MACNV_LX_EINVAL;
-	return chan_release(r->c, idx);
-}
-
-/* Resolve sync ops of one VM to its semaphore slots. */
-static int to_sem_ops(const struct macnvd_vk_client *c, struct vk_vm *v,
-                      const struct macnv_vk_sync_op *in, uint32_t n, struct macnvd_vk_sem_op *out)
-{
-	for (uint32_t i = 0; i < n; i++) {
-		const struct vk_sync *s = find_sync(c, in[i].sync_id, v);
-
-		if (!s)
-			return -MACNV_LX_EINVAL;
-		out[i] = (struct macnvd_vk_sem_op){.slot = s->slot, .value = in[i].value};
-	}
+	ch = r->c->chans[idx];
+	if (!ch->head && r->ops->chan_idle(r->ops->ctx, ch->drv))
+		return chan_release(r->c, idx);
+	/* work in flight: closed, and answered, by macnvd_vk_tick() */
+	chan_close_later(r->vk, ch, macnvd_vk_now_ns());
+	ch->destroy_req_id = r->hdr->req_id;
+	r->deferred = true;
 	return 0;
 }
 
 static int op_exec(struct vk_req *r)
 {
 	struct macnvd_vk_device *vk = r->vk;
+	struct macnvd_vk_client *c = r->c;
+	const bool reply = !(r->hdr->flags & MACNV_FLAG_NOREPLY);
 	struct macnv_vk_exec_view x;
+	struct vk_chan *ch;
 	uint32_t idx;
 	int rc;
 
@@ -1000,14 +1462,30 @@ static int op_exec(struct vk_req *r)
 		return rc;
 	if ((rc = macnv_wire_vk_parse_exec(r->in, r->in_len, &x)) != 0)
 		return rc;
-	if ((idx = find_chan(r->c, x.hdr.chan_id)) == UINT32_MAX)
+	if ((idx = find_chan(c, x.hdr.chan_id)) == UINT32_MAX)
 		return -MACNV_LX_EINVAL;
-	const struct vk_chan *ch = r->c->chans[idx];
-	if ((rc = to_sem_ops(r->c, ch->vm, x.waits, x.hdr.nwaits, vk->sem_waits)) != 0 ||
-	    (rc = to_sem_ops(r->c, ch->vm, x.signals, x.hdr.nsignals, vk->sem_signals)) != 0)
+	ch = c->chans[idx];
+	const uint32_t nw = x.hdr.nwaits;
+	if ((rc = to_sem_ops(c, ch->vm, x.waits, nw, vk->sem_waits, vk->exec_syncs)) != 0 ||
+	    (rc = to_sem_ops(c, ch->vm, x.signals, x.hdr.nsignals, vk->sem_signals,
+	                     vk->exec_syncs + nw)) != 0)
 		return rc;
-	return r->ops->submit(r->ops->ctx, ch->drv, vk->sem_waits, x.hdr.nwaits, x.pushes,
-	                      x.hdr.npushes, vk->sem_signals, x.hdr.nsignals);
+	/* behind execs already queued on the channel, or when its ring has no room: queued */
+	if (!ch->head) {
+		rc = r->ops->submit(r->ops->ctx, ch->drv, vk->sem_waits, nw, x.pushes,
+		                    x.hdr.npushes, vk->sem_signals, x.hdr.nsignals);
+		if (rc != -MACNV_LX_EAGAIN) {
+			if (rc != 0 && !reply) {
+				report_failure(c, vk->exec_syncs + nw, x.hdr.nsignals, rc);
+				return 0;
+			}
+			return rc;
+		}
+	}
+	if ((rc = xjob_queue(r, ch, &x, reply)) != 0)
+		return rc;
+	r->deferred = reply;
+	return 0;
 }
 
 static int op_sync_create(struct vk_req *r)
@@ -1114,8 +1592,8 @@ static int op_sync_wait(struct vk_req *r)
 		wv.hdr.timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + wv.hdr.timeout_ns;
 	for (uint32_t i = 0; i < w->count; i++)
 		w->e[i].sync->refs++;
-	w->next = c->waits;
-	c->waits = w;
+	*c->wait_tail = w;
+	c->wait_tail = &w->next;
 	c->nwaits++;
 	r->vk->npending++;
 	r->deferred = true;
@@ -1212,7 +1690,7 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 	    !ops->sem_write || !ops->vram_alloc || !ops->vram_free || !ops->vram_forget ||
 	    !ops->gart_alloc || !ops->gart_free || !ops->gart_forget || !ops->map_vram ||
 	    !ops->map_gart || !ops->map_sparse || !ops->unmap || !ops->chan_create ||
-	    !ops->chan_destroy || !ops->submit)
+	    !ops->chan_destroy || !ops->chan_idle || !ops->submit)
 		return -MACNV_LX_EINVAL;
 	memset(&info, 0, sizeof(info));
 	if ((rc = ops->get_info(ops->ctx, &info)) != 0)
@@ -1237,6 +1715,15 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk)
 		return;
 	while (vk->clients)
 		macnvd_vk_client_destroy(vk->clients);
+	/* shutting down: channels still retiring are closed now, without waiting for their work */
+	while (vk->retiring) {
+		struct macnvd_vk_client *c = vk->retiring;
+
+		while (c->nchans)
+			(void)chan_release(c, c->nchans - 1u);
+		client_unlink(c);
+		client_finish(c);
+	}
 	free(vk);
 }
 
@@ -1258,6 +1745,7 @@ static int client_new(struct macnvd_vk_device *vk, struct macnv_client **cuda_sl
 	c->cc = *cuda_slot;
 	c->fd = fd;
 	c->next_id = 1;
+	c->wait_tail = &c->waits;
 	c->next = vk->clients;
 	if (vk->clients)
 		vk->clients->prev = c;
@@ -1358,31 +1846,13 @@ void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_cli
 		macnvd_vk_tick(vk, macnvd_vk_now_ns());
 }
 
-void macnvd_vk_client_destroy(struct macnvd_vk_client *c)
+/* The rest of a disconnected client, once it has no channel left: syncs, then the VMs (what a
+ * VM that could not be torn down mapped may still be reached by the GPU, so its BOs are given
+ * up rather than freed), then BOs, then the connection's CUDA client. */
+static void client_finish(struct macnvd_vk_client *c)
 {
-	if (!c)
-		return;
-	struct macnvd_vk_device *vk = c->vk;
-	const struct macnvd_vk_ops *ops = vk->ops;
+	const struct macnvd_vk_ops *ops = c->vk->ops;
 
-	/* 1. Nothing pending will be answered or run. */
-	while (c->waits) {
-		struct vk_wait *w = c->waits;
-
-		c->waits = w->next;
-		wait_free(c, w);
-	}
-	for (uint32_t i = 0; i < c->nvms; i++) {
-		while (c->vms[i]->head)
-			job_pop(c, c->vms[i]);
-	}
-
-	/* 2. Channels drain (bounded) and go. */
-	while (c->nchans)
-		(void)chan_release(c, c->nchans - 1u);
-
-	/* 3. Syncs, then the VMs: what a VM that could not be torn down mapped may still be reached
-	 * by the GPU, so its BOs are given up rather than freed. */
 	for (uint32_t i = 0; i < c->syncs.cap; i++) {
 		if (c->syncs.keys[i]) {
 			struct vk_sync *s = c->syncs.vals[i];
@@ -1393,18 +1863,12 @@ void macnvd_vk_client_destroy(struct macnvd_vk_client *c)
 	}
 	idmap_free(&c->syncs);
 	while (c->nvms) {
-		struct vk_vm *v = c->vms[c->nvms - 1u];
+		struct vk_vm *v = c->vms[--c->nvms];
 
-		if (ops->vm_destroy(ops->ctx, v->drv) != 0) {
-			for (uint32_t i = 0; i < v->nranges; i++)
-				v->ranges[i].bo->reachable = true;
-		}
-		c->nvms--;
-		free(v->ranges);
-		free(v);
+		vm_free(v, ops->vm_destroy(ops->ctx, v->drv) != 0);
 	}
 
-	/* 4. BOs (their VMs are gone: only bo->drv is used). */
+	/* BOs: their VMs are gone, only bo->drv is used */
 	for (uint32_t i = 0; i < c->bos.cap; i++) {
 		if (!c->bos.keys[i])
 			continue;
@@ -1421,11 +1885,49 @@ void macnvd_vk_client_destroy(struct macnvd_vk_client *c)
 	}
 	idmap_free(&c->bos);
 
-	if (c->prev)
-		c->prev->next = c->next;
-	else
-		vk->clients = c->next;
-	if (c->next)
-		c->next->prev = c->prev;
+	/* only now, with its slab slices given back, may the connection's slabs be retained or
+	 * released */
+	macnvd_cuda_client_destroy(c->cc);
 	free(c);
+}
+
+void macnvd_vk_client_destroy(struct macnvd_vk_client *c)
+{
+	if (!c)
+		return;
+	struct macnvd_vk_device *vk = c->vk;
+	const struct macnvd_vk_ops *ops = vk->ops;
+	const uint64_t now = macnvd_vk_now_ns();
+
+	/* 1. The connection is gone: nothing is sent, and nothing pending is answered or run. */
+	c->fd = -1;
+	while (c->waits)
+		wait_free(c, wait_unlink(c, &c->waits));
+	for (uint32_t i = 0; i < c->nvms; i++) {
+		while (c->vms[i]->head)
+			free(job_pop(c, c->vms[i]));
+	}
+
+	/* 2. Idle channels close now; those with work in flight are retired by macnvd_vk_tick(). */
+	for (uint32_t i = c->nchans; i-- > 0;) {
+		struct vk_chan *ch = c->chans[i];
+
+		chan_cancel_execs(c, ch);
+		if (!ch->closing && ops->chan_idle(ops->ctx, ch->drv))
+			(void)chan_release(c, i);
+		else
+			chan_close_later(vk, ch, now);
+	}
+
+	/* 3. The rest goes once the last channel has. */
+	client_unlink(c);
+	if (c->nchans == 0) {
+		client_finish(c);
+		return;
+	}
+	c->dead = true;
+	c->next = vk->retiring;
+	if (vk->retiring)
+		vk->retiring->prev = c;
+	vk->retiring = c;
 }

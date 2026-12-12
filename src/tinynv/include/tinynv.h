@@ -239,21 +239,33 @@ const char* tinynv_status_str(tinynv_status_t);
 // tables, semaphore slots or channels ran out, TINYNV_ERR_DRIVER when GSP-RM, the MMU or the engine failed.
 //
 // Lifetimes - every rule is enforced, a call that would break one is refused with TINYNV_ERR_INVALID:
-//   - A VM outlives its channels: tinynv_vk_vm_close refuses while any channel opened on it is still open - or was
-//     closed with TINYNV_ERR_DRIVER, which means GSP-RM would not free it, so it may still run and keeps the VM.
+//   - A VM outlives its channels: tinynv_vk_vm_close refuses while any channel opened on it is still open. A channel
+//     closed with TINYNV_ERR_DRIVER - GSP-RM would not free it, so it may still run - holds its VM for good: closing
+//     that VM then returns TINYNV_ERR_DRIVER, consuming the handle while its page tables, semaphore page and fence
+//     page are counted as leaked and never released.
 //   - A BO outlives its mappings: tinynv_vk_vram_free refuses while any VM range maps it. A range stops mapping a BO
 //     when it is unmapped, remapped (BO, sysmem or sparse) or its VM is closed; a partial unmap keeps the rest.
 //     A BO a failed tinynv_vk_vm_map_bo could not take back out of the page tables is leaked: its memory is counted
 //     as leaked and the device refuses new allocations, and once no range maps it tinynv_vk_vram_free returns
 //     TINYNV_ERR_DRIVER, consuming the handle without releasing the memory.
 //   - A channel cannot be closed while another thread is waiting on it inside tinynv_vk_chan_sync or tinynv_vk_submit,
-//     and once tinynv_vk_chan_close has begun, submit, sync and close on that channel are refused until it returns.
+//     and once tinynv_vk_chan_close has begun, submit, sync, close and the idle check on that channel are refused until
+//     it returns.
 //   - Semaphore slots: only slots returned by tinynv_vk_sem_create and not yet destroyed may be read, written,
 //     destroyed, waited on or signalled. Every slot of the 16 KiB page is a client slot; the channels' own fences live
 //     on a separate page the driver never hands out.
 //   - A semaphore page passed to tinynv_vk_vm_open_with_sem_pages stays the caller's, and the caller keeps it
-//     allocated and reachable by the GPU until tinynv_vk_vm_close returns TINYNV_OK. When the open or the close
-//     returns TINYNV_ERR_DRIVER the GPU may still reach the page: it must never be reused.
+//     allocated and reachable by the GPU until tinynv_vk_vm_close returns TINYNV_OK. When the close returns
+//     TINYNV_ERR_DRIVER, or a failed open sets *sem_quarantined_out, the GPU may still reach the page: it must never be
+//     reused. A failed open that leaves *sem_quarantined_out 0 gives the page back.
+//
+// Waiting: tinynv_vk_submit waits (up to 2 s) for room in the channel's ring and scratch buffer, and
+// tinynv_vk_chan_close drains the channel's work (up to 2 s) before taking it apart. The _nowait forms and
+// tinynv_vk_chan_is_idle never wait, for a caller that must not stall: tinynv_vk_submit_nowait answers
+// TINYNV_ERR_NOT_READY, having submitted nothing, while there is no room until earlier work retires;
+// tinynv_vk_chan_is_idle answers TINYNV_OK once everything submitted to the channel has retired and
+// TINYNV_ERR_NOT_READY before; tinynv_vk_chan_close_nowait closes the channel without draining it. A close is safe
+// either way: nothing the channel may reach is released unless GSP-RM confirms it freed the channel.
 // New VRAM BOs read as zero.
 #define TINYNV_VK_ENGINE_COPY    (1u << 0)
 #define TINYNV_VK_ENGINE_2D      (1u << 1)
@@ -304,9 +316,12 @@ uint64_t tinynv_vk_ptimer_ns(tinynv_device_t);
 
 tinynv_status_t tinynv_vk_vm_open(tinynv_device_t, tinynv_vk_vm_handle_t *out);
 // A VM whose semaphore page is the caller's: sem_cpu (8-byte aligned) and its 16 KiB as n_4k_pages (4) 4 KiB pages at
-// the DMA addresses sem_iova_4k. The page is cleared, and its slots are what tinynv_vk_sem_create hands out.
+// the DMA addresses sem_iova_4k. The page is cleared, and its slots are what tinynv_vk_sem_create hands out. On failure,
+// *sem_quarantined_out (may be NULL) is 1 only when the page was mapped and the half-made VM's tear-down was not
+// confirmed, so the GPU may still reach it.
 tinynv_status_t tinynv_vk_vm_open_with_sem_pages(tinynv_device_t, void *sem_cpu, const uint64_t *sem_iova_4k,
-                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out);
+                                                size_t n_4k_pages, tinynv_vk_vm_handle_t *out,
+                                                int *sem_quarantined_out);
 tinynv_status_t tinynv_vk_vm_close(tinynv_vk_vm_handle_t vm);
 tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, size_t *bytes_out,
                                      uint32_t *slots_out);
@@ -326,6 +341,8 @@ tinynv_status_t tinynv_vk_vm_unmap(tinynv_vk_vm_handle_t vm, uint64_t va, uint64
 tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_mask,
                                    tinynv_vk_chan_handle_t *out);
 tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan);
+tinynv_status_t tinynv_vk_chan_close_nowait(tinynv_vk_chan_handle_t chan);
+tinynv_status_t tinynv_vk_chan_is_idle(tinynv_vk_chan_handle_t chan);
 
 tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
                                     uint32_t *slot_out);
@@ -336,6 +353,9 @@ tinynv_status_t tinynv_vk_sem_write(tinynv_vk_vm_handle_t vm, uint32_t slot, uin
 tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
                                 uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
                                 const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
+tinynv_status_t tinynv_vk_submit_nowait(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                       uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                       const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
 tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms);
 
 #ifdef __cplusplus

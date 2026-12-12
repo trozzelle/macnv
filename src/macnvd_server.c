@@ -326,11 +326,12 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 	if (idx >= srv->npeers)
 		return;
 	struct macnvd_peer_slot slot = srv->peers[idx];
-	/* Vulkan first: it gives its slab slices back before the CUDA client retains or releases
-	 * the connection's slabs. */
+	/* Vulkan first, and it destroys the CUDA client itself once its slab slices are given back
+	 * (after channels still draining have retired), so that the connection's slabs are retained
+	 * or released only then. */
 	if (slot.vk)
 		macnvd_vk_client_destroy(slot.vk);
-	if (slot.client)
+	else if (slot.client)
 		macnvd_cuda_client_destroy(slot.client);
 	if (slot.fd >= 0)
 		close(slot.fd);
@@ -488,8 +489,8 @@ int macnvd_server_run(struct macnvd_server *srv)
 			free(payload);
 		}
 
-		/* Queued binds whose waits were reached run, waits that are due are answered, and a
-		 * peer one of those answers could not reach is dropped. */
+		/* Deferred Vulkan work that is due finishes - queued binds and execs, waits, channels
+		 * draining - and a peer one of its replies could not reach is dropped. */
 		if (srv->vk) {
 			macnvd_vk_tick(srv->vk, macnvd_vk_now_ns());
 			for (int i = (int)srv->npeers - 1; i >= 0; --i) {
