@@ -418,6 +418,7 @@ static int mvk_unmap(void *ctx, void *vm, uint64_t va, uint64_t size)
 struct mvk_chan {
 	struct mvk_vm *vm;
 	int inflight; /* its submits not yet retired */
+	bool faulted;
 };
 
 static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
@@ -430,6 +431,7 @@ static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
 		return -MACNV_LX_ENOMEM;
 	ch->vm = vm;
 	ch->inflight = 0;
+	ch->faulted = false;
 	ch->vm->nchans++;
 	*out = ch;
 	g_mvk.live_chans++;
@@ -517,6 +519,8 @@ static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, 
 	g_mvk.fail_submit = 0;
 	if (rc)
 		return rc;
+	if (ch->faulted)
+		return -MACNV_LX_EIO;
 	if (g_mvk.gpu_auto)
 		mvk_gpu_retire();
 	if (g_mvk.ring_cap && ch->inflight >= g_mvk.ring_cap)

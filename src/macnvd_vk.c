@@ -691,13 +691,13 @@ static bool wait_names(const struct vk_wait *w, struct vk_sync *const *syncs, ui
 }
 
 /*
- * Work that was to signal syncs failed, so they may never be reached: every pending wait naming
- * one of them is answered err now rather than left to hang. Returns how many were answered.
+ * Work that was to signal syncs failed. Answer matching waits now, but a timeline may
+ * already have reached the requested value. Count only waits that received the error.
  */
 static uint32_t fail_waits(struct macnvd_vk_client *c, struct vk_sync *const *syncs, uint32_t n,
                            int32_t err)
 {
-	uint32_t answered = 0;
+	uint32_t failed = 0;
 
 	for (struct vk_wait **pp = &c->waits; *pp;) {
 		if (!wait_names(*pp, syncs, n)) {
@@ -705,19 +705,20 @@ static uint32_t fail_waits(struct macnvd_vk_client *c, struct vk_sync *const *sy
 			continue;
 		}
 		struct vk_wait *w = wait_unlink(c, pp);
-		deferred_reply(c, MACNV_OP_VK_SYNC_WAIT, w->req_id, err);
+		const int32_t status = wait_satisfied(c->vk, w) ? 0 : err;
+		deferred_reply(c, MACNV_OP_VK_SYNC_WAIT, w->req_id, status);
+		if (status != 0)
+			failed++;
 		wait_free(c, w);
-		answered++;
 	}
-	return answered;
+	return failed;
 }
 
-/* Work sent without a reply failed: the waits on its signals hear of it, and it is latched for
- * the next sync point only when no wait did. */
+/* Latch an error only if neither a pending wait nor the work's own reply reports it. */
 static void report_failure(struct macnvd_vk_client *c, struct vk_sync *const *signals, uint32_t n,
-                           int32_t err)
+                           bool reply, int32_t err)
 {
-	if (fail_waits(c, signals, n, err) == 0)
+	if (fail_waits(c, signals, n, err) == 0 && !reply)
 		latch(c, err);
 }
 
@@ -906,11 +907,7 @@ static bool run_jobs(struct macnvd_vk_client *c)
 				for (uint32_t k = 0; k < j->nsignals; k++)
 					vk->failed_syncs[k] =
 						find_sync(c, j->signals[k].sync_id, v);
-				/* waits on its signals hear of it; the reply, if owed, reports it */
-				const uint32_t answered =
-					fail_waits(c, vk->failed_syncs, j->nsignals, rc);
-				if (!j->reply && answered == 0)
-					latch(c, rc);
+				report_failure(c, vk->failed_syncs, j->nsignals, j->reply, rc);
 			}
 			if (j->reply)
 				deferred_reply(c, MACNV_OP_VK_VM_BIND, j->req_id, rc);
@@ -1003,14 +1000,12 @@ static struct vk_xjob *xjob_pop(struct macnvd_vk_client *c, struct vk_chan *ch)
 	return j;
 }
 
-/* An exec that will not be submitted, or failed to be: its reply, or else its waits and latch,
- * report err. */
+/* A queued exec failed to submit or was cancelled. */
 static void xjob_fail(struct macnvd_vk_client *c, const struct vk_xjob *j, int32_t err)
 {
+	report_failure(c, j->syncs + j->nwaits, j->nsignals, j->reply, err);
 	if (j->reply)
 		deferred_reply(c, MACNV_OP_VK_EXEC, j->req_id, err);
-	else
-		report_failure(c, j->syncs + j->nwaits, j->nsignals, err);
 }
 
 /* Submit the channel's queued execs, in order, while its ring has room. */
@@ -1020,18 +1015,11 @@ static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
 
 	while (ch->head) {
 		struct vk_xjob *j = ch->head;
-		int32_t rc;
-
-		/* a sync point reports a latched error instead of running, as when it arrived */
-		if (j->reply && c->latched_err != 0) {
-			rc = c->latched_err;
-			c->latched_err = 0;
-		} else {
-			rc = ops->submit(ops->ctx, ch->drv, j->waits, j->nwaits, j->pushes,
-			                 j->npushes, j->signals, j->nsignals);
-			if (rc == -MACNV_LX_EAGAIN)
-				return;
-		}
+		/* A replying exec took its latch on arrival. Later errors belong to later RPCs. */
+		const int32_t rc = ops->submit(ops->ctx, ch->drv, j->waits, j->nwaits, j->pushes,
+		                               j->npushes, j->signals, j->nsignals);
+		if (rc == -MACNV_LX_EAGAIN)
+			return;
 		j = xjob_pop(c, ch);
 		if (rc != 0)
 			xjob_fail(c, j, rc);
@@ -1471,21 +1459,17 @@ static int op_exec(struct vk_req *r)
 	                     vk->exec_syncs + nw)) != 0)
 		return rc;
 	/* behind execs already queued on the channel, or when its ring has no room: queued */
-	if (!ch->head) {
+	rc = -MACNV_LX_EAGAIN;
+	if (!ch->head)
 		rc = r->ops->submit(r->ops->ctx, ch->drv, vk->sem_waits, nw, x.pushes,
 		                    x.hdr.npushes, vk->sem_signals, x.hdr.nsignals);
-		if (rc != -MACNV_LX_EAGAIN) {
-			if (rc != 0 && !reply) {
-				report_failure(c, vk->exec_syncs + nw, x.hdr.nsignals, rc);
-				return 0;
-			}
-			return rc;
-		}
+	if (rc == -MACNV_LX_EAGAIN) {
+		rc = xjob_queue(r, ch, &x, reply);
+		r->deferred = reply && rc == 0;
 	}
-	if ((rc = xjob_queue(r, ch, &x, reply)) != 0)
-		return rc;
-	r->deferred = reply;
-	return 0;
+	if (rc != 0)
+		report_failure(c, vk->exec_syncs + nw, x.hdr.nsignals, reply, rc);
+	return reply ? rc : 0;
 }
 
 static int op_sync_create(struct vk_req *r)

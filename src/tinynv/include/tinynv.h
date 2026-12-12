@@ -262,7 +262,8 @@ const char* tinynv_status_str(tinynv_status_t);
 // Waiting: tinynv_vk_submit waits (up to 2 s) for room in the channel's ring and scratch buffer, and
 // tinynv_vk_chan_close drains the channel's work (up to 2 s) before taking it apart. The _nowait forms and
 // tinynv_vk_chan_is_idle never wait, for a caller that must not stall: tinynv_vk_submit_nowait answers
-// TINYNV_ERR_NOT_READY, having submitted nothing, while there is no room until earlier work retires;
+// TINYNV_ERR_NOT_READY, having submitted nothing, while there is no room until earlier work retires.
+// A channel fault reported by GSP-RM makes submit return TINYNV_ERR_DRIVER instead.
 // tinynv_vk_chan_is_idle answers TINYNV_OK once everything submitted to the channel has retired and
 // TINYNV_ERR_NOT_READY before; tinynv_vk_chan_close_nowait closes the channel without draining it. A close is safe
 // either way: nothing the channel may reach is released unless GSP-RM confirms it freed the channel.

@@ -1132,6 +1132,16 @@ static void test_exec_queued_for_ring_room(void)
 	CHECK(!readable(&a));
 	CHECK_EQ(vk_exec(&a, chan, &push, 1, NULL, 0, NULL, 0), ENOSPC_);
 
+	/* A queue rejection strands the same waits as a failed submit, with or without a reply. */
+	const uint32_t wr = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig_late, 1);
+	const uint32_t xr = exec_send(&a, 0, chan, &push, 1, NULL, 0, &sig_late, 1);
+	CHECK_EQ(wait_reply(&a, wr), ENOSPC_);
+	CHECK_EQ(cl_recv(&a, xr, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), ENOSPC_);
+	const uint32_t wn = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig_late, 1);
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, chan, &push, 1, NULL, 0, &sig_late, 1);
+	CHECK_EQ(wait_reply(&a, wn), ENOSPC_);
+	CHECK_EQ(sync_query(&a, late), 0u); /* the wait took the error, not the latch */
+
 	/* a disconnect drops the queued execs unsubmitted */
 	const int before = g_mvk.submits;
 	g_mvk.ring_cap = 0;
@@ -1139,6 +1149,77 @@ static void test_exec_queued_for_ring_room(void)
 	CHECK_EQ(g_mvk.submits, before);
 	CHECK_EQ(mvk_live_total(), 0);
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+}
+
+/* A submit failure reaches every outstanding wait on its signals as well as the requester.
+ * A full ring alone, however long the host takes to signal it, is not a channel fault. */
+static void test_failed_exec_wakes_waits(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_COMPUTE);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op gate = {.sync_id = sync_new(&a, vm, 0), .value = 1};
+	struct macnv_vk_sync_op sig[] = {
+		{.sync_id = sync_new(&a, vm, 0), .value = 1},
+		{.sync_id = sync_new(&a, vm, 0), .value = 2},
+	};
+	const uint32_t w1 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, sig, 1);
+	const uint32_t w2 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, sig + 1, 1);
+	g_mvk.fail_submit = -MACNV_LX_EIO;
+	const uint32_t x = exec_send(&a, 0, ch, &push, 1, &gate, 1, sig, 2);
+	CHECK_EQ(wait_reply(&a, w1), -MACNV_LX_EIO);
+	CHECK_EQ(wait_reply(&a, w2), -MACNV_LX_EIO);
+	CHECK_EQ(cl_recv(&a, x, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+
+	g_mvk.ring_cap = 1;
+	CHECK_EQ(vk_exec(&a, ch, &push, 1, &gate, 1, NULL, 0), 0);
+	const uint32_t queued = exec_send(&a, 0, ch, &push, 1, NULL, 0, sig, 1);
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, ch, &push, 1, NULL, 0, sig + 1, 1);
+	const uint32_t w3 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, sig, 1);
+	const uint32_t w4 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, sig + 1, 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 10 * SEC_NS);
+	CHECK(!readable(&a));
+	g_mvk.subs[0].ch->faulted = true;
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 11 * SEC_NS);
+	CHECK_EQ(wait_reply(&a, w3), -MACNV_LX_EIO);
+	CHECK_EQ(cl_recv(&a, queued, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	CHECK_EQ(wait_reply(&a, w4), -MACNV_LX_EIO);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+	CHECK_EQ(sync_query(&a, sig[1].sync_id), 0u);
+	g_mvk.ring_cap = 0;
+	cl_close(&a);
+}
+
+/* A later NOREPLY failure on another channel belongs to the next request, not the queue. */
+static void test_queued_exec_precedes_latch(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t first = chan_new(&a, vm, MACNV_VK_ENGINE_COMPUTE);
+	const uint32_t other = chan_new(&a, vm, MACNV_VK_ENGINE_COPY);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op done = {.sync_id = sync_new(&a, vm, 0), .value = 7};
+	g_mvk.ring_cap = 1;
+	CHECK_EQ(vk_exec(&a, first, &push, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t x = exec_send(&a, 0, first, &push, 1, NULL, 0, &done, 1);
+	g_mvk.fail_submit = -MACNV_LX_EIO;
+	(void)exec_send(&a, MACNV_FLAG_NOREPLY, other, &push, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, x, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+	struct macnv_vk_id_req q = {.id = done.sync_id};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_SYNC_QUERY, &q, sizeof(q), NULL, 0), -MACNV_LX_EIO);
+	CHECK_EQ(sync_query(&a, done.sync_id), 7u);
+	g_mvk.ring_cap = 0;
+	cl_close(&a);
 }
 
 /* VK_CHAN_DESTROY of a channel with work in flight takes the id at once but closes the channel,
@@ -1350,6 +1431,19 @@ static void test_failed_bind_wakes_waits(void)
 	CHECK_EQ(sync_signal(&a, other, 1), 0);
 	CHECK_EQ(wait_reply(&a, w2), 0);
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), -1);
+
+	/* Reaching 2 releases the bind and satisfies the wait in the same tick. Failure to
+	 * signal 5 cannot undo that success, and the error still needs to be reported. */
+	wa.value = 2;
+	struct macnv_vk_sync_op later = {.sync_id = sa, .value = 5};
+	CHECK_EQ(vm_bind(&a, vm, &map, 1, &wa, 1, &later, 1), 0);
+	const uint32_t reached = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &wa, 1);
+	g_mvk.fail_map = -MACNV_LX_EIO;
+	CHECK_EQ(sync_signal(&a, sa, 2), 0);
+	CHECK_EQ(wait_reply(&a, reached), 0);
+	struct macnv_vk_id_req q = {.id = sa};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_SYNC_QUERY, &q, sizeof(q), NULL, 0), -MACNV_LX_EIO);
+	CHECK_EQ(sync_query(&a, sa), 2u);
 	cl_close(&a);
 	CHECK_EQ(mvk_live_total(), 0);
 }
@@ -1403,9 +1497,9 @@ static void test_bind_checked_before_running(void)
 	const uint32_t s = sync_new(&a, vm, 0);
 	struct macnv_vk_sync_op ws = {.sync_id = s, .value = 1};
 	struct macnv_vk_bind_op ops[3] = {
-		op_map(bo, VA(16), 0x4000, 0, 0),
-		op_plain(MACNV_VK_BIND_UNMAP, VA(32), 0x1000),
-		op_map(other, VA(48), 0x1000, 0, 0), /* a BO of another VM */
+		op_map(bo, VA(16), 0x4000, 0, 0),              /* valid map */
+		op_plain(MACNV_VK_BIND_UNMAP, VA(32), 0x1000), /* valid unmap */
+		op_map(other, VA(48), 0x1000, 0, 0),           /* a BO of another VM */
 	};
 
 	g_mvk.nlog = 0;
@@ -1538,6 +1632,8 @@ int main(void)
 	test_disconnect_cleanup();
 	test_limits();
 	test_exec_queued_for_ring_room();
+	test_failed_exec_wakes_waits();
+	test_queued_exec_precedes_latch();
 	test_chan_destroy_with_work_in_flight();
 	test_disconnect_retires_busy_channels();
 	test_failed_bind_wakes_waits();

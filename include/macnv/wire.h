@@ -602,12 +602,12 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
  * queued bind names it; a sync is destroyed only while no pending wait, queued bind or queued
  * exec names it. Every resource of a connection is released when it disconnects.
  *
- * Only VK_EXEC may be sent with MACNV_FLAG_NOREPLY. When a NOREPLY VK_EXEC, or a queued
- * VK_VM_BIND with waits, fails, every pending VK_SYNC_WAIT of the connection naming one of its
- * signals is answered with that error; if none was, the error is latched on the connection
- * (first error wins) and the next VK_EXEC, VK_SYNC_WAIT or VK_SYNC_QUERY that expects a reply
- * reports it instead of running. Any other Vulkan op sent with NOREPLY is not run and latches
- * -EINVAL.
+ * Only VK_EXEC may be sent with MACNV_FLAG_NOREPLY. When a VK_EXEC with resolved signals
+ * fails to queue or submit, or a queued VK_VM_BIND fails, every still-unsatisfied pending
+ * VK_SYNC_WAIT naming one of its signals receives that error, as does the request if a reply
+ * is owed. If neither reports the error, the connection latches it (first error wins). The
+ * next arriving VK_EXEC, VK_SYNC_WAIT or VK_SYNC_QUERY that expects a reply reports it instead
+ * of running. Any other Vulkan op sent with NOREPLY is not run and latches -EINVAL.
  *
  * The daemon never waits on the GPU for one client, so some requests are answered later than
  * requests sent after them on the same connection: a VK_SYNC_WAIT not yet satisfied, a
@@ -806,6 +806,9 @@ struct macnv_vk_chan_create_req {
  * name syncs of the channel's VM. When the channel's ring has no room yet - or execs sent to it
  * earlier are still queued - the exec is queued on the channel (FIFO) and submitted once earlier
  * work retires; its reply, if one is owed, comes then and says how the submit went.
+ * A reported channel fault fails queued execs with -MACNV_LX_EIO. Without a fault report,
+ * a stalled channel can wait indefinitely for room, just like one awaiting a host signal.
+ * For bounded waits, send NOREPLY and use a timed VK_SYNC_WAIT on the exec's signal.
  */
 struct macnv_vk_exec_req {
 	uint32_t chan_id;

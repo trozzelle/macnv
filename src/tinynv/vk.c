@@ -1218,6 +1218,12 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
                   nwaits, nsignals);
 
+  /* GSP-RM writes 0xffff last, in the status halfword at byte 14 of NvNotification[0] (ERROR), on a robust
+   * channel fault. Check it before touching the ring, including on a nowait retry: a stopped channel cannot
+   * make room, whereas a healthy channel waiting on a host semaphore may take arbitrarily long to do so. */
+  if ((nv_rd32(&ch->vm->gpu->dev.vram, ch->notifier_paddr + 12) >> 16) == 0xffffu)
+    return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
+
   /* Room in the ring and at the scratch buffer's write position. Without it, everything submitted so far has to retire
    * first: then every ring entry has been consumed and no batch in the scratch buffer can still be fetched, so both
    * start over. A nowait caller is told so at once, with nothing submitted. Otherwise the wait may drop the caller's

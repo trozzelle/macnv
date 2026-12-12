@@ -615,7 +615,9 @@ static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t s
 	ch->vm = vm;
 	ch->slot = slot;
 	ch->entries = TINYNV_VK_RING_ENTRIES;
-	ch->notifier_paddr = ch->ramfc_paddr = ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
+	ch->notifier_paddr = tinynv_mm_palloc(mm, 0x1000ull, 0x1000ull, 1, TINYNV_REGION_PTABLE);
+	CHECK(ch->notifier_paddr != TINYNV_BAD_ADDR);
+	ch->ramfc_paddr = ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
 	ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
 	ch->fence_slot = slot;
 	ch->token = 0x40001234u;
@@ -712,8 +714,8 @@ static void test_teardown_wedges_on_unmap_failure(void)
 	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
 	CHECK(mm->wedged == 1);
 	CHECK(mm->leaked_n >= 2 && mm->leaked_bytes >= TINYNV_VK_SCRATCH_BYTES + 0x4000ull);
-	CHECK(m.hw.dma_frees == frees);   /* the scratch buffer was not freed */
-	CHECK(pt_bytes_used(mm) == used); /* nor was the ring */
+	CHECK(m.hw.dma_frees == frees);               /* the scratch buffer was not freed */
+	CHECK(pt_bytes_used(mm) == used - 0x1000ull); /* only the unmapped notifier was freed */
 	CHECK(tinynv_tlsf_block_size(mm->ptable.alloc, fifo) ||
 	      tinynv_tlsf_block_size(mm->pa.alloc, fifo));
 
@@ -1345,6 +1347,30 @@ static void test_chan_destroy_keeps_unfreed_channel(void)
 	mock_gpu_fini(&m);
 }
 
+/* The failed invalidate already charged one leaf table. Abandoning the rest of this VM
+ * under a leaked channel must account for that table exactly once. */
+static void test_leaked_vm_after_failed_invalidate(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_dma_t sem = vm->sem_dma, fence = vm->fence_dma;
+	vm->leaked_chan_slots = 1;
+	map4k(mm, vm->root_page_table, 8ull << 20, 0x500000ull, &vm->pt_budget);
+	const uint64_t before = mm->leaked_bytes;
+	const uint64_t tables = 0x1000ull * (1 + vm->pt_budget.tables);
+	m.hw.stall = 1;
+	CHECK(tinynv_mm_unmap_range(mm, vm->root_page_table, 8ull << 20, 2ull << 20,
+	                            &vm->pt_budget) != 0);
+	CHECK(mm->wedged && mm->leaked_bytes == before + 0x1000ull);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER);
+	CHECK(mm->leaked_bytes == before + tables + TINYNV_VK_SEM_PAGE_BYTES + fence.size);
+	mock_dma_free(&m.pci, &sem);
+	mock_dma_free(&m.pci, &fence);
+	mock_gpu_fini(&m);
+}
+
 typedef struct {
 	tinynv_vk_vm_t *vm;
 	uint32_t slot;
@@ -1602,6 +1628,30 @@ static void test_nowait_submit_idle_and_close(void)
 	mock_gpu_fini(&m);
 }
 
+/* An RC error on a full channel is terminal even though its fence has not advanced.
+ * Other notifier slots and the engine ID in the low half of the final word are not errors. */
+static void test_nowait_faulted_channel(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4};
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 28, 0xffff0000u);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 3);
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	ch->scratch_pos = TINYNV_VK_SCRATCH_BYTES / 4;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_NOT_READY);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0003u);
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
+	gpu_retire(&m, ch, 1);
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
+	CHECK(m.hw.doorbells == 1);
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
 /* A VM create that fails before the caller's semaphore page was mapped never gave the GPU the page - even when the
  * half-made VM's tear-down is not confirmed - so the caller may have it back; only a page that was mapped is kept. */
 static void test_vm_create_failure_quarantine(void)
@@ -1735,6 +1785,8 @@ int main(void)
 	test_bo_clear_failure(1);
 	test_bo_clear_failure(0);
 	test_nowait_submit_idle_and_close();
+	test_nowait_faulted_channel();
+	test_leaked_vm_after_failed_invalidate();
 	test_vm_create_failure_quarantine();
 	test_binds_record_matches_model();
 	printf("test_tinynv_vk: PASS\n");
