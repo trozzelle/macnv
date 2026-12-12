@@ -188,4 +188,10 @@ int tinynv_gsp_rm_control_as(tinynv_gpu_t *g, uint32_t client, uint32_t object, 
                              void *params, size_t params_len);
 int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uint32_t object);
 
+int tinynv_gsp_set_page_directory(tinynv_gpu_t *g, uint32_t client, uint32_t device,
+                                  uint32_t vaspace, uint64_t root_page_table);
+int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevice, uint32_t channel,
+                             const uint64_t *vas, const uint64_t *paddrs, const uint64_t *sizes,
+                             int n, int by_phys);
+
 #endif

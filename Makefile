@@ -96,6 +96,7 @@ TINYNV_SRCS := \
 	src/tinynv/flcn.c \
 	src/tinynv/vbios.c \
 	src/tinynv/submit.c \
+	src/tinynv/vk.c \
 	src/tinynv/tinynv.c \
 	src/tinynv/pci_replay.c \
 	src/tinynv/pci_tinygpu.c

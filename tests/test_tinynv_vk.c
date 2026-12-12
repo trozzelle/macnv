@@ -7,6 +7,7 @@
 #include "nv_regs.h"
 #include "nv_structs.h"
 #include "submit.h"
+#include "vk.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -269,12 +270,78 @@ static void test_mmu_pte_kind_sparse_and_multi_root(int mmu_ver)
 	free(hw.vram);
 }
 
+static void test_vk_sem_slots_and_va_layout(void)
+{
+	/* Client VA ceiling must never overlap kernel-reserved semaphore/channel space */
+	assert(TINYNV_VK_VA_START == (4ull << 20));
+	assert(TINYNV_VK_VA_END == (1ull << 39));
+	assert(TINYNV_VK_SEM_VA >= TINYNV_VK_VA_END);
+	assert(TINYNV_VK_CHAN_VA_BASE >= TINYNV_VK_SEM_VA + TINYNV_VK_SEM_PAGE_BYTES);
+	assert(TINYNV_VK_SEM_SLOTS == (TINYNV_VK_SEM_PAGE_BYTES / 8u));
+
+	/* Exercise semaphore slot bitmap allocator and CPU read/write helpers offline */
+	uint64_t backing[TINYNV_VK_SEM_SLOTS];
+	memset(backing, 0, sizeof(backing));
+	tinynv_vk_vm_t vm;
+	memset(&vm, 0, sizeof(vm));
+	vm.sem_cpu = backing;
+
+	uint32_t s0 = 0, s1 = 0;
+	assert(tinynv_vk_vm_sem_alloc(&vm, 42ull, &s0) == 0);
+	assert(tinynv_vk_vm_sem_alloc(&vm, 99ull, &s1) == 0);
+	assert(s0 != s1);
+	assert(tinynv_vk_vm_sem_read(&vm, s0) == 42ull);
+	assert(tinynv_vk_vm_sem_read(&vm, s1) == 99ull);
+	assert(tinynv_vk_vm_sem_va(&vm, s1) == TINYNV_VK_SEM_VA + (uint64_t)s1 * 8ull);
+
+	tinynv_vk_vm_sem_write(&vm, s0, 1234ull);
+	assert(tinynv_vk_vm_sem_read(&vm, s0) == 1234ull);
+
+	tinynv_vk_vm_sem_free(&vm, s0);
+	uint32_t s2 = 0;
+	assert(tinynv_vk_vm_sem_alloc(&vm, 7ull, &s2) == 0);
+	assert(s2 == s0);
+	assert(tinynv_vk_vm_sem_read(&vm, s2) == 7ull);
+
+	/* Engine mask validation: 0 and unknown bits must be rejected */
+	assert(tinynv_vk_validate_engines(0) != 0);
+	assert(tinynv_vk_validate_engines(1u << 10) != 0);
+	assert(tinynv_vk_validate_engines(TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE |
+	                                   TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF |
+	                                   TINYNV_VK_ENGINE_COPY) == 0);
+}
+
+static void test_ring_entry_flags_and_submit_encoding(void)
+{
+	const uint64_t va = 0x10000004ull;
+	const uint32_t dw = 17u;
+	uint64_t e_norm = tinynv_ring_entry_flags(va, dw, 0);
+	assert(e_norm == tinynv_ring_entry(va, dw));
+	assert((e_norm & (1ull << 63)) == 0);
+	assert((e_norm & (1ull << 41)) != 0);
+	assert(((e_norm >> 42) & 0x1fffffull) == dw);
+
+	uint64_t e_nopref = tinynv_ring_entry_flags(va, dw, 1);
+	assert(e_nopref == (e_norm | (1ull << 63)));
+
+	/* Verify 64-bit host semaphore wait and release method word counts */
+	uint32_t words[128];
+	tinynv_cmdbuf_t cb = {.words = words, .n = 0, .cap = 128};
+	assert(tinynv_cmd_wait(&cb, TINYNV_VK_SEM_VA + 8ull, 5ull) == 0);
+	assert(cb.n == 6u);
+	uint32_t n_after_wait = cb.n;
+	assert(tinynv_cmd_release(&cb, TINYNV_VK_SEM_VA + 16ull, 9ull) == 0);
+	assert(cb.n > n_after_wait);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
 	test_ptimer_rollover_retry();
 	test_mmu_pte_kind_sparse_and_multi_root(2);
 	test_mmu_pte_kind_sparse_and_multi_root(3);
+	test_vk_sem_slots_and_va_layout();
+	test_ring_entry_flags_and_submit_encoding();
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

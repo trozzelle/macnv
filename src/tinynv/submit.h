@@ -78,6 +78,7 @@ int tinynv_cmd_launch(tinynv_cmdbuf_t *c, uint64_t qmd_addr);
 
 // The ring entry naming a command buffer: its address, its length in dwords, and the bit the engine requires.
 uint64_t tinynv_ring_entry(uint64_t cmdbuf_va, uint32_t dwords);
+uint64_t tinynv_ring_entry_flags(uint64_t cmdbuf_va, uint32_t dwords, int no_prefetch);
 int tinynv_submit(tinynv_gpu_t *g, tinynv_queue_t *q, uint64_t cmdbuf_va, uint32_t dwords);
 // The ring's two ends, for when work is not being picked up: what the engine has consumed, what the driver published
 // to the hardware, and how many entries the driver believes it has written.

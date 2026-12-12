@@ -501,6 +501,12 @@ static tinynv_region_t *region_of(tinynv_mm_t *mm, uint64_t paddr) {
   return NULL;
 }
 
+void tinynv_mm_pfree(tinynv_mm_t *mm, uint64_t paddr) {
+  if (!mm || paddr == TINYNV_BAD_ADDR) return;
+  tinynv_region_t *r = region_of(mm, paddr);
+  if (r && r->alloc) tinynv_tlsf_release(r->alloc, paddr);
+}
+
 uint64_t tinynv_mm_vm_root_alloc(tinynv_mm_t *mm) {
   return tinynv_mm_palloc(mm, PAGE, PAGE, 1, TINYNV_REGION_PTABLE);
 }

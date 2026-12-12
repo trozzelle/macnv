@@ -129,6 +129,7 @@ int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint
 int tinynv_mm_map_sparse(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size);
 uint64_t tinynv_mm_vm_root_alloc(tinynv_mm_t *mm);
 void tinynv_mm_vm_root_free(tinynv_mm_t *mm, uint64_t root);
+void tinynv_mm_pfree(tinynv_mm_t *mm, uint64_t paddr);
 int tinynv_mm_valloc(tinynv_mm_t *mm, uint64_t size, uint64_t align, int contiguous, int uncached, tinynv_vmap_t *out);
 
 // A block of memory the firmware reads while booting, wherever it had to be put.

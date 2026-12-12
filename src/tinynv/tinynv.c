@@ -17,6 +17,7 @@
 #include "mmu.h"
 #include "nv_regs.h"
 #include "fw_layout.h"
+#include "vk.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1566,4 +1567,194 @@ const char *tinynv_status_str(tinynv_status_t s) {
     case TINYNV_ERR_NOT_READY: return "not ready";
   }
   return "unknown";
+}
+
+/* --- Public Vulkan hardware primitives API ------------------------------------------------------ */
+
+tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
+  if (!d || !out) return TINYNV_ERR_INVALID;
+  if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
+  if (booted(d)) return TINYNV_ERR_DRIVER;
+  memset(out, 0, sizeof(*out));
+  pthread_mutex_lock(&g_lock);
+  const tinynv_dev_t *dev = &d->gpu.dev;
+  const tinynv_gsp_t *gsp = &d->gpu.gsp;
+  out->architecture = dev->architecture;
+  out->implementation = dev->implementation;
+  out->chipset = (dev->architecture << 4) | (dev->implementation & 0xfu);
+  if (d->pci.cfg_read) {
+    uint32_t id = d->pci.cfg_read(&d->pci, 0x00, 4);
+    uint32_t rev = d->pci.cfg_read(&d->pci, 0x08, 4);
+    out->pci_vendor_id = (uint16_t)(id & 0xffffu);
+    out->pci_device_id = (uint16_t)((id >> 16) & 0xffffu);
+    out->pci_revision_id = (uint8_t)(rev & 0xffu);
+  }
+  snprintf(out->chip_name, sizeof(out->chip_name), "%s", dev->chip_name);
+  out->class_gpfifo = dev->class_gpfifo;
+  out->class_3d = dev->class_3d;
+  out->class_compute = dev->class_compute;
+  out->class_dma_copy = dev->class_dma_copy;
+  out->class_2d = dev->class_2d;
+  out->class_i2m = dev->class_i2m;
+  out->gpc_count = gsp->max_gpcs;
+  out->tpc_count = gsp->max_gpcs * gsp->max_tpc_per_gpc;
+  out->mp_per_tpc = gsp->max_sm_per_tpc;
+  out->max_warps_per_sm = gsp->max_warps_per_sm;
+  out->sm_version = gsp->sm_version;
+  out->vram_total_bytes = dev->vram_size;
+  out->va_start = TINYNV_VK_VA_START;
+  out->va_end = TINYNV_VK_VA_END;
+  out->max_push = TINYNV_VK_RING_ENTRIES - 4u;
+  pthread_mutex_unlock(&g_lock);
+  uint64_t free_b = 0, total_b = 0;
+  if (tinynv_mem_info(d, &free_b, &total_b) == TINYNV_OK) {
+    out->vram_free_bytes = free_b;
+    if (total_b) out->vram_total_bytes = total_b;
+  }
+  return TINYNV_OK;
+}
+
+uint64_t tinynv_vk_ptimer_ns(tinynv_device_t d) {
+  if (!d || !d->has_pci || booted(d)) return 0;
+  pthread_mutex_lock(&g_lock);
+  uint64_t ns = tinynv_dev_ptimer_ns(&d->gpu.dev);
+  pthread_mutex_unlock(&g_lock);
+  return ns;
+}
+
+tinynv_status_t tinynv_vk_vm_open(tinynv_device_t d, tinynv_vk_vm_handle_t *out) {
+  if (!d || !out) return TINYNV_ERR_INVALID;
+  if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
+  if (booted(d)) return TINYNV_ERR_DRIVER;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_create(&d->gpu, out);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+void tinynv_vk_vm_close(tinynv_vk_vm_handle_t vm) {
+  if (!vm) return;
+  pthread_mutex_lock(&g_lock);
+  tinynv_vk_vm_destroy(vm);
+  pthread_mutex_unlock(&g_lock);
+}
+
+tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, size_t *bytes_out,
+                                     uint32_t *slots_out) {
+  if (!vm) return TINYNV_ERR_INVALID;
+  if (cpu_out) *cpu_out = vm->sem_cpu;
+  if (bytes_out) *bytes_out = TINYNV_VK_SEM_PAGE_BYTES;
+  if (slots_out) *slots_out = TINYNV_VK_SEM_SLOTS;
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t align,
+                                    tinynv_vk_bo_handle_t *out) {
+  if (!d || !size || !out) return TINYNV_ERR_INVALID;
+  if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
+  if (booted(d)) return TINYNV_ERR_DRIVER;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_bo_alloc(&d->gpu, size, align, out);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_OOM : TINYNV_OK;
+}
+
+void tinynv_vk_vram_free(tinynv_vk_bo_handle_t bo) {
+  if (!bo) return;
+  pthread_mutex_lock(&g_lock);
+  tinynv_vk_bo_free(bo);
+  pthread_mutex_unlock(&g_lock);
+}
+
+tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                   tinynv_vk_bo_handle_t bo, uint64_t bo_offset, uint8_t pte_kind) {
+  if (!vm || !bo) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_map_bo_internal(vm, va, size, bo, bo_offset, pte_kind);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_vm_map_sysmem(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                       const uint64_t *iova_pages_4k, size_t npages,
+                                       uint8_t pte_kind) {
+  if (!vm || !iova_pages_4k) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_map_sysmem_internal(vm, va, size, iova_pages_4k, npages, pte_kind);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_vm_map_sparse(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size) {
+  if (!vm) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_map_sparse_internal(vm, va, size);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_vm_unmap(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size) {
+  if (!vm) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_unmap_internal(vm, va, size);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_mask,
+                                   tinynv_vk_chan_handle_t *out) {
+  if (!vm || !out) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_chan_create(vm, engine_mask, out);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
+}
+
+void tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan) {
+  if (!chan) return;
+  pthread_mutex_lock(&g_lock);
+  tinynv_vk_chan_destroy(chan);
+  pthread_mutex_unlock(&g_lock);
+}
+
+tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
+                                    uint32_t *slot_out) {
+  if (!vm || !slot_out) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_sem_alloc(vm, initial_val, slot_out);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_OOM : TINYNV_OK;
+}
+
+void tinynv_vk_sem_destroy(tinynv_vk_vm_handle_t vm, uint32_t slot) {
+  if (!vm) return;
+  pthread_mutex_lock(&g_lock);
+  tinynv_vk_vm_sem_free(vm, slot);
+  pthread_mutex_unlock(&g_lock);
+}
+
+uint64_t tinynv_vk_sem_read(tinynv_vk_vm_handle_t vm, uint32_t slot) {
+  return tinynv_vk_vm_sem_read(vm, slot);
+}
+
+void tinynv_vk_sem_write(tinynv_vk_vm_handle_t vm, uint32_t slot, uint64_t val) {
+  tinynv_vk_vm_sem_write(vm, slot, val);
+}
+
+tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                const tinynv_vk_sem_op_t *signals, uint32_t nsignals) {
+  if (!chan) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_chan_submit_internal(chan, waits, nwaits, pushes, npushes, signals, nsignals);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_LAUNCH : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms) {
+  if (!chan) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_chan_sync_internal(chan, timeout_ms);
+  pthread_mutex_unlock(&g_lock);
+  return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }

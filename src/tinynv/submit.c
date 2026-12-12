@@ -286,6 +286,12 @@ uint64_t tinynv_ring_entry(uint64_t cmdbuf_va, uint32_t dwords) {
   return cmdbuf_va | ((uint64_t)dwords << 42) | (1ull << 41);
 }
 
+uint64_t tinynv_ring_entry_flags(uint64_t cmdbuf_va, uint32_t dwords, int no_prefetch) {
+  uint64_t entry = tinynv_ring_entry(cmdbuf_va, dwords);
+  if (no_prefetch) entry |= (1ull << 63); /* NVC56F_GP_ENTRY1_SYNC_WAIT */
+  return entry;
+}
+
 // Where the ring actually stands: what the driver has published, and what the engine has consumed. Worth reading only
 // when something has gone wrong, and then worth a great deal - "the work was never picked up" has three quite different
 // causes and these two numbers separate them. If put has not moved, the submission never happened. If put has moved and

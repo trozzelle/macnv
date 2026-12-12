@@ -232,6 +232,82 @@ int tinynv_throttle_str(unsigned mask, const char** out, int max);
 
 const char* tinynv_status_str(tinynv_status_t);
 
+// Vulkan hardware primitives (isolated per-client VMs, shared 64-bit semaphore page,
+// multi-engine GSP-RM channels, VRAM BOs, and raw GPFIFO pushbuffer submission).
+#define TINYNV_VK_ENGINE_COPY    (1u << 0)
+#define TINYNV_VK_ENGINE_2D      (1u << 1)
+#define TINYNV_VK_ENGINE_3D      (1u << 2)
+#define TINYNV_VK_ENGINE_M2MF    (1u << 3)
+#define TINYNV_VK_ENGINE_COMPUTE (1u << 4)
+#define TINYNV_VK_ENGINE_ALL                                                                       \
+  (TINYNV_VK_ENGINE_COPY | TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_M2MF |     \
+   TINYNV_VK_ENGINE_COMPUTE)
+
+#define TINYNV_VK_PUSH_NO_PREFETCH (1u << 0)
+
+typedef struct tinynv_vk_vm *tinynv_vk_vm_handle_t;
+typedef struct tinynv_vk_bo *tinynv_vk_bo_handle_t;
+typedef struct tinynv_vk_chan *tinynv_vk_chan_handle_t;
+
+typedef struct {
+  uint32_t architecture, implementation, chipset;
+  uint16_t pci_vendor_id, pci_device_id;
+  uint8_t pci_revision_id;
+  char chip_name[16];
+  uint32_t class_gpfifo, class_3d, class_compute, class_dma_copy, class_2d, class_i2m;
+  uint32_t gpc_count, tpc_count, mp_per_tpc, max_warps_per_sm, sm_version;
+  uint64_t vram_total_bytes, vram_free_bytes;
+  uint64_t va_start, va_end;
+  uint32_t max_push;
+} tinynv_vk_info_t;
+
+typedef struct {
+  uint32_t sem_slot;
+  uint32_t reserved;
+  uint64_t value;
+} tinynv_vk_sem_op_t;
+
+typedef struct {
+  uint64_t va;
+  uint32_t size_bytes;
+  uint32_t flags;
+} tinynv_vk_push_t;
+
+tinynv_status_t tinynv_vk_get_info(tinynv_device_t, tinynv_vk_info_t *out);
+uint64_t tinynv_vk_ptimer_ns(tinynv_device_t);
+
+tinynv_status_t tinynv_vk_vm_open(tinynv_device_t, tinynv_vk_vm_handle_t *out);
+void tinynv_vk_vm_close(tinynv_vk_vm_handle_t vm);
+tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, size_t *bytes_out,
+                                     uint32_t *slots_out);
+
+tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t, uint64_t size, uint64_t align,
+                                    tinynv_vk_bo_handle_t *out);
+void tinynv_vk_vram_free(tinynv_vk_bo_handle_t bo);
+
+tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                   tinynv_vk_bo_handle_t bo, uint64_t bo_offset, uint8_t pte_kind);
+tinynv_status_t tinynv_vk_vm_map_sysmem(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
+                                       const uint64_t *iova_pages_4k, size_t npages,
+                                       uint8_t pte_kind);
+tinynv_status_t tinynv_vk_vm_map_sparse(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
+tinynv_status_t tinynv_vk_vm_unmap(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
+
+tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_mask,
+                                   tinynv_vk_chan_handle_t *out);
+void tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan);
+
+tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
+                                    uint32_t *slot_out);
+void tinynv_vk_sem_destroy(tinynv_vk_vm_handle_t vm, uint32_t slot);
+uint64_t tinynv_vk_sem_read(tinynv_vk_vm_handle_t vm, uint32_t slot);
+void tinynv_vk_sem_write(tinynv_vk_vm_handle_t vm, uint32_t slot, uint64_t val);
+
+tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
+                                uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
+tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

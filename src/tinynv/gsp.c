@@ -598,6 +598,50 @@ int tinynv_gsp_rm_free_as(tinynv_gpu_t *g, uint32_t client, uint32_t parent, uin
   return 0;
 }
 
+int tinynv_gsp_set_page_directory(tinynv_gpu_t *g, uint32_t client, uint32_t device,
+                                  uint32_t vaspace, uint64_t root_page_table) {
+  tinynv_set_page_directory_t pd;
+  memset(&pd, 0, sizeof(pd));
+  pd.hClient = client;
+  pd.hDevice = device;
+  pd.pasid = 0xffffffffu;
+  pd.params.physAddress = root_page_table;
+  pd.params.numEntries = g->mm.pte_cnt[0];
+  pd.params.flags = 0x8u; /* every channel in the VASpace */
+  pd.params.hVASpace = vaspace;
+  pd.params.subDeviceId = 1;
+  pd.params.pasid = 0xffffffffu;
+  return rpc_call(g, TINYNV_MSG_FUNCTION_SET_PAGE_DIRECTORY, &pd, sizeof(pd), NULL, 0,
+                  "setting Vulkan VM page directory");
+}
+
+int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevice, uint32_t channel,
+                             const uint64_t *vas, const uint64_t *paddrs, const uint64_t *sizes,
+                             int n, int by_phys) {
+  tinynv_promote_ctx_t *prom = calloc(1, sizeof(*prom));
+  if (!prom) return tinynv_fail("out of memory for Vulkan context promotion");
+  prom->engineType = 1;
+  prom->hChanClient = client;
+  prom->hObject = channel;
+  prom->entryCount = (uint32_t)n;
+  for (int i = 0; i < n; i++) {
+    prom->promoteEntry[i].bufferId = (uint16_t)i;
+    prom->promoteEntry[i].gpuVirtAddr = by_phys ? 0 : vas[i];
+    prom->promoteEntry[i].bInitialize = (uint8_t)by_phys;
+    prom->promoteEntry[i].gpuPhysAddr = by_phys ? paddrs[i] : 0;
+    prom->promoteEntry[i].size = by_phys ? sizes[i] : 0;
+    prom->promoteEntry[i].physAttr = by_phys ? 4 : 0;
+    prom->promoteEntry[i].bNonmapped = (uint8_t)by_phys;
+  }
+  int rc = rm_control_as(g, client, subdevice, TINYNV_CTRL_CMD_GPU_PROMOTE_CTX, prom, sizeof(*prom));
+  free(prom);
+  if (rc) return -1;
+  if (g->gsp.last_ctrl_status)
+    return tinynv_fail("GSP-RM promote_ctx(%s) failed with status %#x",
+                       by_phys ? "phys" : "virt", g->gsp.last_ctrl_status);
+  return 0;
+}
+
 // A field is valid when its timestamp is neither zero (not reported here) nor an odd sequence in the high range (a
 // write in progress). Straight from RUSD_SEQ_DATA_VALID in the vendored header.
 static int rusd_seq_ok(uint64_t seq) {
