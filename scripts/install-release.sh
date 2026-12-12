@@ -253,6 +253,7 @@ return_carried() {
   return "$_rc"
 }
 cleanup() {
+  trap '' INT TERM HUP
   if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR"
   fi
@@ -272,6 +273,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -335,9 +337,9 @@ if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
     if [ -e "${BACKUP_DIR}/${_rel}" ] || [ -L "${BACKUP_DIR}/${_rel}" ]; then
       mkdir -p "$(dirname "${STAGE_DIR}/${_rel}")" ||
         die "failed to prepare ${_rel} in the new installation; keeping the previous installation"
+      CARRIED="${CARRIED} ${_rel}"
       mv "${BACKUP_DIR}/${_rel}" "${STAGE_DIR}/${_rel}" ||
         die "failed to carry ${_rel} into the new installation; keeping the previous installation"
-      CARRIED="${CARRIED} ${_rel}"
     fi
   done
 fi

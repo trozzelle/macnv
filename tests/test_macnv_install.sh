@@ -328,6 +328,31 @@ if [[ "$(id -u)" -ne 0 ]]; then
     fail "failed upgrade left a backup or staging directory behind"
   fi
 fi
+# A signal arriving immediately after carrying user state (and a second signal during cleanup)
+# must still restore the previous installation intact with no leftover staging directories.
+sig_before="$(tree_digest "$REL_PREFIX")"
+SIG_BIN="$TMP_ROOT/sig_bin"
+mkdir -p "$SIG_BIN"
+cat > "$SIG_BIN/mv" <<'MVEOF'
+#!/bin/sh
+/bin/mv "$@"
+rc=$?
+case "${1:-}" in
+  *.bak.*/apps) kill -TERM "$PPID" 2>/dev/null || true ;;
+  *.tmp.*/apps) kill -TERM "$PPID" 2>/dev/null || true ;;
+esac
+exit "$rc"
+MVEOF
+chmod +x "$SIG_BIN/mv"
+if PATH="$SIG_BIN:$PATH" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --no-symlink --no-register >/dev/null 2>&1; then
+  fail "install-release.sh should exit non-zero on SIGTERM during upgrade carry"
+fi
+[[ "$(tree_digest "$REL_PREFIX")" == "$sig_before" ]] ||
+  fail "SIGTERM during upgrade carry/cleanup must restore the previous installation intact"
+if ls -d "$REL_PREFIX".bak.* "$REL_PREFIX".tmp.* >/dev/null 2>&1; then
+  fail "SIGTERM during upgrade left a backup or staging directory behind"
+fi
 
 # The installer never replaces a directory that is not a macnv installation: an arbitrary
 # directory, a source checkout reached through a stale MACNV_HOME, or the home directory.
