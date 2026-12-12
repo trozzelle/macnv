@@ -84,8 +84,8 @@ includedir=${prefix}/include
 Name: macnv-wire
 Description: macnv Wire v3
 Version: 3
-Libs: -L${libdir} -lmacnv_wire
-Cflags: -I${includedir}
+Libs: -L"${libdir}" -lmacnv_wire
+Cflags: -I"${includedir}"
 PC
 } >"$build/pkgconfig/macnv-wire.pc"
 common=(-Dplatforms= -Dgallium-drivers= -Dglx=disabled -Degl=disabled -Dgles1=disabled

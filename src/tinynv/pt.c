@@ -709,12 +709,8 @@ int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint
                             uint8_t pte_kind, int allow_overwrite, tinynv_pt_budget_t *budget) {
   int rc = check_range(mm, vaddr, size, "mapping");
   if (rc) return rc;
-  // Pitch and the generic kind only. Every other kind is either compressible, which needs comptag lines this driver
-  // never sets up, or does not fit the field at all: the third generation's KIND is four bits, so 0x16 would be
-  // written as 0x6 and quietly mean something else.
-  if (pte_kind != TINYNV_PTE_KIND_PITCH && pte_kind != TINYNV_PTE_KIND_GENERIC)
-    return tinynv_fail("page kind %#x is not supported (only pitch %#x and generic %#x)", pte_kind,
-                       TINYNV_PTE_KIND_PITCH, TINYNV_PTE_KIND_GENERIC), TINYNV_MM_EINVAL;
+  if (!tinynv_pte_kind_valid(mm->dev->mmu_ver, pte_kind))
+    return tinynv_fail("unsupported page kind %#x for MMU v%d", pte_kind, mm->dev->mmu_ver), TINYNV_MM_EINVAL;
   uint64_t total = 0;
   for (int i = 0; i < npaddrs; i++) {
     if (!paddrs[i].size || (paddrs[i].paddr & (PAGE - 1)) || (paddrs[i].size & (PAGE - 1)))

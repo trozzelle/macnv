@@ -4,6 +4,7 @@
  * vulkaninfo and the clean shutdown check.
  */
 #include "macnv/cuda_driver.h"
+#include "macnv/wire.h"
 
 #include <vulkan/vulkan.h>
 
@@ -15,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FAIL(...)                                                                                  \
@@ -36,7 +40,9 @@ enum {
 	WORDS = 4096,
 	COMPUTE_BYTES = WORDS * sizeof(uint32_t),
 	SIDE = 128,
-	STAGING_BYTES = COMPUTE_BYTES + SIDE * SIDE * 4,
+	DEPTH_OFFSET = COMPUTE_BYTES + SIDE * SIDE * 4,
+	STENCIL_OFFSET = DEPTH_OFFSET + SIDE * SIDE * 4,
+	STAGING_BYTES = STENCIL_OFFSET + SIDE * SIDE,
 };
 #define WAIT_NS UINT64_C(10000000000)
 
@@ -60,9 +66,95 @@ struct test {
 	VkImage image;
 	VkDeviceMemory image_memory;
 	VkImageView view;
+	VkImage depth;
+	VkDeviceMemory depth_memory;
+	VkImageView depth_view;
 	VkRenderPass pass;
 	VkFramebuffer framebuffer;
 };
+
+static void external_queries(VkPhysicalDevice physical)
+{
+	const VkExternalMemoryHandleTypeFlagBits types[] = {
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+	for (unsigned i = 0; i < 2; i++) {
+		VkPhysicalDeviceExternalBufferInfo buffer = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+			.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			.handleType = types[i]};
+		VkExternalBufferProperties props = {
+			.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+		vkGetPhysicalDeviceExternalBufferProperties(physical, &buffer, &props);
+		if (props.externalMemoryProperties.externalMemoryFeatures != 0)
+			FAIL("unsupported external buffer features for %#x", types[i]);
+		VkPhysicalDeviceExternalImageFormatInfo ext = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+			.handleType = types[i]};
+		VkPhysicalDeviceImageFormatInfo2 image = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+			.format = VK_FORMAT_R8G8B8A8_UNORM,
+			.type = VK_IMAGE_TYPE_2D,
+			.tiling = VK_IMAGE_TILING_LINEAR,
+			.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+		VkImageFormatProperties2 out = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+		CHECK(vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &out));
+		image.pNext = &ext;
+		if (vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &out) !=
+		    VK_ERROR_FORMAT_NOT_SUPPORTED)
+			FAIL("unsupported external image handle %#x", types[i]);
+	}
+	puts("[PASS] external memory: no FD or DMA-BUF buffer/image support");
+}
+
+/* Before CUDA starts there is exactly one connection to the test daemon. Shut
+ * down only our client endpoint; the daemon remains available for reconnect. */
+static void disconnect_devices(VkDevice first, VkDevice second)
+{
+	VkFence fence;
+	VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	CHECK(vkCreateFence(first, &fi, NULL, &fence));
+	VkSemaphore sem;
+	VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+	                                  .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+	VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+	                            .pNext = &type};
+	CHECK(vkCreateSemaphore(second, &si, NULL, &sem));
+	uint64_t value;
+	CHECK(vkGetSemaphoreCounterValue(second, sem, &value));
+	if (vkGetFenceStatus(first, fence) != VK_NOT_READY)
+		FAIL("new fence not pending");
+	const char *path = getenv("MACNV_SOCKET");
+	if (!path || !path[0])
+		path = MACNV_DEFAULT_SOCK_PATH;
+	int socket_fd = -1;
+	int limit = getdtablesize();
+	for (int fd = 0; fd < limit; fd++) {
+		struct sockaddr_un peer = {0};
+		socklen_t len = sizeof(peer);
+		if (getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
+		    peer.sun_family == AF_UNIX &&
+		    strncmp(peer.sun_path, path, sizeof(peer.sun_path)) == 0) {
+			if (socket_fd != -1)
+				FAIL("logical devices did not share a transport");
+			socket_fd = fd;
+		}
+	}
+	if (socket_fd < 0 || shutdown(socket_fd, SHUT_RDWR))
+		FAIL("disconnecting NVK test transport");
+	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	for (;;) {
+		VkResult f = vkGetFenceStatus(first, fence);
+		VkResult s = vkGetSemaphoreCounterValue(second, sem, &value);
+		if (f == VK_ERROR_DEVICE_LOST && s == VK_ERROR_DEVICE_LOST)
+			break;
+		if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start > 1000000000)
+			FAIL("stale mapped-page polls after disconnect: fence=%d counter=%d", f, s);
+	}
+	vkDestroyFence(first, fence, NULL);
+	vkDestroySemaphore(second, sem, NULL);
+}
 
 static void init_device(struct test *t)
 {
@@ -89,6 +181,7 @@ static void init_device(struct test *t)
 	if (driver.driverID != VK_DRIVER_ID_MESA_NVK || p->vendorID != 0x10de ||
 	    p->deviceID != 0x2204 || p->apiVersion < VK_API_VERSION_1_4)
 		FAIL("expected NVK Vulkan 1.4 on RTX 3090 (10de:2204)");
+	external_queries(physical);
 	vkGetPhysicalDeviceMemoryProperties(physical, &t->memory);
 	for (uint32_t i = 0; i < t->memory.memoryTypeCount; i++) {
 		const VkMemoryPropertyFlags flags = t->memory.memoryTypes[i].propertyFlags;
@@ -102,7 +195,8 @@ static void init_device(struct test *t)
 	if (!families)
 		FAIL("allocating queue family properties");
 	vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families);
-	const VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+	const VkQueueFlags required =
+		VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
 	uint32_t family = 0;
 	while (family < count && (families[family].queueFlags & required) != required)
 		family++;
@@ -118,11 +212,28 @@ static void init_device(struct test *t)
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
 		.timelineSemaphore = VK_TRUE};
+	VkPhysicalDeviceFeatures features = {.sparseBinding = VK_TRUE};
 	VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+	                             .pEnabledFeatures = &features,
 	                             .pNext = &timeline,
 	                             .queueCreateInfoCount = 1,
 	                             .pQueueCreateInfos = &queue};
+	for (int i = 0; i < 6; i++) {
+		VkDevice cycle;
+		CHECK(vkCreateDevice(physical, &device, NULL, &cycle));
+		CHECK(vkDeviceWaitIdle(cycle));
+		vkDestroyDevice(cycle, NULL);
+	}
+	puts("[PASS] six sequential device create/idle/destroy cycles");
 	CHECK(vkCreateDevice(physical, &device, NULL, &t->device));
+	VkDevice other;
+	CHECK(vkCreateDevice(physical, &device, NULL, &other));
+	CHECK(vkDeviceWaitIdle(other));
+	disconnect_devices(t->device, other);
+	vkDestroyDevice(t->device, NULL);
+	CHECK(vkCreateDevice(physical, &device, NULL, &t->device));
+	vkDestroyDevice(other, NULL);
+	puts("[PASS] shared connection loss reached both fence and counter polls; reconnected");
 	vkGetDeviceQueue(t->device, family, 0, &t->queue);
 	VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 	                                .queueFamilyIndex = family};
@@ -265,6 +376,119 @@ static void record_compute(struct test *t)
 	vkCmdCopyBuffer(t->cmd, t->storage.handle, t->staging.handle, 1, &copy);
 }
 
+static uint64_t free_vram(void)
+{
+	struct macnv_vk_info_resp info;
+	CHECK(macnv_wire_vk_info(getenv("MACNV_SOCKET"), &info));
+	return info.vram_free_bytes;
+}
+
+struct event_gate {
+	VkDevice device;
+	VkEvent event;
+};
+
+static void *release_event(void *arg)
+{
+	struct event_gate *gate = arg;
+	/* Keep the GPU blocked until the idle or fence wait is underway. */
+	usleep(20000);
+	CHECK(vkSetEvent(gate->device, gate->event));
+	return NULL;
+}
+
+static void sparse_idle(const struct test *t)
+{
+	VkDevice dev = t->device;
+	VkBuffer buffer;
+	VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                           .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+	                           .size = 8u << 20,
+	                           .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+	CHECK(vkCreateBuffer(dev, &info, NULL, &buffer));
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(dev, buffer, &req);
+	VkDeviceMemory memory = allocate(t, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	struct event_gate gate = {.device = dev};
+	VkEventCreateInfo event = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+	CHECK(vkCreateEvent(dev, &event, NULL, &gate.event));
+	VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	CHECK(vkBeginCommandBuffer(t->cmd, &begin));
+	vkCmdWaitEvents(t->cmd, 1, &gate.event, VK_PIPELINE_STAGE_HOST_BIT,
+	                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
+	CHECK(vkEndCommandBuffer(t->cmd));
+	VkSemaphore sem;
+	VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+	CHECK(vkCreateSemaphore(dev, &si, NULL, &sem));
+	VkFence fence;
+	VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	CHECK(vkCreateFence(dev, &fi, NULL, &fence));
+	VkSubmitInfo submit_info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                            .commandBufferCount = 1,
+	                            .pCommandBuffers = &t->cmd,
+	                            .signalSemaphoreCount = 1,
+	                            .pSignalSemaphores = &sem};
+	VkSparseMemoryBind range = {.size = req.size, .memory = memory};
+	VkSparseBufferMemoryBindInfo bind = {.buffer = buffer, .bindCount = 1, .pBinds = &range};
+	VkBindSparseInfo sparse = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+	                           .waitSemaphoreCount = 1,
+	                           .pWaitSemaphores = &sem,
+	                           .bufferBindCount = 1,
+	                           .pBufferBinds = &bind};
+	for (int i = 0; i < 3; i++) {
+		/* Bind, rebind and finally unbind. No additional bind follows the free. */
+		if (i == 2)
+			range.memory = VK_NULL_HANDLE;
+		CHECK(vkResetEvent(dev, gate.event));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(t->queue, 1, &submit_info, VK_NULL_HANDLE));
+		CHECK(vkQueueBindSparse(t->queue, 1, &sparse, fence));
+		if (vkGetFenceStatus(dev, fence) != VK_NOT_READY)
+			FAIL("sparse bind completed with GPU gate closed");
+		pthread_t worker;
+		CHECK(pthread_create(&worker, NULL, release_event, &gate));
+		if (i == 0)
+			CHECK(vkQueueWaitIdle(t->queue));
+		else if (i == 1)
+			CHECK(vkDeviceWaitIdle(dev));
+		else
+			CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		CHECK(vkGetFenceStatus(dev, fence));
+		CHECK(pthread_join(worker, NULL));
+	}
+	uint64_t before = free_vram();
+	vkFreeMemory(dev, memory, NULL);
+	if (free_vram() < before + req.size)
+		FAIL("sparse BO still pinned after unbind fence and free");
+	CHECK(vkResetCommandPool(dev, t->pool, 0));
+	vkDestroyFence(dev, fence, NULL);
+	vkDestroySemaphore(dev, sem, NULL);
+	vkDestroyEvent(dev, gate.event, NULL);
+	vkDestroyBuffer(dev, buffer, NULL);
+	puts("[PASS] queue/device idle waited for delayed binds; unbind reclaimed 8 MiB");
+}
+
+static void depth_image(const struct test *t, uint32_t size, VkImage *image, VkDeviceMemory *memory)
+{
+	VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+	                          .imageType = VK_IMAGE_TYPE_2D,
+	                          .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+	                          .extent = {size, size, 1},
+	                          .mipLevels = 1,
+	                          .arrayLayers = 1,
+	                          .samples = VK_SAMPLE_COUNT_1_BIT,
+	                          .tiling = VK_IMAGE_TILING_OPTIMAL,
+	                          .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+	                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+	CHECK(vkCreateImage(t->device, &info, NULL, image));
+	VkMemoryRequirements req;
+	vkGetImageMemoryRequirements(t->device, *image, &req);
+	*memory = allocate(t, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	CHECK(vkBindImageMemory(t->device, *image, *memory, 0));
+	if (size == 1)
+		printf("[PASS] 1x1 D32_SFLOAT_S8_UINT bound exact %" PRIu64 " bytes\n", req.size);
+}
+
 static void make_target(struct test *t)
 {
 	VkDevice dev = t->device;
@@ -293,6 +517,11 @@ static void make_target(struct test *t)
 	                                                   .levelCount = 1,
 	                                                   .layerCount = 1}};
 	CHECK(vkCreateImageView(dev, &view, NULL, &t->view));
+	depth_image(t, SIDE, &t->depth, &t->depth_memory);
+	view.image = t->depth;
+	view.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+	view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	CHECK(vkCreateImageView(dev, &view, NULL, &t->depth_view));
 	VkAttachmentDescription color = {.format = image.format,
 	                                 .samples = image.samples,
 	                                 .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -301,29 +530,40 @@ static void make_target(struct test *t)
 	                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 	                                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 	                                 .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+	VkAttachmentDescription attachments[] = {color, color};
+	attachments[1].format = view.format;
+	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkAttachmentReference depth = {.attachment = 1,
+	                               .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
 	VkAttachmentReference ref = {.attachment = 0,
 	                             .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
 	VkSubpassDescription subpass = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+	                                .pDepthStencilAttachment = &depth,
 	                                .colorAttachmentCount = 1,
 	                                .pColorAttachments = &ref};
 	VkSubpassDependency dep = {.srcSubpass = 0,
 	                           .dstSubpass = VK_SUBPASS_EXTERNAL,
-	                           .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                           .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+	                                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+	                                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 	                           .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-	                           .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	                           .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+	                                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 	                           .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
 	VkRenderPassCreateInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-	                               .attachmentCount = 1,
-	                               .pAttachments = &color,
+	                               .attachmentCount = 2,
+	                               .pAttachments = attachments,
 	                               .subpassCount = 1,
 	                               .pSubpasses = &subpass,
 	                               .dependencyCount = 1,
 	                               .pDependencies = &dep};
 	CHECK(vkCreateRenderPass(dev, &pass, NULL, &t->pass));
+	VkImageView views[] = {t->view, t->depth_view};
 	VkFramebufferCreateInfo fb = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 	                              .renderPass = t->pass,
-	                              .attachmentCount = 1,
-	                              .pAttachments = &t->view,
+	                              .attachmentCount = 2,
+	                              .pAttachments = views,
 	                              .width = SIDE,
 	                              .height = SIDE,
 	                              .layers = 1};
@@ -333,6 +573,18 @@ static void make_target(struct test *t)
 static void record_triangle(struct test *t)
 {
 	make_target(t);
+	VkStencilOpState stencil = {.passOp = VK_STENCIL_OP_REPLACE,
+	                            .compareOp = VK_COMPARE_OP_ALWAYS,
+	                            .reference = 23,
+	                            .writeMask = 0xff};
+	VkPipelineDepthStencilStateCreateInfo depth = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+		.depthTestEnable = VK_TRUE,
+		.depthWriteEnable = VK_TRUE,
+		.depthCompareOp = VK_COMPARE_OP_LESS,
+		.stencilTestEnable = VK_TRUE,
+		.front = stencil,
+		.back = stencil};
 	VkDevice dev = t->device;
 	VkPipelineShaderStageCreateInfo stages[] = {
 		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -383,6 +635,7 @@ static void record_triangle(struct test *t)
 		.pViewportState = &vp,
 		.pRasterizationState = &raster,
 		.pMultisampleState = &samples,
+		.pDepthStencilState = &depth,
 		.pColorBlendState = &blend,
 		.layout = t->graphics_layout,
 		.renderPass = t->pass};
@@ -390,14 +643,19 @@ static void record_triangle(struct test *t)
 	vkDestroyShaderModule(dev, stages[0].module, NULL);
 	vkDestroyShaderModule(dev, stages[1].module, NULL);
 
-	VkClearValue blue = {.color.float32 = {0, 0, 1, 1}};
+	VkClearValue clear[] = {{.color.float32 = {0, 0, 1, 1}}, {.depthStencil = {1, 42}}};
 	VkRenderPassBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
 	                               .renderPass = t->pass,
 	                               .framebuffer = t->framebuffer,
 	                               .renderArea = area,
-	                               .clearValueCount = 1,
-	                               .pClearValues = &blue};
+	                               .clearValueCount = 2,
+	                               .pClearValues = clear};
 	vkCmdBeginRenderPass(t->cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+	/* Depth zero rejects the right half of the triangle (also at zero). */
+	VkClearAttachment reject = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+	                            .clearValue.depthStencil = {0, 0}};
+	VkClearRect right = {.rect = {{SIDE / 2, 0}, {SIDE / 2, SIDE}}, .layerCount = 1};
+	vkCmdClearAttachments(t->cmd, 1, &reject, 1, &right);
 	vkCmdBindPipeline(t->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->graphics);
 	vkCmdDraw(t->cmd, 3, 1, 0, 0);
 	vkCmdEndRenderPass(t->cmd);
@@ -406,6 +664,14 @@ static void record_triangle(struct test *t)
 		.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
 		.imageExtent = {SIDE, SIDE, 1}};
 	vkCmdCopyImageToBuffer(t->cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	                       t->staging.handle, 1, &copy);
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	copy.bufferOffset = DEPTH_OFFSET;
+	vkCmdCopyImageToBuffer(t->cmd, t->depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	                       t->staging.handle, 1, &copy);
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+	copy.bufferOffset = STENCIL_OFFSET;
+	vkCmdCopyImageToBuffer(t->cmd, t->depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 	                       t->staging.handle, 1, &copy);
 }
 
@@ -535,14 +801,21 @@ static void verify(const uint32_t *words)
 		for (int x = 0; x < SIDE; x++) {
 			bool inside = y >= 16 && abs(2 * x + 1 - SIDE) + y < 112;
 			const uint8_t *pixel = pixels + 4 * (y * SIDE + x);
+			inside = inside && x < SIDE / 2;
+			uint32_t depth = words[DEPTH_OFFSET / 4 + y * SIDE + x];
+			uint8_t stencil = ((const uint8_t *)words)[STENCIL_OFFSET + y * SIDE + x];
+			if (depth != (inside || x >= SIDE / 2 ? 0u : 0x3f800000u) ||
+			    stencil != (inside ? 23 : 42))
+				FAIL("D32/S8 (%d,%d): depth %#x, stencil %u", x, y, depth, stencil);
 			if (memcmp(pixel, inside ? red : blue, 4) != 0)
 				FAIL("RGBA8 (%d,%d): got (%u,%u,%u,%u), expected %s", x, y,
 				     pixel[0], pixel[1], pixel[2], pixel[3],
 				     inside ? "red" : "blue");
 		}
 	}
-	printf("[PASS] graphics: all %dx%d optimal-tiled RGBA8 triangle and clear pixels\n", SIDE,
-	       SIDE);
+	printf("[PASS] graphics: all %dx%d optimal RGBA8 and D32/S8 clear and depth-tested "
+	       "pixels\n",
+	       SIDE, SIDE);
 }
 
 static void destroy(const struct test *t)
@@ -554,6 +827,9 @@ static void destroy(const struct test *t)
 	vkDestroyFramebuffer(dev, t->framebuffer, NULL);
 	vkDestroyRenderPass(dev, t->pass, NULL);
 	vkDestroyImageView(dev, t->view, NULL);
+	vkDestroyImageView(dev, t->depth_view, NULL);
+	vkDestroyImage(dev, t->depth, NULL);
+	vkFreeMemory(dev, t->depth_memory, NULL);
 	/* Release memory first: the tiled alias must pin the BO until its VA is gone. */
 	vkFreeMemory(dev, t->image_memory, NULL);
 	vkDestroyImage(dev, t->image, NULL);
@@ -576,6 +852,12 @@ int main(void)
 	alarm(60);
 	struct test t = {0};
 	init_device(&t);
+	sparse_idle(&t);
+	VkImage tiny;
+	VkDeviceMemory memory;
+	depth_image(&t, 1, &tiny, &memory);
+	vkDestroyImage(t.device, tiny, NULL);
+	vkFreeMemory(t.device, memory, NULL);
 	t.staging = make_buffer(&t, STAGING_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 	                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
 	                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);

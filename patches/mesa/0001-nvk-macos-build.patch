@@ -272,10 +272,33 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_dev
           /* If it's a dedicated alloc and it's not modifiers or shared, then
            * it's marked for compression and larger pages, so we set the pinned
            * bit and up the alignment.
+diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
+--- a/src/nouveau/vulkan/nvk_buffer.c
++++ b/src/nouveau/vulkan/nvk_buffer.c
+@@ -231,7 +231,8 @@
+     * Even when we do support it, doing sparse on external memory sounds
+     * sketchy.  Also, just disallowing flags is the safe option.
+     */
+-   if (pExternalBufferInfo->flags)
++   VK_FROM_HANDLE(nvk_physical_device, pdev, physicalDevice);
++   if (pExternalBufferInfo->flags || !pdev->nvkmd->kmd_info.has_dma_buf)
+       goto unsupported;
+
+    switch (pExternalBufferInfo->handleType) {
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
 --- a/src/nouveau/vulkan/nvk_image.c
 +++ b/src/nouveau/vulkan/nvk_image.c
-@@ -899,6 +899,7 @@
+@@ -543,6 +543,9 @@
+
+    const VkExternalMemoryProperties *ext_mem_props = NULL;
+    if (external_info != NULL && external_info->handleType != 0) {
++      if (!pdev->nvkmd->kmd_info.has_dma_buf)
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
+       bool tiling_has_explicit_layout;
+       switch (pImageFormatInfo->tiling) {
+       case VK_IMAGE_TILING_LINEAR:
+@@ -899,6 +902,7 @@
     for (uint8_t plane = 0; plane < NVK_MAX_IMAGE_PLANES; plane++)
        explicit_offsets_B[plane] = -1;
 
@@ -283,7 +306,7 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
     /* This section is removed by the optimizer for non-ANDROID builds */
     if (vk_image_is_android_native_buffer(&image->vk)) {
        VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
-@@ -914,6 +915,7 @@
+@@ -914,6 +918,7 @@
           explicit_offsets_B[plane] = eci.pPlaneLayouts[plane].offset;
        }
     }
@@ -291,7 +314,7 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
 
     uint32_t max_alignment_B = 0;
     const VkImageAlignmentControlCreateInfoMESA *alignment =
-@@ -926,6 +928,7 @@
+@@ -926,6 +931,7 @@
 
     const struct vk_format_ycbcr_info *ycbcr_info =
        vk_format_get_ycbcr_info(image->vk.format);
@@ -299,7 +322,7 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
     if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
        const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit_info =
           vk_find_struct_const(pCreateInfo->pNext,
-@@ -999,6 +1002,7 @@
+@@ -999,6 +1005,7 @@
           }
        }
     }
@@ -307,7 +330,7 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
 
     simple_mtx_init(&image->tiled_shadow_mutex, mtx_plain);
 
-@@ -1026,7 +1030,11 @@
+@@ -1026,7 +1033,11 @@
        nil_info[plane] = (struct nil_image_init_info) {
           .dim = vk_image_type_to_nil_dim(image->vk.image_type),
           .format = nil_format(nvk_format_to_pipe_format(format)),
@@ -319,7 +342,27 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
           .extent_px = {
              .width = image->vk.extent.width / width_scale,
              .height = image->vk.extent.height / height_scale,
-@@ -1358,11 +1366,14 @@
+@@ -1112,7 +1123,7 @@
+                           "Invalid image creation parameters");
+
+       image->stencil_copy_temp.plane_align_B =
+-         image->stencil_copy_temp.nil.align_B;
++         MAX2(image->stencil_copy_temp.nil.align_B, pdev->nvkmd->bind_align_B);
+    }
+
+    uint64_t plane_offset_B = 0;
+@@ -1158,7 +1169,9 @@
+       plane_offset_B =
+          align64(plane_offset_B, image->stencil_copy_temp.plane_align_B);
+       image->stencil_copy_temp.plane_offset_B = plane_offset_B;
+-      plane_offset_B += image->stencil_copy_temp.nil.size_B;
++      /* The auxiliary VA maps the entire aligned extent, not just nil.size_B. */
++      plane_offset_B += align64(image->stencil_copy_temp.nil.size_B,
++                                image->stencil_copy_temp.plane_align_B);
+       image->image_size_B = plane_offset_B;
+       image->image_align_B = MAX2(image->stencil_copy_temp.plane_align_B,
+                                   image->image_align_B);
+@@ -1358,11 +1371,14 @@
        switch (ext->sType) {
        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
           VkMemoryDedicatedRequirements *dedicated = (void *)ext;

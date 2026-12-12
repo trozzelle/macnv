@@ -646,8 +646,13 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_BIND_UNMAP 2u      /* leave the range unmapped (faulting) */
 #define MACNV_VK_BIND_MAP_SPARSE 3u /* sparse: reads return zero, writes are dropped */
 
-/* Page kinds a VK_VM_BIND MAP may use */
+/* Uncompressed MAP kinds. MMU v3 uses generic for depth/stencil too. */
 #define MACNV_VK_PTE_KIND_PITCH 0x00u
+#define MACNV_VK_PTE_KIND_Z16 0x01u
+#define MACNV_VK_PTE_KIND_S8 0x02u
+#define MACNV_VK_PTE_KIND_S8Z24 0x03u
+#define MACNV_VK_PTE_KIND_ZF32_X24S8 0x04u
+#define MACNV_VK_PTE_KIND_Z24S8 0x05u
 #define MACNV_VK_PTE_KIND_GENERIC 0x06u
 
 /* VK_CHAN_CREATE engine bits */
@@ -963,6 +968,13 @@ int macnv_wire_unpack_slab_bundle(const uint8_t *buf, uint32_t len, uint32_t nfd
 
 /* Connect to the daemon socket (NULL or "" selects MACNV_DEFAULT_SOCK_PATH). FD_CLOEXEC set. */
 int macnv_wire_connect(const char *sock_path, int *fd_out);
+
+/* Map an exported slab without passing its lifetime to forked children on Darwin.
+ * Returns MAP_FAILED on failure. The caller retains ownership of the descriptor. */
+void *macnv_wire_map_slab(int fd, size_t size);
+
+/* One bounded connection and VK_INFO exchange for discovery and budget queries. */
+int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info);
 
 /*
  * Synchronous request/reply. `flags` must not contain NOREPLY or HAS_SLAB_FDS. On return 0 the

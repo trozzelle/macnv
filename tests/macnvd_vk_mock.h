@@ -68,6 +68,7 @@ struct mvk {
 	int fail_vm_destroy, fail_chan_destroy, fail_map, fail_submit;
 	int fail_map_after; /* map, sparse and unmap calls fail_map lets through first */
 	int submits;
+	uint8_t last_vram_kind;
 	uint32_t last_nwaits, last_npushes, last_nsignals;
 	struct macnvd_vk_sem_op last_waits[4], last_signals[4];
 	struct macnv_vk_push last_pushes[4];
@@ -378,7 +379,7 @@ static int mvk_map_vram(void *ctx, void *vm, uint64_t va, uint64_t size, void *b
 	(void)size;
 	(void)bo;
 	(void)off;
-	(void)kind;
+	g_mvk.last_vram_kind = kind;
 	mvk_log("map_vram", va);
 	return mvk_take_fail_map();
 }

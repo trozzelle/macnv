@@ -78,13 +78,9 @@ int tinynv_vk_validate_engines(uint32_t engine_mask) {
   return TINYNV_OK;
 }
 
-/* The page kinds a client may map with, on both MMU generations: pitch and the generic non-compressible kind. A
- * compressible kind needs comptag lines this driver never sets up, and on the third generation a kind of 0x10 or more
- * does not even fit the four-bit field - it would be truncated into a different, valid kind. */
-static int vk_validate_kind(uint8_t pte_kind) {
-  if (pte_kind != TINYNV_PTE_KIND_PITCH && pte_kind != TINYNV_PTE_KIND_GENERIC)
-    return VK_ERR(TINYNV_ERR_INVALID, "Vulkan page kind %#x is not supported (pitch %#x or generic %#x)",
-                  pte_kind, TINYNV_PTE_KIND_PITCH, TINYNV_PTE_KIND_GENERIC);
+static int vk_validate_kind(tinynv_vk_vm_t *vm, uint8_t pte_kind) {
+  if (!tinynv_pte_kind_valid(vm->gpu->mm.dev->mmu_ver, pte_kind))
+    return VK_ERR(TINYNV_ERR_INVALID, "unsupported Vulkan page kind %#x", pte_kind);
   return TINYNV_OK;
 }
 
@@ -732,7 +728,7 @@ int tinynv_vk_vm_map_bo_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
                                  uint64_t bo_offset, uint8_t pte_kind) {
   if (!vm || !bo) return VK_ERR(TINYNV_ERR_INVALID, "invalid arguments to map BO");
   int rc;
-  if ((rc = vk_validate_client_va(va, size)) || (rc = vk_validate_kind(pte_kind))) return rc;
+  if ((rc = vk_validate_client_va(va, size)) || (rc = vk_validate_kind(vm, pte_kind))) return rc;
   if (bo->gpu != vm->gpu) return VK_ERR(TINYNV_ERR_INVALID, "Vulkan BO belongs to another device");
   if ((bo_offset & (VK_PAGE - 1)) || bo_offset > bo->size || size > bo->size - bo_offset)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan BO slice %#llx+%#llx out of bounds (%#llx)",
@@ -772,7 +768,7 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
                                      const uint64_t *iova_pages_4k, size_t npages, uint8_t pte_kind) {
   if (!vm || !iova_pages_4k) return VK_ERR(TINYNV_ERR_INVALID, "invalid arguments to map sysmem");
   int rc;
-  if ((rc = vk_validate_client_va(va, size)) || (rc = vk_validate_kind(pte_kind))) return rc;
+  if ((rc = vk_validate_client_va(va, size)) || (rc = vk_validate_kind(vm, pte_kind))) return rc;
   if (npages > UINT64_MAX / VK_PAGE || (uint64_t)npages * VK_PAGE != size)
     return VK_ERR(TINYNV_ERR_INVALID, "sysmem page count %zu does not match size %#llx", npages,
                   (unsigned long long)size);

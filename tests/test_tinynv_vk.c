@@ -376,12 +376,20 @@ static void test_mmu_pte_kind_sparse_and_multi_root(int mmu_ver, int large_bar)
 	CHECK(pte_kind(mm, w2) == 6 && pte_aperture(mm, w2) == 0 &&
 	      pte_addr(mm, w2) == 0x300000ull);
 
-	/* only pitch and generic are accepted, on both MMU generations */
-	const uint8_t bad_kinds[] = {0x01, 0x05, 0x10, 0x16, 0xdb, 0xff};
+	/* Turing through Ada have five uncompressed depth/stencil kinds. */
+	for (uint8_t kind = 1; kind <= 5; kind++) {
+		int rc = tinynv_mm_map_range_ext(mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0, kind,
+		                                 1, &budget);
+		CHECK(rc == (mmu_ver == 2 ? 0 : TINYNV_MM_EINVAL));
+		CHECK(lookup(mm, vm_root, va_pitch, NULL, w2) == TINYNV_PT_PAGE);
+		CHECK(pte_kind(mm, w2) == (mmu_ver == 2 ? kind : 6));
+	}
+	const uint8_t bad_kinds[] = {0x07, 0x0b, 0x10, 0x16, 0xdb, 0xff};
 	for (size_t i = 0; i < sizeof(bad_kinds); i++)
 		CHECK(tinynv_mm_map_range_ext(mm, vm_root, va_pitch, 0x1000ull, &r2, 1, 0,
 		                              bad_kinds[i], 1, &budget) == TINYNV_MM_EINVAL);
-	CHECK(pte_kind(mm, w2) == 6);
+	CHECK(lookup(mm, vm_root, va_pitch, NULL, w2) == TINYNV_PT_PAGE);
+	CHECK(pte_kind(mm, w2) == (mmu_ver == 2 ? 5 : 6));
 
 	/* 3. Map 2 MiB sparse range: one dual-level entry, not 512 leaves */
 	const uint64_t va_sparse = 0x800000ull; /* 8 MiB (2 MiB-aligned) */
@@ -867,7 +875,7 @@ static void test_error_codes(void)
 	CHECK(tinynv_vk_vm_map_bo(vm, va + 1, 0x1000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
 	CHECK(tinynv_vk_vm_map_bo(vm, 0x1000ull, 0x1000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
 	CHECK(tinynv_vk_vm_map_bo(vm, va, 0x20000ull, bo, 0, 0) == TINYNV_ERR_INVALID);
-	const uint8_t bad_kinds[] = {0x01, 0x10, 0x16, 0xff};
+	const uint8_t bad_kinds[] = {0x07, 0x08, 0x0d, 0x10, 0x16, 0xff};
 	for (size_t i = 0; i < sizeof(bad_kinds); i++)
 		CHECK(tinynv_vk_vm_map_bo(vm, va, 0x1000ull, bo, 0, bad_kinds[i]) ==
 		      TINYNV_ERR_INVALID);
