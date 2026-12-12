@@ -636,9 +636,10 @@ int tinynv_gsp_promote_grctx(tinynv_gpu_t *g, uint32_t client, uint32_t subdevic
   int rc = rm_control_as(g, client, subdevice, TINYNV_CTRL_CMD_GPU_PROMOTE_CTX, prom, sizeof(*prom));
   free(prom);
   if (rc) return -1;
-  if (g->gsp.last_ctrl_status)
-    return tinynv_fail("GSP-RM promote_ctx(%s) failed with status %#x",
-                       by_phys ? "phys" : "virt", g->gsp.last_ctrl_status);
+  /* Match promote() in gsp.c: the virtual promotion pass echoes 0x57 on already-promoted
+   * sub-entries even while succeeding; enforce strict status==0 on the physical init pass. */
+  if (by_phys && g->gsp.last_ctrl_status)
+    return tinynv_fail("GSP-RM promote_ctx(phys) failed with status %#x", g->gsp.last_ctrl_status);
   return 0;
 }
 

@@ -84,10 +84,10 @@ static void test_class_constants_and_rm_free_layout(void)
 static void test_ptimer_rollover_retry(void)
 {
 	mock_timer_state_t st = {
-	    .time_hi_seq = {0x10u, 0x11u, 0x11u, 0x11u},
-	    .time_lo_seq = {0xffffffe0u, 0x00000020u, 0x00000020u, 0x00000020u},
-	    .hi_idx = 0,
-	    .lo_idx = 0,
+		.time_hi_seq = {0x10u, 0x11u, 0x11u, 0x11u},
+		.time_lo_seq = {0xffffffe0u, 0x00000020u, 0x00000020u, 0x00000020u},
+		.hi_idx = 0,
+		.lo_idx = 0,
 	};
 	tinynv_dev_t d;
 	memset(&d, 0, sizeof(d));
@@ -307,8 +307,8 @@ static void test_vk_sem_slots_and_va_layout(void)
 	assert(tinynv_vk_validate_engines(0) != 0);
 	assert(tinynv_vk_validate_engines(1u << 10) != 0);
 	assert(tinynv_vk_validate_engines(TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE |
-	                                   TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF |
-	                                   TINYNV_VK_ENGINE_COPY) == 0);
+	                                  TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF |
+	                                  TINYNV_VK_ENGINE_COPY) == 0);
 }
 
 static void test_ring_entry_flags_and_submit_encoding(void)

@@ -254,6 +254,10 @@ $(BIN_PROBE): $(BUILD_DIR)/src/macnv_probe.o $(BUILD_DIR)/src/tinygpu_select.o $
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(filter %.o %.a,$^) -lpthread -o $@
 
+$(BUILD_DIR)/test_tinynv_vk_live: tests/test_tinynv_vk_live.c $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(BIN_RPATH) $(filter %.c %.o %.a,$^) -lpthread -o $@
+
 $(BIN_STAT): $(BUILD_DIR)/src/macnv_stat.o $(LIBWIRE)
 	@mkdir -p $(@D)
 	$(CC) $(BIN_RPATH) $(BUILD_DIR)/src/macnv_stat.o -L$(BUILD_DIR) -lmacnv_wire -o $@

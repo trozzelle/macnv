@@ -214,7 +214,11 @@ int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk
   if (!g || !size || !out) return tinynv_fail("invalid Vulkan VRAM BO alloc arguments");
   if (align && (align & (align - 1)) != 0)
     return tinynv_fail("Vulkan BO align %#llx must be a power of two", (unsigned long long)align);
-  uint64_t sz = vk_round_up(size, align > VK_PAGE ? align : VK_PAGE);
+  uint64_t eff_align = align > VK_PAGE ? align : VK_PAGE;
+  if (size > UINT64_MAX - (eff_align - 1))
+    return tinynv_fail("Vulkan BO size %#llx overflows alignment %#llx", (unsigned long long)size,
+                       (unsigned long long)eff_align);
+  uint64_t sz = vk_round_up(size, eff_align);
   tinynv_vk_bo_t *bo = calloc(1, sizeof(*bo));
   if (!bo) return tinynv_fail("out of memory for tinynv_vk_bo_t");
   bo->gpu = g;
@@ -321,10 +325,9 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
                                      uint8_t pte_kind) {
   if (!vm || !iova_pages_4k) return tinynv_fail("invalid arguments to map sysmem");
   if (vk_validate_client_va(va, size)) return -1;
-  if (npages * VK_PAGE != size)
-    return tinynv_fail("sysmem page count %zu (%#llx B) does not match size %#llx", npages,
-                       (unsigned long long)(npages * VK_PAGE), (unsigned long long)size);
-
+  if (npages > UINT64_MAX / VK_PAGE || (uint64_t)npages * VK_PAGE != size)
+    return tinynv_fail("sysmem page count %zu does not match size %#llx", npages,
+                       (unsigned long long)size);
   tinynv_paddr_range_t *ranges = calloc(npages, sizeof(*ranges));
   if (!ranges) return tinynv_fail("out of memory for sysmem page ranges");
   for (size_t i = 0; i < npages; i++)
@@ -398,7 +401,10 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   tinynv_ctxshare_alloc_t share;
   memset(&share, 0, sizeof(share));
   share.hVASpace = vm->rm_vaspace;
-  share.flags = TINYNV_CTXSHARE_FLAGS_SUBCONTEXT_ASYNC;
+  /* Graphics (3D/2D/I2M) requires SUBCONTEXT_SYNC (0); ASYNC (1) is compute/copy only. */
+  share.flags = (engine_mask & (TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF))
+                    ? 0u
+                    : TINYNV_CTXSHARE_FLAGS_SUBCONTEXT_ASYNC;
   if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_tsg, 0, TINYNV_CLASS_CONTEXT_SHARE, &share,
                              sizeof(share), &ch->rm_ctxshare) ||
       gsp->last_alloc_status) {
@@ -448,7 +454,7 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   p.userdOffset[0] = VK_USERD_OFF;
   if (use_async_ce) p.engineType = ch->engine_type;
   p.hContextShare = ch->rm_ctxshare;
-  p.hVASpace = vm->rm_vaspace;
+  /* TSG channels inherit hVASpace from hContextShare; setting both returns NV_ERR_INVALID_ARGUMENT. */
   p.ramfcMem = (tinynv_memory_desc_t){.base = ch->ramfc_paddr, .size = 0x200, .addressSpace = 2};
   p.instanceMem =
       (tinynv_memory_desc_t){.base = ch->ramfc_paddr, .size = VK_PAGE, .addressSpace = 2};
@@ -463,8 +469,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
                                       .addressSpace = 2};
 
   if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_tsg, 0, g->dev.class_gpfifo, &p, sizeof(p),
-                             &ch->rm_channel) ||
-      gsp->last_alloc_status) {
+                             &ch->rm_channel))
+    goto fail;
+  if (gsp->last_alloc_status) {
     tinynv_fail("GSP-RM failed to allocate Vulkan GPFIFO channel (status %#x)",
                 gsp->last_alloc_status);
     goto fail;
@@ -472,8 +479,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
 
   /* 5. Allocate requested engine classes on this channel. */
   if (engine_mask & TINYNV_VK_ENGINE_3D) {
-    if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_3d, NULL, 0, &ch->rm_obj_3d) ||
-        gsp->last_alloc_status) {
+    if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_3d, NULL, 0, &ch->rm_obj_3d))
+      goto fail;
+    if (gsp->last_alloc_status) {
       tinynv_fail("GSP-RM refused 3D class %#x on channel %#x (status %#x)", g->dev.class_3d,
                   ch->rm_channel, gsp->last_alloc_status);
       goto fail;
@@ -481,16 +489,18 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   }
   if (engine_mask & TINYNV_VK_ENGINE_COMPUTE) {
     if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_compute, NULL, 0,
-                               &ch->rm_obj_compute) ||
-        gsp->last_alloc_status) {
+                               &ch->rm_obj_compute))
+      goto fail;
+    if (gsp->last_alloc_status) {
       tinynv_fail("GSP-RM refused compute class %#x on channel %#x (status %#x)",
                   g->dev.class_compute, ch->rm_channel, gsp->last_alloc_status);
       goto fail;
     }
   }
   if (engine_mask & TINYNV_VK_ENGINE_2D) {
-    if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_2d, NULL, 0, &ch->rm_obj_2d) ||
-        gsp->last_alloc_status) {
+    if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_2d, NULL, 0, &ch->rm_obj_2d))
+      goto fail;
+    if (gsp->last_alloc_status) {
       tinynv_fail("GSP-RM refused 2D class %#x on channel %#x (status %#x)", g->dev.class_2d,
                   ch->rm_channel, gsp->last_alloc_status);
       goto fail;
@@ -498,8 +508,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   }
   if (engine_mask & TINYNV_VK_ENGINE_M2MF) {
     if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_i2m, NULL, 0,
-                               &ch->rm_obj_i2m) ||
-        gsp->last_alloc_status) {
+                               &ch->rm_obj_i2m))
+      goto fail;
+    if (gsp->last_alloc_status) {
       tinynv_fail("GSP-RM refused I2M class %#x on channel %#x (status %#x)", g->dev.class_i2m,
                   ch->rm_channel, gsp->last_alloc_status);
       goto fail;
@@ -512,8 +523,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
     ce.engineType = use_async_ce ? ch->engine_type : 0;
     if (tinynv_gsp_rm_alloc_as(g, cl, ch->rm_channel, 0, g->dev.class_dma_copy,
                                use_async_ce ? &ce : NULL, use_async_ce ? sizeof(ce) : 0,
-                               &ch->rm_obj_copy) ||
-        gsp->last_alloc_status) {
+                               &ch->rm_obj_copy))
+      goto fail;
+    if (gsp->last_alloc_status) {
       tinynv_fail("GSP-RM refused copy class %#x on channel %#x (status %#x)",
                   g->dev.class_dma_copy, ch->rm_channel, gsp->last_alloc_status);
       goto fail;
@@ -524,17 +536,22 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   if (need_gr0) {
     const uint64_t sizes[3] = {gsp->gr_size, gsp->patch_size, gsp->patch_size};
     uint64_t next_va = slot_va + 0x100000ull; /* +1 MiB inside channel's 64 MiB VA slice */
+    const uint64_t slice_end = slot_va + TINYNV_VK_CHAN_VA_STRIDE;
     for (int i = 0; i < 3; i++) {
       uint64_t sz = vk_round_up(sizes[i], VK_PAGE);
+      if (sz > slice_end - next_va) {
+        tinynv_fail("Vulkan channel GR0 context buffer %d (%#llx B) exceeds channel VA slice", i,
+                    (unsigned long long)sz);
+        goto fail;
+      }
       ch->grctx_size[i] = sz;
       ch->grctx_paddr[i] = tinynv_mm_palloc(&g->mm, sz, VK_PAGE, 1, TINYNV_REGION_VRAM);
       if (ch->grctx_paddr[i] == TINYNV_BAD_ADDR) goto fail;
+      tinynv_paddr_range_t gr = {.paddr = ch->grctx_paddr[i], .size = sz};
+      if (tinynv_mm_map_range_ext(&g->mm, vm->root_page_table, next_va, sz, &gr, 1, 0, 6, 1))
+        goto fail;
       ch->grctx_va[i] = next_va;
       next_va = vk_round_up(next_va + sz, 0x100000ull);
-      tinynv_paddr_range_t gr = {.paddr = ch->grctx_paddr[i], .size = sz};
-      if (tinynv_mm_map_range_ext(&g->mm, vm->root_page_table, ch->grctx_va[i], sz, &gr, 1, 0, 6,
-                                  1))
-        goto fail;
     }
     ch->has_grctx = 1;
     if (tinynv_gsp_promote_grctx(g, cl, vm->rm_subdevice, ch->rm_channel, ch->grctx_va,
@@ -687,10 +704,24 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
                          (unsigned long long)va, sz);
   }
 
+  if (npushes >= ch->entries)
+    return tinynv_fail("Vulkan submit push count %u exceeds ring capacity %u", npushes,
+                       ch->entries);
   uint32_t need_entries = (nwaits > 0 ? 1u : 0u) + npushes + 1u;
   if (need_entries >= ch->entries)
     return tinynv_fail("Vulkan submit needs %u GPFIFO entries (ring holds %u)", need_entries,
                        ch->entries);
+
+  /* Reserve wait + signal scratch dwords atomically so a single submit never wraps mid-way. */
+  const uint32_t cap_dw = TINYNV_VK_SCRATCH_BYTES / 4u;
+  if (nwaits > cap_dw / 6u || nsignals >= cap_dw / 8u)
+    return tinynv_fail("Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
+                       nwaits, nsignals);
+  uint32_t wait_dw = nwaits * 6u;
+  uint32_t sig_dw = (nsignals + 1u) * 8u;
+  if (wait_dw > cap_dw - sig_dw)
+    return tinynv_fail("Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
+                       nwaits, nsignals);
 
   /* Ensure ring headroom before writing entries. */
   uint32_t gpget = nv_rd32(&ch->vm->gpu->dev.vram, ch->gpget_paddr);
@@ -700,43 +731,42 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
     if (tinynv_vk_chan_sync_internal(ch, 2000)) return -1;
   }
 
+  uint32_t *scratch_cpu = NULL;
+  uint64_t scratch_va = 0;
+  if (vk_scratch_alloc(ch, wait_dw + sig_dw, &scratch_cpu, &scratch_va)) return -1;
+
   uint64_t entries_buf[TINYNV_VK_RING_ENTRIES];
   uint32_t nent = 0;
 
   /* 1. Wait batch (64-bit host semaphore acquires). */
   if (nwaits > 0) {
-    uint32_t wait_dw = nwaits * 6u;
-    uint32_t *wcpu = NULL;
-    uint64_t wva = 0;
-    if (vk_scratch_alloc(ch, wait_dw, &wcpu, &wva)) return -1;
-    tinynv_cmdbuf_t cb = {.words = wcpu, .n = 0, .cap = wait_dw};
+    tinynv_cmdbuf_t cb = {.words = scratch_cpu, .n = 0, .cap = wait_dw};
     for (uint32_t i = 0; i < nwaits; i++) {
       if (tinynv_cmd_wait(&cb, tinynv_vk_vm_sem_va(ch->vm, waits[i].sem_slot), waits[i].value))
         return -1;
     }
-    entries_buf[nent++] = tinynv_ring_entry_flags(wva, cb.n, 0);
+    entries_buf[nent++] = tinynv_ring_entry_flags(scratch_va, cb.n, 0);
   }
 
   /* 2. Client pushbuffers directly as GPFIFO entries. */
   for (uint32_t i = 0; i < npushes; i++) {
     int no_prefetch = (pushes[i].flags & TINYNV_VK_PUSH_NO_PREFETCH) != 0;
-    entries_buf[nent++] = tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u, no_prefetch);
+    entries_buf[nent++] =
+        tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u, no_prefetch);
   }
 
   /* 3. Signal + internal channel-fence release batch. */
-  uint32_t sig_dw = (nsignals + 1u) * 8u;
-  uint32_t *scpu = NULL;
-  uint64_t sva = 0;
-  if (vk_scratch_alloc(ch, sig_dw, &scpu, &sva)) return -1;
+  uint32_t *scpu = scratch_cpu + wait_dw;
+  uint64_t sva = scratch_va + (uint64_t)wait_dw * 4ull;
   tinynv_cmdbuf_t scb = {.words = scpu, .n = 0, .cap = sig_dw};
   for (uint32_t i = 0; i < nsignals; i++) {
-    if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, signals[i].sem_slot), signals[i].value))
+    if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, signals[i].sem_slot),
+                           signals[i].value))
       return -1;
   }
   uint64_t next_seq = ch->fence_seq + 1ull;
   if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, ch->fence_slot), next_seq)) return -1;
   entries_buf[nent++] = tinynv_ring_entry_flags(sva, scb.n, 0);
-
   /* Ensure host-DMA scratch pushbuffer writes land before GPFIFO/doorbell. */
   vk_barrier_oshst();
 
