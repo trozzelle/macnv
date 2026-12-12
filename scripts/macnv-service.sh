@@ -83,6 +83,15 @@ xml_escape() {
   printf '%s' "$s"
 }
 
+# require_xml_text <what> <value>: XML 1.0 cannot carry C0 controls other than TAB, LF, CR (nor
+# DEL), so refuse such values instead of writing a plist launchd cannot parse.
+require_xml_text() {
+  local stripped
+  stripped="$(printf '%sx' "$2" | LC_ALL=C tr -d '\001-\010\013\014\016-\037\177')"
+  stripped="${stripped%x}"
+  [[ "$stripped" == "$2" ]] || die "$1 contains control characters that a LaunchAgent plist cannot hold"
+}
+
 resolve_macnvd() {
   if [[ -n "$MACNVD" ]]; then
     :
@@ -108,15 +117,20 @@ render_plist() {
 
   local program_arguments="" environment="" arg
   for arg in "${args[@]}"; do
+    require_xml_text "macnvd argument" "$arg"
     program_arguments+="$(printf '\t\t<string>%s</string>' "$(xml_escape "$arg")")"$'\n'
   done
   program_arguments="${program_arguments%$'\n'}"
 
+  require_xml_text "prefix" "$PREFIX"
+  require_xml_text "HOME" "$HOME"
+  require_xml_text "log directory" "$LOGS_DIR"
   environment+="$(printf '\t\t<key>MACNV_HOME</key>\n\t\t<string>%s</string>' "$(xml_escape "$PREFIX")")"$'\n'
   environment+="$(printf '\t\t<key>MACNV_SOCKET</key>\n\t\t<string>%s</string>' "$(xml_escape "$SOCK")")"$'\n'
   local var
   for var in MACNV_FW_DIR MACNV_POWER_CONFIG MACNV_LOCK_PATH TINYNV_SOCKET; do
     if [[ -n "${!var:-}" ]]; then
+      require_xml_text "$var" "${!var}"
       environment+="$(printf '\t\t<key>%s</key>\n\t\t<string>%s</string>' "$var" "$(xml_escape "${!var}")")"$'\n'
     fi
   done
@@ -191,9 +205,13 @@ case "$cmd" in
 
   install)
     resolve_macnvd
+    plist_xml="$(render_plist)"
     mkdir -p "$AGENTS_DIR" "$LOGS_DIR"
     bootout_label
-    render_plist >"$PLIST"
+    plist_tmp="$(mktemp "$AGENTS_DIR/.${LABEL}.plist.XXXXXX")"
+    printf '%s\n' "$plist_xml" >"$plist_tmp"
+    chmod 0644 "$plist_tmp"
+    mv -f "$plist_tmp" "$PLIST"
     echo "Wrote $PLIST"
     bootstrap_label
     ;;

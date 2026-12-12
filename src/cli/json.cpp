@@ -39,6 +39,46 @@ void append_utf8(std::string &out, uint32_t cp)
 	}
 }
 
+/*
+ * Length of the well-formed UTF-8 sequence at p (RFC 3629: no overlong forms, no surrogates,
+ * nothing above U+10FFFF), or 0 when the bytes are not valid UTF-8.
+ */
+size_t utf8_sequence_length(const unsigned char *p, size_t avail)
+{
+	if (avail == 0u)
+		return 0u;
+	const unsigned char c = p[0];
+	if (c < 0x80u)
+		return 1u;
+	size_t len = 0u;
+	unsigned char lo = 0x80u;
+	unsigned char hi = 0xBFu;
+	if (c >= 0xC2u && c <= 0xDFu) {
+		len = 2u;
+	} else if (c >= 0xE0u && c <= 0xEFu) {
+		len = 3u;
+		if (c == 0xE0u)
+			lo = 0xA0u;
+		else if (c == 0xEDu)
+			hi = 0x9Fu;
+	} else if (c >= 0xF0u && c <= 0xF4u) {
+		len = 4u;
+		if (c == 0xF0u)
+			lo = 0x90u;
+		else if (c == 0xF4u)
+			hi = 0x8Fu;
+	} else {
+		return 0u;
+	}
+	if (avail < len || p[1] < lo || p[1] > hi)
+		return 0u;
+	for (size_t i = 2u; i < len; ++i) {
+		if ((p[i] & 0xC0u) != 0x80u)
+			return 0u;
+	}
+	return len;
+}
+
 class Parser
 {
 public:
@@ -119,6 +159,17 @@ private:
 				return 0;
 			if (uc < 0x20u)
 				return fail("unescaped control character in string");
+			if (uc >= 0x80u) {
+				const size_t start = pos_ - 1u;
+				const size_t len = utf8_sequence_length(
+					reinterpret_cast<const unsigned char *>(s_.data()) + start,
+					s_.size() - start);
+				if (len == 0u)
+					return fail("invalid UTF-8 in string");
+				out.append(s_.data() + start, len);
+				pos_ = start + len;
+				continue;
+			}
 			if (uc != '\\') {
 				out.push_back(static_cast<char>(uc));
 				continue;
@@ -167,6 +218,9 @@ private:
 					cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
 				} else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
 					return fail("unexpected unpaired low surrogate");
+				} else if (cp == 0u) {
+					/* An embedded NUL would silently truncate paths at c_str(). */
+					return fail("NUL character (\\u0000) in string");
 				}
 				append_utf8(out, cp);
 				break;
@@ -467,6 +521,19 @@ std::vector<const std::string *> JsonValue::ordered_keys() const
 		}
 	}
 	return keys;
+}
+
+bool is_valid_utf8(std::string_view s)
+{
+	const auto *p = reinterpret_cast<const unsigned char *>(s.data());
+	size_t i = 0u;
+	while (i < s.size()) {
+		const size_t len = utf8_sequence_length(p + i, s.size() - i);
+		if (len == 0u)
+			return false;
+		i += len;
+	}
+	return true;
 }
 
 int json_parse(std::string_view input, JsonValue &out, std::string *err)

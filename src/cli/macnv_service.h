@@ -45,13 +45,23 @@ struct ServiceInstallConfig {
 	std::vector<std::string> extra_server_args;
 };
 
-/* Escape XML special characters for Apple plist string values. */
+/*
+ * Escape XML special characters for Apple plist string values. Bytes XML 1.0 cannot carry
+ * (C0 controls other than TAB/LF/CR, and DEL) are dropped.
+ */
 std::string xml_escape(std::string_view s);
+
+/* True when s is valid UTF-8 free of the control characters XML 1.0 forbids. */
+bool is_plist_safe_text(std::string_view s);
 
 /* Returns true when a path resides under /Volumes/ (external/removable volume). */
 bool path_is_external_volume(std::string_view path);
 
-/* Parse CLI flags for `macnv service install ...`. Returns 0 on success or -EINVAL. */
+/*
+ * Parse CLI flags for `macnv service install ...`. Returns 0 on success or -EINVAL. A relative
+ * --model is made absolute against the current directory; values a plist cannot hold are
+ * rejected. `--listen :PORT` binds 127.0.0.1.
+ */
 int parse_service_install_args(const std::vector<std::string> &args, ServiceInstallConfig &cfg,
                                std::string &err);
 
@@ -77,11 +87,16 @@ int start_managed_service(const std::string &label);
  */
 std::string query_macnvd_service_state();
 
+/* Default run_cmd_capture deadline (seconds). */
+inline constexpr int kRunCmdCaptureTimeoutSec = 60;
+
 /*
  * Run argv (execvp, stdin from /dev/null) capturing combined stdout+stderr. Returns the exit
- * status, 128 when killed by a signal, or a negated errno when the process could not start.
+ * status, 128 when killed by a signal, -ETIMEDOUT when it outlives timeout_sec (the child is
+ * killed), or a negated errno when the process could not start.
  */
-int run_cmd_capture(const std::vector<std::string> &argv, std::string &out);
+int run_cmd_capture(const std::vector<std::string> &argv, std::string &out,
+                    int timeout_sec = kRunCmdCaptureTimeoutSec);
 
 /* Last max_bytes of a regular file ("" when missing, empty, or unreadable). */
 std::string read_log_tail(const std::string &path, size_t max_bytes);

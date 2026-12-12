@@ -21,7 +21,8 @@ namespace macnv::cli
 
 /* Injectable platform operations for deterministic multi-process testing. */
 struct GpuPlatformOps {
-	std::function<bool(int64_t pid)> is_pid_alive;
+	/* Liveness plus PID identity: see GpuPidAliveFn / gpu_pid_identity_alive. */
+	std::function<bool(int64_t pid, int64_t start_us)> is_pid_alive;
 	std::function<int(const std::string &sock_path, struct macnv_telemetry_resp *)>
 		probe_daemon;
 	std::function<std::vector<std::string>()> list_running_servers;
@@ -37,7 +38,7 @@ struct GpuPlatformOps {
 	bool reraise_on_signal = true;
 };
 
-/* Default production platform ops (POSIX kill, probe_macnvd, macOS launchctl). */
+/* Default production platform ops (PID identity checks, probe_macnvd, macOS launchctl). */
 GpuPlatformOps default_gpu_platform_ops();
 
 /* Default scheduler state directory ($MACNV_GPU_STATE_DIR, else user_state_dir() + "/gpu"). */

@@ -49,7 +49,9 @@ struct GpuJobRecord {
 	std::string cwd;
 	std::vector<std::string> argv;
 	int64_t worker_pid = 0;
+	int64_t worker_start_us = 0; /* worker_pid's start time (identity); 0 = unrecorded */
 	int64_t child_pgid = 0;
+	int64_t child_start_us = 0; /* start time of the child_pgid leader; 0 = unrecorded */
 	bool yield_services = true;
 	bool cancel_requested = false;
 	int64_t enqueued_at = 0;
@@ -70,6 +72,7 @@ struct GpuServiceYieldState {
 	std::vector<std::string> yielded_labels;
 	bool paused_hold = false;
 	int64_t transition_pid = 0;
+	int64_t transition_start_us = 0;
 };
 
 struct GpuSchedState {
@@ -92,8 +95,26 @@ struct GpuReservationSnapshot {
 	std::string cuda_reserved_by;
 };
 
-/* Liveness callback: pid > 0 checks a single process; -pgid (< -1) checks a process group. */
-using GpuPidAliveFn = std::function<bool(int64_t pid)>;
+/*
+ * Liveness callback: pid > 0 checks a single process; -pgid (< -1) checks a process group.
+ * start_us is the recorded start time of that process (or group leader); when > 0 a live PID
+ * whose start time differs is a recycled PID and must be reported dead.
+ */
+using GpuPidAliveFn = std::function<bool(int64_t pid, int64_t start_us)>;
+
+/*
+ * Start time of process pid in microseconds since the epoch (sysctl KERN_PROC_PID on macOS,
+ * which also answers for zombies and other users' processes; /proc/<pid>/stat elsewhere).
+ * Returns 0 when the process does not exist or its start time is unavailable.
+ */
+int64_t gpu_process_start_us(int64_t pid);
+
+/*
+ * Production GpuPidAliveFn: kill(pid, 0) liveness (EPERM counts as alive) plus, when start_us > 0,
+ * an identity check against gpu_process_start_us(). For a group (-pgid) whose leader has exited,
+ * the group itself pins the ID, so group liveness alone decides.
+ */
+bool gpu_pid_identity_alive(int64_t pid, int64_t start_us);
 
 /* Parse comma-separated device spec ("metal", "cuda" or its alias "nv", "both", "all").
  * Returns 0 on success or -EINVAL with err populated. */
@@ -127,7 +148,8 @@ GpuJobRecord *find_gpu_job(GpuSchedState &state, std::string_view job_id);
 const GpuJobRecord *find_gpu_job(const GpuSchedState &state, std::string_view job_id);
 
 /* Reap dead active workers (-> Failed once child_pgid group is also gone),
- * dead queued waiters (-> Cancelled), and dead transition_pid. Returns true if modified. */
+ * dead queued waiters (-> Cancelled), and dead transition_pid. A PID whose recorded start time
+ * no longer matches counts as dead. Returns true if modified. */
 bool reap_dead_gpu_entries(GpuSchedState &state, const GpuPidAliveFn &is_alive, int64_t now_sec,
                            std::vector<std::string> *pruned_ids = nullptr);
 

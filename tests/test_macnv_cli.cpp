@@ -24,6 +24,7 @@
 #include "macnv_firmware.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1143,6 +1144,40 @@ void test_service_plist_and_flags()
 	      "llama-server plist: %s", llama.c_str());
 	CHECK(xml_escape("<a&'\">") == "&lt;a&amp;&apos;&quot;&gt;", "xml_escape: %s",
 	      xml_escape("<a&'\">").c_str());
+	const std::string dirty = std::string("a\x01") + "b\tc\x7f";
+	CHECK(xml_escape(dirty) == "ab\tc", "xml_escape drops XML-invalid bytes");
+
+	/* ":PORT" stays on loopback; every interface needs an explicit 0.0.0.0. */
+	ServiceInstallConfig loop;
+	CHECK(parse_service_install_args({"--model", "/m.gguf", "--listen", ":9001"}, loop, err) ==
+	                      0 &&
+	              loop.listen_host == "127.0.0.1" && loop.listen_port == 9001u,
+	      "--listen :PORT host %s", loop.listen_host.c_str());
+
+	/* A relative --model is resolved against the caller's directory, not the prefix. */
+	char cwd[PATH_MAX];
+	CHECK(::getcwd(cwd, sizeof(cwd)) != nullptr, "getcwd");
+	ServiceInstallConfig rel;
+	CHECK(parse_service_install_args({"--model", "./models/m.gguf"}, rel, err) == 0 &&
+	              rel.model_path == std::string(cwd) + "/models/m.gguf",
+	      "relative model resolved: %s", rel.model_path.c_str());
+	CHECK(contains(render_llama_server_plist(p, rel, "/logs"),
+	               "<string>" + std::string(cwd) + "/models/m.gguf</string>"),
+	      "plist carries the absolute model path");
+
+	/* Values XML 1.0 cannot carry never reach a plist. */
+	for (const std::vector<std::string> &bad_args :
+	     {std::vector<std::string>{"--model", "/m\x01.gguf"},
+	      std::vector<std::string>{"--model", "/m.gguf", "--", "--alias", "a\x1b"},
+	      std::vector<std::string>{"--device", "pci:10de:\x7f"},
+	      std::vector<std::string>{"--model", "/m\xff.gguf"}}) {
+		ServiceInstallConfig c2;
+		CHECK(parse_service_install_args(bad_args, c2, err) == -EINVAL &&
+		              contains(err, "plist"),
+		      "plist-unsafe value rejected: %s", err.c_str());
+	}
+	CHECK(is_plist_safe_text("caf\xc3\xa9\ttab") && !is_plist_safe_text("nul\x01"),
+	      "is_plist_safe_text");
 	report("service_plist_and_flags");
 }
 
@@ -1254,6 +1289,159 @@ void test_runtime_components()
 	report("runtime_components");
 }
 
+void test_source_checkout_is_never_a_prefix()
+{
+	TempDir t("checkout");
+	/* A source checkout tracks share/macnv/; even a stray VERSION must not make it a prefix. */
+	const std::string repo = t.path() + "/repo";
+	write_file(repo + "/Makefile", "all:\n");
+	write_file(repo + "/src/macnvd.c", "int main(void) { return 0; }\n");
+	write_file(repo + "/src/work.c", "/* uncommitted */\n");
+	write_file(repo + "/share/macnv/python/macnv_discover.py", "\n");
+	write_file(repo + "/share/macnv/VERSION", "0.1.0\n");
+	write_file(repo + "/build/libcuda.dylib", "lib");
+	CHECK(is_source_checkout(repo), "Makefile + src/macnvd.c is a checkout");
+	CHECK(!looks_like_installed_prefix(repo), "a source checkout is never an installed prefix");
+
+	const std::string git_tree = t.path() + "/gittree";
+	write_file(git_tree + "/.git", "gitdir: elsewhere\n");
+	write_file(git_tree + "/libexec/macnv/macnvd", "#!/bin/sh\n", 0755);
+	CHECK(is_source_checkout(git_tree) && !looks_like_installed_prefix(git_tree),
+	      "a git work tree is never an installed prefix");
+
+	/* ~/.local holds share/macnv/firmware but is not a prefix either. */
+	const std::string dot_local = t.path() + "/dot-local";
+	fs::create_directories(dot_local + "/share/macnv/firmware");
+	CHECK(!looks_like_installed_prefix(dot_local), "share/macnv alone is not a prefix");
+
+	const InstallPaths prefix = make_fake_prefix(t.path() + "/prefix");
+	CHECK(looks_like_installed_prefix(prefix.root) && !is_source_checkout(prefix.root),
+	      "a staged prefix is an installed prefix");
+
+	{
+		ScopedEnv home("MACNV_HOME", repo.c_str());
+		const InstallPaths cur = resolve_current_install_paths();
+		CHECK(!(cur.mode == LayoutMode::Installed && cur.root == repo),
+		      "MACNV_HOME=<checkout> is not an installed prefix: %s", cur.root.c_str());
+		CHECK(default_install_prefix() == user_home_dir() + "/.local/macnv",
+		      "apps never install into a checkout: %s", default_install_prefix().c_str());
+	}
+
+	/* In-tree environments never export MACNV_HOME (the checkout is not a prefix). */
+	const InstallPaths tree = resolve_install_paths_from_exe(repo + "/build/macnv");
+	CHECK(tree.mode == LayoutMode::InTree, "build/macnv is InTree");
+	const std::string env = format_sdk_env(tree);
+	CHECK(!contains(env, "MACNV_HOME") && contains(env, "MACNV_CUDA_LIB"),
+	      "in-tree sdk env: %s", env.c_str());
+	std::vector<std::pair<std::string, std::string>> exec_env;
+	std::string err;
+	CHECK(build_exec_env(tree, "cuda", exec_env, err) == 0, "in-tree exec env: %s",
+	      err.c_str());
+	for (const auto &kv : exec_env)
+		CHECK(kv.first != "MACNV_HOME", "in-tree exec env exports MACNV_HOME=%s",
+		      kv.second.c_str());
+	report("source_checkout_is_never_a_prefix");
+}
+
+void test_json_rejects_invalid_utf8_and_nul()
+{
+	JsonValue v;
+	std::string err;
+	CHECK(json_parse("\"h\xc3\xa9llo \xe2\x82\xac \xf0\x9f\x98\x80\"", v, &err) == 0 &&
+	              v.as_string() == "h\xc3\xa9llo \xe2\x82\xac \xf0\x9f\x98\x80",
+	      "valid UTF-8: %s", err.c_str());
+	/* Not UTF-8, overlong '/', overlong '/', surrogate, above U+10FFFF, truncated, stray
+	 * continuation, bad object key, escaped NUL. */
+	const char *const bad_strings[] = {
+		"\"\xff\"",         "\"\xc0\xaf\"",         "\"\xe0\x80\xaf\"",
+		"\"\xed\xa0\x80\"", "\"\xf4\x90\x80\x80\"", "\"\xe2\x82\"",
+		"\"\x80\"",         "{\"\xfe\": 1}",        "\"a\\u0000b\"",
+		"[\"\\u0000\"]",
+	};
+	for (const char *bad : bad_strings) {
+		CHECK(json_parse(bad, v, &err) == -EINVAL, "accepted invalid string: %s", bad);
+	}
+	CHECK(json_parse(std::string_view("\"a\0b\"", 5u), v, &err) == -EINVAL, "raw NUL");
+	CHECK(is_valid_utf8("plain \xc3\xa9") && !is_valid_utf8("\xc3") &&
+	              !is_valid_utf8("\xed\xbf\xbf"),
+	      "is_valid_utf8");
+
+	/* A manifest path with an embedded NUL is rejected rather than truncated at c_str(). */
+	TempDir t("json");
+	write_file(t.path() + "/install.json",
+	           "{\"version\": \"1\", \"source_root\": \"/src\\u0000/evil\"}\n");
+	InstallManifest m;
+	CHECK(load_install_manifest(t.path() + "/install.json", m, &err) == -EINVAL &&
+	              m.source_root.empty(),
+	      "NUL in manifest path");
+	report("json_rejects_invalid_utf8_and_nul");
+}
+
+void test_remove_tree_and_runtime_locations()
+{
+	TempDir t("rmtree");
+	/* Symlinks inside the tree are unlinked, never followed. */
+	const std::string outside = t.path() + "/outside";
+	write_file(outside + "/keep.txt", "keep");
+	const std::string tree = t.path() + "/tree";
+	write_file(tree + "/a/b/file", "x");
+	fs::create_directory_symlink(outside, tree + "/a/link");
+	write_file(tree + "/ro/inner", "x");
+	::chmod((tree + "/ro").c_str(), 0500);
+	CHECK(remove_path_tree_nofollow(tree) == 0 && !exists(tree), "tree removed");
+	CHECK(read_file(outside + "/keep.txt") == "keep", "symlink target untouched");
+	CHECK(remove_path_tree_nofollow(tree) == 0, "missing tree is success");
+	const std::string link_root = t.path() + "/link-root";
+	fs::create_directory_symlink(outside, link_root);
+	CHECK(remove_path_tree_nofollow(link_root) == 0 && !exists(link_root) &&
+	              exists(outside + "/keep.txt"),
+	      "a symlinked root is unlinked, not traversed");
+
+	/* Recursion is bounded. */
+	std::string deep = t.path() + "/deep";
+	for (int i = 0; i < 70; ++i)
+		deep += "/d";
+	fs::create_directories(deep);
+	CHECK(remove_path_tree_nofollow(t.path() + "/deep") == -ELOOP, "depth cap");
+	fs::remove_all(t.path() + "/deep");
+
+	/* firmware-all and cuda-headers resolve one location for list, install, and remove. */
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string fw_dest = t.path() + "/fw-dest";
+	const std::string sysroot = t.path() + "/sysroot";
+	ScopedEnv dest("MACNV_FW_DEST", fw_dest.c_str());
+	ScopedEnv cuda("MACNV_CUDA_SYSROOT", sysroot.c_str());
+	CHECK(runtime_firmware_root() == fw_dest, "MACNV_FW_DEST wins");
+	{
+		ScopedEnv no_dest("MACNV_FW_DEST", nullptr);
+		ScopedEnv fw_dir("MACNV_FW_DIR", (t.path() + "/fw-dir").c_str());
+		CHECK(runtime_firmware_root() == t.path() + "/fw-dir", "then MACNV_FW_DIR");
+	}
+	for (const auto &pin : firmware_pins())
+		write_file(fw_dest + "/nvidia/" + pin.chip_dir + "/gsp/" + pin.name, "x");
+	write_file(sysroot + "/include/cuda_runtime.h", "/* */\n");
+	int rc = -1;
+	const std::string out =
+		capture_stdout([&] { return cmd_runtime(p, {"list", "--json"}); }, rc);
+	const JsonValue listed = parse_json(out);
+	for (const auto &rt : field(listed, "runtimes").as_array()) {
+		const std::string &name = field(rt, "name").as_string();
+		if (name == "firmware-all")
+			CHECK(field(rt, "installed").as_bool() &&
+			              field(rt, "location").as_string() == fw_dest,
+			      "firmware listed at MACNV_FW_DEST");
+		if (name == "cuda-headers")
+			CHECK(field(rt, "installed").as_bool() &&
+			              field(rt, "location").as_string() == sysroot,
+			      "headers listed at MACNV_CUDA_SYSROOT");
+	}
+	(void)capture_stdout(
+		[&] { return cmd_runtime(p, {"remove", "firmware-all", "cuda-headers"}); }, rc);
+	CHECK(rc == 0 && !exists(fw_dest + "/nvidia") && !exists(sysroot),
+	      "remove uses the same locations");
+	report("remove_tree_and_runtime_locations");
+}
+
 void test_nvcc_plan()
 {
 	CHECK(is_valid_sm_arch("sm_86") && is_valid_sm_arch("sm_120") &&
@@ -1353,6 +1541,9 @@ int main()
 	test_uninstall();
 	test_service_plist_and_flags();
 	test_runtime_components();
+	test_source_checkout_is_never_a_prefix();
+	test_json_rejects_invalid_utf8_and_nul();
+	test_remove_tree_and_runtime_locations();
 	test_nvcc_plan();
 
 	if (g_failures != 0) {

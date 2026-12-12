@@ -16,9 +16,18 @@
 #include <unordered_set>
 #include <cstdio>
 #include <cstring>
+#include <csignal>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#else
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#endif
 
 namespace macnv::cli
 {
@@ -216,6 +225,20 @@ int parse_pid_field(const JsonValue &obj, const char *key, int64_t &dst, const s
 	return 0;
 }
 
+int parse_start_us_field(const JsonValue &obj, const char *key, int64_t &dst,
+                         const std::string &ctx, std::string &err)
+{
+	const JsonValue *f = obj.find(key);
+	if (!f)
+		return 0;
+	if (!f->is_int() || f->as_int() < 0) {
+		err = std::string("invalid ") + key + " in " + ctx;
+		return -EINVAL;
+	}
+	dst = f->as_int();
+	return 0;
+}
+
 bool parse_job_id_number(std::string_view id, uint64_t &out)
 {
 	if (!is_valid_gpu_job_id(id))
@@ -363,7 +386,9 @@ JsonValue gpu_job_to_json(const GpuJobRecord &job)
 		argv.push_back(a);
 	o["argv"] = std::move(argv);
 	o["worker_pid"] = job.worker_pid;
+	o["worker_start_us"] = job.worker_start_us;
 	o["child_pgid"] = job.child_pgid;
+	o["child_start_us"] = job.child_start_us;
 	o["yield_services"] = job.yield_services;
 	o["cancel_requested"] = job.cancel_requested;
 	o["enqueued_at"] = job.enqueued_at;
@@ -437,6 +462,14 @@ int gpu_job_from_json(const JsonValue &v, GpuJobRecord &out, std::string &err)
 	if (int rc = parse_pid_field(v, "child_pgid", out.child_pgid, "job " + out.id, err);
 	    rc != 0)
 		return rc;
+	if (int rc = parse_start_us_field(v, "worker_start_us", out.worker_start_us,
+	                                  "job " + out.id, err);
+	    rc != 0)
+		return rc;
+	if (int rc = parse_start_us_field(v, "child_start_us", out.child_start_us, "job " + out.id,
+	                                  err);
+	    rc != 0)
+		return rc;
 	if (const JsonValue *f = v.find("yield_services"); f && f->is_bool())
 		out.yield_services = f->as_bool();
 	if (const JsonValue *f = v.find("cancel_requested"); f && f->is_bool())
@@ -492,6 +525,7 @@ JsonValue gpu_sched_state_to_json(const GpuSchedState &state)
 	ys["yielded_labels"] = std::move(labels);
 	ys["paused_hold"] = state.yield_state.paused_hold;
 	ys["transition_pid"] = state.yield_state.transition_pid;
+	ys["transition_start_us"] = state.yield_state.transition_start_us;
 	root["yield_state"] = std::move(ys);
 	return root;
 }
@@ -615,6 +649,12 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 		    rc != 0) {
 			return rc;
 		}
+		if (int rc = parse_start_us_field(*ys, "transition_start_us",
+		                                  out.yield_state.transition_start_us,
+		                                  "yield_state", err);
+		    rc != 0) {
+			return rc;
+		}
 	}
 	return 0;
 }
@@ -684,6 +724,61 @@ const GpuJobRecord *find_gpu_job(const GpuSchedState &state, std::string_view jo
 	return nullptr;
 }
 
+int64_t gpu_process_start_us(int64_t pid)
+{
+	if (pid <= 0 || pid > static_cast<int64_t>(INT32_MAX))
+		return 0;
+#ifdef __APPLE__
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+	struct kinfo_proc kp = {};
+	size_t len = sizeof(kp);
+	if (::sysctl(mib, 4u, &kp, &len, nullptr, 0u) != 0 || len < sizeof(kp) ||
+	    kp.kp_proc.p_pid != static_cast<pid_t>(pid))
+		return 0;
+	return static_cast<int64_t>(kp.kp_proc.p_starttime.tv_sec) * 1000000 +
+	       static_cast<int64_t>(kp.kp_proc.p_starttime.tv_usec);
+#else
+	/* Field 22 of /proc/<pid>/stat: start time in clock ticks since boot. */
+	std::ifstream ifs("/proc/" + std::to_string(pid) + "/stat");
+	std::string line;
+	if (!std::getline(ifs, line))
+		return 0;
+	const size_t rparen = line.rfind(')');
+	if (rparen == std::string::npos)
+		return 0;
+	std::istringstream iss(line.substr(rparen + 1u));
+	std::string field;
+	for (int i = 3; i <= 22; ++i) {
+		if (!(iss >> field))
+			return 0;
+	}
+	const long hz = ::sysconf(_SC_CLK_TCK);
+	const long long ticks = std::strtoll(field.c_str(), nullptr, 10);
+	if (hz <= 0 || ticks <= 0)
+		return 0;
+	return static_cast<int64_t>(ticks) * 1000000 / hz;
+#endif
+}
+
+bool gpu_pid_identity_alive(int64_t pid, int64_t start_us)
+{
+	if (pid == 0 || pid == -1 || pid < -static_cast<int64_t>(INT32_MAX) ||
+	    pid > static_cast<int64_t>(INT32_MAX))
+		return false;
+	if (start_us > 0) {
+		const int64_t cur = gpu_process_start_us(pid > 0 ? pid : -pid);
+		/* A live process with another start time reuses the PID: the recorded one is gone
+		 * (and while a process group exists, its ID cannot be handed out again). */
+		if (cur > 0 && cur != start_us)
+			return false;
+		if (cur == 0 && pid > 0)
+			return false;
+	}
+	if (::kill(static_cast<pid_t>(pid), 0) == 0)
+		return true;
+	return errno == EPERM;
+}
+
 bool reap_dead_gpu_entries(GpuSchedState &state, const GpuPidAliveFn &is_alive, int64_t now_sec,
                            std::vector<std::string> *pruned_ids)
 {
@@ -692,13 +787,16 @@ bool reap_dead_gpu_entries(GpuSchedState &state, const GpuPidAliveFn &is_alive, 
 	std::vector<GpuJobRecord> live_active;
 	live_active.reserve(state.active.size());
 	for (auto &j : state.active) {
-		const bool worker_alive = (j.worker_pid <= 0) || is_alive(j.worker_pid);
-		const bool group_alive = (j.child_pgid > 1) && is_alive(-j.child_pgid);
+		const bool worker_alive =
+			(j.worker_pid <= 0) || is_alive(j.worker_pid, j.worker_start_us);
+		const bool group_alive =
+			(j.child_pgid > 1) && is_alive(-j.child_pgid, j.child_start_us);
 		if (!worker_alive && !group_alive) {
 			j.status = GpuJobStatus::Failed;
 			j.exit_code = -1;
 			j.finished_at = now_sec;
 			j.child_pgid = 0;
+			j.child_start_us = 0;
 			if (j.error.empty())
 				j.error = "worker process died unexpectedly";
 			state.history.push_back(std::move(j));
@@ -716,11 +814,12 @@ bool reap_dead_gpu_entries(GpuSchedState &state, const GpuPidAliveFn &is_alive, 
 	std::vector<GpuJobRecord> live_queue;
 	live_queue.reserve(state.queue.size());
 	for (auto &j : state.queue) {
-		if (j.worker_pid > 0 && !is_alive(j.worker_pid)) {
+		if (j.worker_pid > 0 && !is_alive(j.worker_pid, j.worker_start_us)) {
 			j.status = GpuJobStatus::Cancelled;
 			j.exit_code = -1;
 			j.finished_at = now_sec;
 			j.child_pgid = 0;
+			j.child_start_us = 0;
 			if (j.error.empty())
 				j.error = "waiter process exited";
 			state.history.push_back(std::move(j));
@@ -731,8 +830,10 @@ bool reap_dead_gpu_entries(GpuSchedState &state, const GpuPidAliveFn &is_alive, 
 	}
 	state.queue = std::move(live_queue);
 
-	if (state.yield_state.transition_pid > 0 && !is_alive(state.yield_state.transition_pid)) {
+	if (state.yield_state.transition_pid > 0 &&
+	    !is_alive(state.yield_state.transition_pid, state.yield_state.transition_start_us)) {
 		state.yield_state.transition_pid = 0;
+		state.yield_state.transition_start_us = 0;
 		changed = true;
 	}
 

@@ -193,7 +193,10 @@ struct JsonParseOptions {
 	bool preserve_key_order = false;
 };
 
-/* Parse UTF-8 JSON text into out. Returns 0 on success or -EINVAL on syntax error. */
+/*
+ * Parse UTF-8 JSON text into out. Returns 0 on success or -EINVAL on syntax error. Strings must
+ * be well-formed UTF-8 and may not contain NUL (raw or as \u0000).
+ */
 int json_parse(std::string_view input, JsonValue &out, std::string *err = nullptr);
 int json_parse(std::string_view input, JsonValue &out, std::string *err,
                const JsonParseOptions &opts);
@@ -211,6 +214,9 @@ struct JsonDumpsOptions {
 	bool compact = false; /* true: "," / ":" separators (Python separators=(",", ":")) */
 };
 std::string json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts = {});
+
+/* True when s is well-formed UTF-8 (RFC 3629: no overlong forms, surrogates, or > U+10FFFF). */
+bool is_valid_utf8(std::string_view s);
 
 /* Append escaped JSON string (including surrounding quotes) to out. */
 void json_append_escaped(std::string &out, std::string_view s);

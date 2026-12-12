@@ -35,13 +35,6 @@ constexpr const char *kSystemSdkJson = "/Library/Application Support/macnv/sdk.j
 constexpr size_t kMaxSdkJsonBytes = 65536u;
 constexpr size_t kMaxPathLen = 1024u;
 
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
 bool is_safe_abs_path(const std::string &p)
 {
 	if (p.empty() || p[0] != '/' || p.size() >= kMaxPathLen)
@@ -51,18 +44,6 @@ bool is_safe_abs_path(const std::string &p)
 	if (p == "/.." || p.find("/../") != std::string::npos)
 		return false;
 	return !(p.size() >= 3u && p.compare(p.size() - 3u, 3u, "/..") == 0);
-}
-
-bool is_regular_file(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
-bool is_directory(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 std::string canonical_or_norm(const std::string &path)
@@ -80,39 +61,6 @@ bool paths_match(const std::string &a, const std::string &b)
 	if (strip_trailing_slashes(a) == strip_trailing_slashes(b))
 		return true;
 	return canonical_or_norm(a) == canonical_or_norm(b);
-}
-
-std::string parent_dir(const std::string &path)
-{
-	const std::string p = strip_trailing_slashes(path);
-	const size_t slash = p.rfind('/');
-	if (slash == std::string::npos)
-		return ".";
-	if (slash == 0u)
-		return "/";
-	return p.substr(0u, slash);
-}
-
-int mkdir_p(const std::string &dir, mode_t mode)
-{
-	if (!is_safe_abs_path(dir))
-		return -EINVAL;
-	size_t pos = 1u;
-	while (pos <= dir.size()) {
-		size_t next = dir.find('/', pos);
-		if (next == std::string::npos)
-			next = dir.size();
-		const std::string cur = dir.substr(0u, next);
-		struct stat st = {};
-		if (::stat(cur.c_str(), &st) == 0) {
-			if (!S_ISDIR(st.st_mode))
-				return -ENOTDIR;
-		} else if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) {
-			return -errno;
-		}
-		pos = next + 1u;
-	}
-	return 0;
 }
 
 int read_small_regular_file(const std::string &path, std::string &out)
@@ -150,90 +98,6 @@ int read_small_regular_file(const std::string &path, std::string &out)
 		out.append(buf, static_cast<size_t>(n));
 	}
 	::close(fd);
-	return 0;
-}
-
-/* Write dest via an O_EXCL temp file in the same directory and rename(2); never via a symlink. */
-int write_file_atomic_nofollow(const std::string &dest, const std::string &content,
-                               std::string &err)
-{
-	if (!is_safe_abs_path(dest)) {
-		err = "unsafe destination path: " + dest;
-		return -EINVAL;
-	}
-	struct stat st = {};
-	if (::lstat(dest.c_str(), &st) == 0) {
-		if (S_ISLNK(st.st_mode)) {
-			err = "refusing to overwrite symlink " + dest;
-			return -ELOOP;
-		}
-		if (!S_ISREG(st.st_mode)) {
-			err = "refusing to overwrite non-regular file " + dest;
-			return -EINVAL;
-		}
-	} else if (errno != ENOENT) {
-		const int e = errno;
-		err = "cannot stat " + dest + ": " + std::strerror(e);
-		return -e;
-	}
-
-	const std::string dir = parent_dir(dest);
-	const int mk = mkdir_p(dir, 0755);
-	if (mk != 0) {
-		err = "cannot create directory " + dir + ": " + std::strerror(-mk);
-		return mk;
-	}
-
-	static std::atomic<uint64_t> g_tmp_seq{0};
-	std::string tmp;
-	int fd = -1;
-	for (int attempt = 0; attempt < 16 && fd < 0; ++attempt) {
-		tmp = dest + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
-		      std::to_string(g_tmp_seq.fetch_add(1u, std::memory_order_relaxed));
-		fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-		            0644);
-		if (fd < 0 && errno != EEXIST) {
-			const int e = errno;
-			err = "cannot create " + tmp + ": " + std::strerror(e);
-			return -e;
-		}
-	}
-	if (fd < 0) {
-		err = "cannot allocate a temporary file next to " + dest;
-		return -EEXIST;
-	}
-
-	size_t off = 0u;
-	while (off < content.size()) {
-		const ssize_t n = ::write(fd, content.data() + off, content.size() - off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n < 0) {
-			const int e = errno;
-			::close(fd);
-			::unlink(tmp.c_str());
-			err = "write failed for " + tmp + ": " + std::strerror(e);
-			return -e;
-		}
-		off += static_cast<size_t>(n);
-	}
-	if (::fsync(fd) != 0 || ::close(fd) != 0) {
-		const int e = errno;
-		::unlink(tmp.c_str());
-		err = "cannot flush " + tmp + ": " + std::strerror(e);
-		return -e;
-	}
-	if (::lstat(dest.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
-		::unlink(tmp.c_str());
-		err = "refusing to replace symlink or non-regular file " + dest;
-		return S_ISLNK(st.st_mode) ? -ELOOP : -EINVAL;
-	}
-	if (::rename(tmp.c_str(), dest.c_str()) != 0) {
-		const int e = errno;
-		::unlink(tmp.c_str());
-		err = "cannot rename " + tmp + " to " + dest + ": " + std::strerror(e);
-		return -e;
-	}
 	return 0;
 }
 
@@ -289,12 +153,6 @@ std::string fish_quote(const std::string &s)
 	}
 	out.push_back('\'');
 	return out;
-}
-
-const char *env_nonempty(const char *name)
-{
-	const char *v = std::getenv(name);
-	return (v && v[0] != '\0') ? v : nullptr;
 }
 
 std::string layout_name(const InstallPaths &p)
@@ -641,7 +499,10 @@ std::string format_sdk_env(const InstallPaths &paths, SdkShell shell)
 	};
 
 	std::string out;
-	out += set_var("MACNV_HOME", p.root);
+	/* A source checkout is not an install prefix: never point MACNV_HOME (and with it the
+	 * release installer and app installs) at it. */
+	if (p.mode == LayoutMode::Installed)
+		out += set_var("MACNV_HOME", p.root);
 	out += set_var("MACNV_SOCKET", default_socket_path());
 	const std::string pc_dir = p.lib_dir + "/pkgconfig";
 	if (p.mode == LayoutMode::Installed || is_directory(pc_dir))
@@ -687,7 +548,8 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		if (!value.empty() && !env_nonempty(name))
 			out.emplace_back(name, value);
 	};
-	keep_or_set("MACNV_HOME", paths.root);
+	if (paths.mode == LayoutMode::Installed)
+		keep_or_set("MACNV_HOME", paths.root);
 	keep_or_set("MACNV_SOCKET", default_socket_path());
 	keep_or_set("MACNV_CUDA_LIB", cuda_lib);
 	keep_or_set("MACNV_CUDART_LIB", find_cudart_library(paths));

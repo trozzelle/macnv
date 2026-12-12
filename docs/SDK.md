@@ -31,7 +31,7 @@ Every runtime library and `macnv-stat` need a running `macnvd`; build-time tools
 eval "$(macnv sdk env)"
 ```
 
-exports `MACNV_HOME`, `MACNV_SOCKET`, `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, and the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, and `MACNV_METAL_LIB` when installed) for the current prefix. `macnv sdk prefix` prints just the prefix, and `macnv sdk info [--json]` reports resolved paths, discovery registrations, and live daemon status.
+exports `MACNV_HOME` (for an installed prefix; never for a source checkout), `MACNV_SOCKET`, `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, and the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, and `MACNV_METAL_LIB` when installed) for the current prefix. `macnv sdk prefix` prints just the prefix, and `macnv sdk info [--json]` reports resolved paths, discovery registrations, and live daemon status.
 
 ## pkg-config
 

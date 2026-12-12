@@ -203,6 +203,17 @@ fi
 export MACNV_HOME="$PREFIX"
 export MACNV_CUDA_ARCH="$ARCH"
 
+# require_clean_checkout <dir>: fail when tracked files (or submodules) carry local changes.
+require_clean_checkout() {
+  local changes
+  changes="$(git -C "$1" status --porcelain --untracked-files=no --ignore-submodules=untracked)" ||
+    die "cannot inspect $1 with git status"
+  if [[ -n "$changes" ]]; then
+    printf '%s\n' "$changes" >&2
+    die "$1 has local changes to the pinned upstream sources; commit or discard them (git -C \"$1\" stash), or set MACNV_APP_SRC_DIR to a clean checkout"
+  fi
+}
+
 # --- Source checkout ----------------------------------------------------------
 step "llama.cpp $UPSTREAM_TAG ($SRC)"
 if [[ ! -d "$SRC/.git" ]]; then
@@ -220,6 +231,8 @@ else
   [[ "$cur" == "$UPSTREAM_COMMIT" ]] ||
     die "$SRC is at $cur (expected $UPSTREAM_COMMIT); remove it or set MACNV_APP_SRC_DIR"
 fi
+# Never build locally modified upstream sources (untracked build output is ignored).
+require_clean_checkout "$SRC"
 note "at $UPSTREAM_COMMIT"
 SRC="$(cd "$SRC" && pwd -P)"
 BUILD="$SRC/build-macnv"

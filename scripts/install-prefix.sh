@@ -101,6 +101,9 @@ VERSION="${VERSION#v}"
 case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
 while [[ "$PREFIX" == */ && "$PREFIX" != "/" ]]; do PREFIX="${PREFIX%/}"; done
 [[ "$PREFIX" != "/" ]] || die "refusing to stage into /"
+if [[ -e "$PREFIX/.git" || -L "$PREFIX/.git" || ( -e "$PREFIX/Makefile" && -e "$PREFIX/src/macnvd.c" ) ]]; then
+  die "refusing to stage into source checkout '$PREFIX' (unset MACNV_HOME or pass --prefix ~/.local/macnv)"
+fi
 case "$BIN_DIR" in /*) ;; *) BIN_DIR="$PWD/$BIN_DIR" ;; esac
 BIN_DIR="${BIN_DIR%/}"
 

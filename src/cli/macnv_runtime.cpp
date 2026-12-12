@@ -31,58 +31,10 @@ constexpr const char *kFirmwareBaseUrl = "https://gitlab.com/kernel-firmware/lin
 					 "0a6871b19abf5d6e024b5d208b101ae53e7fa0de";
 constexpr const char *kTinyGpuReleasesUrl = "https://github.com/tinygrad/tinygpu_releases/raw/";
 constexpr uint16_t kElfMachineCuda = 190u;
-
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
-std::string parent_dir(const std::string &path)
-{
-	const std::string p = strip_trailing_slashes(path);
-	const size_t slash = p.rfind('/');
-	if (slash == std::string::npos)
-		return ".";
-	if (slash == 0u)
-		return "/";
-	return p.substr(0u, slash);
-}
-
-const char *env_nonempty(const char *name)
-{
-	const char *v = std::getenv(name);
-	return (v && v[0] != '\0') ? v : nullptr;
-}
-
-bool is_regular_file(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
-int mkdir_p(const std::string &dir, mode_t mode)
-{
-	if (dir.empty() || dir[0] != '/')
-		return -EINVAL;
-	size_t pos = 1u;
-	while (pos <= dir.size()) {
-		size_t next = dir.find('/', pos);
-		if (next == std::string::npos)
-			next = dir.size();
-		const std::string cur = dir.substr(0u, next);
-		struct stat st = {};
-		if (::stat(cur.c_str(), &st) == 0) {
-			if (!S_ISDIR(st.st_mode))
-				return -ENOTDIR;
-		} else if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) {
-			return -errno;
-		}
-		pos = next + 1u;
-	}
-	return 0;
-}
+/* Bounded downloads: a stalled connection or transfer fails instead of hanging setup. */
+constexpr const char *kCurlConnectTimeout = "15";
+constexpr const char *kCurlMaxTime = "600";
+constexpr int kDownloadTimeoutSec = 660;
 
 /* Line of `codesign -dv` output equal to TeamIdentifier=<pinned team id>. */
 bool codesign_team_matches(const std::string &app)
@@ -219,7 +171,10 @@ int install_tinygpu_runtime(std::string &err)
 	std::printf("Downloading pinned TinyGPU.zip (%s)...\n", kTinyGpuPinnedCommit);
 	std::fflush(stdout);
 	std::string out;
-	int rc = run_cmd_capture({"/usr/bin/curl", "-fsSL", "-o", zip_path, "--", url}, out);
+	int rc =
+		run_cmd_capture({"/usr/bin/curl", "-fsSL", "--connect-timeout", kCurlConnectTimeout,
+	                         "--max-time", kCurlMaxTime, "-o", zip_path, "--", url},
+	                        out, kDownloadTimeoutSec);
 	if (rc != 0) {
 		err = with_output(
 			"download of " + url + " failed (exit " + std::to_string(rc) + ")", out);
@@ -390,9 +345,11 @@ int fetch_firmware_native(const std::string &dest_root, std::string &err)
 		} else {
 			std::printf("fetching %s/%s\n", pin.chip_dir, pin.name);
 			std::fflush(stdout);
-			const int rc =
-				run_cmd_inherit({"/usr/bin/curl", "-fL", "--retry", "3", "-o", part,
-			                         "--", std::string(kFirmwareBaseUrl) + "/" + rel});
+			const std::string url = std::string(kFirmwareBaseUrl) + "/" + rel;
+			const int rc = run_cmd_inherit({"/usr/bin/curl", "-fL", "--proto", "=https",
+			                                "--retry", "3", "--connect-timeout",
+			                                kCurlConnectTimeout, "--max-time",
+			                                kCurlMaxTime, "-o", part, "--", url});
 			if (rc != 0) {
 				(void)::unlink(part.c_str());
 				err = "download of " + rel + " failed (curl exit " +
@@ -420,10 +377,10 @@ int fetch_firmware_native(const std::string &dest_root, std::string &err)
 
 int install_firmware_all_runtime(const InstallPaths &paths, std::string &err)
 {
-	const char *dest_env = env_nonempty("MACNV_FW_DEST");
-	const std::string dest = dest_env ? strip_trailing_slashes(dest_env) : user_firmware_root();
+	const std::string dest = runtime_firmware_root();
 	if (dest.empty() || dest[0] != '/') {
-		err = "cannot resolve the firmware directory (set HOME or XDG_DATA_HOME)";
+		err = "cannot resolve the firmware directory (set HOME or XDG_DATA_HOME, or an "
+		      "absolute MACNV_FW_DEST)";
 		return 1;
 	}
 	const std::string fetcher = find_firmware_fetcher(paths);
@@ -454,11 +411,11 @@ int install_firmware_all_runtime(const InstallPaths &paths, std::string &err)
 	return 0;
 }
 
-/* Remove the pinned firmware files from the user firmware root and prune empty directories. */
+/* Remove the pinned firmware files from the runtime firmware root and prune empty directories. */
 int remove_firmware_all_runtime(std::string &err)
 {
-	const std::string root = user_firmware_root();
-	if (root.empty()) {
+	const std::string root = runtime_firmware_root();
+	if (root.empty() || root[0] != '/') {
 		err = "cannot resolve the user firmware directory";
 		return -EINVAL;
 	}
@@ -666,7 +623,7 @@ std::vector<RuntimeStatus> collect_runtime_status(const InstallPaths &paths)
 	{
 		RuntimeStatus s;
 		s.name = "firmware-all";
-		s.location = user_firmware_root();
+		s.location = runtime_firmware_root();
 		s.installed = !s.location.empty() && firmware_files_present(s.location);
 		if (s.installed)
 			s.version = kFirmwareVersion;
@@ -737,7 +694,7 @@ int check_removable_runtime(const std::string &name, std::string &err)
 
 int remove_cuda_headers_runtime(const InstallPaths &paths, std::string &err)
 {
-	const std::string dir = paths.cuda_sysroot;
+	const std::string dir = cuda_headers_dest(paths);
 	struct stat st = {};
 	if (dir.empty() || ::lstat(dir.c_str(), &st) != 0) {
 		err = "cuda-headers is not installed in " + dir;
@@ -859,6 +816,15 @@ int verify_firmware_chip(const std::string &fw_root, const std::string &chip_dir
 		}
 	}
 	return 0;
+}
+
+std::string runtime_firmware_root()
+{
+	if (const char *dest = env_nonempty("MACNV_FW_DEST"))
+		return strip_trailing_slashes(dest);
+	if (const char *dir = env_nonempty("MACNV_FW_DIR"))
+		return strip_trailing_slashes(dir);
+	return user_firmware_root();
 }
 
 std::string user_firmware_root()
@@ -989,35 +955,84 @@ int run_cmd_inherit(const std::vector<std::string> &argv)
 	return 128;
 }
 
-int remove_path_tree_nofollow(const std::string &path)
+namespace
 {
+
+constexpr int kMaxRemoveDepth = 64;
+
+/*
+ * Remove the entry `name` of the directory open as parent_fd without following symlinks:
+ * directories are opened with O_NOFOLLOW|O_DIRECTORY and emptied through their own descriptor.
+ */
+int remove_entry_at(int parent_fd, const char *name, int depth)
+{
+	if (depth > kMaxRemoveDepth)
+		return -ELOOP;
 	struct stat st = {};
-	if (::lstat(path.c_str(), &st) != 0)
+	if (::fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
 		return errno == ENOENT ? 0 : -errno;
-	if (!S_ISDIR(st.st_mode)) {
-		if (::unlink(path.c_str()) != 0 && errno != ENOENT)
+	if (S_ISDIR(st.st_mode)) {
+		constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+		int fd = ::openat(parent_fd, name, kDirFlags);
+		if (fd < 0 && errno == EACCES &&
+		    ::fchmodat(parent_fd, name, (st.st_mode & 07777u) | S_IRWXU,
+		               AT_SYMLINK_NOFOLLOW) == 0)
+			fd = ::openat(parent_fd, name, kDirFlags);
+		if (fd >= 0) {
+			struct stat dst = {};
+			if (::fstat(fd, &dst) == 0 && (dst.st_mode & S_IRWXU) != S_IRWXU)
+				(void)::fchmod(fd, (dst.st_mode & 07777u) | S_IRWXU);
+			DIR *dp = ::fdopendir(fd);
+			if (!dp) {
+				const int e = errno;
+				::close(fd);
+				return -e;
+			}
+			/* Snapshot the names first: unlinking while iterating can skip entries. */
+			std::vector<std::string> names;
+			while (const struct dirent *ent = ::readdir(dp)) {
+				if (std::strcmp(ent->d_name, ".") != 0 &&
+				    std::strcmp(ent->d_name, "..") != 0)
+					names.emplace_back(ent->d_name);
+			}
+			int rc = 0;
+			for (const auto &n : names) {
+				rc = remove_entry_at(::dirfd(dp), n.c_str(), depth + 1);
+				if (rc != 0)
+					break;
+			}
+			::closedir(dp);
+			if (rc != 0)
+				return rc;
+			if (::unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT)
+				return -errno;
+			return 0;
+		}
+		if (errno == ENOENT)
+			return 0;
+		/* Swapped for a symlink or file since fstatat: remove the entry itself. */
+		if (errno != ELOOP && errno != ENOTDIR)
 			return -errno;
-		return 0;
 	}
-	if ((st.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR))
-		(void)::chmod(path.c_str(), (st.st_mode & 07777u) | S_IWUSR | S_IXUSR);
-	DIR *dp = ::opendir(path.c_str());
-	if (!dp)
-		return errno == ENOENT ? 0 : -errno;
-	int rc = 0;
-	while (struct dirent *ent = ::readdir(dp)) {
-		if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
-			continue;
-		rc = remove_path_tree_nofollow(path + "/" + ent->d_name);
-		if (rc != 0)
-			break;
-	}
-	::closedir(dp);
-	if (rc != 0)
-		return rc;
-	if (::rmdir(path.c_str()) != 0 && errno != ENOENT)
+	if (::unlinkat(parent_fd, name, 0) != 0 && errno != ENOENT)
 		return -errno;
 	return 0;
+}
+
+} /* namespace */
+
+int remove_path_tree_nofollow(const std::string &path)
+{
+	const std::string p = strip_trailing_slashes(path);
+	const std::string name = basename_of(p);
+	if (p.empty() || p == "/" || name == "." || name == "..")
+		return -EINVAL;
+	const int parent_fd = ::open(parent_dir(p).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (parent_fd < 0)
+		return errno == ENOENT ? 0 : -errno;
+	const int rc = remove_entry_at(parent_fd, name.c_str(), 0);
+	::close(parent_fd);
+	return rc;
 }
 
 std::string format_runtime_list_json(const InstallPaths &paths)

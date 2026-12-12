@@ -68,6 +68,12 @@ int verify_firmware_chip(const std::string &fw_root, const std::string &chip_dir
 /* Per-user firmware root: $XDG_DATA_HOME/macnv/firmware, else ~/.local/share/macnv/firmware. */
 std::string user_firmware_root();
 
+/*
+ * Firmware root that `macnv runtime` installs into, lists, and removes: $MACNV_FW_DEST, else
+ * $MACNV_FW_DIR (macnvd's own override), else user_firmware_root().
+ */
+std::string runtime_firmware_root();
+
 /* True when every pinned file exists as a regular file under fw_root (no hashing). */
 bool firmware_files_present(const std::string &fw_root);
 
@@ -83,7 +89,12 @@ int verify_cubin_file(const std::string &path, std::string &err);
 /* Run argv (execvp) inheriting stdio. Returns exit status, 128 on signal, or -errno. */
 int run_cmd_inherit(const std::vector<std::string> &argv);
 
-/* Recursively remove a file or directory without following symlinks (ENOENT is success). */
+/*
+ * Recursively remove a file or directory without following symlinks (ENOENT is success). Each
+ * directory is opened with O_NOFOLLOW|O_DIRECTORY and its entries removed relative to that
+ * descriptor (unlinkat), so a component swapped for a symlink is never traversed; trees deeper
+ * than 64 levels fail with -ELOOP.
+ */
 int remove_path_tree_nofollow(const std::string &path);
 
 std::string format_runtime_list_json(const InstallPaths &paths);

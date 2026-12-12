@@ -39,11 +39,14 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       signed: ${{ steps.sign.outputs.signed }}
       notarized: ${{ steps.sign.outputs.notarized }}
+      team_id: ${{ steps.sign.outputs.team_id }}
       pkg_signed: ${{ steps.pkg.outputs.pkg_signed }}
       pkg_notarized: ${{ steps.pkg.outputs.pkg_notarized }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Derive and validate release metadata
         id: meta
@@ -219,6 +222,7 @@ jobs:
         id: sign
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
           CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
           CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -228,14 +232,30 @@ jobs:
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
+          # Published releases (tag pushes and non-dry-run dispatches) must be Developer ID
+          # signed and notarized; only dry runs may build unsigned artifacts.
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            missing=()
+            [[ -n "$CERT_P12_BASE64" ]] || missing+=(APPLE_DEVELOPER_ID_CERT_P12_BASE64)
+            [[ -n "$CERT_PASSWORD" ]] || missing+=(APPLE_DEVELOPER_ID_CERT_PASSWORD)
+            [[ -n "$NOTARY_KEY_BASE64" ]] || missing+=(APPLE_NOTARY_KEY_BASE64)
+            [[ -n "$NOTARY_KEY_ID" ]] || missing+=(APPLE_NOTARY_KEY_ID)
+            if (( ${#missing[@]} > 0 )); then
+              echo "error: publishing a release requires Developer ID signing and notarization; missing secrets: ${missing[*]} (run a workflow_dispatch dry run for unsigned test builds)" >&2
+              exit 1
+            fi
+          fi
           if [[ -z "$CERT_P12_BASE64" ]]; then
             if [[ -n "$CERT_PASSWORD" || -n "$SIGNING_IDENTITY" || -n "$INSTALLER_IDENTITY" || -n "$NOTARY_KEY_BASE64" || -n "$NOTARY_KEY_ID" || -n "$NOTARY_ISSUER_ID" ]]; then
               echo "error: partial Apple signing/notarization secrets configured without APPLE_DEVELOPER_ID_CERT_P12_BASE64" >&2
               exit 1
             fi
-            echo "Apple Developer signing secrets not configured; release archive remains ad-hoc signed."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer signing secrets not configured; dry-run archive remains ad-hoc signed and is never published."
+            {
+              echo "signed=false"
+              echo "notarized=false"
+              echo "team_id="
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -301,11 +321,21 @@ jobs:
             RESOLVED_IDENTITY="${IDENTITIES[0]}"
           fi
 
+          # Pin the signing team: "Developer ID Application: Name (TEAMID)".
+          TEAM_ID=""
+          team_re='\(([A-Z0-9]{10})\)$'
+          if [[ "$RESOLVED_IDENTITY" =~ $team_re ]]; then
+            TEAM_ID="${BASH_REMATCH[1]}"
+          else
+            echo "error: cannot derive the Team ID from signing identity '$RESOLVED_IDENTITY'" >&2
+            exit 1
+          fi
+
           SIGN_ARGS=(
             --archive "dist/macnv-${VERSION}-macos-arm64.tar.gz"
             --identity "$RESOLVED_IDENTITY"
+            --team-id "$TEAM_ID"
             --keychain "$KC_PATH"
-            --entitlements packaging/macos/entitlements.plist
           )
           NOTARY_KEY_PATH=""
           if (( DO_NOTARIZE )); then
@@ -327,6 +357,7 @@ jobs:
             echo "MACNV_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
           fi
           echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
           if (( DO_NOTARIZE )); then
             echo "notarized=true" >> "$GITHUB_OUTPUT"
           else
@@ -337,6 +368,7 @@ jobs:
         id: pkg
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
           INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -392,6 +424,11 @@ jobs:
               fi
               PKG_NOTARIZED="true"
             fi
+          fi
+
+          if [[ "$SHOULD_PUBLISH" == "true" && ( "$PKG_SIGNED" != "true" || "$PKG_NOTARIZED" != "true" ) ]]; then
+            echo "error: publishing a release requires a Developer ID Installer signed and notarized .pkg (configure APPLE_INSTALLER_IDENTITY or a Developer ID Installer certificate in APPLE_DEVELOPER_ID_CERT_P12_BASE64)" >&2
+            exit 1
           fi
 
           bash scripts/build-pkg.sh "${PKG_ARGS[@]}"
@@ -457,6 +494,7 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       MACOS_MIN_VERSION: "15.0"
       SIGNED: ${{ needs.build.outputs.signed }}
+      TEAM_ID: ${{ needs.build.outputs.team_id }}
       PKG_SIGNED: ${{ needs.build.outputs.pkg_signed }}
       PKG_NOTARIZED: ${{ needs.build.outputs.pkg_notarized }}
     steps:
@@ -500,10 +538,19 @@ jobs:
               exit 1
             fi
             codesign --verify --strict --verbose=2 -- "$f" 2>/dev/null
+            # Every release Mach-O keeps Hardened Runtime library validation.
+            if codesign -d --entitlements - --xml -- "$f" 2>/dev/null | grep -qE 'com\.apple\.security\.(cs\.|get-task-allow)'; then
+              echo "error: $f carries a Hardened Runtime exception or get-task-allow entitlement" >&2
+              exit 1
+            fi
             if [[ "${SIGNED:-false}" == "true" ]]; then
               cs_info="$(codesign -dvv -- "$f" 2>&1)"
               grep -q '^Authority=Developer ID Application:' <<<"$cs_info" || {
                 echo "error: $f missing Developer ID Application authority" >&2
+                exit 1
+              }
+              grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$cs_info" || {
+                echo "error: $f is not signed by TeamIdentifier=${TEAM_ID}" >&2
                 exit 1
               }
               grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<<"$cs_info" || {
@@ -584,7 +631,9 @@ jobs:
           test -s "$PAYLOAD/Library/Application Support/macnv/sdk.json"
           codesign --verify --strict "$PAYLOAD/opt/macnv/bin/macnv"
           if [[ "${SIGNED:-false}" == "true" ]]; then
-            codesign -dvv "$PAYLOAD/opt/macnv/bin/macnv" 2>&1 | grep -q '^Authority=Developer ID Application:'
+            pkg_cs_info="$(codesign -dvv "$PAYLOAD/opt/macnv/bin/macnv" 2>&1)"
+            grep -q '^Authority=Developer ID Application:' <<<"$pkg_cs_info"
+            grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$pkg_cs_info"
           fi
 
   publish-release:
@@ -596,6 +645,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require Developer ID signed and notarized artifacts
+        env:
+          SIGNED: ${{ needs.build.outputs.signed }}
+          NOTARIZED: ${{ needs.build.outputs.notarized }}
+          PKG_SIGNED: ${{ needs.build.outputs.pkg_signed }}
+          PKG_NOTARIZED: ${{ needs.build.outputs.pkg_notarized }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGNED" != "true" || "$NOTARIZED" != "true" || "$PKG_SIGNED" != "true" || "$PKG_NOTARIZED" != "true" ]]; then
+            echo "error: refusing to publish: signed=$SIGNED notarized=$NOTARIZED pkg_signed=$PKG_SIGNED pkg_notarized=$PKG_NOTARIZED" >&2
+            exit 1
+          fi
+
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -669,6 +731,7 @@ jobs:
           repository: ${{ vars.HOMEBREW_TAP_REPO }}
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap-repo
+          persist-credentials: false
 
       - name: Update Formula/macnv.rb and open PR
         if: steps.tap_auth.outputs.enabled == 'true'
@@ -680,11 +743,17 @@ jobs:
         run: |
           set -euo pipefail
           cd tap-repo
+          # The checkout keeps no credentials; pass the token only to the fetch and push.
+          TAP_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${TAP_AUTH}"
+          tap_git() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${TAP_AUTH}" "$@"
+          }
           BRANCH="macnv/${TAG}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+          tap_git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
           REMOTE_OID="$(git rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
           if [[ -n "$REMOTE_OID" ]]; then
             git checkout -B "$BRANCH" "refs/remotes/origin/${BRANCH}"
@@ -703,7 +772,7 @@ jobs:
           else
             git add Formula/macnv.rb
             git commit -m "macnv ${VERSION}"
-            git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
+            tap_git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
           fi
           if gh pr list --repo "$TAP_REPO" --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^0$'; then
             gh pr create \

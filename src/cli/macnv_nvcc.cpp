@@ -19,12 +19,6 @@ namespace
 
 constexpr int kArchProbeTimeoutMs = 1000;
 
-const char *env_nonempty(const char *name)
-{
-	const char *v = std::getenv(name);
-	return (v && v[0] != '\0') ? v : nullptr;
-}
-
 bool starts_with(const std::string &s, const char *prefix)
 {
 	return s.rfind(prefix, 0u) == 0u;

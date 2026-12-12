@@ -5,13 +5,18 @@
 #include "cli/macnv_service.h"
 #include "cli/macnv_daemon_check.h"
 
+#include "cli/json.h"
+
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -184,8 +189,9 @@ bool parse_listen_addr(const std::string &addr, std::string &host_out, uint16_t 
 			return false;
 		host = addr.substr(0u, colon);
 		port_str = addr.substr(colon + 1u);
+		/* ":PORT" stays on loopback; binding every interface needs an explicit 0.0.0.0. */
 		if (host.empty())
-			host = "0.0.0.0";
+			host = "127.0.0.1";
 	}
 	uint32_t p = 0u;
 	if (!parse_u32_range(port_str, 1u, 65535u, p))
@@ -195,54 +201,23 @@ bool parse_listen_addr(const std::string &addr, std::string &host_out, uint16_t 
 	return true;
 }
 
-bool file_exists(const std::string &path)
+int64_t monotonic_ms()
 {
-	struct stat st = {};
-	return !path.empty() && ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+	struct timespec ts = {};
+	(void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
+}
+
+/* Bytes XML 1.0 cannot carry (C0 controls other than TAB, LF, CR; and DEL). */
+bool is_xml_forbidden_byte(unsigned char c)
+{
+	return (c < 0x20u && c != '\t' && c != '\n' && c != '\r') || c == 0x7fu;
 }
 
 bool path_exists(const std::string &path)
 {
 	struct stat st = {};
 	return !path.empty() && ::stat(path.c_str(), &st) == 0;
-}
-
-bool dir_exists(const std::string &path)
-{
-	struct stat st = {};
-	return !path.empty() && ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-int mkdir_p(const std::string &dir)
-{
-	if (dir.empty())
-		return -EINVAL;
-	if (dir_exists(dir))
-		return 0;
-	std::string cur;
-	size_t pos = 0u;
-	if (dir[0] == '/') {
-		cur = "/";
-		pos = 1u;
-	}
-	while (pos <= dir.size()) {
-		size_t next = dir.find('/', pos);
-		std::string part =
-			(next == std::string::npos) ? dir.substr(pos) : dir.substr(pos, next - pos);
-		if (!part.empty()) {
-			if (!cur.empty() && cur.back() != '/')
-				cur.push_back('/');
-			cur += part;
-			if (!dir_exists(cur)) {
-				if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST)
-					return -errno;
-			}
-		}
-		if (next == std::string::npos)
-			break;
-		pos = next + 1u;
-	}
-	return 0;
 }
 
 std::string plist_path_for(const std::string &agents_dir, const char *label)
@@ -262,7 +237,7 @@ void bootout_label(const std::string &agents_dir, const char *label)
 	const std::string plist = plist_path_for(agents_dir, label);
 	std::string ignored;
 	run_cmd_capture({"/bin/launchctl", "bootout", svc}, ignored);
-	if (file_exists(plist))
+	if (is_regular_file(plist))
 		run_cmd_capture({"/bin/launchctl", "bootout", dom, plist}, ignored);
 
 	/* macnvd unloads GSP on SIGTERM; give it the plist ExitTimeOut to finish. */
@@ -278,14 +253,14 @@ void remove_label(const std::string &agents_dir, const char *label)
 {
 	bootout_label(agents_dir, label);
 	const std::string plist = plist_path_for(agents_dir, label);
-	if (file_exists(plist))
+	if (is_regular_file(plist))
 		::unlink(plist.c_str());
 }
 
 int bootstrap_label(const std::string &agents_dir, const char *label)
 {
 	const std::string plist = plist_path_for(agents_dir, label);
-	if (!file_exists(plist))
+	if (!is_regular_file(plist))
 		return 0;
 	bootout_label(agents_dir, label);
 	std::string out;
@@ -294,29 +269,6 @@ int bootstrap_label(const std::string &agents_dir, const char *label)
 		std::fprintf(stderr, "macnv service: launchctl bootstrap %s failed (rc=%d): %s\n",
 		             label, rc, out.c_str());
 		return rc;
-	}
-	return 0;
-}
-
-int write_text_file(const std::string &path, const std::string &content)
-{
-	const std::string tmp =
-		path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
-	{
-		std::ofstream ofs(tmp, std::ios::out | std::ios::trunc);
-		if (!ofs.is_open())
-			return -errno;
-		ofs << content;
-		ofs.flush();
-		if (!ofs.good()) {
-			::unlink(tmp.c_str());
-			return -EIO;
-		}
-	}
-	if (::rename(tmp.c_str(), path.c_str()) != 0) {
-		int e = errno;
-		::unlink(tmp.c_str());
-		return -e;
 	}
 	return 0;
 }
@@ -339,9 +291,10 @@ std::string extract_launchctl_field(const std::string &text, const std::string &
 int install_agent(const std::string &agents_dir, const char *label, const std::string &xml)
 {
 	const std::string p = plist_path_for(agents_dir, label);
-	if (int rc = write_text_file(p, xml); rc != 0) {
+	std::string err;
+	if (write_file_atomic_nofollow(p, xml, err) != 0) {
 		std::fprintf(stderr, "macnv service install: failed to write %s: %s\n", p.c_str(),
-		             std::strerror(-rc));
+		             err.c_str());
 		return 1;
 	}
 	std::printf("Wrote %s\n", p.c_str());
@@ -395,7 +348,7 @@ void print_logs_usage()
 
 } /* namespace */
 
-int run_cmd_capture(const std::vector<std::string> &argv, std::string &out)
+int run_cmd_capture(const std::vector<std::string> &argv, std::string &out, int timeout_sec)
 {
 	out.clear();
 	if (argv.empty())
@@ -433,8 +386,28 @@ int run_cmd_capture(const std::vector<std::string> &argv, std::string &out)
 	}
 
 	::close(pipefd[1]);
+	/* Read until EOF or the deadline; a hung child (or a grandchild holding the pipe) is
+	 * killed instead of blocking the CLI forever. */
+	const int64_t deadline_ms =
+		monotonic_ms() + static_cast<int64_t>(timeout_sec > 0 ? timeout_sec : 1) * 1000;
+	bool timed_out = false;
 	char buf[4096];
 	while (true) {
+		const int64_t left = deadline_ms - monotonic_ms();
+		if (left <= 0) {
+			timed_out = true;
+			break;
+		}
+		struct pollfd pfd = {};
+		pfd.fd = pipefd[0];
+		pfd.events = POLLIN;
+		const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(left, 1000)));
+		if (pr < 0 && errno == EINTR)
+			continue;
+		if (pr < 0)
+			break;
+		if (pr == 0)
+			continue;
 		ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
 		if (n > 0) {
 			out.append(buf, static_cast<size_t>(n));
@@ -445,12 +418,28 @@ int run_cmd_capture(const std::vector<std::string> &argv, std::string &out)
 		}
 	}
 	::close(pipefd[0]);
+	if (timed_out)
+		(void)::kill(pid, SIGKILL);
 
+	/* After EOF the child normally exits at once; the deadline still bounds the wait. */
 	int status = 0;
-	while (::waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR)
+	for (;;) {
+		const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+		if (wr == pid)
+			break;
+		if (wr < 0) {
+			if (errno == EINTR)
+				continue;
 			return -errno;
+		}
+		if (!timed_out && monotonic_ms() >= deadline_ms) {
+			timed_out = true;
+			(void)::kill(pid, SIGKILL);
+		}
+		::usleep(2000);
 	}
+	if (timed_out)
+		return -ETIMEDOUT;
 	if (WIFEXITED(status))
 		return WEXITSTATUS(status);
 	return 128;
@@ -498,7 +487,7 @@ std::string query_macnvd_service_state()
 		std::string state = extract_launchctl_field(out, "state");
 		return state.empty() ? std::string("unknown") : state;
 	}
-	if (file_exists(plist_path_for(user_launch_agents_dir(), kMacnvdServiceLabel)))
+	if (is_regular_file(plist_path_for(user_launch_agents_dir(), kMacnvdServiceLabel)))
 		return "installed (stopped)";
 	return "not installed";
 }
@@ -508,6 +497,8 @@ std::string xml_escape(std::string_view s)
 	std::string out;
 	out.reserve(s.size());
 	for (char c : s) {
+		if (is_xml_forbidden_byte(static_cast<unsigned char>(c)))
+			continue;
 		switch (c) {
 		case '&':
 			out += "&amp;";
@@ -530,6 +521,15 @@ std::string xml_escape(std::string_view s)
 		}
 	}
 	return out;
+}
+
+bool is_plist_safe_text(std::string_view s)
+{
+	for (char c : s) {
+		if (is_xml_forbidden_byte(static_cast<unsigned char>(c)))
+			return false;
+	}
+	return is_valid_utf8(s);
 }
 
 bool path_is_external_volume(std::string_view path)
@@ -658,6 +658,37 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 		err = "--model PATH is required when a model server is enabled (or pass "
 		      "--no-server)";
 		return -EINVAL;
+	}
+
+	/* Every value lands in a LaunchAgent plist: refuse what XML 1.0 cannot represent. */
+	auto plist_unsafe = [&err](const std::string &what) {
+		err = what +
+		      " contains control characters or invalid UTF-8 that a LaunchAgent plist "
+		      "cannot hold";
+		return -EINVAL;
+	};
+	if (!is_plist_safe_text(cfg.socket_path))
+		return plist_unsafe("--socket");
+	if (!is_plist_safe_text(cfg.device_spec))
+		return plist_unsafe("--device");
+	if (!is_plist_safe_text(cfg.model_path))
+		return plist_unsafe("--model");
+	if (!is_plist_safe_text(cfg.listen_host))
+		return plist_unsafe("--host");
+	for (const auto &extra : cfg.extra_server_args) {
+		if (!is_plist_safe_text(extra))
+			return plist_unsafe("a llama-server argument");
+	}
+
+	/* launchd starts the agent in the prefix, not the caller's directory. */
+	if (!cfg.model_path.empty() && cfg.model_path[0] != '/') {
+		const std::string abs = absolute_path(cfg.model_path);
+		if (abs.empty()) {
+			err = "cannot resolve relative --model path '" + cfg.model_path +
+			      "' (current directory is unavailable)";
+			return -EINVAL;
+		}
+		cfg.model_path = abs;
 	}
 	return 0;
 }
@@ -795,7 +826,7 @@ int cmd_logs(const InstallPaths & /*paths*/, const std::vector<std::string> &arg
 
 	std::vector<std::string> existing;
 	for (const auto &f : files) {
-		if (file_exists(f))
+		if (is_regular_file(f))
 			existing.push_back(f);
 	}
 	if (existing.empty()) {
@@ -928,7 +959,7 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	if (sub == "start") {
 		for (const char *lbl : kServicesUp) {
-			if (file_exists(plist_path_for(agents_dir, lbl))) {
+			if (is_regular_file(plist_path_for(agents_dir, lbl))) {
 				if (bootstrap_label(agents_dir, lbl) != 0)
 					return 1;
 				std::printf("Started %s\n", lbl);
@@ -950,7 +981,7 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 			bootout_label(agents_dir, lbl);
 		::sleep(1);
 		for (const char *lbl : kServicesUp) {
-			if (file_exists(plist_path_for(agents_dir, lbl))) {
+			if (is_regular_file(plist_path_for(agents_dir, lbl))) {
 				if (bootstrap_label(agents_dir, lbl) != 0)
 					return 1;
 				std::printf("Restarted %s\n", lbl);
@@ -989,7 +1020,7 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 				std::printf("  %-24s state=%-10s pid=%s\n", lbl,
 				            state.empty() ? "unknown" : state.c_str(),
 				            pid.empty() ? "-" : pid.c_str());
-			} else if (file_exists(plist_path_for(agents_dir, lbl))) {
+			} else if (is_regular_file(plist_path_for(agents_dir, lbl))) {
 				if (is_daemon)
 					macnvd_state = "installed (stopped)";
 				std::printf("  %-24s installed (stopped)\n", lbl);
@@ -1065,7 +1096,7 @@ int start_managed_service(const std::string &label)
 		return -EINVAL;
 	const std::string agents_dir = user_launch_agents_dir();
 	const std::string plist = plist_path_for(agents_dir, label.c_str());
-	if (!file_exists(plist))
+	if (!is_regular_file(plist))
 		return -ENOENT;
 	return bootstrap_label(agents_dir, label.c_str());
 }

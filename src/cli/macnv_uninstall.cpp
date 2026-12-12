@@ -54,24 +54,6 @@ void print_uninstall_usage(FILE *out)
 	             "  -h, --help    Show this help\n");
 }
 
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
-std::string parent_dir(const std::string &path)
-{
-	const std::string p = strip_trailing_slashes(path);
-	const size_t slash = p.rfind('/');
-	if (slash == std::string::npos)
-		return ".";
-	if (slash == 0u)
-		return "/";
-	return p.substr(0u, slash);
-}
-
 std::vector<std::string> split_path_components(const std::string &path)
 {
 	std::vector<std::string> parts;

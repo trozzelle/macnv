@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 
 namespace macnv::cli
@@ -59,9 +60,9 @@ InstallPaths resolve_install_paths_from_prefix(const std::string &prefix,
                                                const std::string &exe_path);
 
 /*
- * Resolve from the current process: $MACNV_HOME (when it names an existing macnv prefix, i.e. a
- * directory holding share/macnv, libexec/macnv or lib/libmacnv_wire.<ext>) wins; otherwise the
- * layout is detected from the running executable (_NSGetExecutablePath + realpath).
+ * Resolve from the current process: $MACNV_HOME (when it names an installed macnv prefix, see
+ * looks_like_installed_prefix) wins; otherwise the layout is detected from the running executable
+ * (_NSGetExecutablePath + realpath). A source checkout is never an installed prefix.
  */
 InstallPaths resolve_current_install_paths();
 
@@ -105,7 +106,10 @@ std::string default_socket_path();
 
 /* Per-user directories. user_home_dir(): $HOME, else the passwd entry, else /tmp. */
 std::string user_home_dir();
-/* $MACNV_HOME when absolute, else ~/.local/macnv: the default install prefix (install.sh). */
+/*
+ * $MACNV_HOME when absolute and not a source checkout, else ~/.local/macnv: the default install
+ * prefix (install.sh).
+ */
 std::string default_install_prefix();
 std::string user_log_dir();           /* ~/Library/Logs/macnv */
 std::string user_state_dir();         /* $XDG_STATE_HOME/macnv (absolute) or ~/.local/state/macnv */
@@ -119,6 +123,53 @@ int save_install_manifest(const std::string &path, const InstallManifest &m,
 
 /* Returns true iff rel_path is non-empty, relative, and contains no '..'/'.' segments or NULs. */
 bool is_safe_relative_path(const std::string &rel_path);
+
+/*
+ * Shared filesystem helpers for the CLI modules.
+ *
+ * strip_trailing_slashes keeps a lone "/". parent_dir returns "." for a bare name and "/" for a
+ * child of the root; basename_of ignores trailing slashes. is_regular_file / is_directory follow
+ * symlinks (stat(2)). env_nonempty returns the value of a set, non-empty variable, else nullptr.
+ */
+std::string strip_trailing_slashes(std::string p);
+std::string parent_dir(const std::string &path);
+std::string basename_of(const std::string &path);
+bool is_regular_file(const std::string &p);
+bool is_directory(const std::string &p);
+const char *env_nonempty(const char *name);
+
+/*
+ * mkdir -p: create every missing component of dir (absolute or relative) with mode. Returns 0,
+ * -EINVAL for an empty path or one holding a NUL, -ENOTDIR when an existing component is not a
+ * directory, or the negated mkdir(2) errno.
+ */
+int mkdir_p(const std::string &dir, mode_t mode = 0755);
+
+/*
+ * Replace dest (absolute) atomically: create missing parent directories, write content to an
+ * O_CREAT|O_EXCL|O_NOFOLLOW temporary file beside it, fsync, then rename(2). Never writes
+ * through or replaces a symlink or non-regular file. Returns 0 or a negated errno with err set.
+ */
+int write_file_atomic_nofollow(const std::string &dest, const std::string &content,
+                               std::string &err, mode_t mode = 0644);
+
+/*
+ * A macnv source checkout (a git work tree, or a directory holding Makefile and src/macnvd.c).
+ * Never treated as an installed prefix.
+ */
+bool is_source_checkout(const std::string &dir);
+
+/*
+ * An installed macnv prefix: not a source checkout, and holding share/macnv/VERSION,
+ * libexec/macnv/macnvd, or lib/libmacnv_wire.<ext>.
+ */
+bool looks_like_installed_prefix(const std::string &root);
+
+/*
+ * path when absolute (or empty), else getcwd() joined with path (leading "./" segments dropped;
+ * symlinks are not resolved). Returns "" when the working directory cannot be determined.
+ */
+std::string absolute_path(const std::string &path);
 
 } /* namespace macnv::cli */
 

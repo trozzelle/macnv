@@ -5,8 +5,8 @@
 # Usage:
 #   Sign (and optionally notarize) a release tarball in place:
 #     scripts/sign-release.sh --archive dist/macnv-0.1.0-macos-arm64.tar.gz \
-#       --identity "Developer ID Application: Name (TEAMID)" \
-#       [--entitlements packaging/macos/entitlements.plist] \
+#       --identity "Developer ID Application: Name (TEAMID)" [--team-id TEAMID] \
+#       [--entitlements /path/to/entitlements.plist] \
 #       [--keychain /path/to/signing.keychain-db] \
 #       [--notarize --notary-key /path/to/AuthKey.p8 --notary-key-id ID [--notary-issuer UUID]]
 #
@@ -16,16 +16,18 @@
 #
 #   Verify every Mach-O in a staged directory:
 #     scripts/sign-release.sh --verify-dir /path/to/macnv-0.1.0-macos-arm64 \
-#       [--require-developer-id]
+#       [--require-developer-id [--team-id TEAMID]]
+#
+# Executables are signed without entitlements unless --entitlements names a plist, so every
+# release binary keeps full Hardened Runtime library validation. Verification rejects any
+# Mach-O that carries a Hardened Runtime exception entitlement (com.apple.security.cs.*) or
+# com.apple.security.get-task-allow.
 #
 # Environment overrides (for offline unit tests):
 #   MACNV_CODESIGN_BIN   Path to codesign executable (default: /usr/bin/codesign)
 #   MACNV_XCRUN_BIN      Path to xcrun executable (default: /usr/bin/xcrun)
 
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 CODESIGN_BIN="${MACNV_CODESIGN_BIN:-/usr/bin/codesign}"
 XCRUN_BIN="${MACNV_XCRUN_BIN:-/usr/bin/xcrun}"
@@ -35,7 +37,8 @@ TARGET_DIR=""
 VERIFY_DIR=""
 IDENTITY=""
 KEYCHAIN=""
-ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements.plist"
+ENTITLEMENTS=""
+TEAM_ID=""
 NOTARIZE=0
 NOTARY_KEY=""
 NOTARY_KEY_ID=""
@@ -49,7 +52,7 @@ usage() {
 Usage:
   scripts/sign-release.sh --archive <tar.gz> --identity <id> [options]
   scripts/sign-release.sh --dir <staged-dir> --identity <id> [options]
-  scripts/sign-release.sh --verify-dir <staged-dir> [--require-developer-id]
+  scripts/sign-release.sh --verify-dir <staged-dir> [--require-developer-id [--team-id <id>]]
 
 Options:
   --archive <path>         Release .tar.gz to extract, sign, optionally notarize, and repack in place
@@ -57,7 +60,8 @@ Options:
   --verify-dir <path>      Verify Mach-O signatures under <path> without modifying files
   --identity <string>      Developer ID Application signing identity
   --keychain <path>        Keychain containing the signing identity
-  --entitlements <plist>   Entitlements plist for Mach-O executables (default: packaging/macos/entitlements.plist)
+  --entitlements <plist>   Entitlements plist for Mach-O executables (default: none)
+  --team-id <id>           Require TeamIdentifier=<id> (10 characters) on every Developer ID signature
   --notarize               Submit signed payload to Apple notarytool (--wait)
   --notary-key <path>      App Store Connect API key (.p8) for notarytool
   --notary-key-id <id>     App Store Connect API Key ID
@@ -110,6 +114,11 @@ while [[ $# -gt 0 ]]; do
       ENTITLEMENTS="$2"
       shift 2
       ;;
+    --team-id)
+      [[ $# -ge 2 ]] || die "--team-id requires a value"
+      TEAM_ID="$2"
+      shift 2
+      ;;
     --notarize)
       NOTARIZE=1
       shift
@@ -158,6 +167,12 @@ mode_count=0
 [[ -n "$TARGET_DIR" ]] && mode_count=$((mode_count + 1))
 [[ -n "$VERIFY_DIR" ]] && mode_count=$((mode_count + 1))
 (( mode_count == 1 )) || die "specify exactly one of --archive, --dir, or --verify-dir"
+if [[ -n "$TEAM_ID" ]]; then
+  [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "invalid --team-id '$TEAM_ID' (expected 10 uppercase letters or digits)"
+  if [[ -n "$VERIFY_DIR" ]] && (( ! REQUIRE_DEV_ID )); then
+    die "--team-id requires --require-developer-id with --verify-dir"
+  fi
+fi
 
 is_macho() {
   local f="$1"
@@ -187,14 +202,23 @@ collect_macho_files() {
 verify_one_macho() {
   local f="$1"
   local require_dev_id="$2"
-  local info
+  local info ents
   "$CODESIGN_BIN" --verify --strict --verbose=2 -- "$f" 2>/dev/null ||
     die "codesign --verify failed for $f"
+  ents="$("$CODESIGN_BIN" -d --entitlements - --xml -- "$f" 2>/dev/null)" ||
+    die "codesign could not read the entitlements of $f"
+  if grep -qE 'com\.apple\.security\.(cs\.|get-task-allow)' <<<"$ents"; then
+    die "$f carries a Hardened Runtime exception or get-task-allow entitlement"
+  fi
   if (( require_dev_id )); then
     info="$("$CODESIGN_BIN" -dvv -- "$f" 2>&1)" ||
       die "codesign -dvv failed for $f"
     grep -q '^Authority=Developer ID Application:' <<<"$info" ||
       die "$f is not signed with a Developer ID Application certificate"
+    if [[ -n "$TEAM_ID" ]]; then
+      grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$info" ||
+        die "$f is not signed by TeamIdentifier=${TEAM_ID}"
+    fi
     grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<<"$info" ||
       die "$f is missing Hardened Runtime flag"
     grep -q '^Timestamp=' <<<"$info" ||
@@ -224,7 +248,7 @@ verify_macho_tree() {
   fi
 
   if (( require_dev_id )); then
-    step "Verified $total Mach-O files (Developer ID Application, Hardened Runtime, Timestamp)"
+    step "Verified $total Mach-O files (Developer ID Application${TEAM_ID:+ $TEAM_ID}, Hardened Runtime, Timestamp, no runtime exceptions)"
   else
     step "Verified $total Mach-O files (strict codesign)"
   fi
@@ -237,7 +261,9 @@ fi
 
 [[ -n "$IDENTITY" ]] || die "--identity is required for signing"
 [[ "$IDENTITY" != "-" ]] || die "ad-hoc signing ('-') is not permitted for release signing; pass a Developer ID Application identity"
-[[ -f "$ENTITLEMENTS" ]] || die "entitlements plist not found: $ENTITLEMENTS"
+if [[ -n "$ENTITLEMENTS" && ! -f "$ENTITLEMENTS" ]]; then
+  die "entitlements plist not found: $ENTITLEMENTS"
+fi
 if [[ -n "$KEYCHAIN" && ! -f "$KEYCHAIN" ]]; then
   die "keychain not found: $KEYCHAIN"
 fi
@@ -303,7 +329,7 @@ sign_file() {
   if [[ -n "$KEYCHAIN" ]]; then
     args+=(--keychain "$KEYCHAIN")
   fi
-  if (( with_entitlements )); then
+  if (( with_entitlements )) && [[ -n "$ENTITLEMENTS" ]]; then
     args+=(--entitlements "$ENTITLEMENTS")
   fi
   "$CODESIGN_BIN" "${args[@]}" -- "$f"

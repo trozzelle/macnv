@@ -44,11 +44,6 @@ for script in \
 done
 sh -n "$ROOT/scripts/install-release.sh" || fail "POSIX sh syntax error in scripts/install-release.sh"
 [[ -x "$ROOT/scripts/install-release.sh" ]] || fail "scripts/install-release.sh is not executable"
-plutil -lint "$ROOT/packaging/macos/entitlements.plist" >/dev/null ||
-  fail "packaging/macos/entitlements.plist failed plutil -lint"
-python3 -c 'import plistlib, sys; sys.exit(0 if plistlib.load(open(sys.argv[1], "rb")).get("com.apple.security.cs.disable-library-validation") is True else 1)' \
-  "$ROOT/packaging/macos/entitlements.plist" ||
-  fail "entitlements.plist must allow loading user-selected CUDA SDK libraries"
 LAUNCHD_TEMPLATE_RENDERED="$TMP_ROOT/template-lint.plist"
 sed \
   -e 's|^@PROGRAM_ARGUMENTS@$|		<string>/opt/macnv/libexec/macnv/macnvd</string>|' \
@@ -220,6 +215,12 @@ assert "MACNV_HOME" in env and "PATH" in env, env
 assert p["RunAtLoad"] is True and p["KeepAlive"] is True, p
 assert p["StandardOutPath"].endswith("/Library/Logs/macnv/macnvd.log"), p
 PYEOF
+if MACNV_FW_DIR="$TMP_ROOT/fw"$'\x01'"dir" bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" >/dev/null 2>&1; then
+  fail "macnv-service.sh must refuse values a plist cannot hold (control characters)"
+fi
+if bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" --device $'pci:10de:\x1b' >/dev/null 2>&1; then
+  fail "macnv-service.sh must refuse control characters in macnvd arguments"
+fi
 DEFAULT_PLIST="$TMP_ROOT/default.plist"
 env -u MACNV_SOCKET -u MACNV_DEVICE bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" > "$DEFAULT_PLIST"
 plutil -lint "$DEFAULT_PLIST" >/dev/null || fail "default rendered plist failed plutil -lint"
@@ -231,7 +232,8 @@ echo "  [6/11] testing scripts/install-release.sh (rendered, relative prefix, up
 REL_VER="0.1.0-test"
 REL_NAME="macnv-${REL_VER}-macos-arm64"
 REL_DIST="$TMP_ROOT/dist"
-mkdir -p "$REL_DIST" "$TMP_ROOT/archive_src/$REL_NAME/bin"
+mkdir -p "$REL_DIST" "$TMP_ROOT/archive_src/$REL_NAME/bin" "$TMP_ROOT/archive_src/$REL_NAME/share/macnv"
+printf '%s\n' "$REL_VER" > "$TMP_ROOT/archive_src/$REL_NAME/share/macnv/VERSION"
 cat > "$TMP_ROOT/archive_src/$REL_NAME/bin/macnv" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "sdk" ] && [ "\${2:-}" = "register" ] && [ -n "\${TEST_REG_LOG:-}" ]; then
@@ -279,9 +281,66 @@ REL_PREFIX="$TMP_ROOT/rel_cwd/rel_prefix"
 [[ "$(readlink "$REL_BIN/macnv")" == /* ]] || fail "relative --prefix produced non-absolute symlink target"
 [[ ! -e "$TMP_ROOT/dummy_dir/macnv" ]] || fail "ln -sfn followed existing directory symlink"
 grep -q "$REL_VER" <<<"$("$REL_BIN/macnv")" || fail "installed release binary output mismatch"
+printf 'stale\n' > "$REL_PREFIX/share/macnv/stale-file"
 MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
   sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/macnv" ]] || fail "in-place upgrade lost bin/macnv"
+[[ ! -e "$REL_PREFIX/share/macnv/stale-file" ]] || fail "upgrade must replace the old macnv prefix wholesale"
+if ls -d "$REL_PREFIX".bak.* "$REL_PREFIX".tmp.* >/dev/null 2>&1; then
+  fail "upgrade left a backup or staging directory behind"
+fi
+
+# The installer never replaces a directory that is not a macnv installation: an arbitrary
+# directory, a source checkout reached through a stale MACNV_HOME, or the home directory.
+assert_refused_untouched() {
+  local what="$1" dir="$2" out
+  shift 2
+  local before after
+  before="$(cd "$dir" && find . -print | LC_ALL=C sort && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)"
+  if out="$("$@" 2>&1)"; then
+    fail "install-release.sh replaced $what: $out"
+  fi
+  grep -q "refusing" <<<"$out" || fail "install-release.sh gave no refusal for $what: $out"
+  after="$(cd "$dir" && find . -print | LC_ALL=C sort && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort)"
+  [[ "$before" == "$after" ]] || fail "install-release.sh modified $what"
+  if ls -d "$dir".bak.* "$dir".tmp.* >/dev/null 2>&1; then
+    fail "install-release.sh left staging next to $what"
+  fi
+}
+USER_DIR="$TMP_ROOT/user-data"
+mkdir -p "$USER_DIR/notes"
+printf 'precious\n' > "$USER_DIR/notes/todo.txt"
+printf 'keep\n' > "$USER_DIR/readme"
+assert_refused_untouched "a non-macnv directory" "$USER_DIR" \
+  env MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$USER_DIR" --no-symlink --no-register
+CHECKOUT="$TMP_ROOT/macnv-src"
+mkdir -p "$CHECKOUT/src" "$CHECKOUT/share/macnv/python" "$CHECKOUT/libexec/macnv"
+printf 'all:\n' > "$CHECKOUT/Makefile"
+printf 'int main(void) { return 0; }\n' > "$CHECKOUT/src/macnvd.c"
+printf '/* uncommitted work */\n' > "$CHECKOUT/src/work.c"
+printf '0.1.0\n' > "$CHECKOUT/share/macnv/VERSION"
+assert_refused_untouched "a source checkout (MACNV_HOME)" "$CHECKOUT" \
+  env MACNV_HOME="$CHECKOUT" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --no-symlink --no-register
+GIT_TREE="$TMP_ROOT/git-tree"
+mkdir -p "$GIT_TREE/libexec/macnv"
+printf 'gitdir: elsewhere\n' > "$GIT_TREE/.git"
+printf '#!/bin/sh\n' > "$GIT_TREE/libexec/macnv/macnvd"
+assert_refused_untouched "a git work tree" "$GIT_TREE" \
+  env MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$GIT_TREE" --no-symlink --no-register
+FAKE_HOME="$TMP_ROOT/fake-home"
+mkdir -p "$FAKE_HOME"
+printf 'dotfile\n' > "$FAKE_HOME/.profile"
+assert_refused_untouched "the home directory" "$FAKE_HOME" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/" --no-symlink --no-register
+if sh "$RENDERED_INSTALL" --prefix /usr/local --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh must refuse a shared system prefix"
+fi
+EMPTY_PREFIX="$TMP_ROOT/empty-prefix"
+mkdir -p "$EMPTY_PREFIX"
+MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$EMPTY_PREFIX" --no-symlink --no-register >/dev/null ||
+  fail "install-release.sh must install into an existing empty directory"
+[[ -f "$EMPTY_PREFIX/share/macnv/VERSION" ]] || fail "install into an empty directory missing VERSION"
 
 DANGLING_PREFIX="$TMP_ROOT/dangling_prefix"
 ln -s "$TMP_ROOT/does_not_exist" "$DANGLING_PREFIX"
@@ -366,6 +425,7 @@ for a in "$@"; do
 Executable=/var/empty/fake
 CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded
 Authority=Developer ID Application: Test Signer (TEAM123456)
+TeamIdentifier=TEAM123456
 Timestamp=Dec 6, 2026 at 12:00:00 PM
 DVEOF
     exit 0
@@ -406,6 +466,7 @@ TMPDIR="$SIGN_TMP_SANDBOX" \
   bash "$ROOT/scripts/sign-release.sh" \
     --archive "$SIGN_ARCHIVE" \
     --identity "Developer ID Application: Test Signer (TEAM123456)" \
+    --team-id TEAM123456 \
     --notarize --notary-key "$FAKE_KEY" --notary-key-id "TESTKEY123" >/dev/null
 [[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after success"
 (cd "$SIGN_DIST" && shasum -a 256 -c SHA256SUMS >/dev/null) || fail "sign-release.sh did not refresh SHA256SUMS"
@@ -420,11 +481,8 @@ dylibs = [i for i, l in enumerate(sign) if ".dylib" in l]
 execs = [i for i, l in enumerate(sign) if ".dylib" not in l]
 assert len(dylibs) == 1 and len(execs) == 2, f"expected 1 dylib and 2 executable sign calls: {sign}"
 assert max(dylibs) < min(execs), f"dylibs must be signed before executables: {sign}"
-for i in dylibs:
-    assert "--entitlements" not in sign[i], f"dylib must not get entitlements: {sign[i]}"
-for i in execs:
-    assert "--entitlements" in sign[i], f"executable missing entitlements: {sign[i]}"
-    assert "packaging/macos/entitlements.plist" in sign[i], f"executable missing default entitlements: {sign[i]}"
+for l in sign:
+    assert "--entitlements" not in l, f"release Mach-Os must keep library validation (no entitlements): {l}"
 for l in sign:
     assert ".metallib" not in l and ".cubin" not in l, f"non-Mach-O must not be signed: {l}"
 xc = [l.strip() for l in open(sys.argv[2], encoding="utf-8") if l.strip()]
@@ -447,6 +505,34 @@ fi
 grep -q "notarytool log sub-test-123" "$XCRUN_LOG" || fail "sign-release.sh did not fetch the notarytool log on failure"
 grep -q -- "--issuer 00000000-0000-0000-0000-000000000000" "$XCRUN_LOG" || fail "sign-release.sh did not forward --notary-issuer"
 [[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after failed notarization"
+
+# The signing team is pinned: a Developer ID signature from another team is rejected.
+if MACNV_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+    bash "$ROOT/scripts/sign-release.sh" --verify-dir "$SIGN_TOP" --require-developer-id \
+      --team-id OTHERTEAM1 >/dev/null 2>&1; then
+  fail "sign-release.sh --team-id must reject signatures from another team"
+fi
+MACNV_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+  bash "$ROOT/scripts/sign-release.sh" --verify-dir "$SIGN_TOP" --require-developer-id \
+    --team-id TEAM123456 >/dev/null || fail "sign-release.sh --team-id rejected the expected team"
+if bash "$ROOT/scripts/sign-release.sh" --verify-dir "$SIGN_TOP" --require-developer-id --team-id bad >/dev/null 2>&1; then
+  fail "sign-release.sh must reject a malformed --team-id"
+fi
+
+# A Mach-O carrying a Hardened Runtime exception (e.g. disable-library-validation) fails verification.
+ENT_DIR="$TMP_ROOT/ent_verify"
+mkdir -p "$ENT_DIR"
+cp "$SIGN_TOP/bin/macnv-fake" "$ENT_DIR/macnv-fake"
+cat > "$TMP_ROOT/dlv.plist" <<'PLISTEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+PLISTEOF
+codesign -f -s - --entitlements "$TMP_ROOT/dlv.plist" "$ENT_DIR/macnv-fake" 2>/dev/null
+if ent_out="$(bash "$ROOT/scripts/sign-release.sh" --verify-dir "$ENT_DIR" 2>&1)"; then
+  fail "sign-release.sh --verify-dir must reject disable-library-validation"
+fi
+grep -q "Hardened Runtime exception" <<<"$ent_out" || fail "expected an entitlement rejection, got: $ent_out"
 
 # Non-JSON notarytool transport/auth error must fail cleanly (no Python traceback) and leak zero temp dirs
 : > "$XCRUN_LOG"
@@ -814,7 +900,7 @@ owned_files=(
   "$ROOT/install.sh"
   "$ROOT/scripts/install-release.sh" "$ROOT/scripts/sign-release.sh" "$ROOT/scripts/build-pkg.sh"
   "$ROOT/scripts/render-homebrew-formula.sh" "$ROOT/scripts/macnv-service.sh"
-  "$ROOT/packaging/macos/com.macnv.macnvd.plist.in" "$ROOT/packaging/macos/entitlements.plist"
+  "$ROOT/packaging/macos/com.macnv.macnvd.plist.in"
   "$ROOT/packaging/macos/pkg/distribution.xml.in" "$ROOT/packaging/macos/pkg/welcome.html.in" "$ROOT/packaging/macos/pkg/conclusion.html.in"
   "$ROOT/packaging/homebrew/macnv.rb.in" "$ROOT/packaging/cmake/macnvConfig.cmake.in"
   "$ROOT/.github/workflows/ci.yml" "$ROOT/.github/workflows/release.yml" "$ROOT/.github/dependabot.yml"

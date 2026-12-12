@@ -31,6 +31,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	std::string err;
 	if (macnv::cli::json_parse(input, val, &err) == 0) {
 		const std::string compact = macnv::cli::json_stringify(val);
+		/* The parser admits only well-formed UTF-8 without NUL, so its output is too. */
+		if (!macnv::cli::is_valid_utf8(compact) || compact.find('\0') != std::string::npos)
+			std::abort();
 		macnv::cli::JsonValue reparsed;
 		if (macnv::cli::json_parse(compact, reparsed, &err) != 0)
 			std::abort();

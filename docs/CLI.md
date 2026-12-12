@@ -154,7 +154,7 @@ macnv service uninstall
 macnv logs [macnvd|llama-server|all] [-n N] [-f]          # ~/Library/Logs/macnv/
 ```
 
-`macnv service install` writes and bootstraps `com.macnv.macnvd` (`RunAtLoad`, `KeepAlive`) pointing at the prefix's `libexec/macnv/macnvd`, and bakes in `--socket`, `--device`, `--slabs`, `--max-slabs`, `--slab-mib`, `--power-limit`, `--allow-over-default`, and `--no-power-control`. With `--server llama` (implied by `--model PATH`) it also installs a `com.macnv.llama-server` agent that runs `<prefix>/apps/llama/bin/llama-server` from `macnv app install llama` (from a source checkout, the target prefix is `$MACNV_HOME`, else `~/.local/macnv`), configured by `--host` (default `127.0.0.1`), `--port` (default `18080`), or `--listen HOST:PORT`; `--no-server` installs only the daemon. Logs go to `~/Library/Logs/macnv/macnvd.log` and `llama-server.log`. The repository also contains `scripts/macnv-service.sh`, a source-tree helper that renders `packaging/macos/com.macnv.macnvd.plist.in`. Keep model files used by LaunchAgents on internal storage; headless agents cannot answer the macOS permission prompt for `/Volumes/*`.
+`macnv service install` writes and bootstraps `com.macnv.macnvd` (`RunAtLoad`, `KeepAlive`) pointing at the prefix's `libexec/macnv/macnvd`, and bakes in `--socket`, `--device`, `--slabs`, `--max-slabs`, `--slab-mib`, `--power-limit`, `--allow-over-default`, and `--no-power-control`. With `--server llama` (implied by `--model PATH`) it also installs a `com.macnv.llama-server` agent that runs `<prefix>/apps/llama/bin/llama-server` from `macnv app install llama` (from a source checkout, the target prefix is `$MACNV_HOME`, else `~/.local/macnv`), configured by `--host` (default `127.0.0.1`), `--port` (default `18080`), or `--listen HOST:PORT` (`:PORT` stays on `127.0.0.1`; pass `0.0.0.0:PORT` to listen on every interface). A relative `--model` path is resolved against the current directory; `--no-server` installs only the daemon. Logs go to `~/Library/Logs/macnv/macnvd.log` and `llama-server.log`. The repository also contains `scripts/macnv-service.sh`, a source-tree helper that renders `packaging/macos/com.macnv.macnvd.plist.in`. Keep model files used by LaunchAgents on internal storage; headless agents cannot answer the macOS permission prompt for `/Volumes/*`.
 
 ### GPU scheduling
 
@@ -188,7 +188,7 @@ macnv runtime install cublas --source PATH    # from a macnv checkout or a kerne
 macnv runtime remove cuda-headers
 ```
 
-`tinygpu` installs to `/Applications/TinyGPU.app` (or `$MACNV_TINYGPU_APP`) and prints the DriverKit approval step if macOS asks for it. It is not removed by `runtime remove` because it is a system extension. `firmware-all` downloads every pinned file from upstream `linux-firmware`, verifies its SHA-256, and installs into `$XDG_DATA_HOME/macnv/firmware` (default `~/.local/share/macnv/firmware`), where `macnvd` finds it across package upgrades. `cuda-headers` runs `macnv-fetch-cuda-headers`, which copies NVIDIA CUDA Toolkit headers from a local directory (`MACNV_CUDA_INCLUDE_SRC`), an SSH host (`MACNV_NVCC_SSH`), or a network-isolated CUDA container; the headers are never redistributed with macnv.
+`tinygpu` installs to `/Applications/TinyGPU.app` (or `$MACNV_TINYGPU_APP`) and prints the DriverKit approval step if macOS asks for it. It is not removed by `runtime remove` because it is a system extension. `firmware-all` downloads every pinned file from upstream `linux-firmware`, verifies its SHA-256, and installs into `$MACNV_FW_DEST`, else `$MACNV_FW_DIR`, else `$XDG_DATA_HOME/macnv/firmware` (default `~/.local/share/macnv/firmware`), where `macnvd` finds it across package upgrades; `runtime list` and `runtime remove` use the same location (and `$MACNV_CUDA_SYSROOT` for `cuda-headers`). `cuda-headers` runs `macnv-fetch-cuda-headers`, which copies NVIDIA CUDA Toolkit headers from a local directory (`MACNV_CUDA_INCLUDE_SRC`), an SSH host (`MACNV_NVCC_SSH`), or a network-isolated CUDA container; the headers are never redistributed with macnv.
 
 ### Compile and run
 
@@ -202,13 +202,13 @@ macnv exec metal -- ./your-metal-app
 
 `macnv nvcc` forwards to `macnv-nvcc`. Device code is compiled by a real NVIDIA `nvcc`, reached in this order: an SSH host (`MACNV_NVCC_SSH=user@host`), an explicit container CLI (`MACNV_CONTAINER_BIN`), Apple `container`, then `docker` (image override `MACNV_CUDA_IMAGE`). In split mode (`-c`), the host pass runs locally with Clang (`--cuda-host-only`) against the CUDA header sysroot and embeds the device fat binary. The target ISA is resolved from an explicit `-arch`, then `$MACNV_CUDA_ARCH`, then the live `macnvd` (`macnv-stat --sm-arch`), then the PCI ID from `ioreg`, falling back to `sm_86`. `--dry-run` prints the runner commands without executing them.
 
-`macnv exec` locates the runtime in the prefix and exports `MACNV_HOME`, `MACNV_SOCKET`, the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`), and `DYLD_LIBRARY_PATH` (in installed prefixes) to the child without overwriting variables you already set.
+`macnv exec` locates the runtime in the prefix and exports `MACNV_HOME` (installed prefixes only), `MACNV_SOCKET`, the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`), and `DYLD_LIBRARY_PATH` (in installed prefixes) to the child without overwriting variables you already set.
 
 ### SDK helpers and apps
 
 ```sh
 macnv sdk prefix                         # print the resolved prefix
-macnv sdk env [--shell sh|fish]          # exports: MACNV_HOME, MACNV_SOCKET, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, library paths
+macnv sdk env [--shell sh|fish]          # exports: MACNV_HOME (installed prefixes), MACNV_SOCKET, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, library paths
 macnv sdk info [--json] [--socket PATH]  # resolved SDK assets, discovery status, and live daemon telemetry
 macnv sdk register [--force] [--system]  # write ~/.config/macnv/sdk.json
 macnv sdk unregister [--all] [--system]  # remove this prefix's sdk.json

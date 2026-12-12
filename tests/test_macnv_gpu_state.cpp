@@ -14,6 +14,7 @@
 
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -242,7 +243,7 @@ void test_dead_pid_reaping()
 	st.yield_state.transition_pid = 405; /* dead transition owner */
 
 	std::set<int64_t> alive = {402, 404};
-	auto is_alive = [&](int64_t pid) { return alive.count(pid) > 0u; };
+	auto is_alive = [&](int64_t pid, int64_t) { return alive.count(pid) > 0u; };
 
 	assert(reap_dead_gpu_entries(st, is_alive, 1350));
 	assert(st.active.size() == 1u && st.active[0].id == j_active_alive.id);
@@ -273,7 +274,7 @@ void test_dead_pid_reaping()
 	st_orphan.active[0].child_pgid = 9002;
 
 	std::set<int64_t> alive_orph = {-9002}; /* worker 9001 dead, group -9002 alive */
-	auto is_alive_orph = [&](int64_t pid) { return alive_orph.count(pid) > 0u; };
+	auto is_alive_orph = [&](int64_t pid, int64_t) { return alive_orph.count(pid) > 0u; };
 	assert(reap_dead_gpu_entries(st_orphan, is_alive_orph, 1375));
 	assert(st_orphan.active.size() == 1u);
 	assert(active_gpu_device_mask(st_orphan) == kGpuDevCuda);
@@ -286,6 +287,30 @@ void test_dead_pid_reaping()
 	assert(st_orphan.history.size() == 1u);
 	assert(st_orphan.history[0].status == GpuJobStatus::Failed);
 	assert(st_orphan.history[0].child_pgid == 0);
+
+	/* The reaper hands every check the recorded start time: a live PID now owned by another
+	 * process (start time differs) is dead for the worker, its child group, and the waiter. */
+	GpuSchedState st_reuse;
+	auto j_reuse = make_queued_job(st_reuse, kGpuDevCuda, 9101);
+	j_reuse.worker_start_us = 111;
+	st_reuse.queue.push_back(j_reuse);
+	assert(try_acquire_gpu_job(st_reuse, j_reuse.id, 1390));
+	st_reuse.active[0].child_pgid = 9102;
+	st_reuse.active[0].child_start_us = 222;
+	auto j_reuse_q = make_queued_job(st_reuse, kGpuDevMetal, 9103);
+	j_reuse_q.worker_start_us = 333;
+	st_reuse.queue.push_back(j_reuse_q);
+	st_reuse.yield_state.transition_pid = 9104;
+	st_reuse.yield_state.transition_start_us = 444;
+	/* Every PID is alive, but each now carries a different start time. */
+	auto is_alive_reused = [](int64_t, int64_t start_us) { return start_us == 0; };
+	assert(reap_dead_gpu_entries(st_reuse, is_alive_reused, 1395));
+	assert(st_reuse.active.empty() && st_reuse.queue.empty());
+	assert(st_reuse.history.size() == 2u);
+	assert(find_gpu_job(st_reuse, j_reuse.id)->status == GpuJobStatus::Failed);
+	assert(find_gpu_job(st_reuse, j_reuse_q.id)->status == GpuJobStatus::Cancelled);
+	assert(st_reuse.yield_state.transition_pid == 0 &&
+	       st_reuse.yield_state.transition_start_us == 0);
 
 	std::printf("  [PASS] dead_pid_reaping\n");
 }
@@ -411,6 +436,8 @@ void test_json_roundtrip_and_atomic_persistence()
 	orig.metal_pause.paused_at = 1700;
 	auto ja = make_queued_job(orig, kGpuDevCuda, 701, true, GpuJobMode::Async, "bench");
 	ja.child_pgid = 7010;
+	ja.worker_start_us = 1765400000123456;
+	ja.child_start_us = 1765400000654321;
 	ja.log_path = state_dir + "/jobs/job_0001.log";
 	ja.argv = {"/usr/bin/env", "FOO=bar", "echo", "hello world"};
 	orig.queue.push_back(ja);
@@ -431,6 +458,7 @@ void test_json_roundtrip_and_atomic_persistence()
 	record_yielded_service_label(orig, "com.macnv.example-server");
 	orig.yield_state.paused_hold = true;
 	orig.yield_state.transition_pid = 799;
+	orig.yield_state.transition_start_us = 1765400000000042;
 
 	assert(save_gpu_sched_state_file_atomic(state_file, orig, err) == 0);
 
@@ -449,6 +477,8 @@ void test_json_roundtrip_and_atomic_persistence()
 	assert(loaded.active[0].mode == GpuJobMode::Async);
 	assert(loaded.active[0].status == GpuJobStatus::Running);
 	assert(loaded.active[0].child_pgid == 7010);
+	assert(loaded.active[0].worker_start_us == ja.worker_start_us);
+	assert(loaded.active[0].child_start_us == ja.child_start_us);
 	assert(loaded.active[0].argv == ja.argv);
 	assert(loaded.active[0].log_path == ja.log_path);
 	assert(loaded.queue.size() == 1u);
@@ -462,6 +492,7 @@ void test_json_roundtrip_and_atomic_persistence()
 	assert(loaded.yield_state.yielded_labels.size() == 2u);
 	assert(loaded.yield_state.paused_hold == true);
 	assert(loaded.yield_state.transition_pid == 799);
+	assert(loaded.yield_state.transition_start_us == 1765400000000042);
 
 	/* Reject invalid schema_version / invalid job id / bad device_mask. */
 	JsonValue bad_ver = gpu_sched_state_to_json(orig);
@@ -493,6 +524,13 @@ void test_json_roundtrip_and_atomic_persistence()
 		JsonValue bad_tp = gpu_sched_state_to_json(orig);
 		bad_tp["yield_state"]["transition_pid"] = 1;
 		assert(gpu_sched_state_from_json(bad_tp, loaded, err) == -EINVAL);
+	}
+	for (const char *field : {"worker_start_us", "child_start_us"}) {
+		JsonValue bj = gpu_job_to_json(ja);
+		bj[field] = -5;
+		assert(gpu_job_from_json(bj, dummy, err) == -EINVAL);
+		bj[field] = "soon";
+		assert(gpu_job_from_json(bj, dummy, err) == -EINVAL);
 	}
 
 	/* Reject duplicate job IDs, next_job_id <= max_id, next_job_id > ceiling, and list-status mismatches. */
@@ -759,6 +797,71 @@ void test_cli_stale_pid_queue_and_clean()
 	std::printf("  [PASS] cli_stale_pid_queue_and_clean\n");
 }
 
+/*
+ * PID reuse (after a reboot or PID wrap): a job whose recorded worker and child PIDs now belong
+ * to an unrelated process is reaped, and `gpu cancel --force` never signals that process.
+ */
+void test_cli_recycled_pid_is_reaped_and_never_signaled()
+{
+	const std::string root = make_temp_dir("reuse");
+	const std::string state_dir = root + "/state";
+	std::string err;
+	assert(ensure_safe_gpu_state_dir(state_dir, err) == 0);
+
+	std::fflush(stdout);
+	const pid_t impostor = ::fork();
+	assert(impostor >= 0);
+	if (impostor == 0) {
+		(void)::setpgid(0, 0);
+		for (;;)
+			::pause();
+	}
+	(void)::setpgid(impostor, impostor);
+
+	const int64_t start = gpu_process_start_us(impostor);
+	assert(start > 0);
+	assert(gpu_process_start_us(::getpid()) > 0);
+	assert(gpu_pid_identity_alive(impostor, start));
+	assert(gpu_pid_identity_alive(-impostor, start));
+	assert(!gpu_pid_identity_alive(impostor, start + 1));
+	assert(!gpu_pid_identity_alive(-impostor, start - 1));
+	assert(gpu_pid_identity_alive(impostor, 0)); /* records without a start time */
+
+	GpuSchedState st;
+	auto j_run = make_queued_job(st, kGpuDevCuda, impostor);
+	j_run.worker_start_us = start + 1;
+	st.queue.push_back(j_run);
+	assert(try_acquire_gpu_job(st, j_run.id, 3000));
+	st.active[0].child_pgid = impostor;
+	st.active[0].child_start_us = start + 1;
+	auto j_wait = make_queued_job(st, kGpuDevCuda, impostor);
+	j_wait.worker_start_us = start + 1;
+	st.queue.push_back(j_wait);
+	assert(save_gpu_sched_state_file_atomic(state_dir + "/state.json", st, err) == 0);
+
+	Captured c = run_gpu(root, {"cancel", j_run.id, "--force", "--state-dir", state_dir});
+	assert(c.rc == 0 && c.out.find("already terminal") != std::string::npos);
+	c = run_gpu(root, {"cancel", j_wait.id, "--state-dir", state_dir});
+	assert(c.rc == 0 && c.out.find("already terminal") != std::string::npos);
+
+	/* The unrelated process was never signalled. */
+	int status = 0;
+	assert(::waitpid(impostor, &status, WNOHANG) == 0);
+	assert(gpu_pid_identity_alive(impostor, start));
+
+	assert(load_gpu_sched_state_file(state_dir + "/state.json", st, err) == 0);
+	assert(st.active.empty() && st.queue.empty());
+	assert(find_gpu_job(st, j_run.id)->status == GpuJobStatus::Failed);
+	assert(find_gpu_job(st, j_wait.id)->status == GpuJobStatus::Cancelled);
+
+	(void)::kill(impostor, SIGKILL);
+	assert(::waitpid(impostor, &status, 0) == impostor);
+	assert(!gpu_pid_identity_alive(impostor, start));
+
+	rm_rf(root);
+	std::printf("  [PASS] cli_recycled_pid_is_reaped_and_never_signaled\n");
+}
+
 } /* namespace */
 
 int main()
@@ -774,6 +877,7 @@ int main()
 	test_json_roundtrip_and_atomic_persistence();
 	test_cli_flock_mutual_exclusion();
 	test_cli_stale_pid_queue_and_clean();
+	test_cli_recycled_pid_is_reaped_and_never_signaled();
 	std::printf("All macnv GPU scheduler state tests passed.\n");
 	return 0;
 }

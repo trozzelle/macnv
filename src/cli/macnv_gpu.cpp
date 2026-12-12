@@ -166,12 +166,16 @@ std::string current_cwd()
 	return "/";
 }
 
-std::string basename_of(std::string_view p)
+/* Job records persist as JSON, which only carries well-formed UTF-8 strings. */
+bool job_strings_are_utf8(const std::vector<std::string> &argv, const std::string &label)
 {
-	size_t slash = p.rfind('/');
-	if (slash == std::string_view::npos)
-		return std::string(p);
-	return std::string(p.substr(slash + 1u));
+	if (!is_valid_utf8(label))
+		return false;
+	for (const auto &a : argv) {
+		if (!is_valid_utf8(a))
+			return false;
+	}
+	return true;
 }
 
 bool parse_u32_strict(const std::string &s, uint32_t &out)
@@ -341,6 +345,7 @@ void ensure_cuda_yielded(const std::string &state_dir, const std::string &sock_p
 					return 0;
 				}
 				st.yield_state.transition_pid = my_pid;
+				st.yield_state.transition_start_us = gpu_process_start_us(my_pid);
 				dirty = true;
 				claimed = true;
 				return 0;
@@ -409,6 +414,7 @@ void ensure_cuda_yielded(const std::string &state_dir, const std::string &sock_p
 		[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
 			if (st.yield_state.transition_pid == my_pid) {
 				st.yield_state.transition_pid = 0;
+				st.yield_state.transition_start_us = 0;
 				dirty = true;
 			}
 			return 0;
@@ -441,6 +447,7 @@ void maybe_restore_cuda_services(const std::string &state_dir, const GpuPlatform
 					return 0;
 				}
 				st.yield_state.transition_pid = my_pid;
+				st.yield_state.transition_start_us = gpu_process_start_us(my_pid);
 				labels_to_restore = st.yield_state.yielded_labels;
 				dirty = true;
 				claimed = true;
@@ -499,6 +506,7 @@ void maybe_restore_cuda_services(const std::string &state_dir, const GpuPlatform
 		[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
 			if (st.yield_state.transition_pid == my_pid) {
 				st.yield_state.transition_pid = 0;
+				st.yield_state.transition_start_us = 0;
 				dirty = true;
 			}
 			return 0;
@@ -556,9 +564,6 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir, const std::st
 		::sigaction(SIGQUIT, &dfl, nullptr);
 
 		if (detached_stdio) {
-			if (!job.cwd.empty())
-				(void)::chdir(job.cwd.c_str());
-
 			int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
 			if (devnull >= 0) {
 				(void)::dup2(devnull, STDIN_FILENO);
@@ -571,6 +576,13 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir, const std::st
 				(void)::dup2(logfd, STDOUT_FILENO);
 				(void)::dup2(logfd, STDERR_FILENO);
 				::close(logfd);
+			}
+			/* After the log redirect, so the failure reaches `macnv gpu logs`. */
+			if (!job.cwd.empty() && ::chdir(job.cwd.c_str()) != 0) {
+				std::fprintf(stderr,
+				             "macnv gpu: cannot enter working directory '%s': %s\n",
+				             job.cwd.c_str(), std::strerror(errno));
+				_exit(127);
 			}
 		}
 
@@ -604,6 +616,7 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir, const std::st
 			[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
 				if (GpuJobRecord *rec = find_gpu_job(st, job.id)) {
 					rec->child_pgid = static_cast<int64_t>(child);
+					rec->child_start_us = gpu_process_start_us(child);
 					dirty = true;
 				}
 				return 0;
@@ -1196,6 +1209,11 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 	}
 	if (label.empty())
 		label = basename_of(cmd_argv[0]);
+	if (!job_strings_are_utf8(cmd_argv, label)) {
+		std::fprintf(stderr,
+		             "macnv gpu run: the command and --label must be valid UTF-8\n");
+		return 2;
+	}
 
 	SignalGuard sig_guard;
 
@@ -1219,6 +1237,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 			job.cwd = current_cwd();
 			job.argv = cmd_argv;
 			job.worker_pid = my_pid;
+			job.worker_start_us = gpu_process_start_us(my_pid);
 			job.yield_services = yield_services;
 			job.enqueued_at = start_ts;
 			st.queue.push_back(job);
@@ -1453,6 +1472,11 @@ int cmd_gpu_submit(const InstallPaths &paths, const std::vector<std::string> &ar
 	}
 	if (label.empty())
 		label = basename_of(cmd_argv[0]);
+	if (!job_strings_are_utf8(cmd_argv, label)) {
+		std::fprintf(stderr,
+		             "macnv gpu submit: the command and --label must be valid UTF-8\n");
+		return 2;
+	}
 
 	if (!ops.use_in_process_worker_fork &&
 	    (paths.exe_path.empty() || ::access(paths.exe_path.c_str(), X_OK) != 0)) {
@@ -1612,6 +1636,8 @@ int cmd_gpu_submit(const InstallPaths &paths, const std::vector<std::string> &ar
 	job.cwd = current_cwd();
 	job.argv = cmd_argv;
 	job.worker_pid = worker_pid;
+	/* The worker blocks on go_pipe until this record is saved, so it is alive here. */
+	job.worker_start_us = gpu_process_start_us(worker_pid);
 	job.yield_services = yield_services;
 	job.enqueued_at = ops.now_sec();
 	job.log_path = lp;
@@ -1919,7 +1945,9 @@ int cmd_gpu_cancel(const std::vector<std::string> &args, const GpuPlatformOps &o
 	bool was_queued = false;
 	bool was_running = false;
 	int64_t worker_pid = 0;
+	int64_t worker_start_us = 0;
 	int64_t child_pgid = 0;
+	int64_t child_start_us = 0;
 	GpuJobRecord result;
 	std::string err;
 
@@ -1931,6 +1959,7 @@ int cmd_gpu_cancel(const std::vector<std::string> &args, const GpuPlatformOps &o
 					found = true;
 					was_queued = true;
 					worker_pid = j.worker_pid;
+					worker_start_us = j.worker_start_us;
 					break;
 				}
 			}
@@ -1947,7 +1976,9 @@ int cmd_gpu_cancel(const std::vector<std::string> &args, const GpuPlatformOps &o
 					was_running = true;
 					j.cancel_requested = true;
 					worker_pid = j.worker_pid;
+					worker_start_us = j.worker_start_us;
 					child_pgid = j.child_pgid;
+					child_start_us = j.child_start_us;
 					result = j;
 					dirty = true;
 					return 0;
@@ -1969,15 +2000,21 @@ int cmd_gpu_cancel(const std::vector<std::string> &args, const GpuPlatformOps &o
 		return 1;
 	}
 
+	/* Re-check each PID's recorded identity immediately before signaling it, so a PID that
+	 * was recycled since the job recorded it never receives the signal. */
+	const auto worker_is_ours = [&]() {
+		return worker_pid > 0 && worker_pid != static_cast<int64_t>(::getpid()) &&
+		       ops.is_pid_alive(worker_pid, worker_start_us);
+	};
 	if (was_queued) {
-		if (worker_pid > 0 && worker_pid != static_cast<int64_t>(::getpid()))
+		if (worker_is_ours())
 			(void)::kill(static_cast<pid_t>(worker_pid), SIGTERM);
 		maybe_restore_cuda_services(state_dir, ops);
 	} else if (was_running) {
 		const int sig = force ? SIGKILL : SIGTERM;
-		if (child_pgid > 0)
+		if (child_pgid > 1 && ops.is_pid_alive(-child_pgid, child_start_us))
 			(void)::kill(-static_cast<pid_t>(child_pgid), sig);
-		if (worker_pid > 0 && worker_pid != static_cast<int64_t>(::getpid()))
+		if (worker_is_ours())
 			(void)::kill(static_cast<pid_t>(worker_pid), SIGTERM);
 	}
 
@@ -2334,14 +2371,7 @@ int cmd_gpu_worker(const std::vector<std::string> &args, const GpuPlatformOps &o
 GpuPlatformOps default_gpu_platform_ops()
 {
 	GpuPlatformOps ops;
-	ops.is_pid_alive = [](int64_t pid) -> bool {
-		/* Positive pid checks a single process; negative -pgid (< -1) checks a process group. */
-		if (pid == 0 || pid == -1)
-			return false;
-		if (::kill(static_cast<pid_t>(pid), 0) == 0)
-			return true;
-		return errno == EPERM;
-	};
+	ops.is_pid_alive = gpu_pid_identity_alive;
 	ops.probe_daemon = [](const std::string &sock_path,
 	                      struct macnv_telemetry_resp *out) -> int {
 		return probe_macnvd(sock_path, out, 1500);

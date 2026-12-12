@@ -8,7 +8,7 @@ Every recipe under `recipes/<app>/`:
 
 - consumes only the installed prefix (`bin/macnv`, `bin/macnv-nvcc`, `lib/libcuda.dylib`, `lib/libcudart.dylib`, `lib/libcublas.dylib`, `share/macnv/cuda-sysroot/include`). It never reads the macnv source or build tree;
 - checks those prerequisites first and lists every missing piece before doing anything else;
-- keeps its upstream checkout in `~/.cache/macnv/src/<app>` (override with `MACNV_APP_SRC_DIR`);
+- keeps its upstream checkout in `~/.cache/macnv/src/<app>` (override with `MACNV_APP_SRC_DIR`), and refuses to build one that is not at the pinned commit or has local changes to tracked files;
 - installs binaries only into `<prefix>/apps/<app>/bin/`, with an `@executable_path`-relative rpath to the prefix's `lib/`, so `macnv app remove <app>` leaves the SDK intact and the app moves with the prefix;
 - pins upstream to an exact commit.
 

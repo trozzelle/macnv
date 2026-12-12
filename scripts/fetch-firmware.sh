@@ -59,7 +59,7 @@ for entry in "${ENTRIES[@]}"; do
     cp "$found" "$out.part"
   else
     echo "fetching $chip/$name"
-    curl -fL --retry 3 -o "$out.part" "$BASE/nvidia/$chip/gsp/$name"
+    curl -fL --retry 3 --connect-timeout 15 --max-time 600 -o "$out.part" "$BASE/nvidia/$chip/gsp/$name"
   fi
 
   got="$(sha_of "$out.part")"

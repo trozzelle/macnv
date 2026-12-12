@@ -18,25 +18,6 @@ namespace macnv::cli
 namespace
 {
 
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
-bool is_directory(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-bool is_regular_file(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
 const AppRecipeInfo *find_app(const std::string &name)
 {
 	for (const auto &a : known_app_recipes()) {

@@ -159,7 +159,7 @@ verify_tinygpu_signature() {
   local app="$1"
   /usr/bin/codesign --verify --deep --strict "$app" ||
     die "TinyGPU.app failed codesign --verify --deep --strict"
-  if ! /usr/bin/codesign -dv --verbose=2 "$app" 2>&1 | grep -q "TeamIdentifier=${TINYGPU_TEAM_ID}"; then
+  if ! /usr/bin/codesign -dv --verbose=2 "$app" 2>&1 | grep -qx "TeamIdentifier=${TINYGPU_TEAM_ID}"; then
     die "TinyGPU.app TeamIdentifier mismatch (expected ${TINYGPU_TEAM_ID}); refusing to use it"
   fi
 }
@@ -180,7 +180,7 @@ install_tinygpu_app() {
   mkdir -p "$stage_dir"
 
   echo "    Downloading pinned TinyGPU.zip (${TINYGPU_PINNED_COMMIT})..."
-  /usr/bin/curl -fsSL "$TINYGPU_ZIP_URL" -o "$zip_path"
+  /usr/bin/curl -fsSL --connect-timeout 15 --max-time 600 "$TINYGPU_ZIP_URL" -o "$zip_path"
   echo "    Verifying TinyGPU.zip SHA-256..."
   local actual_sha256
   actual_sha256="$(/usr/bin/shasum -a 256 "$zip_path" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"

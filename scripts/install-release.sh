@@ -84,6 +84,60 @@ case "$(basename "$PREFIX")" in
   ""|"."|"..") die "invalid --prefix: '$PREFIX'" ;;
 esac
 
+# The installer replaces PREFIX wholesale, so it must never be a home, system, or shared
+# directory, and an existing non-empty PREFIX must already be a macnv installation.
+_home_norm="${HOME:-}"
+while [ "$_home_norm" != "/" ] && [ "${_home_norm%/}" != "$_home_norm" ]; do
+  _home_norm="${_home_norm%/}"
+done
+case "$PREFIX" in
+  /Users|/usr|/usr/local|/opt|/opt/homebrew|/tmp|/private|/private/tmp|/var|/private/var|\
+  /Applications|/Library|/System|/Volumes|/bin|/sbin|/etc|/private/etc|/dev)
+    die "refusing to install into system directory '$PREFIX' (choose a dedicated prefix such as ~/.local/macnv)" ;;
+  /System/*|/bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*|/usr/lib/*|/etc/*|/private/etc/*|/dev/*)
+    die "refusing to install into system directory '$PREFIX'" ;;
+esac
+if [ -n "$_home_norm" ]; then
+  for _protected in "$_home_norm" "$_home_norm/.local" "$_home_norm/.local/bin" \
+    "$_home_norm/.local/share" "$_home_norm/.local/state" "$_home_norm/.config" \
+    "$_home_norm/.cache" "$_home_norm/Desktop" "$_home_norm/Documents" "$_home_norm/Downloads" \
+    "$_home_norm/Library" "$_home_norm/Applications"; do
+    if [ "$PREFIX" = "$_protected" ]; then
+      die "refusing to install into '$PREFIX' (choose a dedicated prefix such as ~/.local/macnv)"
+    fi
+  done
+fi
+
+# A source checkout is never an install prefix (a 'macnv sdk env' from a build tree may have
+# pointed MACNV_HOME at one).
+is_source_checkout() {
+  [ -e "$1/.git" ] || [ -L "$1/.git" ] || { [ -e "$1/Makefile" ] && [ -e "$1/src/macnvd.c" ]; }
+}
+is_macnv_prefix() {
+  ! is_source_checkout "$1" &&
+    { [ -f "$1/share/macnv/VERSION" ] || [ -f "$1/libexec/macnv/macnvd" ]; }
+}
+# Refuse to replace an existing, non-empty directory unless it is a macnv installation.
+check_existing_prefix() {
+  if [ -L "$PREFIX" ] && [ ! -e "$PREFIX" ]; then
+    return 0
+  fi
+  [ -e "$PREFIX" ] || return 0
+  if [ ! -d "$PREFIX" ]; then
+    die "--prefix '$PREFIX' exists and is not a directory; refusing to replace it"
+  fi
+  if [ -z "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
+    return 0
+  fi
+  if is_source_checkout "$PREFIX"; then
+    die "'$PREFIX' is a source checkout, not a macnv installation; refusing to replace it (unset MACNV_HOME or pass --prefix ~/.local/macnv)"
+  fi
+  if ! is_macnv_prefix "$PREFIX"; then
+    die "'$PREFIX' is not empty and is not a macnv installation (no share/macnv/VERSION or libexec/macnv/macnvd); refusing to replace it"
+  fi
+}
+check_existing_prefix
+
 while [ "$BIN_DIR" != "/" ] && [ "${BIN_DIR%/}" != "$BIN_DIR" ]; do
   BIN_DIR="${BIN_DIR%/}"
 done
@@ -197,8 +251,10 @@ ARCHIVE_PATH="${WORK_DIR}/${ARCHIVE_NAME}"
 SUMS_PATH="${WORK_DIR}/SHA256SUMS"
 
 step "Downloading macnv ${VERSION} (macOS arm64)"
-/usr/bin/curl -fsSL "$ARCHIVE_URL" -o "$ARCHIVE_PATH" || die "failed to download ${ARCHIVE_URL}"
-/usr/bin/curl -fsSL "$SUMS_URL" -o "$SUMS_PATH" || die "failed to download ${SUMS_URL}"
+/usr/bin/curl -fsSL --connect-timeout 15 --max-time 600 "$ARCHIVE_URL" -o "$ARCHIVE_PATH" ||
+  die "failed to download ${ARCHIVE_URL}"
+/usr/bin/curl -fsSL --connect-timeout 15 --max-time 120 "$SUMS_URL" -o "$SUMS_PATH" ||
+  die "failed to download ${SUMS_URL}"
 
 step "Verifying SHA-256 checksum"
 EXPECTED_SHA="$(awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$SUMS_PATH")"
@@ -228,7 +284,12 @@ mkdir -p "$STAGE_DIR"
 if [ ! -x "${STAGE_DIR}/bin/macnv" ]; then
   die "extracted archive is missing executable bin/macnv"
 fi
+if ! is_macnv_prefix "$STAGE_DIR"; then
+  die "extracted archive is missing share/macnv/VERSION and libexec/macnv/macnvd"
+fi
 
+# Re-check after resolving the parent directory (PREFIX may now name a different path).
+check_existing_prefix
 if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
   BACKUP_DIR="${PREFIX}.bak.$$"
   rm -rf "$BACKUP_DIR"
