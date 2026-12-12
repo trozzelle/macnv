@@ -1,7 +1,7 @@
 /*
  * macnv: macnvd_cuda.c
  *
- * NVIDIA / libtinynv daemon backend for the macnv Wire v2 CUDA opcodes (0x100..0x11A), per-client
+ * NVIDIA / libtinynv daemon backend for the macnv Wire v3 CUDA opcodes (0x100..0x11A), per-client
  * isolated resource tables, NOREPLY async error latching, telemetry and read-only power queries.
  *
  * Every resource a client can name (modules, kernels, streams, events, graphs) is an opaque
@@ -16,16 +16,27 @@
 #endif
 
 #include "macnvd_cuda.h"
+#include "macnvd_power.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <sys/event.h>
+#define MACNVD_HAVE_KQUEUE 1
+#endif
 
 #define MACNV_CUDA_MAX_KERNEL_NAME_LEN 4096u
-#define MACNV_CUDA_MAX_LAUNCH_PARAMS   (64u * 1024u)
-#define MACNV_TELEMETRY_VERSION        1u
+#define MACNV_CUDA_MAX_LAUNCH_PARAMS (64u * 1024u)
+#define MACNV_TELEMETRY_VERSION 1u
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -45,8 +56,19 @@ struct htab {
 	size_t cap;
 };
 
+/* One peer process whose slabs are retained, watched until it exits. */
+struct peer_watch {
+	int32_t pid;
+	bool polled; /* not on the kqueue: checked with kill(pid, 0) (or the liveness hook) */
+	struct peer_watch *next;
+};
+
+_Static_assert(MACNV_MAX_WIRE_SLABS <= 16u, "slab masks are 16 bits wide");
+
 struct macnv_client {
 	struct macnvd_cuda_device *dev;
+	uint64_t client_id;   /* device-unique, never 0: the owner of this client's pinned slabs */
+	int32_t peer_pid;     /* peer process, or 0 when unknown */
 	void *default_stream; /* created on first use of stream id 0 */
 	int32_t latched_err;  /* first failed NOREPLY op, delivered at the next sync point */
 
@@ -57,6 +79,12 @@ struct macnv_client {
 	struct htab streams; /* id = stream id, drv = driver stream */
 	struct htab events;  /* id = event id, drv = driver event */
 	struct htab graphs;  /* id = graph id, drv = driver graph, aux = capture stream id */
+	struct htab slabs;   /* id = handle, drv = driver handle, aux = devptr, aux2 = alloc_size */
+	uint16_t sent_slab_mask; /* slabs whose fd went out on a fully sent reply */
+	uint16_t
+		fd_offered_mask; /* slabs whose fd went out on a reply, even one that then failed */
+	/* Exit-watch entry, allocated up front for a known peer so retention never needs memory. */
+	struct peer_watch *watch;
 };
 
 struct macnvd_cuda_device {
@@ -67,9 +95,17 @@ struct macnvd_cuda_device {
 	void *internal_stream; /* owns graph teardown when a graph's stream is gone */
 	struct macnv_client *capture_client;
 	uint64_t capture_stream_id;
-	uint64_t next_id;      /* device-wide: ids never repeat across clients */
+	uint64_t next_id; /* device-wide: ids never repeat across clients */
 	uint32_t nclients;
 	uint64_t start_ms;
+	struct macnvd_power *power;
+
+	/* Peer processes holding retained slabs (watch_lock, never taken with lock held). */
+	pthread_mutex_t watch_lock;
+	int watch_kq; /* EVFILT_PROC watch, or -1 */
+	struct peer_watch *watched;
+	bool (*peer_alive)(void *ctx, int32_t pid);
+	void *peer_alive_ctx;
 };
 
 union rbuf {
@@ -122,7 +158,7 @@ static int tab_reserve(struct htab *t)
 /* Caller reserved room with tab_reserve(). */
 static void tab_push(struct htab *t, uint64_t id, void *drv, uint64_t aux, uint64_t aux2)
 {
-	t->recs[t->n++] = (struct hrec){ .id = id, .drv = drv, .aux = aux, .aux2 = aux2 };
+	t->recs[t->n++] = (struct hrec){.id = id, .drv = drv, .aux = aux, .aux2 = aux2};
 }
 
 static struct hrec *tab_find(const struct htab *t, uint64_t id)
@@ -151,12 +187,25 @@ static bool tab_span_contains(const struct htab *t, uint64_t addr, uint64_t span
 	return false;
 }
 
+static bool slab_span_contains(const struct htab *t, uint64_t addr, uint64_t span)
+{
+	for (size_t i = 0; i < t->n; i++) {
+		uint64_t base = t->recs[i].aux;
+		uint64_t len = t->recs[i].aux2;
+
+		if (base != 0 && addr >= base && addr - base <= len && span <= len - (addr - base))
+			return true;
+	}
+	return false;
+}
+
 static bool client_owns_span(const struct macnv_client *c, uint64_t addr, uint64_t span)
 {
 	if (span == 0)
 		return true;
 	return tab_span_contains(&c->allocs, addr, span) ||
-	       tab_span_contains(&c->globals, addr, span);
+	       tab_span_contains(&c->globals, addr, span) ||
+	       slab_span_contains(&c->slabs, addr, span);
 }
 
 /* Drop every kernel and global that belongs to a module. */
@@ -249,7 +298,7 @@ static int load_exact(const struct req *r, void *dst, size_t sz)
 
 /* Fixed header of `sz` bytes followed by a tail the caller length-checks. */
 static int load_prefix(const struct req *r, void *dst, size_t sz, const uint8_t **tail,
-		       uint32_t *tail_len)
+                       uint32_t *tail_len)
 {
 	if (r->in_len < sz)
 		return -MACNV_LX_EINVAL;
@@ -273,7 +322,7 @@ static uint64_t now_ms(void)
 }
 
 int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_config *cfg,
-		       struct macnvd_cuda_device **out)
+                       struct macnvd_cuda_device **out)
 {
 	static const struct macnvd_cuda_config empty_cfg;
 	struct macnvd_cuda_device *dev;
@@ -287,7 +336,8 @@ int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_co
 	    !ops->free_dev || !ops->memcpy_htod || !ops->memcpy_dtoh || !ops->memcpy_dtod ||
 	    !ops->memset_dev || !ops->module_load || !ops->module_unload || !ops->get_kernel ||
 	    !ops->launch || !ops->stream_create || !ops->stream_destroy || !ops->stream_sync ||
-	    !ops->event_create || !ops->event_destroy || !ops->event_record || !ops->event_sync)
+	    !ops->event_create || !ops->event_destroy || !ops->event_record || !ops->event_sync ||
+	    !ops->slab_retain_owner != !ops->slab_release_retained)
 		return -MACNV_LX_EINVAL;
 
 	dev = calloc(1, sizeof(*dev));
@@ -297,9 +347,22 @@ int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_co
 	dev->next_id = 1;
 	dev->start_ms = now_ms();
 	pthread_mutex_init(&dev->lock, NULL);
+	pthread_mutex_init(&dev->watch_lock, NULL);
+	dev->watch_kq = -1;
+	if (cfg) {
+		dev->peer_alive = cfg->peer_alive;
+		dev->peer_alive_ctx = cfg->peer_alive_ctx;
+	}
+#ifdef MACNVD_HAVE_KQUEUE
+	if (!dev->peer_alive) {
+		dev->watch_kq = kqueue();
+		if (dev->watch_kq >= 0)
+			(void)fcntl(dev->watch_kq, F_SETFD, FD_CLOEXEC);
+	}
+#endif
 
 	rc = ops->init(ops->ctx, cfg ? cfg : &empty_cfg, &dev->info, dev->chip_name,
-		       sizeof(dev->chip_name));
+	               sizeof(dev->chip_name));
 	if (rc != 0)
 		goto fail_nohw;
 	dev->chip_name[sizeof(dev->chip_name) - 1] = '\0';
@@ -331,6 +394,9 @@ fail:
 	if (ops->shutdown)
 		ops->shutdown(ops->ctx);
 fail_nohw:
+	if (dev->watch_kq >= 0)
+		close(dev->watch_kq);
+	pthread_mutex_destroy(&dev->watch_lock);
 	pthread_mutex_destroy(&dev->lock);
 	free(dev);
 	return rc;
@@ -348,6 +414,15 @@ void macnvd_cuda_destroy(struct macnvd_cuda_device *dev)
 	if (dev->ops->shutdown)
 		dev->ops->shutdown(dev->ops->ctx);
 	pthread_mutex_unlock(&dev->lock);
+	if (dev->watch_kq >= 0)
+		close(dev->watch_kq);
+	while (dev->watched) {
+		struct peer_watch *w = dev->watched;
+
+		dev->watched = w->next;
+		free(w);
+	}
+	pthread_mutex_destroy(&dev->watch_lock);
 	pthread_mutex_destroy(&dev->lock);
 	free(dev);
 }
@@ -363,13 +438,219 @@ int macnvd_cuda_get_info(struct macnvd_cuda_device *dev, struct macnv_cuda_info_
 }
 
 /* ------------------------------------------------------------------------- */
-/* Client teardown                                                           */
+/* Peer-process watch (retained slabs)                                       */
 /* ------------------------------------------------------------------------- */
+
+static struct peer_watch *watched_find_locked(const struct macnvd_cuda_device *dev, int32_t pid)
+{
+	for (struct peer_watch *w = dev->watched; w; w = w->next) {
+		if (w->pid == pid)
+			return w;
+	}
+	return NULL;
+}
+
+/* Stops watching pid. Returns whether it was watched. */
+static bool watched_remove_locked(struct macnvd_cuda_device *dev, int32_t pid)
+{
+	for (struct peer_watch **pp = &dev->watched; *pp; pp = &(*pp)->next) {
+		struct peer_watch *w = *pp;
+
+		if (w->pid == pid) {
+			*pp = w->next;
+			free(w);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Whether a polled peer has exited: only a confirmed ESRCH counts (EPERM means it is alive). */
+static bool peer_gone(const struct macnvd_cuda_device *dev, int32_t pid)
+{
+	if (dev->peer_alive)
+		return !dev->peer_alive(dev->peer_alive_ctx, pid);
+	return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+enum peer_watch_mode {
+	PEER_GONE,   /* the process has exited: release its slabs now */
+	PEER_ARMED,  /* NOTE_EXIT will report the exit through the kqueue */
+	PEER_POLLED, /* no kqueue watch: the exit is found by polling */
+};
+
+/* Arms exit notification for pid. */
+static enum peer_watch_mode arm_exit_watch_locked(struct macnvd_cuda_device *dev, int32_t pid)
+{
+#ifdef MACNVD_HAVE_KQUEUE
+	if (dev->watch_kq >= 0) {
+		struct kevent ev;
+
+		EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+		if (kevent(dev->watch_kq, &ev, 1, NULL, 0, NULL) == 0)
+			return PEER_ARMED;
+		/*
+		 * ESRCH: exited (or a zombie) before the watch existed, so no NOTE_EXIT will come.
+		 * Any other failure says nothing about the process: fail closed and poll it.
+		 */
+		return errno == ESRCH ? PEER_GONE : PEER_POLLED;
+	}
+#endif
+	return peer_gone(dev, pid) ? PEER_GONE : PEER_POLLED;
+}
+
+/*
+ * Moves up to max exited watched peers from the watch list into gone[]. *more is set when another
+ * call may find more.
+ */
+static size_t collect_exited_locked(struct macnvd_cuda_device *dev, int32_t *gone, size_t max,
+                                    bool *more)
+{
+	size_t n = 0;
+
+	*more = false;
+#ifdef MACNVD_HAVE_KQUEUE
+	if (dev->watch_kq >= 0) {
+		struct kevent evs[64];
+		const struct timespec zero = {0, 0};
+		const int want = (int)(max < 64u ? max : 64u);
+		int nev = kevent(dev->watch_kq, NULL, 0, evs, want, &zero);
+
+		for (int i = 0; i < nev; i++) {
+			int32_t pid = (int32_t)evs[i].ident;
+
+			if (evs[i].filter == EVFILT_PROC && watched_remove_locked(dev, pid))
+				gone[n++] = pid;
+		}
+		if (nev == want) {
+			*more = true;
+			return n;
+		}
+	}
+#endif
+	for (struct peer_watch **pp = &dev->watched; *pp;) {
+		struct peer_watch *w = *pp;
+
+		if (!w->polled || !peer_gone(dev, w->pid)) {
+			pp = &w->next;
+			continue;
+		}
+		if (n == max) {
+			*more = true;
+			break;
+		}
+		gone[n++] = w->pid;
+		*pp = w->next;
+		free(w);
+	}
+	return n;
+}
+
+/*
+ * Start watching pid, whose slabs were just retained, with the caller's preallocated entry
+ * *entry (consumed, and set to NULL, when used). Returns false only when the process is known to
+ * have exited: the caller then releases its slabs at once. A process the kqueue cannot watch is
+ * polled instead, so slabs of a process that may be alive are never released.
+ */
+static bool watch_peer(struct macnvd_cuda_device *dev, int32_t pid, struct peer_watch **entry)
+{
+	bool alive = true;
+
+	pthread_mutex_lock(&dev->watch_lock);
+	if (!watched_find_locked(dev, pid)) {
+		enum peer_watch_mode mode = arm_exit_watch_locked(dev, pid);
+
+		if (mode == PEER_GONE) {
+			alive = false;
+		} else {
+			struct peer_watch *w = *entry;
+
+			*entry = NULL;
+			w->pid = pid;
+			w->polled = mode == PEER_POLLED;
+			w->next = dev->watched;
+			dev->watched = w;
+		}
+	}
+	pthread_mutex_unlock(&dev->watch_lock);
+	return alive;
+}
+
+size_t macnvd_cuda_reap_exited_peers(struct macnvd_cuda_device *dev)
+{
+	int32_t gone[64];
+	size_t total = 0;
+	bool more = true;
+
+	if (!dev || !dev->ops->slab_release_retained)
+		return 0;
+	while (more) {
+		pthread_mutex_lock(&dev->watch_lock);
+		size_t n = collect_exited_locked(dev, gone, 64u, &more);
+		pthread_mutex_unlock(&dev->watch_lock);
+
+		/* Zeroing whole slabs happens here, outside every daemon lock. */
+		for (size_t i = 0; i < n; i++)
+			dev->ops->slab_release_retained(dev->ops->ctx, gone[i]);
+		total += n;
+	}
+	return total;
+}
+
+int macnvd_cuda_peer_watch_fd(struct macnvd_cuda_device *dev)
+{
+	return dev ? dev->watch_kq : -1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Client lifecycle                                                          */
+/* ------------------------------------------------------------------------- */
+
+static struct macnv_client *client_new_locked(struct macnvd_cuda_device *dev, int32_t peer_pid)
+{
+	struct macnv_client *c = calloc(1, sizeof(*c));
+
+	if (!c)
+		return NULL;
+	c->peer_pid = peer_pid > 0 ? peer_pid : 0;
+	if (c->peer_pid > 0 && dev->ops->slab_retain_owner) {
+		c->watch = calloc(1, sizeof(*c->watch));
+		if (!c->watch) {
+			free(c);
+			return NULL;
+		}
+	}
+	c->dev = dev;
+	c->client_id = dev->next_id++;
+	dev->nclients++;
+	return c;
+}
+
+int macnvd_cuda_client_create(struct macnvd_cuda_device *dev, int32_t peer_pid,
+                              struct macnv_client **out)
+{
+	struct macnv_client *c;
+
+	if (!out)
+		return -MACNV_LX_EINVAL;
+	*out = NULL;
+	if (!dev)
+		return -MACNV_LX_EINVAL;
+	(void)macnvd_cuda_reap_exited_peers(dev);
+	pthread_mutex_lock(&dev->lock);
+	c = client_new_locked(dev, peer_pid);
+	pthread_mutex_unlock(&dev->lock);
+	if (!c)
+		return -MACNV_LX_ENOMEM;
+	*out = c;
+	return 0;
+}
 
 void macnvd_cuda_client_destroy(struct macnv_client *c)
 {
 	struct macnvd_cuda_device *dev;
 	const struct macnvd_ops *ops;
+	bool retain;
 
 	if (!c)
 		return;
@@ -381,10 +662,10 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	/* Abort any active capture owned by this client so the device is never wedged in rec mode. */
 	if (dev->capture_client == c) {
 		struct hrec *csr = dev->capture_stream_id
-					   ? tab_find(&c->streams, dev->capture_stream_id)
-					   : NULL;
+		                           ? tab_find(&c->streams, dev->capture_stream_id)
+		                           : NULL;
 		void *cst = csr ? csr->drv
-				: (c->default_stream ? c->default_stream : dev->internal_stream);
+		                : (c->default_stream ? c->default_stream : dev->internal_stream);
 		if (ops->graph_end && ops->graph_destroy && cst) {
 			void *dropped = NULL;
 			if (ops->graph_end(ops->ctx, cst, &dropped) == 0 && dropped)
@@ -404,7 +685,8 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	for (size_t i = 0; i < c->graphs.n; i++) {
 		struct hrec *g = &c->graphs.recs[i];
 		struct hrec *sr = g->aux ? tab_find(&c->streams, g->aux) : NULL;
-		void *st = sr ? sr->drv : (c->default_stream ? c->default_stream : dev->internal_stream);
+		void *st = sr ? sr->drv
+		              : (c->default_stream ? c->default_stream : dev->internal_stream);
 
 		if (ops->graph_destroy && g->drv)
 			(void)ops->graph_destroy(ops->ctx, st, g->drv);
@@ -427,9 +709,31 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 		(void)ops->module_unload(ops->ctx, c->modules.recs[i].drv);
 	for (size_t i = 0; i < c->allocs.n; i++)
 		(void)ops->free_dev(ops->ctx, c->allocs.recs[i].id);
+	if (ops->slab_free) {
+		for (size_t i = 0; i < c->slabs.n; i++)
+			(void)ops->slab_free(ops->ctx, c->slabs.recs[i].drv);
+		c->slabs.n = 0;
+	}
 
 	dev->nclients--;
 	pthread_mutex_unlock(&dev->lock);
+
+	/*
+	 * A process that may hold a slab fd may keep the slab mapped after its connection is gone:
+	 * hold its slabs back from every other client until that process exits. That includes a
+	 * slab whose fd went out on a reply that failed part-way (fd_offered_mask, a superset of
+	 * sent_slab_mask): the fd may still have arrived. Slabs whose fd was never sent are released
+	 * (and zeroed) at once. Both run outside the device lock.
+	 */
+	retain = c->fd_offered_mask != 0 && c->peer_pid > 0 && ops->slab_retain_owner;
+	if (retain) {
+		ops->slab_retain_owner(ops->ctx, c->client_id, c->peer_pid);
+		if (!watch_peer(dev, c->peer_pid, &c->watch))
+			ops->slab_release_retained(ops->ctx, c->peer_pid);
+	} else if (ops->slab_release_owner) {
+		ops->slab_release_owner(ops->ctx, c->client_id);
+	}
+	(void)macnvd_cuda_reap_exited_peers(dev);
 
 	free(c->allocs.recs);
 	free(c->globals.recs);
@@ -438,6 +742,8 @@ void macnvd_cuda_client_destroy(struct macnv_client *c)
 	free(c->streams.recs);
 	free(c->events.recs);
 	free(c->graphs.recs);
+	free(c->slabs.recs);
+	free(c->watch);
 	free(c);
 }
 
@@ -460,7 +766,7 @@ static int op_mem_info(struct req *r)
 		return -MACNV_LX_EINVAL;
 	memset(&r->buf.mem_info, 0, sizeof(r->buf.mem_info));
 	int rc = r->ops->mem_info(r->ops->ctx, &r->buf.mem_info.free_bytes,
-				  &r->buf.mem_info.total_bytes);
+	                          &r->buf.mem_info.total_bytes);
 
 	set_out(r, &r->buf.mem_info, sizeof(r->buf.mem_info));
 	return rc;
@@ -551,7 +857,7 @@ static int op_memcpy_dtoh(struct req *r)
 			rc = -MACNV_LX_ENOMEM;
 		else
 			rc = r->ops->memcpy_dtoh(r->ops->ctx, stream, tmp, q.src_devptr,
-						 (size_t)q.nbytes);
+			                         (size_t)q.nbytes);
 	}
 	rc = take_latch(r, rc);
 	if (rc != 0) {
@@ -575,11 +881,11 @@ static int op_memcpy_dtod(struct req *r)
 		return -MACNV_LX_EOPNOTSUPP;
 	rc = resolve_stream(r, q.stream_id, &stream);
 	if (rc == 0 && (!client_owns_span(r->c, q.dst_devptr, q.nbytes) ||
-			!client_owns_span(r->c, q.src_devptr, q.nbytes)))
+	                !client_owns_span(r->c, q.src_devptr, q.nbytes)))
 		rc = -MACNV_LX_EINVAL;
 	if (rc == 0 && q.nbytes > 0)
 		rc = r->ops->memcpy_dtod(r->ops->ctx, stream, q.dst_devptr, q.src_devptr,
-					 (size_t)q.nbytes);
+		                         (size_t)q.nbytes);
 	return rc;
 }
 
@@ -598,7 +904,7 @@ static int op_memset(struct req *r)
 		rc = -MACNV_LX_EINVAL;
 	if (rc == 0 && q.nbytes > 0)
 		rc = r->ops->memset_dev(r->ops->ctx, stream, q.dst_devptr, q.value,
-					(size_t)q.nbytes);
+		                        (size_t)q.nbytes);
 	return rc;
 }
 
@@ -647,7 +953,7 @@ static int op_module_unload(struct req *r)
 
 /* A kernel or global name is `len` raw bytes on the wire; return it NUL-terminated in `out`. */
 static int copy_name(const uint8_t *src, uint32_t len, uint32_t tail_len,
-		     char out[MACNV_CUDA_MAX_KERNEL_NAME_LEN + 1u])
+                     char out[MACNV_CUDA_MAX_KERNEL_NAME_LEN + 1u])
 {
 	if (len == 0 || len > MACNV_CUDA_MAX_KERNEL_NAME_LEN || tail_len != len)
 		return -MACNV_LX_EINVAL;
@@ -753,7 +1059,7 @@ static int op_launch(struct req *r)
 	if (rc != 0)
 		return rc;
 	return r->ops->launch(r->ops->ctx, stream, k->drv, q.gx, q.gy, q.gz, q.bx, q.by, q.bz,
-			      q.dyn_smem, q.params_len ? params : NULL, q.params_len);
+	                      q.dyn_smem, q.params_len ? params : NULL, q.params_len);
 }
 
 static int op_stream_create(struct req *r)
@@ -830,8 +1136,8 @@ static int op_stream_wait_event(struct req *r)
 		rc = resolve_event(r, q.event_id, &event);
 	if (rc == 0)
 		rc = r->ops->stream_wait_event
-			     ? r->ops->stream_wait_event(r->ops->ctx, stream, event)
-			     : -MACNV_LX_EOPNOTSUPP;
+		             ? r->ops->stream_wait_event(r->ops->ctx, stream, event)
+		             : -MACNV_LX_EOPNOTSUPP;
 	return rc;
 }
 
@@ -1130,7 +1436,7 @@ static int32_t millicelsius(double c)
 }
 
 void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_clients,
-				uint64_t uptime_ms, struct macnv_telemetry_resp *out)
+                                uint64_t uptime_ms, struct macnv_telemetry_resp *out)
 {
 	const struct macnvd_ops *ops;
 	uint64_t free_b = 0, total_b = 0;
@@ -1151,13 +1457,13 @@ void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_
 	out->sm_count = dev->info.sm_count;
 	if (dev->info.cc_major != 0)
 		snprintf(out->sm_arch, sizeof(out->sm_arch), "sm_%u%u", dev->info.cc_major,
-			 dev->info.cc_minor);
+		         dev->info.cc_minor);
 	snprintf(out->chip_name, sizeof(out->chip_name), "%s", dev->chip_name);
 	if (dev->info.name[0])
 		snprintf(out->gpu_name, sizeof(out->gpu_name), "%s", dev->info.name);
 	else
 		snprintf(out->gpu_name, sizeof(out->gpu_name), "NVIDIA GPU (%04x:%04x)",
-			 (unsigned)dev->info.vendor_id, (unsigned)dev->info.device_id);
+		         (unsigned)dev->info.vendor_id, (unsigned)dev->info.device_id);
 
 	if (ops->sensors) {
 		struct macnv_driver_sensors s;
@@ -1211,20 +1517,44 @@ void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_
 		out->vram_free_bytes = free_b <= total_b ? free_b : total_b;
 		out->sensor_valid_mask |= MACNV_SENSOR_VRAM_VALID;
 	}
+	if (ops->slab_info) {
+		uint64_t pool_b = 0, used_b = 0;
+		uint32_t nslabs = 0;
+
+		if (ops->slab_info(ops->ctx, &pool_b, &used_b, &nslabs) == 0) {
+			out->slab_pool_bytes = pool_b;
+			out->slab_used_bytes = used_b;
+		}
+	}
 	pthread_mutex_unlock(&dev->lock);
 
 	out->active_clients = active_clients;
 	out->uptime_ms = uptime_ms;
 }
 
+void macnvd_cuda_set_power(struct macnvd_cuda_device *dev, struct macnvd_power *power)
+{
+	if (!dev)
+		return;
+	pthread_mutex_lock(&dev->lock);
+	dev->power = power;
+	pthread_mutex_unlock(&dev->lock);
+}
+
 int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power_state_resp *out)
 {
+	int32_t rc = 0;
+
 	if (!dev || !out)
 		return -MACNV_LX_EINVAL;
 	memset(out, 0, sizeof(*out));
 
 	pthread_mutex_lock(&dev->lock);
-	if (dev->ops->sensors) {
+	if (dev->power) {
+		rc = macnvd_power_get_state(dev->power, out);
+	} else if (dev->ops->power_get) {
+		rc = dev->ops->power_get(dev->ops->ctx, out);
+	} else if (dev->ops->sensors) {
 		struct macnv_driver_sensors s;
 
 		memset(&s, 0, sizeof(s));
@@ -1234,18 +1564,33 @@ int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power
 				out->caps_mask |= MACNV_POWER_CAP_POWER_NOW;
 			}
 			if (s.limit_ok) {
-				/* Read-only: the limit cannot be changed, so min = max = default = now. */
+				/* Read-only enforced limit: the bounds stay 0 (unknown). */
 				out->power_limit_current_mw = s.power_limit_mw;
-				out->power_limit_default_mw = s.power_limit_mw;
-				out->power_limit_min_mw = s.power_limit_mw;
-				out->power_limit_max_mw = s.power_limit_mw;
 				out->caps_mask |= MACNV_POWER_CAP_POWER_LIMIT;
 				out->source_mask |= MACNV_POWER_SRC_BOOT_DEFAULT;
 			}
 		}
 	}
 	pthread_mutex_unlock(&dev->lock);
-	return 0;
+	return rc;
+}
+
+int32_t macnvd_cuda_power_set(struct macnvd_cuda_device *dev, const struct macnv_power_set_req *req,
+                              struct macnv_power_state_resp *out)
+{
+	int32_t rc = -MACNV_LX_EOPNOTSUPP;
+
+	if (!dev || !req || !out)
+		return -MACNV_LX_EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	pthread_mutex_lock(&dev->lock);
+	if (dev->power)
+		rc = macnvd_power_apply_set(dev->power, req, out);
+	else if (dev->ops->power_set)
+		rc = dev->ops->power_set(dev->ops->ctx, req, out);
+	pthread_mutex_unlock(&dev->lock);
+	return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1257,7 +1602,7 @@ int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power
  * next replying sync point reports it. Failed replies carry no payload.
  */
 static void finish(int peer_fd, struct macnv_client *c, const struct macnv_msg_hdr *hdr,
-		   int32_t status, const void *payload, uint32_t payload_len)
+                   int32_t status, const void *payload, uint32_t payload_len)
 {
 	struct macnv_msg_hdr rep;
 
@@ -1285,24 +1630,29 @@ static bool is_cuda_op(uint16_t op)
 	return op >= MACNV_OP_CUDA_INFO && op <= MACNV_OP_CUDA_GRAPH_DESTROY;
 }
 
+/* The connection's client, created on first use with a device-unique id. Caller holds dev->lock. */
+static struct macnv_client *client_get_locked(struct macnvd_cuda_device *dev,
+                                              struct macnv_client **slot)
+{
+	struct macnv_client *c = *slot;
+
+	if (c)
+		return c;
+	c = client_new_locked(dev, 0);
+	*slot = c;
+	return c;
+}
+
 static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
-			struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-			const uint8_t *payload)
+                        struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                        const uint8_t *payload)
 {
 	struct req r;
 	struct macnv_client *c;
 	int32_t status;
 
 	pthread_mutex_lock(&dev->lock);
-	c = *client_slot;
-	if (!c) {
-		c = calloc(1, sizeof(*c));
-		if (c) {
-			c->dev = dev;
-			dev->nclients++;
-			*client_slot = c;
-		}
-	}
+	c = client_get_locked(dev, client_slot);
 	if (!c) {
 		pthread_mutex_unlock(&dev->lock);
 		finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
@@ -1323,9 +1673,174 @@ static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
 	free(r.out_heap);
 }
 
+/* Drop a just-created slab allocation whose reply never reached the client. */
+static void slab_rollback(struct macnvd_cuda_device *dev, struct macnv_client *c, uint64_t handle)
+{
+	pthread_mutex_lock(&dev->lock);
+	struct hrec *rec = tab_find(&c->slabs, handle);
+	if (rec) {
+		void *drv = rec->drv;
+
+		tab_del(&c->slabs, rec);
+		(void)dev->ops->slab_free(dev->ops->ctx, drv);
+	}
+	pthread_mutex_unlock(&dev->lock);
+}
+
+/*
+ * SLAB_ALLOC. The first allocation from a slab carries the slab's fd; c->sent_slab_mask records
+ * delivery and is set only after that reply was sent, so a lost reply is rolled back and the next
+ * allocation from the slab carries the fd again. A failed send may still have passed the fd (it
+ * rides on the first bytes of the reply), so c->fd_offered_mask is set before every send that
+ * carries it and is never cleared: on disconnect such a slab stays retained until the peer
+ * process exits. Slabs stay bound to their client for the whole connection
+ * (macnvd_ops.slab_alloc), so a delivered fd stays valid for that client.
+ */
+static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
+                              struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                              const uint8_t *payload)
+{
+	struct macnv_slab_alloc_req q;
+	struct macnv_driver_slab_alloc sa;
+	struct macnv_slab_alloc_resp resp;
+	struct macnv_client *c;
+	int32_t rc;
+	bool send_fd = false;
+
+	/* The reply carries state the client must apply: fire-and-forget is refused. */
+	if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != sizeof(q) || !payload) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	memcpy(&q, payload, sizeof(q));
+	if (q.nbytes == 0 || q.reserved != 0) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	if (q.nbytes > MACNV_SLAB_MAX_ALLOC_BYTES) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_ENOMEM, NULL, 0);
+		return;
+	}
+	/* Slabs retained for processes that exited meanwhile become claimable first. */
+	(void)macnvd_cuda_reap_exited_peers(dev);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.shm_fd = -1;
+	memset(&resp, 0, sizeof(resp));
+	pthread_mutex_lock(&dev->lock);
+	if (!dev->ops->slab_alloc || !dev->ops->slab_free) {
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
+		return;
+	}
+	c = client_get_locked(dev, client_slot);
+	if (!c) {
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
+		return;
+	}
+	rc = tab_reserve(&c->slabs);
+	if (rc == 0)
+		rc = dev->ops->slab_alloc(dev->ops->ctx, c->client_id, c->peer_pid,
+		                          (size_t)q.nbytes, q.flags, &sa);
+	if (rc == 0 && (sa.slab_id >= MACNV_MAX_WIRE_SLABS || sa.alloc_size == 0 || sa.shm_fd < 0 ||
+	                sa.slab_total_size == 0)) {
+		(void)dev->ops->slab_free(dev->ops->ctx, sa.drv_handle);
+		rc = -MACNV_LX_EIO;
+	}
+	if (rc == 0) {
+		resp.handle = dev->next_id++;
+		resp.slab_id = sa.slab_id;
+		resp.slab_offset = sa.slab_offset;
+		resp.alloc_size = sa.alloc_size;
+		resp.devptr = sa.devptr;
+		tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
+		send_fd = (c->sent_slab_mask & (1u << sa.slab_id)) == 0;
+		if (send_fd)
+			c->fd_offered_mask |= (uint16_t)(1u << sa.slab_id);
+	}
+	pthread_mutex_unlock(&dev->lock);
+
+	if (rc != 0 || !send_fd) {
+		finish(peer_fd, c, hdr, rc, &resp, sizeof(resp));
+		return;
+	}
+
+	struct macnv_slab_desc desc = {
+		.slab_id = resp.slab_id,
+		.reserved = 0,
+		.slab_size = sa.slab_total_size,
+	};
+	uint8_t *wire = NULL;
+	uint32_t wlen = 0;
+	rc = macnv_wire_pack_slab_bundle(&desc, 1u, &resp, (uint32_t)sizeof(resp), &wire, &wlen);
+	if (rc != 0) {
+		/* Never sent; the slab stays marked offered, which can only delay its release. */
+		slab_rollback(dev, c, resp.handle);
+		finish(peer_fd, c, hdr, rc, NULL, 0);
+		return;
+	}
+	struct macnv_msg_hdr rep;
+	memset(&rep, 0, sizeof(rep));
+	rep.magic = MACNV_WIRE_MAGIC;
+	rep.version = MACNV_WIRE_VERSION;
+	rep.op = hdr->op;
+	rep.flags = MACNV_FLAG_HAS_SLAB_FDS;
+	rep.req_id = hdr->req_id;
+	rep.payload_len = wlen;
+	rep.status = 0;
+	int shm_fd = sa.shm_fd; /* owned by the driver's pool for the device's lifetime */
+	rc = macnv_wire_send(peer_fd, &rep, wire, &shm_fd, 1u);
+	free(wire);
+	if (rc != 0) {
+		/* fd_offered_mask keeps the slab retained for the peer process after disconnect. */
+		slab_rollback(dev, c, resp.handle);
+		return;
+	}
+	pthread_mutex_lock(&dev->lock);
+	c->sent_slab_mask |= (uint16_t)(1u << resp.slab_id);
+	pthread_mutex_unlock(&dev->lock);
+}
+
+/*
+ * SLAB_FREE. The record is forgotten before slab_free runs: the driver consumes the handle even
+ * when it fails, so neither a retry nor disconnect teardown may ever see it again.
+ */
+static void handle_slab_free(struct macnvd_cuda_device *dev, int peer_fd,
+                             struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                             const uint8_t *payload)
+{
+	struct macnv_slab_free_req q;
+	struct macnv_client *c;
+	int32_t rc;
+
+	if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != sizeof(q) || !payload) {
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+	memcpy(&q, payload, sizeof(q));
+	pthread_mutex_lock(&dev->lock);
+	if (!dev->ops->slab_free) {
+		rc = -MACNV_LX_EOPNOTSUPP;
+	} else {
+		c = *client_slot;
+		struct hrec *rec = c ? tab_find(&c->slabs, q.handle) : NULL;
+		if (!rec) {
+			rc = -MACNV_LX_EINVAL;
+		} else {
+			void *drv = rec->drv;
+
+			tab_del(&c->slabs, rec);
+			rc = dev->ops->slab_free(dev->ops->ctx, drv);
+		}
+	}
+	pthread_mutex_unlock(&dev->lock);
+	finish(peer_fd, *client_slot, hdr, rc, NULL, 0);
+}
+
 void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
-			struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-			const uint8_t *payload)
+                        struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                        const uint8_t *payload)
 {
 	if (!dev || !client_slot || !hdr)
 		return;
@@ -1354,8 +1869,8 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 		active = dev->nclients - (*client_slot ? 1u : 0u);
 		now = now_ms();
 		pthread_mutex_unlock(&dev->lock);
-		macnvd_cuda_fill_telemetry(dev, active, now >= dev->start_ms ? now - dev->start_ms : 0,
-					   &t);
+		macnvd_cuda_fill_telemetry(dev, active,
+		                           now >= dev->start_ms ? now - dev->start_ms : 0, &t);
 		finish(peer_fd, *client_slot, hdr, 0, &t, sizeof(t));
 		return;
 	}
@@ -1373,13 +1888,49 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
 		return;
 	}
 
-	case MACNV_OP_POWER_SET:
+	case MACNV_OP_POWER_SET: {
+		struct macnv_power_set_req q;
+		struct macnv_power_state_resp p;
+		int32_t rc;
+
+		if (hdr->payload_len != sizeof(q) || !payload) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memcpy(&q, payload, sizeof(q));
+		rc = macnvd_cuda_power_set(dev, &q, &p);
+		finish(peer_fd, *client_slot, hdr, rc, &p, sizeof(p));
+		return;
+	}
+
 	case MACNV_OP_SLAB_ALLOC:
-	case MACNV_OP_SLAB_FREE:
-	case MACNV_OP_SLAB_INFO:
-		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EOPNOTSUPP, NULL, 0);
+		handle_slab_alloc(dev, peer_fd, client_slot, hdr, payload);
 		return;
 
+	case MACNV_OP_SLAB_FREE:
+		handle_slab_free(dev, peer_fd, client_slot, hdr, payload);
+		return;
+
+	case MACNV_OP_SLAB_INFO: {
+		struct macnv_slab_info_resp resp;
+		int32_t rc;
+
+		if ((hdr->flags & MACNV_FLAG_NOREPLY) || hdr->payload_len != 0) {
+			finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+			return;
+		}
+		memset(&resp, 0, sizeof(resp));
+		(void)macnvd_cuda_reap_exited_peers(dev);
+		pthread_mutex_lock(&dev->lock);
+		if (!dev->ops->slab_info)
+			rc = -MACNV_LX_EOPNOTSUPP;
+		else
+			rc = dev->ops->slab_info(dev->ops->ctx, &resp.pool_bytes, &resp.used_bytes,
+			                         &resp.nslabs);
+		pthread_mutex_unlock(&dev->lock);
+		finish(peer_fd, *client_slot, hdr, rc, &resp, sizeof(resp));
+		return;
+	}
 	default:
 		finish(peer_fd, *client_slot, hdr, -MACNV_LX_ENOTTY, NULL, 0);
 		return;

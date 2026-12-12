@@ -1,5 +1,5 @@
 /*
- * macnv wire protocol (Wire v2): framing, slab bundle and client helpers.
+ * macnv wire protocol (Wire v3): framing, slab bundle and client helpers.
  *
  * SOCK_STREAM + SCM_RIGHTS exact framing: fds travel only on the 24-byte header, every received
  * fd is close-on-exec, and every received fd is closed on any validation or transport error.
@@ -41,59 +41,59 @@ struct errno_entry {
 };
 
 static const struct errno_entry k_errno_table[] = {
-	{ EPERM, MACNV_LX_EPERM },
-	{ ENOENT, MACNV_LX_ENOENT },
-	{ ESRCH, MACNV_LX_ESRCH },
-	{ EINTR, MACNV_LX_EINTR },
-	{ EIO, MACNV_LX_EIO },
-	{ ENXIO, MACNV_LX_ENXIO },
-	{ E2BIG, MACNV_LX_E2BIG },
-	{ ENOEXEC, MACNV_LX_ENOEXEC },
-	{ EBADF, MACNV_LX_EBADF },
-	{ ECHILD, MACNV_LX_ECHILD },
-	{ EAGAIN, MACNV_LX_EAGAIN },
-	{ ENOMEM, MACNV_LX_ENOMEM },
-	{ EACCES, MACNV_LX_EACCES },
-	{ EFAULT, MACNV_LX_EFAULT },
-	{ EBUSY, MACNV_LX_EBUSY },
-	{ EEXIST, MACNV_LX_EEXIST },
-	{ EXDEV, MACNV_LX_EXDEV },
-	{ ENODEV, MACNV_LX_ENODEV },
-	{ ENOTDIR, MACNV_LX_ENOTDIR },
-	{ EISDIR, MACNV_LX_EISDIR },
-	{ EINVAL, MACNV_LX_EINVAL },
-	{ ENFILE, MACNV_LX_ENFILE },
-	{ EMFILE, MACNV_LX_EMFILE },
-	{ ENOTTY, MACNV_LX_ENOTTY },
-	{ EFBIG, MACNV_LX_EFBIG },
-	{ ENOSPC, MACNV_LX_ENOSPC },
-	{ ESPIPE, MACNV_LX_ESPIPE },
-	{ EROFS, MACNV_LX_EROFS },
-	{ EMLINK, MACNV_LX_EMLINK },
-	{ EPIPE, MACNV_LX_EPIPE },
-	{ EDOM, MACNV_LX_EDOM },
-	{ ERANGE, MACNV_LX_ERANGE },
-	{ EDEADLK, MACNV_LX_EDEADLK },
-	{ ENAMETOOLONG, MACNV_LX_ENAMETOOLONG },
-	{ ENOSYS, MACNV_LX_ENOSYS },
+	{EPERM, MACNV_LX_EPERM},
+	{ENOENT, MACNV_LX_ENOENT},
+	{ESRCH, MACNV_LX_ESRCH},
+	{EINTR, MACNV_LX_EINTR},
+	{EIO, MACNV_LX_EIO},
+	{ENXIO, MACNV_LX_ENXIO},
+	{E2BIG, MACNV_LX_E2BIG},
+	{ENOEXEC, MACNV_LX_ENOEXEC},
+	{EBADF, MACNV_LX_EBADF},
+	{ECHILD, MACNV_LX_ECHILD},
+	{EAGAIN, MACNV_LX_EAGAIN},
+	{ENOMEM, MACNV_LX_ENOMEM},
+	{EACCES, MACNV_LX_EACCES},
+	{EFAULT, MACNV_LX_EFAULT},
+	{EBUSY, MACNV_LX_EBUSY},
+	{EEXIST, MACNV_LX_EEXIST},
+	{EXDEV, MACNV_LX_EXDEV},
+	{ENODEV, MACNV_LX_ENODEV},
+	{ENOTDIR, MACNV_LX_ENOTDIR},
+	{EISDIR, MACNV_LX_EISDIR},
+	{EINVAL, MACNV_LX_EINVAL},
+	{ENFILE, MACNV_LX_ENFILE},
+	{EMFILE, MACNV_LX_EMFILE},
+	{ENOTTY, MACNV_LX_ENOTTY},
+	{EFBIG, MACNV_LX_EFBIG},
+	{ENOSPC, MACNV_LX_ENOSPC},
+	{ESPIPE, MACNV_LX_ESPIPE},
+	{EROFS, MACNV_LX_EROFS},
+	{EMLINK, MACNV_LX_EMLINK},
+	{EPIPE, MACNV_LX_EPIPE},
+	{EDOM, MACNV_LX_EDOM},
+	{ERANGE, MACNV_LX_ERANGE},
+	{EDEADLK, MACNV_LX_EDEADLK},
+	{ENAMETOOLONG, MACNV_LX_ENAMETOOLONG},
+	{ENOSYS, MACNV_LX_ENOSYS},
 #ifdef ETIME
-	{ ETIME, MACNV_LX_ETIME },
+	{ETIME, MACNV_LX_ETIME},
 #endif
-	{ EPROTO, MACNV_LX_EPROTO },
-	{ EOVERFLOW, MACNV_LX_EOVERFLOW },
-	{ ENOTSOCK, MACNV_LX_ENOTSOCK },
-	{ EMSGSIZE, MACNV_LX_EMSGSIZE },
-	{ EOPNOTSUPP, MACNV_LX_EOPNOTSUPP },
-	{ ECONNABORTED, MACNV_LX_ECONNABORTED },
-	{ ECONNRESET, MACNV_LX_ECONNRESET },
-	{ ENOBUFS, MACNV_LX_ENOBUFS },
-	{ ESHUTDOWN, MACNV_LX_ESHUTDOWN },
-	{ ETIMEDOUT, MACNV_LX_ETIMEDOUT },
-	{ ECONNREFUSED, MACNV_LX_ECONNREFUSED },
-	{ EALREADY, MACNV_LX_EALREADY },
-	{ EINPROGRESS, MACNV_LX_EINPROGRESS },
-	{ EDQUOT, MACNV_LX_EDQUOT },
-	{ ECANCELED, MACNV_LX_ECANCELED },
+	{EPROTO, MACNV_LX_EPROTO},
+	{EOVERFLOW, MACNV_LX_EOVERFLOW},
+	{ENOTSOCK, MACNV_LX_ENOTSOCK},
+	{EMSGSIZE, MACNV_LX_EMSGSIZE},
+	{EOPNOTSUPP, MACNV_LX_EOPNOTSUPP},
+	{ECONNABORTED, MACNV_LX_ECONNABORTED},
+	{ECONNRESET, MACNV_LX_ECONNRESET},
+	{ENOBUFS, MACNV_LX_ENOBUFS},
+	{ESHUTDOWN, MACNV_LX_ESHUTDOWN},
+	{ETIMEDOUT, MACNV_LX_ETIMEDOUT},
+	{ECONNREFUSED, MACNV_LX_ECONNREFUSED},
+	{EALREADY, MACNV_LX_EALREADY},
+	{EINPROGRESS, MACNV_LX_EINPROGRESS},
+	{EDQUOT, MACNV_LX_EDQUOT},
+	{ECANCELED, MACNV_LX_ECANCELED},
 };
 
 /* Positive Linux errno magnitude for a host errno; unknown values map to EIO. */
@@ -144,7 +144,7 @@ static int wait_ready(int fd, short events)
 	if (!(fl & O_NONBLOCK))
 		return -MACNV_LX_ETIMEDOUT;
 
-	struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
+	struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
 	for (;;) {
 		int pr = poll(&pfd, 1, -1);
 		if (pr < 0) {
@@ -174,10 +174,10 @@ static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_
 		}
 		struct msghdr msg;
 		memset(&msg, 0, sizeof(msg));
-		msg.msg_iov    = &iov[idx];
+		msg.msg_iov = &iov[idx];
 		msg.msg_iovlen = iovcnt - idx;
 		if (ctrl) {
-			msg.msg_control    = ctrl;
+			msg.msg_control = ctrl;
 			msg.msg_controllen = (socklen_t)ctrllen;
 		}
 
@@ -242,27 +242,27 @@ static int recv_all(int fd, void *buf, size_t len)
  */
 static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32_t *nfds_out)
 {
-	uint8_t *dst   = (uint8_t *)hdr;
-	size_t   got   = 0;
-	uint32_t nf    = 0;
-	bool     proto = false;
+	uint8_t *dst = (uint8_t *)hdr;
+	size_t got = 0;
+	uint32_t nf = 0;
+	bool proto = false;
 
 	while (got < sizeof(*hdr) && !proto) {
 		struct iovec iov = {
 			.iov_base = dst + got,
-			.iov_len  = sizeof(*hdr) - got,
+			.iov_len = sizeof(*hdr) - got,
 		};
 		union {
 			struct cmsghdr align;
-			uint8_t        buf[CMSG_SPACE(sizeof(int) * MACNV_RECV_CMSG_MAX_FDS)];
+			uint8_t buf[CMSG_SPACE(sizeof(int) * MACNV_RECV_CMSG_MAX_FDS)];
 		} cbuf;
 		memset(&cbuf, 0, sizeof(cbuf));
 
 		struct msghdr msg;
 		memset(&msg, 0, sizeof(msg));
-		msg.msg_iov        = &iov;
-		msg.msg_iovlen     = 1;
-		msg.msg_control    = cbuf.buf;
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = cbuf.buf;
 		msg.msg_controllen = sizeof(cbuf.buf);
 
 		ssize_t n = recvmsg(fd, &msg, 0);
@@ -303,9 +303,9 @@ static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32
 			if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
 				continue;
 
-			const uint8_t *data    = (const uint8_t *)CMSG_DATA(cm);
-			size_t         avail   = (size_t)(ctrl_end - data);
-			size_t         claimed = (size_t)(cm->cmsg_len - CMSG_LEN(0));
+			const uint8_t *data = (const uint8_t *)CMSG_DATA(cm);
+			size_t avail = (size_t)(ctrl_end - data);
+			size_t claimed = (size_t)(cm->cmsg_len - CMSG_LEN(0));
 			if (claimed > avail)
 				proto = true;
 			size_t count = ((claimed < avail) ? claimed : avail) / sizeof(int);
@@ -338,7 +338,7 @@ static int recv_hdr_with_fds(int fd, struct macnv_msg_hdr *hdr, int *fds, uint32
 /* ------------------------------------------------------------------------- */
 
 int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload, const int *fds,
-		    uint32_t nfds)
+                    uint32_t nfds)
 {
 	if (!hdr || hdr->magic != MACNV_WIRE_MAGIC || hdr->version != MACNV_WIRE_VERSION)
 		return -MACNV_LX_EINVAL;
@@ -352,8 +352,8 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 		return -MACNV_LX_EINVAL;
 
 	struct iovec iov[2] = {
-		{ .iov_base = (void *)(uintptr_t)hdr, .iov_len = sizeof(*hdr) },
-		{ .iov_base = (void *)(uintptr_t)payload, .iov_len = hdr->payload_len },
+		{.iov_base = (void *)(uintptr_t)hdr, .iov_len = sizeof(*hdr)},
+		{.iov_base = (void *)(uintptr_t)payload, .iov_len = hdr->payload_len},
 	};
 
 	if (nfds == 0)
@@ -362,19 +362,19 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 	/* fds ride only on the header sendmsg(); the payload follows separately */
 	union {
 		struct cmsghdr align;
-		uint8_t        buf[CMSG_SPACE(sizeof(int) * MACNV_MAX_WIRE_SLABS)];
+		uint8_t buf[CMSG_SPACE(sizeof(int) * MACNV_MAX_WIRE_SLABS)];
 	} cbuf;
 	memset(&cbuf, 0, sizeof(cbuf));
 
 	size_t ctrllen = CMSG_SPACE(sizeof(int) * nfds);
 	struct msghdr probe;
 	memset(&probe, 0, sizeof(probe));
-	probe.msg_control    = cbuf.buf;
+	probe.msg_control = cbuf.buf;
 	probe.msg_controllen = (socklen_t)ctrllen;
-	struct cmsghdr *cm   = CMSG_FIRSTHDR(&probe);
-	cm->cmsg_level       = SOL_SOCKET;
-	cm->cmsg_type        = SCM_RIGHTS;
-	cm->cmsg_len         = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&probe);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
 	memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
 
 	int rc = send_iov_all(fd, &iov[0], 1, cbuf.buf, ctrllen);
@@ -384,7 +384,7 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 }
 
 int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out, int *fds_out,
-		    uint32_t *nfds_out, uint32_t max_fds)
+                    uint32_t *nfds_out, uint32_t max_fds)
 {
 	if (!hdr_out || !payload_out || (max_fds > 0 && !fds_out))
 		return -MACNV_LX_EINVAL;
@@ -392,24 +392,23 @@ int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out
 	if (nfds_out)
 		*nfds_out = 0;
 
-	int      local[MACNV_MAX_WIRE_SLABS];
+	int local[MACNV_MAX_WIRE_SLABS];
 	uint32_t nf = 0;
-	int      rc = recv_hdr_with_fds(fd, hdr_out, local, &nf);
+	int rc = recv_hdr_with_fds(fd, hdr_out, local, &nf);
 	if (rc != 0)
 		return rc;
 
 	const struct macnv_msg_hdr *h = hdr_out;
-	bool has_fds_flag             = (h->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
+	bool has_fds_flag = (h->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
 	if (h->magic != MACNV_WIRE_MAGIC || h->version != MACNV_WIRE_VERSION) {
 		rc = -MACNV_LX_EPROTO;
 	} else if (h->payload_len > MACNV_MAX_PAYLOAD_BYTES) {
 		rc = -MACNV_LX_EMSGSIZE;
 	} else if (has_fds_flag != (nf > 0) || nf > max_fds) {
 		rc = -MACNV_LX_EPROTO;
-	} else if (has_fds_flag &&
-		   (uint64_t)h->payload_len <
-			   sizeof(struct macnv_slab_bundle_hdr) +
-				   (uint64_t)nf * sizeof(struct macnv_slab_desc)) {
+	} else if (has_fds_flag && (uint64_t)h->payload_len <
+	                                   sizeof(struct macnv_slab_bundle_hdr) +
+	                                           (uint64_t)nf * sizeof(struct macnv_slab_desc)) {
 		rc = -MACNV_LX_EPROTO;
 	}
 	if (rc != 0) {
@@ -450,8 +449,8 @@ static int validate_slab_descs(const struct macnv_slab_desc *descs, uint32_t nsl
 	uint32_t seen = 0;
 	for (uint32_t i = 0; i < nslabs; i++) {
 		uint32_t sid = descs[i].slab_id;
-		if (sid >= MACNV_MAX_WIRE_SLABS || descs[i].reserved != 0 || descs[i].slab_size == 0 ||
-		    (seen & (1u << sid)) != 0)
+		if (sid >= MACNV_MAX_WIRE_SLABS || descs[i].reserved != 0 ||
+		    descs[i].slab_size == 0 || (seen & (1u << sid)) != 0)
 			return -MACNV_LX_EINVAL;
 		seen |= 1u << sid;
 	}
@@ -459,8 +458,8 @@ static int validate_slab_descs(const struct macnv_slab_desc *descs, uint32_t nsl
 }
 
 int macnv_wire_pack_slab_bundle(const struct macnv_slab_desc *descs, uint32_t nslabs,
-				const void *op_payload, uint32_t op_len, uint8_t **out_buf,
-				uint32_t *out_len)
+                                const void *op_payload, uint32_t op_len, uint8_t **out_buf,
+                                uint32_t *out_len)
 {
 	if (!out_buf || !out_len)
 		return -MACNV_LX_EINVAL;
@@ -470,15 +469,15 @@ int macnv_wire_pack_slab_bundle(const struct macnv_slab_desc *descs, uint32_t ns
 		return -MACNV_LX_EINVAL;
 
 	uint64_t prefix = sizeof(struct macnv_slab_bundle_hdr) +
-			  (uint64_t)nslabs * sizeof(struct macnv_slab_desc);
+	                  (uint64_t)nslabs * sizeof(struct macnv_slab_desc);
 	uint64_t total = prefix + op_len;
 	if (total > MACNV_MAX_PAYLOAD_BYTES)
 		return -MACNV_LX_EMSGSIZE;
 
 	struct macnv_slab_desc clean[MACNV_MAX_WIRE_SLABS];
 	for (uint32_t i = 0; i < nslabs; i++) {
-		clean[i].slab_id   = descs[i].slab_id;
-		clean[i].reserved  = 0;
+		clean[i].slab_id = descs[i].slab_id;
+		clean[i].reserved = 0;
 		clean[i].slab_size = descs[i].slab_size;
 	}
 	int rc = validate_slab_descs(clean, nslabs);
@@ -489,7 +488,7 @@ int macnv_wire_pack_slab_bundle(const struct macnv_slab_desc *descs, uint32_t ns
 	if (!buf)
 		return -MACNV_LX_ENOMEM;
 
-	struct macnv_slab_bundle_hdr bh = { .nslab_fds = nslabs, .reserved = 0 };
+	struct macnv_slab_bundle_hdr bh = {.nslab_fds = nslabs, .reserved = 0};
 	memcpy(buf, &bh, sizeof(bh));
 	memcpy(buf + sizeof(bh), clean, (size_t)nslabs * sizeof(clean[0]));
 	if (op_len > 0)
@@ -501,8 +500,8 @@ int macnv_wire_pack_slab_bundle(const struct macnv_slab_desc *descs, uint32_t ns
 }
 
 int macnv_wire_unpack_slab_bundle(const uint8_t *buf, uint32_t len, uint32_t nfds,
-				  struct macnv_slab_desc *descs_out, uint32_t max_slabs,
-				  const uint8_t **op_payload_out, uint32_t *op_len_out)
+                                  struct macnv_slab_desc *descs_out, uint32_t max_slabs,
+                                  const uint8_t **op_payload_out, uint32_t *op_len_out)
 {
 	if (!buf || !descs_out || !op_payload_out || !op_len_out)
 		return -MACNV_LX_EINVAL;
@@ -528,7 +527,7 @@ int macnv_wire_unpack_slab_bundle(const uint8_t *buf, uint32_t len, uint32_t nfd
 
 	memcpy(descs_out, tmp, (size_t)bh.nslab_fds * sizeof(tmp[0]));
 	*op_payload_out = buf + prefix;
-	*op_len_out     = len - (uint32_t)prefix;
+	*op_len_out = len - (uint32_t)prefix;
 	return 0;
 }
 
@@ -547,7 +546,7 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 	struct sockaddr_un addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
-	size_t plen     = strlen(sock_path);
+	size_t plen = strlen(sock_path);
 	if (plen >= sizeof(addr.sun_path))
 		return -MACNV_LX_ENAMETOOLONG;
 	memcpy(addr.sun_path, sock_path, plen);
@@ -586,8 +585,8 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 }
 
 int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const void *req,
-		    uint32_t req_len, uint8_t **resp_out, uint32_t *resp_len_out,
-		    int32_t *status_out)
+                    uint32_t req_len, uint8_t **resp_out, uint32_t *resp_len_out,
+                    int32_t *status_out)
 {
 	if (!status_out || (flags & (MACNV_FLAG_NOREPLY | MACNV_FLAG_HAS_SLAB_FDS)))
 		return -MACNV_LX_EINVAL;
@@ -597,20 +596,20 @@ int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const 
 		*resp_len_out = 0;
 
 	struct macnv_msg_hdr hdr = {
-		.magic       = MACNV_WIRE_MAGIC,
-		.version     = MACNV_WIRE_VERSION,
-		.op          = op,
-		.flags       = flags,
-		.req_id      = req_id,
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = op,
+		.flags = flags,
+		.req_id = req_id,
 		.payload_len = req_len,
-		.status      = 0,
+		.status = 0,
 	};
 	int rc = macnv_wire_send(fd, &hdr, req, NULL, 0);
 	if (rc != 0)
 		return rc;
 
 	struct macnv_msg_hdr rh;
-	uint8_t             *payload = NULL;
+	uint8_t *payload = NULL;
 	rc = macnv_wire_recv(fd, &rh, &payload, NULL, NULL, 0);
 	if (rc != 0)
 		return rc;
@@ -630,17 +629,16 @@ int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const 
 	return 0;
 }
 
-int macnv_wire_send_noreply(int fd, uint16_t op, uint32_t req_id, const void *req,
-			    uint32_t req_len)
+int macnv_wire_send_noreply(int fd, uint16_t op, uint32_t req_id, const void *req, uint32_t req_len)
 {
 	struct macnv_msg_hdr hdr = {
-		.magic       = MACNV_WIRE_MAGIC,
-		.version     = MACNV_WIRE_VERSION,
-		.op          = op,
-		.flags       = MACNV_FLAG_NOREPLY,
-		.req_id      = req_id,
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = op,
+		.flags = MACNV_FLAG_NOREPLY,
+		.req_id = req_id,
 		.payload_len = req_len,
-		.status      = 0,
+		.status = 0,
 	};
 	return macnv_wire_send(fd, &hdr, req, NULL, 0);
 }
@@ -657,7 +655,7 @@ int macnv_wire_query_telemetry(const char *sock_path, struct macnv_telemetry_res
 
 	uint8_t *resp = NULL;
 	uint32_t resp_len = 0;
-	int32_t  status   = 0;
+	int32_t status = 0;
 	rc = macnv_wire_call(fd, MACNV_OP_TELEMETRY, 0, 1, NULL, 0, &resp, &resp_len, &status);
 	close(fd);
 	if (rc != 0)
@@ -674,8 +672,219 @@ int macnv_wire_query_telemetry(const char *sock_path, struct macnv_telemetry_res
 
 	memcpy(out, resp, sizeof(*out));
 	free(resp);
-	out->sm_arch[sizeof(out->sm_arch) - 1]     = '\0';
+	out->sm_arch[sizeof(out->sm_arch) - 1] = '\0';
 	out->chip_name[sizeof(out->chip_name) - 1] = '\0';
-	out->gpu_name[sizeof(out->gpu_name) - 1]   = '\0';
+	out->gpu_name[sizeof(out->gpu_name) - 1] = '\0';
+	return 0;
+}
+
+int macnv_wire_slab_alloc(int fd, uint32_t req_id, uint64_t nbytes, uint32_t flags,
+                          struct macnv_slab_alloc_resp *resp_out, int *slab_fd_out,
+                          uint64_t *slab_total_size_out, int32_t *status_out)
+{
+	if (!resp_out || !slab_fd_out || !status_out)
+		return -MACNV_LX_EINVAL;
+	memset(resp_out, 0, sizeof(*resp_out));
+	*slab_fd_out = -1;
+	if (slab_total_size_out)
+		*slab_total_size_out = 0;
+	*status_out = 0;
+
+	struct macnv_slab_alloc_req req = {
+		.nbytes = nbytes,
+		.flags = flags,
+		.reserved = 0,
+	};
+	struct macnv_msg_hdr hdr = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = MACNV_OP_SLAB_ALLOC,
+		.flags = 0,
+		.req_id = req_id,
+		.payload_len = (uint32_t)sizeof(req),
+		.status = 0,
+	};
+	int rc = macnv_wire_send(fd, &hdr, &req, NULL, 0);
+	if (rc != 0)
+		return rc;
+
+	struct macnv_msg_hdr rh;
+	uint8_t *payload = NULL;
+	int rfds[1] = {-1};
+	uint32_t nfds = 0;
+	rc = macnv_wire_recv(fd, &rh, &payload, rfds, &nfds, 1u);
+	if (rc != 0)
+		return rc;
+
+	if (rh.op != MACNV_OP_SLAB_ALLOC || rh.req_id != req_id) {
+		if (nfds > 0 && rfds[0] >= 0)
+			close(rfds[0]);
+		free(payload);
+		return -MACNV_LX_EPROTO;
+	}
+
+	*status_out = rh.status;
+	if (rh.status != 0) {
+		if (nfds > 0 && rfds[0] >= 0)
+			close(rfds[0]);
+		free(payload);
+		return 0;
+	}
+
+	const uint8_t *op_buf = payload;
+	uint32_t op_len = rh.payload_len;
+	struct macnv_slab_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	if (rh.flags & MACNV_FLAG_HAS_SLAB_FDS) {
+		if (nfds != 1u || !payload) {
+			if (nfds > 0 && rfds[0] >= 0)
+				close(rfds[0]);
+			free(payload);
+			return -MACNV_LX_EPROTO;
+		}
+		rc = macnv_wire_unpack_slab_bundle(payload, rh.payload_len, nfds, &desc, 1u,
+		                                   &op_buf, &op_len);
+		if (rc != 0) {
+			close(rfds[0]);
+			free(payload);
+			return rc;
+		}
+	}
+
+	if (op_len != sizeof(*resp_out) || !op_buf) {
+		if (nfds > 0 && rfds[0] >= 0)
+			close(rfds[0]);
+		free(payload);
+		return -MACNV_LX_EPROTO;
+	}
+
+	struct macnv_slab_alloc_resp resp;
+	memcpy(&resp, op_buf, sizeof(resp));
+	if (resp.slab_id >= MACNV_MAX_WIRE_SLABS ||
+	    ((rh.flags & MACNV_FLAG_HAS_SLAB_FDS) && desc.slab_id != resp.slab_id)) {
+		if (nfds > 0 && rfds[0] >= 0)
+			close(rfds[0]);
+		free(payload);
+		return -MACNV_LX_EPROTO;
+	}
+
+	*resp_out = resp;
+	if (rh.flags & MACNV_FLAG_HAS_SLAB_FDS) {
+		*slab_fd_out = rfds[0];
+		if (slab_total_size_out)
+			*slab_total_size_out = desc.slab_size;
+	}
+	free(payload);
+	return 0;
+}
+
+int macnv_wire_slab_free(int fd, uint32_t req_id, uint64_t handle, int32_t *status_out)
+{
+	if (!status_out)
+		return -MACNV_LX_EINVAL;
+	struct macnv_slab_free_req req = {.handle = handle};
+	return macnv_wire_call(fd, MACNV_OP_SLAB_FREE, 0, req_id, &req, (uint32_t)sizeof(req), NULL,
+	                       NULL, status_out);
+}
+
+int macnv_wire_slab_info(int fd, uint32_t req_id, struct macnv_slab_info_resp *resp_out,
+                         int32_t *status_out)
+{
+	if (!resp_out || !status_out)
+		return -MACNV_LX_EINVAL;
+	memset(resp_out, 0, sizeof(*resp_out));
+	*status_out = 0;
+
+	uint8_t *resp = NULL;
+	uint32_t resp_len = 0;
+	int rc = macnv_wire_call(fd, MACNV_OP_SLAB_INFO, 0, req_id, NULL, 0, &resp, &resp_len,
+	                         status_out);
+	if (rc != 0)
+		return rc;
+	if (*status_out != 0) {
+		free(resp);
+		return 0;
+	}
+	if (resp_len != sizeof(*resp_out) || !resp) {
+		free(resp);
+		return -MACNV_LX_EPROTO;
+	}
+	memcpy(resp_out, resp, sizeof(*resp_out));
+	free(resp);
+	return 0;
+}
+
+int macnv_wire_power_get(const char *sock_path, struct macnv_power_state_resp *out,
+                         int32_t *status_out)
+{
+	if (!out)
+		return -MACNV_LX_EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (status_out)
+		*status_out = 0;
+
+	int fd = -1;
+	int rc = macnv_wire_connect(sock_path, &fd);
+	if (rc != 0)
+		return rc;
+
+	uint8_t *resp = NULL;
+	uint32_t resp_len = 0;
+	int32_t st = 0;
+	rc = macnv_wire_call(fd, MACNV_OP_POWER_GET, 0, 1, NULL, 0, &resp, &resp_len, &st);
+	close(fd);
+	if (rc != 0)
+		return rc;
+	if (status_out)
+		*status_out = st;
+	if (st != 0) {
+		free(resp);
+		return status_out ? 0 : (st < 0 ? (int)st : -MACNV_LX_EPROTO);
+	}
+	if (resp_len != sizeof(*out) || !resp) {
+		free(resp);
+		return -MACNV_LX_EPROTO;
+	}
+	memcpy(out, resp, sizeof(*out));
+	free(resp);
+	out->config_path[sizeof(out->config_path) - 1] = '\0';
+	return 0;
+}
+
+int macnv_wire_power_set(const char *sock_path, const struct macnv_power_set_req *req,
+                         struct macnv_power_state_resp *out, int32_t *status_out)
+{
+	if (!req || !out)
+		return -MACNV_LX_EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (status_out)
+		*status_out = 0;
+
+	int fd = -1;
+	int rc = macnv_wire_connect(sock_path, &fd);
+	if (rc != 0)
+		return rc;
+
+	uint8_t *resp = NULL;
+	uint32_t resp_len = 0;
+	int32_t st = 0;
+	rc = macnv_wire_call(fd, MACNV_OP_POWER_SET, 0, 1, req, (uint32_t)sizeof(*req), &resp,
+	                     &resp_len, &st);
+	close(fd);
+	if (rc != 0)
+		return rc;
+	if (status_out)
+		*status_out = st;
+	if (st != 0) {
+		free(resp);
+		return status_out ? 0 : (st < 0 ? (int)st : -MACNV_LX_EPROTO);
+	}
+	if (resp_len != sizeof(*out) || !resp) {
+		free(resp);
+		return -MACNV_LX_EPROTO;
+	}
+	memcpy(out, resp, sizeof(*out));
+	free(resp);
+	out->config_path[sizeof(out->config_path) - 1] = '\0';
 	return 0;
 }

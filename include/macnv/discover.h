@@ -37,17 +37,17 @@
 extern "C" {
 #endif
 
-#define MACNV_DISCOVER_PATH_MAX         1024u
-#define MACNV_DISCOVER_VERSION_MAX      64u
+#define MACNV_DISCOVER_PATH_MAX 1024u
+#define MACNV_DISCOVER_VERSION_MAX 64u
 #define MACNV_DISCOVER_MAX_CONFIG_BYTES 65536u
-#define MACNV_DISCOVER_DEFAULT_SOCKET   "/tmp/macnvd.sock"
+#define MACNV_DISCOVER_DEFAULT_SOCKET "/tmp/macnvd.sock"
 
 enum macnv_discover_source {
-	MACNV_DISCOVER_NONE          = 0,
-	MACNV_DISCOVER_ENV           = 1,
-	MACNV_DISCOVER_USER_CONFIG   = 2,
+	MACNV_DISCOVER_NONE = 0,
+	MACNV_DISCOVER_ENV = 1,
+	MACNV_DISCOVER_USER_CONFIG = 2,
 	MACNV_DISCOVER_SYSTEM_CONFIG = 3,
-	MACNV_DISCOVER_WELL_KNOWN    = 4,
+	MACNV_DISCOVER_WELL_KNOWN = 4,
 };
 
 struct macnv_discovery {
@@ -172,7 +172,7 @@ static inline bool macnv_discover__is_valid_prefix(const char *prefix)
 }
 
 static inline bool macnv_discover__json_get_str(const char *json, const char *key, char *out,
-						size_t out_sz)
+                                                size_t out_sz)
 {
 	if (!json || !key || !out || out_sz == 0)
 		return false;
@@ -212,8 +212,8 @@ static inline bool macnv_discover__json_get_str(const char *json, const char *ke
 }
 
 static inline bool macnv_discover__read_sdk_json(const char *path, char *prefix_out,
-						 size_t prefix_sz, char *sock_out, size_t sock_sz,
-						 char *ver_out, size_t ver_sz)
+                                                 size_t prefix_sz, char *sock_out, size_t sock_sz,
+                                                 char *ver_out, size_t ver_sz)
 {
 	if (!macnv_discover__is_safe_abs_path(path))
 		return false;
@@ -322,13 +322,13 @@ static inline void macnv_discover__populate_prefix(struct macnv_discovery *out)
 }
 
 static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opts,
-					   struct macnv_discovery *out)
+                                           struct macnv_discovery *out)
 {
 	if (!out)
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 	macnv_discover__copy_str(out->socket_path, sizeof(out->socket_path),
-				 MACNV_DISCOVER_DEFAULT_SOCKET);
+	                         MACNV_DISCOVER_DEFAULT_SOCKET);
 
 	bool ignore_env = opts ? opts->ignore_env : false;
 
@@ -347,31 +347,30 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 		char user_cfg[MACNV_DISCOVER_PATH_MAX] = {0};
 		if (opts && opts->user_config_path) {
 			macnv_discover__copy_str(user_cfg, sizeof(user_cfg),
-						 opts->user_config_path);
+			                         opts->user_config_path);
 		} else {
 			const char *home = getenv("HOME");
 			if (home && home[0])
-				snprintf(user_cfg, sizeof(user_cfg),
-					 "%s/.config/macnv/sdk.json", home);
+				snprintf(user_cfg, sizeof(user_cfg), "%s/.config/macnv/sdk.json",
+				         home);
 		}
 		if (user_cfg[0] &&
 		    macnv_discover__read_sdk_json(user_cfg, out->prefix, sizeof(out->prefix),
-						  out->socket_path, sizeof(out->socket_path),
-						  out->version, sizeof(out->version))) {
+		                                  out->socket_path, sizeof(out->socket_path),
+		                                  out->version, sizeof(out->version))) {
 			out->source = MACNV_DISCOVER_USER_CONFIG;
 		}
 	}
 
 	/* Tier 3: System sdk.json */
 	if (out->source == MACNV_DISCOVER_NONE) {
-		const char *sys_cfg =
-			(opts && opts->system_config_path)
-				? opts->system_config_path
-				: "/Library/Application Support/macnv/sdk.json";
+		const char *sys_cfg = (opts && opts->system_config_path)
+		                              ? opts->system_config_path
+		                              : "/Library/Application Support/macnv/sdk.json";
 		if (sys_cfg[0] &&
 		    macnv_discover__read_sdk_json(sys_cfg, out->prefix, sizeof(out->prefix),
-						  out->socket_path, sizeof(out->socket_path),
-						  out->version, sizeof(out->version))) {
+		                                  out->socket_path, sizeof(out->socket_path),
+		                                  out->version, sizeof(out->version))) {
 			out->source = MACNV_DISCOVER_SYSTEM_CONFIG;
 		}
 	}
@@ -384,7 +383,7 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 				    macnv_discover__is_valid_prefix(opts->search_prefixes[i])) {
 					out->source = MACNV_DISCOVER_WELL_KNOWN;
 					macnv_discover__copy_str(out->prefix, sizeof(out->prefix),
-								 opts->search_prefixes[i]);
+					                         opts->search_prefixes[i]);
 					macnv_discover__strip_slashes(out->prefix);
 					break;
 				}
@@ -394,7 +393,7 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 			char local_prefix[MACNV_DISCOVER_PATH_MAX] = {0};
 			if (home && home[0])
 				snprintf(local_prefix, sizeof(local_prefix), "%s/.local/macnv",
-					 home);
+				         home);
 			const char *defaults[4] = {
 				"/opt/macnv",
 				"/opt/homebrew/opt/macnv/libexec",
@@ -405,7 +404,7 @@ static inline int macnv_discover_with_opts(const struct macnv_discover_opts *opt
 				if (defaults[i] && macnv_discover__is_valid_prefix(defaults[i])) {
 					out->source = MACNV_DISCOVER_WELL_KNOWN;
 					macnv_discover__copy_str(out->prefix, sizeof(out->prefix),
-								 defaults[i]);
+					                         defaults[i]);
 					macnv_discover__strip_slashes(out->prefix);
 					break;
 				}
@@ -458,8 +457,8 @@ static inline int macnv_discover(struct macnv_discovery *out)
 
 static inline bool macnv_discover_daemon_online(const char *socket_path)
 {
-	const char *path = (socket_path && socket_path[0]) ? socket_path
-							   : MACNV_DISCOVER_DEFAULT_SOCKET;
+	const char *path =
+		(socket_path && socket_path[0]) ? socket_path : MACNV_DISCOVER_DEFAULT_SOCKET;
 	if (!macnv_discover__is_safe_abs_path(path))
 		return false;
 

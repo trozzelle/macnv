@@ -3,7 +3,7 @@
  * libcudart (fatbin parsing, cubin kernel enumeration, Itanium demangling &
  * canonical matching, deferred registration, runtime launch/memory/2D/streams/
  * events/graphs/attributes/occupancy/TLS errors) against an in-process mock
- * AF_UNIX Wire v2 server.
+ * AF_UNIX Wire v3 server.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -194,7 +194,7 @@ struct test_fat_wrapper {
 };
 
 /* ------------------------------------------------------------------------- */
-/* In-process mock AF_UNIX Wire v2 server                                    */
+/* In-process mock AF_UNIX Wire v3 server                                    */
 /* ------------------------------------------------------------------------- */
 
 #define MAX_MOCK_ALLOCS 64u
@@ -708,13 +708,10 @@ static void test_fatbin_and_cubin_parser(void)
 	struct test_buf c80 = build_synthetic_cubin(k80, 1u, 80u);
 	struct test_buf c86 = build_synthetic_cubin(k86, 2u, 86u);
 	struct test_buf c90 = build_synthetic_cubin(k90, 1u, 90u);
+	const uint8_t *ptx = (const uint8_t *)".ptx";
 
 	struct fatbin_rec_spec recs[4] = {
-		{.kind = 1u,
-	         .arch = 80u,
-	         .flags = 0u,
-	         .payload = (const uint8_t *)".ptx",
-	         .payload_len = 4u},
+		{.kind = 1u, .arch = 80u, .flags = 0u, .payload = ptx, .payload_len = 4u},
 		{.kind = 2u, .arch = 80u, .flags = 0u, .payload = c80.data, .payload_len = c80.len},
 		{.kind = 2u, .arch = 86u, .flags = 0u, .payload = c86.data, .payload_len = c86.len},
 		{.kind = 2u, .arch = 90u, .flags = 0u, .payload = c90.data, .payload_len = c90.len},
@@ -754,13 +751,8 @@ static void test_fatbin_and_cubin_parser(void)
 	assert(out_len == c86.len);
 
 	/* Compressed record rejection (LZ4 = 0x2000, ZSTD = 0x8000) */
-	struct fatbin_rec_spec comp_rec[1] = {
-		{.kind = 2u,
-	         .arch = 86u,
-	         .flags = 0x2000u,
-	         .payload = c86.data,
-	         .payload_len = c86.len},
-	};
+	struct fatbin_rec_spec comp_rec[1] = {single_rec[0]};
+	comp_rec[0].flags = 0x2000u;
 	struct test_buf comp_fat = build_fatbin_container(comp_rec, 1u);
 	assert(macnv_fatbin_extract_cubin(comp_fat.data, 86u, &out, &out_len) == -ENOTSUP);
 
@@ -847,17 +839,10 @@ static void test_deferred_registration_and_launches(struct mock_server *s)
 	struct test_buf cubin86 = build_synthetic_cubin(knames, 5u, 86u);
 	struct test_buf cubin75 = build_synthetic_cubin(knames, 1u, 75u);
 
+	/* kind, arch, flags, payload, payload_len */
 	struct fatbin_rec_spec recs[2] = {
-		{.kind = 2u,
-	         .arch = 75u,
-	         .flags = 0u,
-	         .payload = cubin75.data,
-	         .payload_len = cubin75.len},
-		{.kind = 2u,
-	         .arch = 86u,
-	         .flags = 0u,
-	         .payload = cubin86.data,
-	         .payload_len = cubin86.len},
+		{2u, 75u, 0u, cubin75.data, cubin75.len},
+		{2u, 86u, 0u, cubin86.data, cubin86.len},
 	};
 	struct test_buf fat = build_fatbin_container(recs, 2u);
 	struct test_fat_wrapper wrap = {

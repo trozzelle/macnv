@@ -76,22 +76,21 @@ int main(void)
 	assert(tinynv_init_with_pci(&bad) == TINYNV_ERR_INVALID);
 
 	tinynv_pci_t ok = {
-		.name      = "mock",
-		.live      = 0,
-		.cfg_read  = fake_cfg_read,
+		.name = "mock",
+		.live = 0,
+		.cfg_read = fake_cfg_read,
 		.cfg_write = fake_cfg_write,
-		.bar_info  = fake_bar_info,
-		.bar_map   = fake_bar_map,
+		.bar_info = fake_bar_info,
+		.bar_map = fake_bar_map,
 		.bar_unmap = fake_bar_unmap,
 		.dma_alloc = fake_dma_alloc,
-		.dma_free  = fake_dma_free,
-		.close     = fake_close,
+		.dma_free = fake_dma_free,
+		.close = fake_close,
 	};
 	assert(tinynv_init_with_pci(&ok) == TINYNV_OK);
 
 	tinynv_device_t dev = NULL;
 	assert(tinynv_device_get(&dev, 0) == TINYNV_OK && dev != NULL);
-
 
 	/* Null-device event timing contract (recorded, reversed, unrecorded, DISABLE_TIMING). */
 	tinynv_stream_t st = NULL;
@@ -99,7 +98,8 @@ int main(void)
 	assert(tinynv_stream_create(dev, &st) == TINYNV_OK && st != NULL);
 	assert(tinynv_event_create(dev, &ev0) == TINYNV_OK);
 	assert(tinynv_event_create_flags(dev, TINYNV_EVENT_DEFAULT, &ev1) == TINYNV_OK);
-	assert(tinynv_event_create_flags(dev, TINYNV_EVENT_DISABLE_TIMING, &ev_notime) == TINYNV_OK);
+	assert(tinynv_event_create_flags(dev, TINYNV_EVENT_DISABLE_TIMING, &ev_notime) ==
+	       TINYNV_OK);
 	assert(tinynv_event_create(dev, &ev_unrec) == TINYNV_OK);
 	assert(tinynv_event_record(ev0, st) == TINYNV_OK);
 	assert(tinynv_event_record(ev1, st) == TINYNV_OK);

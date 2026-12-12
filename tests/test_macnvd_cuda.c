@@ -1,10 +1,13 @@
 /*
- * macnvd CUDA backend tests (offline): the whole Wire v2 CUDA handler runs against a mock driver
+ * macnvd CUDA backend tests (offline): the whole Wire v3 CUDA handler runs against a mock driver
  * that counts every live allocation, module, kernel, stream, event and graph.
  *
  * Covered: per-client handle isolation across two concurrent clients, the full resource
  * lifecycle, sticky NOREPLY error latching, crash-disconnect cleanup with exactly zero leaks and
- * the teardown order, telemetry and read-only power.
+ * the teardown order, telemetry and read-only power, and pinned slabs (per-client slab owners,
+ * NOREPLY refusal, fd delivery rollback, failing frees that never double-free, slabs retained
+ * until the peer process exits, released outside the device lock, through a liveness hook and
+ * through the real kqueue process watch).
  *
  * Replies travel over a real AF_UNIX socketpair through macnv_wire_send()/macnv_wire_recv().
  */
@@ -16,33 +19,38 @@
 #include "macnvd_cuda.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_fail;
 
-#define CHECK(cond)                                                                              \
-	do {                                                                                     \
-		if (!(cond)) {                                                                   \
-			fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-			g_fail++;                                                                \
-		}                                                                                \
+#define CHECK(cond)                                                                                \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);   \
+			g_fail++;                                                                  \
+		}                                                                                  \
 	} while (0)
 
-#define CHECK_EQ(got, want)                                                                      \
-	do {                                                                                     \
-		long long g_ = (long long)(got), w_ = (long long)(want);                         \
-		if (g_ != w_) {                                                                  \
-			fprintf(stderr, "%s:%d: %s == %lld, want %s == %lld\n", __FILE__,       \
-				__LINE__, #got, g_, #want, w_);                                  \
-			g_fail++;                                                                \
-		}                                                                                \
+#define CHECK_EQ(got, want)                                                                        \
+	do {                                                                                       \
+		long long g_ = (long long)(got), w_ = (long long)(want);                           \
+		if (g_ != w_) {                                                                    \
+			fprintf(stderr, "%s:%d: %s == %lld, want %s == %lld\n", __FILE__,          \
+			        __LINE__, #got, g_, #want, w_);                                    \
+			g_fail++;                                                                  \
+		}                                                                                  \
 	} while (0)
 
 #define EINVAL_ (-MACNV_LX_EINVAL)
@@ -184,7 +192,7 @@ static struct mem *mem_find(uint64_t addr, size_t n)
 }
 
 static int mock_init(void *ctx, const struct macnvd_cuda_config *cfg,
-		     struct macnv_cuda_info_resp *info, char *chip, size_t chip_sz)
+                     struct macnv_cuda_info_resp *info, char *chip, size_t chip_sz)
 {
 	(void)ctx;
 	(void)cfg;
@@ -314,7 +322,10 @@ static int mock_memset(void *ctx, void *stream, uint64_t dst, uint32_t value, si
 static int mock_module_load(void *ctx, const void *image, size_t len, void **out)
 {
 	(void)ctx;
-	if (len < 4 || memcmp(image, "\x7f" "ELF", 4) != 0)
+	if (len < 4 || memcmp(image,
+	                      "\x7f"
+	                      "ELF",
+	                      4) != 0)
 		return -MACNV_LX_EINVAL;
 	*out = new_obj(K_MODULE);
 	return 0;
@@ -328,7 +339,7 @@ static int mock_module_unload(void *ctx, void *mod)
 }
 
 static int mock_get_kernel(void *ctx, void *mod, const char *name, void **out,
-			   struct macnv_cuda_get_kernel_resp *info)
+                           struct macnv_cuda_get_kernel_resp *info)
 {
 	(void)ctx;
 	CHECK(is_live(mod, K_MODULE));
@@ -348,7 +359,7 @@ static int mock_get_kernel(void *ctx, void *mod, const char *name, void **out,
 }
 
 static int mock_get_global(void *ctx, void *mod, const char *name, uint64_t *devptr,
-			   uint64_t *nbytes)
+                           uint64_t *nbytes)
 {
 	struct obj *o = mod;
 
@@ -374,9 +385,9 @@ static void mock_kernel_release(void *ctx, void *kernel)
 	(void)del_obj(kernel, K_KERNEL);
 }
 
-static int mock_launch(void *ctx, void *stream, void *kernel, uint32_t gx, uint32_t gy,
-		       uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem,
-		       const void *params, size_t params_len)
+static int mock_launch(void *ctx, void *stream, void *kernel, uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t bx, uint32_t by, uint32_t bz, uint32_t dyn_smem, const void *params,
+                       size_t params_len)
 {
 	(void)ctx;
 	CHECK(is_live(stream, K_STREAM));
@@ -591,7 +602,7 @@ static struct macnvd_cuda_device *g_dev;
 
 static int socket_readable(void)
 {
-	struct pollfd p = { .fd = g_sv[1], .events = POLLIN };
+	struct pollfd p = {.fd = g_sv[1], .events = POLLIN};
 
 	return poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
 }
@@ -601,8 +612,8 @@ static int socket_readable(void)
  * NOREPLY requests return 0 and must leave the socket empty.
  */
 static int32_t rpc_op(struct macnv_client **slot, uint16_t op, uint32_t flags, const void *a,
-		      size_t alen, const void *b, size_t blen, void *resp, size_t resp_cap,
-		      uint32_t *resp_len)
+                      size_t alen, const void *b, size_t blen, void *resp, size_t resp_cap,
+                      uint32_t *resp_len)
 {
 	struct macnv_msg_hdr hdr, rh;
 	uint8_t *payload = NULL, *rp = NULL;
@@ -651,7 +662,7 @@ static int32_t rpc_op(struct macnv_client **slot, uint16_t op, uint32_t flags, c
 }
 
 static int32_t rpc(struct macnv_client **slot, uint16_t op, const void *a, size_t alen,
-		   const void *b, size_t blen, void *resp, size_t resp_cap, uint32_t *resp_len)
+                   const void *b, size_t blen, void *resp, size_t resp_cap, uint32_t *resp_len)
 {
 	return rpc_op(slot, op, 0, a, alen, b, blen, resp, resp_cap, resp_len);
 }
@@ -660,8 +671,8 @@ static int32_t rpc(struct macnv_client **slot, uint16_t op, const void *a, size_
 
 static int32_t c_malloc(CLIENT, uint64_t nbytes, uint64_t *dp)
 {
-	struct macnv_cuda_malloc_req q = { .nbytes = nbytes };
-	struct macnv_cuda_malloc_resp r = { 0 };
+	struct macnv_cuda_malloc_req q = {.nbytes = nbytes};
+	struct macnv_cuda_malloc_resp r = {0};
 	int32_t st = rpc(c, MACNV_OP_CUDA_MALLOC, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL);
 
 	if (dp)
@@ -671,23 +682,24 @@ static int32_t c_malloc(CLIENT, uint64_t nbytes, uint64_t *dp)
 
 static int32_t c_free(CLIENT, uint64_t dp)
 {
-	struct macnv_cuda_free_req q = { .devptr = dp };
+	struct macnv_cuda_free_req q = {.devptr = dp};
 
 	return rpc(c, MACNV_OP_CUDA_FREE, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_htod(CLIENT, uint64_t stream, uint64_t dst, const void *data, uint64_t n)
 {
-	struct macnv_cuda_memcpy_htod_req q = { .stream_id = stream, .dst_devptr = dst, .nbytes = n };
+	struct macnv_cuda_memcpy_htod_req q = {.stream_id = stream, .dst_devptr = dst, .nbytes = n};
 
 	return rpc(c, MACNV_OP_CUDA_MEMCPY_HTOD, &q, sizeof(q), data, (size_t)n, NULL, 0, NULL);
 }
 
 static int32_t c_dtoh(CLIENT, uint64_t stream, uint64_t src, uint64_t n, void *out)
 {
-	struct macnv_cuda_memcpy_dtoh_req q = { .stream_id = stream, .src_devptr = src, .nbytes = n };
+	struct macnv_cuda_memcpy_dtoh_req q = {.stream_id = stream, .src_devptr = src, .nbytes = n};
 	uint32_t got = 0;
-	int32_t st = rpc(c, MACNV_OP_CUDA_MEMCPY_DTOH, &q, sizeof(q), NULL, 0, out, (size_t)n, &got);
+	int32_t st =
+		rpc(c, MACNV_OP_CUDA_MEMCPY_DTOH, &q, sizeof(q), NULL, 0, out, (size_t)n, &got);
 
 	if (st == 0)
 		CHECK_EQ(got, n);
@@ -697,8 +709,7 @@ static int32_t c_dtoh(CLIENT, uint64_t stream, uint64_t src, uint64_t n, void *o
 static int32_t c_dtod(CLIENT, uint64_t stream, uint64_t dst, uint64_t src, uint64_t n)
 {
 	struct macnv_cuda_memcpy_dtod_req q = {
-		.stream_id = stream, .dst_devptr = dst, .src_devptr = src, .nbytes = n
-	};
+		.stream_id = stream, .dst_devptr = dst, .src_devptr = src, .nbytes = n};
 
 	return rpc(c, MACNV_OP_CUDA_MEMCPY_DTOD, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
@@ -706,18 +717,17 @@ static int32_t c_dtod(CLIENT, uint64_t stream, uint64_t dst, uint64_t src, uint6
 static int32_t c_memset(CLIENT, uint64_t stream, uint64_t dst, uint32_t value, uint64_t n)
 {
 	struct macnv_cuda_memset_req q = {
-		.stream_id = stream, .dst_devptr = dst, .nbytes = n, .value = value
-	};
+		.stream_id = stream, .dst_devptr = dst, .nbytes = n, .value = value};
 
 	return rpc(c, MACNV_OP_CUDA_MEMSET, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_mod_load(CLIENT, const void *image, uint64_t n, uint64_t *id)
 {
-	struct macnv_cuda_module_load_req q = { .nbytes = n };
-	struct macnv_cuda_handle_resp r = { 0 };
+	struct macnv_cuda_module_load_req q = {.nbytes = n};
+	struct macnv_cuda_handle_resp r = {0};
 	int32_t st = rpc(c, MACNV_OP_CUDA_MODULE_LOAD, &q, sizeof(q), image, (size_t)n, &r,
-			 sizeof(r), NULL);
+	                 sizeof(r), NULL);
 
 	if (id)
 		*id = r.handle;
@@ -726,52 +736,59 @@ static int32_t c_mod_load(CLIENT, const void *image, uint64_t n, uint64_t *id)
 
 static int32_t c_handle_op(CLIENT, uint16_t op, uint64_t handle)
 {
-	struct macnv_cuda_handle_req q = { .handle = handle };
+	struct macnv_cuda_handle_req q = {.handle = handle};
 
 	return rpc(c, op, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_get_kernel(CLIENT, uint64_t mod, const char *name,
-			    struct macnv_cuda_get_kernel_resp *r)
+                            struct macnv_cuda_get_kernel_resp *r)
 {
-	struct macnv_cuda_get_kernel_req q = { .module_id = mod, .name_len = (uint32_t)strlen(name) };
+	struct macnv_cuda_get_kernel_req q = {.module_id = mod, .name_len = (uint32_t)strlen(name)};
 
 	memset(r, 0, sizeof(*r));
 	return rpc(c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), name, strlen(name), r, sizeof(*r),
-		   NULL);
+	           NULL);
 }
 
 static int32_t c_get_global(CLIENT, uint64_t mod, const char *name,
-			    struct macnv_cuda_get_global_resp *r)
+                            struct macnv_cuda_get_global_resp *r)
 {
-	struct macnv_cuda_get_global_req q = { .module_id = mod, .name_len = (uint32_t)strlen(name) };
+	struct macnv_cuda_get_global_req q = {.module_id = mod, .name_len = (uint32_t)strlen(name)};
 
 	memset(r, 0, sizeof(*r));
 	return rpc(c, MACNV_OP_CUDA_GET_GLOBAL, &q, sizeof(q), name, strlen(name), r, sizeof(*r),
-		   NULL);
+	           NULL);
 }
 
-static int32_t c_launch_flags(CLIENT, uint32_t flags, uint64_t stream, uint64_t kernel,
-			      uint32_t gx, uint32_t bx, const void *params, uint32_t plen)
+static int32_t c_launch_flags(CLIENT, uint32_t flags, uint64_t stream, uint64_t kernel, uint32_t gx,
+                              uint32_t bx, const void *params, uint32_t plen)
 {
 	struct macnv_cuda_launch_req q = {
-		.stream_id = stream, .kernel_id = kernel, .gx = gx, .gy = 1, .gz = 1,
-		.bx = bx, .by = 1, .bz = 1, .dyn_smem = 128, .params_len = plen,
+		.stream_id = stream,
+		.kernel_id = kernel,
+		.gx = gx,
+		.gy = 1,
+		.gz = 1,
+		.bx = bx,
+		.by = 1,
+		.bz = 1,
+		.dyn_smem = 128,
+		.params_len = plen,
 	};
 
 	return rpc_op(c, MACNV_OP_CUDA_LAUNCH, flags, &q, sizeof(q), params, plen, NULL, 0, NULL);
 }
 
-static int32_t c_launch(CLIENT, uint64_t stream, uint64_t kernel, const void *params,
-			uint32_t plen)
+static int32_t c_launch(CLIENT, uint64_t stream, uint64_t kernel, const void *params, uint32_t plen)
 {
 	return c_launch_flags(c, 0, stream, kernel, 4, 64, params, plen);
 }
 
 static int32_t c_create(CLIENT, uint16_t op, uint64_t *id)
 {
-	struct macnv_cuda_create_req q = { 0 };
-	struct macnv_cuda_handle_resp r = { 0 };
+	struct macnv_cuda_create_req q = {0};
+	struct macnv_cuda_handle_resp r = {0};
 	int32_t st = rpc(c, op, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL);
 
 	if (id)
@@ -781,22 +798,22 @@ static int32_t c_create(CLIENT, uint16_t op, uint64_t *id)
 
 static int32_t c_record(CLIENT, uint64_t event, uint64_t stream)
 {
-	struct macnv_cuda_event_record_req q = { .event_id = event, .stream_id = stream };
+	struct macnv_cuda_event_record_req q = {.event_id = event, .stream_id = stream};
 
 	return rpc(c, MACNV_OP_CUDA_EVENT_RECORD, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_wait_event(CLIENT, uint64_t stream, uint64_t event)
 {
-	struct macnv_cuda_stream_wait_event_req q = { .stream_id = stream, .event_id = event };
+	struct macnv_cuda_stream_wait_event_req q = {.stream_id = stream, .event_id = event};
 
 	return rpc(c, MACNV_OP_CUDA_STREAM_WAIT_EVENT, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_query(CLIENT, uint64_t event, uint32_t *ready)
 {
-	struct macnv_cuda_handle_req q = { .handle = event };
-	struct macnv_cuda_event_query_resp r = { 0 };
+	struct macnv_cuda_handle_req q = {.handle = event};
+	struct macnv_cuda_event_query_resp r = {0};
 	int32_t st = rpc(c, MACNV_OP_CUDA_EVENT_QUERY, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL);
 
 	*ready = r.ready;
@@ -805,9 +822,10 @@ static int32_t c_query(CLIENT, uint64_t event, uint32_t *ready)
 
 static int32_t c_elapsed(CLIENT, uint64_t a, uint64_t b, uint64_t *ns)
 {
-	struct macnv_cuda_event_elapsed_req q = { .start_event_id = a, .end_event_id = b };
-	struct macnv_cuda_event_elapsed_resp r = { 0 };
-	int32_t st = rpc(c, MACNV_OP_CUDA_EVENT_ELAPSED, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL);
+	struct macnv_cuda_event_elapsed_req q = {.start_event_id = a, .end_event_id = b};
+	struct macnv_cuda_event_elapsed_resp r = {0};
+	int32_t st =
+		rpc(c, MACNV_OP_CUDA_EVENT_ELAPSED, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL);
 
 	*ns = r.elapsed_ns;
 	return st;
@@ -815,19 +833,19 @@ static int32_t c_elapsed(CLIENT, uint64_t a, uint64_t b, uint64_t *ns)
 
 static int32_t c_graph_begin(CLIENT, uint64_t stream)
 {
-	struct macnv_cuda_graph_begin_req q = { .stream_id = stream };
+	struct macnv_cuda_graph_begin_req q = {.stream_id = stream};
 
 	return rpc(c, MACNV_OP_CUDA_GRAPH_BEGIN, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
 static int32_t c_graph_launch(CLIENT, uint64_t graph, uint64_t stream)
 {
-	struct macnv_cuda_graph_launch_req q = { .graph_id = graph, .stream_id = stream };
+	struct macnv_cuda_graph_launch_req q = {.graph_id = graph, .stream_id = stream};
 
 	return rpc(c, MACNV_OP_CUDA_GRAPH_LAUNCH, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
 }
 
-static const uint8_t k_cubin[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const uint8_t k_cubin[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 /* ------------------------------------------------------------------------- */
 /* Tests                                                                     */
@@ -880,7 +898,7 @@ static void test_info_and_ping(void)
 	CHECK(c == NULL); /* PING never creates CUDA client state */
 
 	CHECK_EQ(rpc(&c, MACNV_OP_CUDA_INFO, NULL, 0, NULL, 0, &wire_info, sizeof(wire_info), &len),
-		 0);
+	         0);
 	CHECK_EQ(len, sizeof(wire_info));
 	CHECK(memcmp(&info, &wire_info, sizeof(info)) == 0);
 	CHECK(c != NULL);
@@ -962,13 +980,15 @@ static void test_isolation(void)
 	CHECK_EQ(c_graph_begin(&a, sa), 0);
 	CHECK_EQ(c_launch(&a, sa, ka.kernel_id, NULL, 0), 0);
 	{
-		struct macnv_cuda_handle_req q = { .handle = sa };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = sa};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&b, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 EINVAL_);
-		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 0);
+		CHECK_EQ(rpc(&b, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         EINVAL_);
+		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         0);
 		ga = r.handle;
 	}
 	CHECK(ga != 0);
@@ -997,7 +1017,7 @@ static void test_lifecycle(void)
 {
 	struct macnv_client *c = NULL;
 	uint64_t p1 = 0, p2 = 0, mod = 0, stream = 0, ev0 = 0, ev1 = 0, graph = 0;
-	uint8_t pat[64], out[256], zeros[16] = { 0 };
+	uint8_t pat[64], out[256], zeros[16] = {0};
 	struct macnv_cuda_get_kernel_resp k;
 	struct macnv_cuda_get_global_resp gl;
 	uint32_t ready = 9;
@@ -1049,11 +1069,10 @@ static void test_lifecycle(void)
 	/* payload length must equal the declared nbytes */
 	{
 		struct macnv_cuda_memcpy_htod_req q = {
-			.stream_id = 0, .dst_devptr = p1, .nbytes = 32
-		};
+			.stream_id = 0, .dst_devptr = p1, .nbytes = 32};
 
 		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_MEMCPY_HTOD, &q, sizeof(q), pat, 16, NULL, 0, NULL),
-			 EINVAL_);
+		         EINVAL_);
 	}
 	CHECK_EQ(c_htod(&c, 0xbeef, p1, pat, 8), EINVAL_); /* unknown stream */
 
@@ -1077,21 +1096,21 @@ static void test_lifecycle(void)
 	}
 	CHECK_EQ(g_m.live[K_KERNEL], 1);
 	{
-		struct macnv_cuda_get_kernel_req q = { .module_id = mod, .name_len = 4 };
+		struct macnv_cuda_get_kernel_req q = {.module_id = mod, .name_len = 4};
 		struct macnv_cuda_get_kernel_resp rr;
 
 		/* declared name length must match the bytes sent; names have no NUL */
-		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), "vecadd", 6, &rr, sizeof(rr),
-			     NULL),
-			 EINVAL_);
+		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), "vecadd", 6, &rr,
+		             sizeof(rr), NULL),
+		         EINVAL_);
 		q.name_len = 3;
-		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), "v\0d", 3, &rr, sizeof(rr),
-			     NULL),
-			 EINVAL_);
+		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), "v\0d", 3, &rr,
+		             sizeof(rr), NULL),
+		         EINVAL_);
 		q.name_len = 0;
 		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GET_KERNEL, &q, sizeof(q), NULL, 0, &rr, sizeof(rr),
-			     NULL),
-			 EINVAL_);
+		             NULL),
+		         EINVAL_);
 	}
 
 	CHECK_EQ(c_get_global(&c, mod, "g_const", &gl), 0);
@@ -1109,7 +1128,7 @@ static void test_lifecycle(void)
 
 	/* launch */
 	{
-		uint64_t params[3] = { p1, p2, 64 };
+		uint64_t params[3] = {p1, p2, 64};
 		struct macnv_cuda_get_kernel_resp k2;
 
 		CHECK_EQ(c_get_kernel(&c, mod, "vecadd", &k2), 0);
@@ -1122,19 +1141,29 @@ static void test_lifecycle(void)
 		CHECK_EQ(g_m.last_dyn_smem, 128);
 		CHECK_EQ(g_m.last_params_len, sizeof(params));
 		CHECK(memcmp(g_m.last_params, params, sizeof(params)) == 0);
-		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 0, 64, NULL, 0), EINVAL_); /* gx == 0 */
-		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 4, 0, NULL, 0), EINVAL_);  /* bx == 0 */
+		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 0, 64, NULL, 0),
+		         EINVAL_); /* gx == 0 */
+		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 4, 0, NULL, 0),
+		         EINVAL_); /* bx == 0 */
 		CHECK_EQ(c_launch(&c, 0, 0x4242, NULL, 0), EINVAL_);
-		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 4, 64, params, 0), 0); /* no params */
+		CHECK_EQ(c_launch_flags(&c, 0, 0, k.kernel_id, 4, 64, params, 0),
+		         0); /* no params */
 		CHECK_EQ(g_m.launches, 2);
 		{
 			struct macnv_cuda_launch_req q = {
-				.kernel_id = k.kernel_id, .gx = 1, .gy = 1, .gz = 1,
-				.bx = 1, .by = 1, .bz = 1, .params_len = 24,
+				.kernel_id = k.kernel_id,
+				.gx = 1,
+				.gy = 1,
+				.gz = 1,
+				.bx = 1,
+				.by = 1,
+				.bz = 1,
+				.params_len = 24,
 			};
 
-			CHECK_EQ(rpc(&c, MACNV_OP_CUDA_LAUNCH, &q, sizeof(q), params, 8, NULL, 0, NULL),
-				 EINVAL_); /* params_len disagrees with the payload */
+			CHECK_EQ(rpc(&c, MACNV_OP_CUDA_LAUNCH, &q, sizeof(q), params, 8, NULL, 0,
+			             NULL),
+			         EINVAL_); /* params_len disagrees with the payload */
 		}
 		CHECK_EQ(g_m.launches, 2);
 	}
@@ -1175,11 +1204,12 @@ static void test_lifecycle(void)
 	CHECK_EQ(c_launch(&c, stream, k.kernel_id, NULL, 0), 0);
 	CHECK_EQ(c_launch(&c, stream, k.kernel_id, NULL, 0), 0);
 	{
-		struct macnv_cuda_handle_req q = { .handle = stream };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = stream};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 0);
+		CHECK_EQ(rpc(&c, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         0);
 		graph = r.handle;
 	}
 	CHECK(graph != 0);
@@ -1207,7 +1237,8 @@ static void test_lifecycle(void)
 	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_EVENT_DESTROY, ev1), EINVAL_);
 	CHECK_EQ(g_m.live[K_EVENT], 0);
 	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_DESTROY, stream), 0);
-	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_DESTROY, 0), EINVAL_); /* default stream stays */
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_DESTROY, 0),
+	         EINVAL_); /* default stream stays */
 	CHECK_EQ(g_m.live[K_STREAM], 2);
 
 	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_MODULE_UNLOAD, mod), 0);
@@ -1220,7 +1251,7 @@ static void test_lifecycle(void)
 	CHECK_EQ(c_free(&c, p1), 0);
 	CHECK_EQ(c_free(&c, p1), EINVAL_); /* double free */
 	CHECK_EQ(c_free(&c, p2), 0);
-	CHECK_EQ(c_free(&c, 0), 0); /* free(NULL) is a no-op */
+	CHECK_EQ(c_free(&c, 0), 0);                   /* free(NULL) is a no-op */
 	CHECK_EQ(c_htod(&c, 0, p1, pat, 8), EINVAL_); /* use after free */
 	CHECK_EQ(g_m.live[K_ALLOC], 0);
 
@@ -1285,7 +1316,8 @@ static void test_noreply_latch(void)
 
 		CHECK_EQ(c_create(&a, MACNV_OP_CUDA_EVENT_CREATE, &ev), 0);
 		g_m.launch_status = -MACNV_LX_EBUSY;
-		CHECK_EQ(c_launch_flags(&a, MACNV_FLAG_NOREPLY, sid, k.kernel_id, 1, 32, NULL, 0), 0);
+		CHECK_EQ(c_launch_flags(&a, MACNV_FLAG_NOREPLY, sid, k.kernel_id, 1, 32, NULL, 0),
+		         0);
 		g_m.launch_status = 0;
 		CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_EVENT_SYNC, ev), -MACNV_LX_EBUSY);
 		CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_EVENT_SYNC, ev), 0);
@@ -1296,11 +1328,11 @@ static void test_noreply_latch(void)
 	CHECK_EQ(c_launch_flags(&a, MACNV_FLAG_NOREPLY, sid, k.kernel_id, 1, 32, NULL, 0), 0);
 	g_m.launch_status = 0;
 	{
-		struct macnv_cuda_handle_req q = { .handle = sid };
+		struct macnv_cuda_handle_req q = {.handle = sid};
 
-		CHECK_EQ(rpc_op(&a, MACNV_OP_CUDA_STREAM_SYNC, MACNV_FLAG_NOREPLY, &q, sizeof(q), NULL,
-				0, NULL, 0, NULL),
-			 0);
+		CHECK_EQ(rpc_op(&a, MACNV_OP_CUDA_STREAM_SYNC, MACNV_FLAG_NOREPLY, &q, sizeof(q),
+		                NULL, 0, NULL, 0, NULL),
+		         0);
 	}
 	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_SYNC, sid), -MACNV_LX_EIO);
 
@@ -1310,11 +1342,12 @@ static void test_noreply_latch(void)
 	CHECK_EQ(c_launch_flags(&a, MACNV_FLAG_NOREPLY, sid, k.kernel_id, 1, 32, NULL, 0), 0);
 	g_m.launch_status = 0;
 	{
-		struct macnv_cuda_handle_req q = { .handle = sid };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = sid};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 -MACNV_LX_EIO);
+		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         -MACNV_LX_EIO);
 	}
 	CHECK_EQ(g_m.live[K_GRAPH], 0);
 
@@ -1330,7 +1363,7 @@ static void test_crash_cleanup(void)
 	uint64_t pa[3], mod = 0, mod2 = 0, s1 = 0, s2 = 0, e1 = 0, e2 = 0, graph = 0, pb = 0;
 	struct macnv_cuda_get_kernel_resp k;
 	struct macnv_cuda_get_global_resp gl;
-	uint8_t data[32] = { 1 };
+	uint8_t data[32] = {1};
 
 	/* B holds one of everything small so it must survive A's disconnect untouched */
 	CHECK_EQ(c_malloc(&b, 128, &pb), 0);
@@ -1354,31 +1387,34 @@ static void test_crash_cleanup(void)
 	CHECK_EQ(c_graph_begin(&a, s1), 0);
 	CHECK_EQ(c_launch(&a, s1, k.kernel_id, NULL, 0), 0);
 	{
-		struct macnv_cuda_handle_req q = { .handle = s1 };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = s1};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 0);
+		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         0);
 		graph = r.handle;
 	}
 	CHECK(graph != 0);
 	/* a second graph captured on the default stream */
 	CHECK_EQ(c_graph_begin(&a, 0), 0);
 	{
-		struct macnv_cuda_handle_req q = { .handle = 0 };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = 0};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 0);
+		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         0);
 	}
 	/* destroy a stream while a graph captured on it is still alive */
 	CHECK_EQ(c_graph_begin(&a, s2), 0);
 	{
-		struct macnv_cuda_handle_req q = { .handle = s2 };
-		struct macnv_cuda_handle_resp r = { 0 };
+		struct macnv_cuda_handle_req q = {.handle = s2};
+		struct macnv_cuda_handle_resp r = {0};
 
-		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
-			 0);
+		CHECK_EQ(rpc(&a, MACNV_OP_CUDA_GRAPH_END, &q, sizeof(q), NULL, 0, &r, sizeof(r),
+		             NULL),
+		         0);
 	}
 	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_DESTROY, s2), 0);
 	/* a pending async failure at disconnect time must not matter */
@@ -1408,10 +1444,14 @@ static void test_crash_cleanup(void)
 	CHECK_EQ(g_m.live[K_GRAPH], 0);
 
 	/* order: all syncs first, then graphs, events, streams, kernels, modules, memory */
-	int rank_of[] = { [L_SYNC] = 0, [L_GRAPH_DESTROY] = 1, [L_EVENT_DESTROY] = 2,
-			  [L_STREAM_DESTROY] = 3, [L_KERNEL_RELEASE] = 4, [L_MODULE_UNLOAD] = 5,
-			  [L_FREE] = 6 };
-	int prev = 0, counts[7] = { 0 };
+	int rank_of[] = {[L_SYNC] = 0,
+	                 [L_GRAPH_DESTROY] = 1,
+	                 [L_EVENT_DESTROY] = 2,
+	                 [L_STREAM_DESTROY] = 3,
+	                 [L_KERNEL_RELEASE] = 4,
+	                 [L_MODULE_UNLOAD] = 5,
+	                 [L_FREE] = 6};
+	int prev = 0, counts[7] = {0};
 
 	for (int i = 0; i < g_m.nlog; i++) {
 		int r = rank_of[g_m.log[i]];
@@ -1570,9 +1610,10 @@ static void test_telemetry_and_power(void)
 	CHECK_EQ(p.caps_mask, MACNV_POWER_CAP_POWER_NOW | MACNV_POWER_CAP_POWER_LIMIT);
 	CHECK_EQ(p.power_now_mw, 98765);
 	CHECK_EQ(p.power_limit_current_mw, 170000);
-	CHECK_EQ(p.power_limit_default_mw, 170000);
-	CHECK_EQ(p.power_limit_min_mw, 170000);
-	CHECK_EQ(p.power_limit_max_mw, 170000);
+	/* Only the enforced limit is known: the bounds report 0 (unknown). */
+	CHECK_EQ(p.power_limit_default_mw, 0);
+	CHECK_EQ(p.power_limit_min_mw, 0);
+	CHECK_EQ(p.power_limit_max_mw, 0);
 	CHECK_EQ(p.source_mask, MACNV_POWER_SRC_BOOT_DEFAULT);
 	CHECK_EQ(p.persisted_mask, 0);
 	CHECK_EQ(p.persist_err, 0);
@@ -1590,20 +1631,20 @@ static void test_telemetry_and_power(void)
 
 	/* power control and slabs are not part of Phase 1 */
 	{
-		struct macnv_power_set_req ps = { .set_mask = MACNV_POWER_FIELD_POWER_LIMIT,
-						  .power_limit_mw = 100000 };
-		struct macnv_slab_alloc_req sa = { .nbytes = 4096 };
-		struct macnv_slab_free_req sf = { .slab_id = 0 };
+		struct macnv_power_set_req ps = {.set_mask = MACNV_POWER_FIELD_POWER_LIMIT,
+		                                 .power_limit_mw = 100000};
+		struct macnv_slab_alloc_req sa = {.nbytes = 4096};
+		struct macnv_slab_free_req sf = {.handle = 0};
 		int before = g_m.live[K_ALLOC];
 
 		CHECK_EQ(rpc(&probe, MACNV_OP_POWER_SET, &ps, sizeof(ps), NULL, 0, NULL, 0, NULL),
-			 -MACNV_LX_EOPNOTSUPP);
+		         -MACNV_LX_EOPNOTSUPP);
 		CHECK_EQ(rpc(&probe, MACNV_OP_SLAB_ALLOC, &sa, sizeof(sa), NULL, 0, NULL, 0, NULL),
-			 -MACNV_LX_EOPNOTSUPP);
+		         -MACNV_LX_EOPNOTSUPP);
 		CHECK_EQ(rpc(&probe, MACNV_OP_SLAB_FREE, &sf, sizeof(sf), NULL, 0, NULL, 0, NULL),
-			 -MACNV_LX_EOPNOTSUPP);
+		         -MACNV_LX_EOPNOTSUPP);
 		CHECK_EQ(rpc(&probe, MACNV_OP_SLAB_INFO, NULL, 0, NULL, 0, NULL, 0, NULL),
-			 -MACNV_LX_EOPNOTSUPP);
+		         -MACNV_LX_EOPNOTSUPP);
 		CHECK_EQ(g_m.live[K_ALLOC], before);
 		CHECK(probe == NULL);
 	}
@@ -1611,6 +1652,671 @@ static void test_telemetry_and_power(void)
 	macnvd_cuda_client_destroy(a);
 	macnvd_cuda_client_destroy(b);
 	CHECK_EQ(live_total(), 1);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pinned slabs                                                              */
+/* ------------------------------------------------------------------------- */
+
+#define MOCK_SLABS 3
+
+struct mock_slab_alloc {
+	uint32_t slab;
+};
+
+/* A driver with MOCK_SLABS slabs that each serve exactly one owner at a time. */
+static struct {
+	int fd[MOCK_SLABS];
+	uint64_t owner[MOCK_SLABS];
+	int32_t retained[MOCK_SLABS]; /* pid the slab is retained for, or 0 */
+	int nallocs[MOCK_SLABS];
+	int live;      /* driver handles not yet consumed by slab_free */
+	int frees;     /* slab_free calls */
+	int fail_free; /* the next slab_free fails (and quarantines its memory) */
+	uint64_t next_devptr;
+	int retains;        /* slab_retain_owner calls */
+	int releases;       /* slab_release_retained calls */
+	int probe_lock;     /* release callbacks check the device lock is free */
+	int lock_busy;      /* ... and found it held */
+	int32_t exited_pid; /* the liveness hook reports this pid as gone */
+	bool all_exited;    /* ... or every pid */
+	int32_t last_pid;   /* peer process passed to the last slab_alloc */
+} g_sm;
+
+static int mock_slab_alloc(void *ctx, uint64_t owner, int32_t pid, size_t nbytes, uint32_t flags,
+                           struct macnv_driver_slab_alloc *out)
+{
+	int pick = -1;
+
+	(void)ctx;
+	(void)flags;
+	CHECK(owner != 0);
+	g_sm.last_pid = pid;
+	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
+		if (g_sm.owner[i] == owner)
+			pick = i;
+	}
+	for (int i = 0; i < MOCK_SLABS && pick < 0; i++) {
+		if (g_sm.owner[i] == 0 && g_sm.nallocs[i] == 0 && g_sm.retained[i] == 0)
+			pick = i;
+	}
+	if (pick < 0)
+		return -MACNV_LX_ENOMEM;
+
+	struct mock_slab_alloc *h = calloc(1, sizeof(*h));
+	size_t sz = (nbytes + 16383u) & ~(size_t)16383u;
+
+	h->slab = (uint32_t)pick;
+	g_sm.owner[pick] = owner;
+	g_sm.nallocs[pick]++;
+	g_sm.live++;
+	out->drv_handle = h;
+	out->slab_id = (uint32_t)pick;
+	out->shm_fd = g_sm.fd[pick];
+	out->slab_total_size = 1u << 20;
+	out->slab_offset = 0;
+	out->alloc_size = sz;
+	out->devptr = g_sm.next_devptr;
+	g_sm.next_devptr += sz;
+	return 0;
+}
+
+/* Consumes the handle even on failure; a stale or repeated handle trips ASan. */
+static int mock_slab_free(void *ctx, void *drv_handle)
+{
+	struct mock_slab_alloc *h = drv_handle;
+	int rc = 0;
+
+	(void)ctx;
+	g_sm.frees++;
+	g_sm.live--;
+	if (g_sm.fail_free) {
+		g_sm.fail_free = 0;
+		rc = -MACNV_LX_EIO; /* quarantined: the slab keeps the allocation */
+	} else {
+		g_sm.nallocs[h->slab]--;
+	}
+	free(h);
+	return rc;
+}
+
+static void mock_slab_release_owner(void *ctx, uint64_t owner)
+{
+	(void)ctx;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.owner[i] == owner && g_sm.nallocs[i] == 0)
+			g_sm.owner[i] = 0;
+	}
+}
+
+static atomic_int g_probe_done;
+
+static void *lock_probe_thread(void *arg)
+{
+	struct macnv_cuda_info_resp info;
+
+	(void)arg;
+	(void)macnvd_cuda_get_info(g_dev, &info);
+	atomic_store(&g_probe_done, 1);
+	return NULL;
+}
+
+/* Whether another thread can take the device lock within two seconds. */
+static bool dev_lock_free(void)
+{
+	pthread_t t;
+	bool ok;
+
+	atomic_store(&g_probe_done, 0);
+	if (pthread_create(&t, NULL, lock_probe_thread, NULL) != 0)
+		return false;
+	for (int i = 0; i < 2000 && !atomic_load(&g_probe_done); i++)
+		usleep(1000);
+	ok = atomic_load(&g_probe_done) != 0;
+	if (ok)
+		pthread_join(t, NULL);
+	else
+		pthread_detach(t);
+	return ok;
+}
+
+static void mock_slab_retain_owner(void *ctx, uint64_t owner, int32_t pid)
+{
+	(void)ctx;
+	g_sm.retains++;
+	if (g_sm.probe_lock && !dev_lock_free())
+		g_sm.lock_busy++;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.owner[i] == owner && g_sm.nallocs[i] == 0) {
+			g_sm.owner[i] = 0;
+			g_sm.retained[i] = pid;
+		}
+	}
+}
+
+static void mock_slab_release_retained(void *ctx, int32_t pid)
+{
+	(void)ctx;
+	g_sm.releases++;
+	if (g_sm.probe_lock && !dev_lock_free())
+		g_sm.lock_busy++;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.retained[i] == pid)
+			g_sm.retained[i] = 0;
+	}
+}
+
+static bool mock_peer_alive(void *ctx, int32_t pid)
+{
+	(void)ctx;
+	return !g_sm.all_exited && pid != g_sm.exited_pid;
+}
+
+static int mock_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, uint32_t *nslabs)
+{
+	(void)ctx;
+	*pool_bytes = (uint64_t)MOCK_SLABS << 20;
+	*used_bytes = (uint64_t)g_sm.live << 14;
+	*nslabs = MOCK_SLABS;
+	return 0;
+}
+
+static void slab_alloc_hdr(struct macnv_msg_hdr *hdr, uint32_t flags,
+                           const struct macnv_slab_alloc_req *q)
+{
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->magic = MACNV_WIRE_MAGIC;
+	hdr->version = MACNV_WIRE_VERSION;
+	hdr->op = MACNV_OP_SLAB_ALLOC;
+	hdr->flags = flags;
+	hdr->req_id = ++g_req_id;
+	hdr->payload_len = (uint32_t)sizeof(*q);
+}
+
+/* SLAB_ALLOC for a client slot; *fd_out receives the slab fd when the reply carried one. */
+static int32_t slab_alloc_rpc(struct macnv_client **slot, uint32_t flags, uint64_t nbytes,
+                              struct macnv_slab_alloc_resp *resp, int *fd_out)
+{
+	struct macnv_slab_alloc_req q = {.nbytes = nbytes};
+	struct macnv_msg_hdr hdr, rh;
+	uint8_t *rp = NULL;
+	uint32_t nfds = 0;
+	int fds[4];
+	int rc;
+
+	memset(resp, 0, sizeof(*resp));
+	*fd_out = -1;
+	slab_alloc_hdr(&hdr, flags, &q);
+	macnvd_cuda_handle(g_dev, g_sv[0], slot, &hdr, (const uint8_t *)&q);
+	if (flags & MACNV_FLAG_NOREPLY) {
+		CHECK(!socket_readable());
+		return 0;
+	}
+	rc = macnv_wire_recv(g_sv[1], &rh, &rp, fds, &nfds, 4);
+	CHECK_EQ(rc, 0);
+	if (rc != 0)
+		return rc;
+	CHECK_EQ(rh.req_id, hdr.req_id);
+	if (rh.flags & MACNV_FLAG_HAS_SLAB_FDS) {
+		struct macnv_slab_desc d;
+		const uint8_t *op = NULL;
+		uint32_t op_len = 0;
+
+		CHECK_EQ(nfds, 1);
+		CHECK_EQ(macnv_wire_unpack_slab_bundle(rp, rh.payload_len, nfds, &d, 1, &op,
+		                                       &op_len),
+		         0);
+		CHECK_EQ(op_len, sizeof(*resp));
+		if (op && op_len == sizeof(*resp))
+			memcpy(resp, op, sizeof(*resp));
+		CHECK_EQ(d.slab_id, resp->slab_id);
+		*fd_out = fds[0];
+	} else {
+		CHECK_EQ(nfds, 0);
+		if (rh.status == 0 && rp && rh.payload_len == sizeof(*resp))
+			memcpy(resp, rp, sizeof(*resp));
+	}
+	free(rp);
+	return rh.status;
+}
+
+static int32_t c_slab_free(CLIENT, uint64_t handle)
+{
+	struct macnv_slab_free_req q = {.handle = handle};
+
+	return rpc(c, MACNV_OP_SLAB_FREE, &q, sizeof(q), NULL, 0, NULL, 0, NULL);
+}
+
+static void test_slabs(void)
+{
+	struct macnvd_ops ops = g_ops;
+	struct macnv_client *a = NULL, *b = NULL, *c = NULL, *d = NULL, *probe = NULL;
+	struct macnv_slab_alloc_resp ra, ra2, rb, r;
+	struct macnv_slab_free_req fq;
+	int fd = -1, live;
+
+	ops.slab_alloc = mock_slab_alloc;
+	ops.slab_free = mock_slab_free;
+	ops.slab_release_owner = mock_slab_release_owner;
+	ops.slab_info = mock_slab_info;
+	memset(&g_sm, 0, sizeof(g_sm));
+	g_sm.next_devptr = 0x9000000000ull;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		g_sm.fd[i] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		CHECK(g_sm.fd[i] >= 0);
+	}
+	mock_reset();
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+
+	/* NOREPLY is refused: nothing is allocated and, without a client, nothing latches. */
+	CHECK_EQ(slab_alloc_rpc(&probe, MACNV_FLAG_NOREPLY, 4096, &r, &fd), 0);
+	CHECK(probe == NULL && g_sm.live == 0 && fd == -1);
+
+	/* Two clients are served from distinct slabs and each receives its own slab fd. */
+	CHECK_EQ(slab_alloc_rpc(&a, 0, 4096, &ra, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK_EQ(slab_alloc_rpc(&b, 0, 4096, &rb, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK(ra.slab_id != rb.slab_id);
+	CHECK(g_sm.owner[ra.slab_id] != 0 && g_sm.owner[rb.slab_id] != 0);
+	CHECK(g_sm.owner[ra.slab_id] != g_sm.owner[rb.slab_id]);
+	/* A slab whose fd was delivered is not sent again. */
+	CHECK_EQ(slab_alloc_rpc(&a, 0, 4096, &ra2, &fd), 0);
+	CHECK(fd == -1 && ra2.slab_id == ra.slab_id && ra2.handle != ra.handle);
+
+	/* NOREPLY slab ops on a live client latch -EINVAL and change nothing. */
+	live = g_sm.live;
+	CHECK_EQ(slab_alloc_rpc(&a, MACNV_FLAG_NOREPLY, 4096, &r, &fd), 0);
+	fq.handle = ra2.handle;
+	CHECK_EQ(rpc_op(&a, MACNV_OP_SLAB_FREE, MACNV_FLAG_NOREPLY, &fq, sizeof(fq), NULL, 0, NULL,
+	                0, NULL),
+	         0);
+	CHECK_EQ(
+		rpc_op(&a, MACNV_OP_SLAB_INFO, MACNV_FLAG_NOREPLY, NULL, 0, NULL, 0, NULL, 0, NULL),
+		0);
+	CHECK_EQ(g_sm.live, live);
+	CHECK_EQ(g_sm.frees, 0);
+	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_SYNC, 0), EINVAL_);
+	CHECK_EQ(c_handle_op(&a, MACNV_OP_CUDA_STREAM_SYNC, 0), 0);
+
+	/* Handles resolve only in the owning client. */
+	CHECK_EQ(c_slab_free(&b, ra.handle), EINVAL_);
+
+	/* A failing free still consumes the handle: a retry is refused, never a double free. */
+	g_sm.fail_free = 1;
+	CHECK_EQ(c_slab_free(&a, ra2.handle), -MACNV_LX_EIO);
+	CHECK_EQ(c_slab_free(&a, ra2.handle), EINVAL_);
+	CHECK_EQ(g_sm.frees, 1);
+	CHECK_EQ(g_sm.live, live - 1);
+
+	/* A reply lost to a dead peer is rolled back, so the next allocation re-sends the fd. */
+	{
+		struct macnv_slab_alloc_req q = {.nbytes = 4096};
+		struct macnv_msg_hdr hdr;
+		int dead[2];
+
+		CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, dead), 0);
+		close(dead[1]);
+		live = g_sm.live;
+		slab_alloc_hdr(&hdr, 0, &q);
+		macnvd_cuda_handle(g_dev, dead[0], &c, &hdr, (const uint8_t *)&q);
+		close(dead[0]);
+		CHECK(c != NULL);
+		CHECK_EQ(g_sm.live, live);
+		CHECK_EQ(slab_alloc_rpc(&c, 0, 4096, &r, &fd), 0);
+		CHECK(fd >= 0 && r.slab_id != ra.slab_id && r.slab_id != rb.slab_id);
+		if (fd >= 0)
+			close(fd);
+	}
+	const uint32_t c_slab = r.slab_id;
+
+	/* Oversized requests and an exhausted pool both answer -ENOMEM. */
+	CHECK_EQ(slab_alloc_rpc(&c, 0, MACNV_SLAB_MAX_ALLOC_BYTES + 1u, &r, &fd), -MACNV_LX_ENOMEM);
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &r, &fd), -MACNV_LX_ENOMEM);
+	CHECK(fd == -1);
+
+	/* Disconnect frees every remaining allocation exactly once and unbinds emptied slabs; the
+	 * quarantined allocation keeps its slab bound. */
+	macnvd_cuda_client_destroy(a);
+	macnvd_cuda_client_destroy(b);
+	macnvd_cuda_client_destroy(c);
+	macnvd_cuda_client_destroy(d);
+	CHECK_EQ(g_sm.live, 0);
+	CHECK(g_sm.owner[ra.slab_id] != 0);
+	CHECK_EQ(g_sm.owner[rb.slab_id], 0);
+	CHECK_EQ(g_sm.owner[c_slab], 0);
+	CHECK(!socket_readable());
+
+	macnvd_cuda_destroy(g_dev);
+	g_dev = NULL;
+	CHECK_EQ(live_total(), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		close(g_sm.fd[i]);
+}
+
+static int slab_of_pid(int32_t pid)
+{
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		if (g_sm.retained[i] == pid)
+			return i;
+	}
+	return -1;
+}
+
+/* Allocates one slab for a client with a known peer process; returns the slab, fd closed. */
+static uint32_t alloc_one(struct macnv_client **slot)
+{
+	struct macnv_slab_alloc_resp r;
+	int fd = -1;
+
+	CHECK_EQ(slab_alloc_rpc(slot, 0, 4096, &r, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	return r.slab_id;
+}
+
+/*
+ * SLAB_ALLOC whose fd-carrying reply fails to send: to a closed peer (nothing goes out), or into
+ * a full socket buffer until the send timeout expires. The allocation is rolled back.
+ */
+static void slab_alloc_send_fails(struct macnv_client **slot, bool full_buffer)
+{
+	struct macnv_slab_alloc_req q = {.nbytes = 4096};
+	struct macnv_msg_hdr hdr;
+	int sv[2];
+	int live = g_sm.live;
+
+	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+	if (full_buffer) {
+		struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+		char junk[4096];
+		int fl = fcntl(sv[0], F_GETFL, 0);
+
+		memset(junk, 0, sizeof(junk));
+		CHECK_EQ(fcntl(sv[0], F_SETFL, fl | O_NONBLOCK), 0);
+		while (send(sv[0], junk, sizeof(junk), 0) > 0)
+			;
+		CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+		CHECK_EQ(fcntl(sv[0], F_SETFL, fl), 0);
+		CHECK_EQ(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)), 0);
+	} else {
+		close(sv[1]);
+		sv[1] = -1;
+	}
+	slab_alloc_hdr(&hdr, 0, &q);
+	macnvd_cuda_handle(g_dev, sv[0], slot, &hdr, (const uint8_t *)&q);
+	CHECK(*slot != NULL);
+	CHECK_EQ(g_sm.live, live);
+	close(sv[0]);
+	if (sv[1] >= 0)
+		close(sv[1]);
+}
+
+static void slab_retention_setup(struct macnvd_ops *ops)
+{
+	*ops = g_ops;
+	ops->slab_alloc = mock_slab_alloc;
+	ops->slab_free = mock_slab_free;
+	ops->slab_release_owner = mock_slab_release_owner;
+	ops->slab_retain_owner = mock_slab_retain_owner;
+	ops->slab_release_retained = mock_slab_release_retained;
+	ops->slab_info = mock_slab_info;
+	memset(&g_sm, 0, sizeof(g_sm));
+	g_sm.next_devptr = 0xa000000000ull;
+	for (int i = 0; i < MOCK_SLABS; i++) {
+		g_sm.fd[i] = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		CHECK(g_sm.fd[i] >= 0);
+	}
+	mock_reset();
+}
+
+static void slab_retention_teardown(void)
+{
+	macnvd_cuda_destroy(g_dev);
+	g_dev = NULL;
+	CHECK_EQ(live_total(), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		close(g_sm.fd[i]);
+}
+
+/*
+ * A client whose process received a slab fd may keep the slab mapped after disconnecting: its
+ * slab must never reach another client until that process exits (liveness hook).
+ */
+static void test_slab_retention(void)
+{
+	struct macnvd_cuda_config cfg;
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL, *b = NULL, *c = NULL, *d = NULL, *r = NULL;
+	struct macnv_slab_alloc_resp resp;
+	int fd = -1;
+
+	slab_retention_setup(&ops);
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.peer_alive = mock_peer_alive;
+	CHECK_EQ(macnvd_cuda_create(&ops, &cfg, &g_dev), 0);
+	if (!g_dev)
+		return;
+	CHECK_EQ(macnvd_cuda_peer_watch_fd(g_dev), -1); /* the hook replaces the kqueue watch */
+
+	/* retain/release_retained come only as a pair */
+	{
+		struct macnvd_ops half = ops;
+		struct macnvd_cuda_device *bad = NULL;
+
+		half.slab_release_retained = NULL;
+		CHECK_EQ(macnvd_cuda_create(&half, NULL, &bad), EINVAL_);
+		CHECK(bad == NULL);
+	}
+
+	/*
+	 * A reply carrying a slab fd that fails to send may still have passed the fd: the slab stays
+	 * retained for the process after it disconnects, whether nothing went out (closed peer) or
+	 * the send timed out on a full socket, until the process exits.
+	 */
+	for (int full = 0; full < 2; full++) {
+		const int32_t pid = 1111 + full;
+		const int retains = g_sm.retains;
+
+		r = NULL;
+		CHECK_EQ(macnvd_cuda_client_create(g_dev, pid, &r), 0);
+		slab_alloc_send_fails(&r, full != 0);
+		CHECK_EQ(g_sm.last_pid, pid); /* the quota key is the peer process */
+		macnvd_cuda_client_destroy(r);
+		CHECK_EQ(g_sm.retains, retains + 1);
+		CHECK(slab_of_pid(pid) >= 0);
+	}
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	CHECK(slab_of_pid(1111) >= 0 && slab_of_pid(1112) >= 0);
+	g_sm.all_exited = true;
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 2);
+	g_sm.all_exited = false;
+	CHECK(slab_of_pid(1111) == -1 && slab_of_pid(1112) == -1);
+	CHECK_EQ(g_sm.releases, 2);
+	g_sm.retains = 0;
+	g_sm.releases = 0;
+
+	/* Connection A maps a slab and disconnects while its process still runs. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 4242, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	g_sm.probe_lock = 1;
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(g_sm.retains, 1);
+	CHECK_EQ(slab_of_pid(4242), (int)sa);
+	CHECK_EQ(g_sm.lock_busy, 0); /* retained outside the device lock */
+
+	/* Nobody else gets A's slab: the other two serve B and C, then the pool is exhausted. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 5353, &b), 0);
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 6464, &c), 0);
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, 7575, &d), 0);
+	const uint32_t sb = alloc_one(&b);
+	const uint32_t sc = alloc_one(&c);
+	CHECK(sb != sa && sc != sa && sb != sc);
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &resp, &fd), -MACNV_LX_ENOMEM);
+	CHECK(fd == -1);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+
+	/* A's process exits: the next SLAB_ALLOC reaps it and D gets the slab back. */
+	g_sm.exited_pid = 4242;
+	CHECK_EQ(slab_alloc_rpc(&d, 0, 4096, &resp, &fd), 0);
+	CHECK(fd >= 0);
+	if (fd >= 0)
+		close(fd);
+	CHECK_EQ(resp.slab_id, sa);
+	CHECK_EQ(g_sm.releases, 1);
+	CHECK_EQ(g_sm.lock_busy, 0); /* zeroed outside the device lock */
+
+	/* A process already gone when its connection closes is released immediately. */
+	g_sm.exited_pid = 5353;
+	macnvd_cuda_client_destroy(b);
+	CHECK_EQ(slab_of_pid(5353), -1);
+	CHECK_EQ(g_sm.owner[sb], 0);
+	CHECK_EQ(g_sm.releases, 2);
+
+	/* Live processes keep their slabs until an explicit reap observes their exit. */
+	macnvd_cuda_client_destroy(c);
+	macnvd_cuda_client_destroy(d);
+	CHECK_EQ(slab_of_pid(6464), (int)sc);
+	CHECK_EQ(slab_of_pid(7575), (int)sa);
+	g_sm.all_exited = true;
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 2);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	for (int i = 0; i < MOCK_SLABS; i++)
+		CHECK(g_sm.owner[i] == 0 && g_sm.retained[i] == 0 && g_sm.nallocs[i] == 0);
+	CHECK_EQ(g_sm.lock_busy, 0);
+	CHECK_EQ(g_sm.live, 0);
+	g_sm.probe_lock = 0;
+
+	slab_retention_teardown();
+}
+
+/* The production watch: kqueue EVFILT_PROC on Darwin, kill(pid, 0) polling elsewhere. */
+static void test_slab_retention_process_watch(void)
+{
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL, *z = NULL;
+	int go[2];
+
+	slab_retention_setup(&ops);
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+#ifdef __APPLE__
+	CHECK(macnvd_cuda_peer_watch_fd(g_dev) >= 0);
+#endif
+
+	CHECK_EQ(pipe(go), 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		char ch;
+
+		close(go[1]);
+		_exit(read(go[0], &ch, 1) == 1 ? 0 : 1);
+	}
+	close(go[0]);
+
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+
+	CHECK_EQ(write(go[1], "x", 1), 1);
+	close(go[1]);
+	int st = 0;
+	CHECK_EQ(waitpid(child, &st, 0), child);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+	size_t reaped = 0;
+	int wfd = macnvd_cuda_peer_watch_fd(g_dev);
+	for (int i = 0; i < 200 && reaped == 0; i++) {
+		if (wfd >= 0) {
+			struct pollfd pfd = {.fd = wfd, .events = POLLIN};
+
+			(void)poll(&pfd, 1, 10);
+		} else {
+			usleep(10000);
+		}
+		reaped = macnvd_cuda_reap_exited_peers(g_dev);
+	}
+	CHECK_EQ(reaped, 1);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.releases, 1);
+
+	/* The child is gone for good now: its next connection's slab is never retained. */
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &z), 0);
+	const uint32_t sz = alloc_one(&z);
+	macnvd_cuda_client_destroy(z);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.owner[sz], 0);
+	CHECK_EQ(g_sm.releases, 2);
+
+	slab_retention_teardown();
+}
+
+/*
+ * A peer the kqueue cannot watch is polled instead. Here the watch descriptor stops being a
+ * kqueue, so EVFILT_PROC registration fails with an error other than ESRCH: the slab must stay
+ * retained while the process runs, and still be released once it exits.
+ */
+static void test_slab_retention_unwatchable_peer(void)
+{
+	struct macnvd_ops ops;
+	struct macnv_client *a = NULL;
+	int go[2];
+
+	slab_retention_setup(&ops);
+	CHECK_EQ(macnvd_cuda_create(&ops, NULL, &g_dev), 0);
+	if (!g_dev)
+		return;
+	int wfd = macnvd_cuda_peer_watch_fd(g_dev);
+	if (wfd >= 0) {
+		int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+		CHECK(nul >= 0);
+		CHECK_EQ(dup2(nul, wfd), wfd);
+		close(nul);
+	}
+
+	CHECK_EQ(pipe(go), 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		char ch;
+
+		close(go[1]);
+		_exit(read(go[0], &ch, 1) == 1 ? 0 : 1);
+	}
+	close(go[0]);
+
+	CHECK_EQ(macnvd_cuda_client_create(g_dev, (int32_t)child, &a), 0);
+	const uint32_t sa = alloc_one(&a);
+	macnvd_cuda_client_destroy(a);
+	CHECK_EQ(g_sm.retains, 1);
+	CHECK_EQ(g_sm.releases, 0);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+	for (int i = 0; i < 3; i++)
+		CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 0);
+	CHECK_EQ(slab_of_pid((int32_t)child), (int)sa);
+
+	CHECK_EQ(write(go[1], "x", 1), 1);
+	close(go[1]);
+	int st = 0;
+	CHECK_EQ(waitpid(child, &st, 0), child);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK_EQ(macnvd_cuda_reap_exited_peers(g_dev), 1);
+	CHECK_EQ(slab_of_pid((int32_t)child), -1);
+	CHECK_EQ(g_sm.releases, 1);
+
+	slab_retention_teardown();
 }
 
 int main(void)
@@ -1637,6 +2343,11 @@ int main(void)
 	CHECK_EQ(g_m.shutdown_calls, 1);
 	macnvd_cuda_destroy(NULL);
 	CHECK(!socket_readable());
+
+	test_slabs();
+	test_slab_retention();
+	test_slab_retention_process_watch();
+	test_slab_retention_unwatchable_peer();
 
 	close(g_sv[0]);
 	close(g_sv[1]);

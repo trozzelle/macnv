@@ -35,53 +35,53 @@
 static const struct macnv_fw_entry g_fw_manifest[] = {
 	{
 		.chip_dir = "gb202",
-		.name     = "fmc-570.144.bin",
-		.sha256   = "cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece",
+		.name = "fmc-570.144.bin",
+		.sha256 = "cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece",
 	},
 	{
 		.chip_dir = "gb202",
-		.name     = "bootloader-570.144.bin",
-		.sha256   = "d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071",
+		.name = "bootloader-570.144.bin",
+		.sha256 = "d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071",
 	},
 	{
 		.chip_dir = "ga102",
-		.name     = "gsp-570.144.bin",
-		.sha256   = "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f",
+		.name = "gsp-570.144.bin",
+		.sha256 = "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f",
 	},
 	{
 		.chip_dir = "ga102",
-		.name     = "booter_load-570.144.bin",
-		.sha256   = "4497e3eff7e95c774b8a569d17b27c08c9650158d10b229d2be81cdcad9a085b",
+		.name = "booter_load-570.144.bin",
+		.sha256 = "4497e3eff7e95c774b8a569d17b27c08c9650158d10b229d2be81cdcad9a085b",
 	},
 	{
 		.chip_dir = "ga102",
-		.name     = "booter_unload-570.144.bin",
-		.sha256   = "8e63db5b78d7d3e349f20a2d11099c3d7109081393cb09ffc0a28133324ae009",
+		.name = "booter_unload-570.144.bin",
+		.sha256 = "8e63db5b78d7d3e349f20a2d11099c3d7109081393cb09ffc0a28133324ae009",
 	},
 	{
 		.chip_dir = "ga102",
-		.name     = "bootloader-570.144.bin",
-		.sha256   = "82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
+		.name = "bootloader-570.144.bin",
+		.sha256 = "82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
 	},
 	{
 		.chip_dir = "ad102",
-		.name     = "booter_load-570.144.bin",
-		.sha256   = "8b293e19b637c5e22c87a2428d1c71bb13e0904e8a88ac6b3c6c1f2679c6e37a",
+		.name = "booter_load-570.144.bin",
+		.sha256 = "8b293e19b637c5e22c87a2428d1c71bb13e0904e8a88ac6b3c6c1f2679c6e37a",
 	},
 	{
 		.chip_dir = "ad102",
-		.name     = "booter_unload-570.144.bin",
-		.sha256   = "975b85a14ded8e430d30f000c3c1afdd55c15dee04f35ff9dfd876acd7e67186",
+		.name = "booter_unload-570.144.bin",
+		.sha256 = "975b85a14ded8e430d30f000c3c1afdd55c15dee04f35ff9dfd876acd7e67186",
 	},
 	{
 		.chip_dir = "ad102",
-		.name     = "bootloader-570.144.bin",
-		.sha256   = "65ab2e6b6e0fca95365c4deac79a34582abcfeb15b6ae234138f22e7183118a8",
+		.name = "bootloader-570.144.bin",
+		.sha256 = "65ab2e6b6e0fca95365c4deac79a34582abcfeb15b6ae234138f22e7183118a8",
 	},
 	{
 		.chip_dir = "ad102",
-		.name     = "scrubber-570.144.bin",
-		.sha256   = "c397358e5c4258dab070966589c7b172eb00771fd15d0bb74b8e22f327c1909b",
+		.name = "scrubber-570.144.bin",
+		.sha256 = "c397358e5c4258dab070966589c7b172eb00771fd15d0bb74b8e22f327c1909b",
 	},
 };
 
@@ -426,7 +426,7 @@ static int get_self_exe_path(char *out, size_t out_sz)
 }
 
 int macnv_firmware_resolve(const char *explicit_dir, const char *exe_path, char *out_root,
-			   size_t out_root_sz)
+                           size_t out_root_sz)
 {
 	const char *env_val;
 	char cand[PATH_MAX];
@@ -463,8 +463,8 @@ int macnv_firmware_resolve(const char *explicit_dir, const char *exe_path, char 
 
 		if (copy_path_strip_slashes(env_val, base, sizeof(base)) == 0) {
 			int n = (strcmp(base, "/") == 0)
-					? snprintf(cand, sizeof(cand), "/macnv/firmware")
-					: snprintf(cand, sizeof(cand), "%s/macnv/firmware", base);
+			                ? snprintf(cand, sizeof(cand), "/macnv/firmware")
+			                : snprintf(cand, sizeof(cand), "%s/macnv/firmware", base);
 
 			if (n > 0 && (size_t)n < sizeof(cand)) {
 				rc = try_candidate(cand, out_root, out_root_sz);
@@ -481,10 +481,10 @@ int macnv_firmware_resolve(const char *explicit_dir, const char *exe_path, char 
 
 			if (copy_path_strip_slashes(home, base, sizeof(base)) == 0) {
 				int n = (strcmp(base, "/") == 0)
-						? snprintf(cand, sizeof(cand),
-							   "/.local/share/macnv/firmware")
-						: snprintf(cand, sizeof(cand),
-							   "%s/.local/share/macnv/firmware", base);
+				                ? snprintf(cand, sizeof(cand),
+				                           "/.local/share/macnv/firmware")
+				                : snprintf(cand, sizeof(cand),
+				                           "%s/.local/share/macnv/firmware", base);
 
 				if (n > 0 && (size_t)n < sizeof(cand)) {
 					rc = try_candidate(cand, out_root, out_root_sz);
@@ -533,7 +533,7 @@ static bool is_known_chip(const char *chip_dir)
 }
 
 static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct macnv_fw_entry *entry,
-			    char *err_buf, size_t err_sz)
+                            char *err_buf, size_t err_sz)
 {
 	const int dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 	int chip_fd;
@@ -550,7 +550,7 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 		int err = errno;
 
 		set_err(err_buf, err_sz, "missing firmware directory %s/nvidia/%s: %s", fw_root,
-			entry->chip_dir, strerror(err));
+		        entry->chip_dir, strerror(err));
 		return -err;
 	}
 
@@ -560,7 +560,7 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 		int err = errno;
 
 		set_err(err_buf, err_sz, "missing firmware directory %s/nvidia/%s/gsp: %s", fw_root,
-			entry->chip_dir, strerror(err));
+		        entry->chip_dir, strerror(err));
 		return -err;
 	}
 
@@ -570,7 +570,7 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 		int err = errno;
 
 		set_err(err_buf, err_sz, "cannot open firmware %s/nvidia/%s/gsp/%s: %s", fw_root,
-			entry->chip_dir, entry->name, strerror(err));
+		        entry->chip_dir, entry->name, strerror(err));
 		return -err;
 	}
 
@@ -579,13 +579,13 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 
 		close(file_fd);
 		set_err(err_buf, err_sz, "cannot stat firmware %s/nvidia/%s/gsp/%s: %s", fw_root,
-			entry->chip_dir, entry->name, strerror(err));
+		        entry->chip_dir, entry->name, strerror(err));
 		return -err;
 	}
 	if (!S_ISREG(st.st_mode)) {
 		close(file_fd);
 		set_err(err_buf, err_sz, "firmware %s/nvidia/%s/gsp/%s is not a regular file",
-			fw_root, entry->chip_dir, entry->name);
+		        fw_root, entry->chip_dir, entry->name);
 		return -EINVAL;
 	}
 
@@ -602,7 +602,7 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 
 				close(file_fd);
 				set_err(err_buf, err_sz, "read error on %s/nvidia/%s/gsp/%s: %s",
-					fw_root, entry->chip_dir, entry->name, strerror(err));
+				        fw_root, entry->chip_dir, entry->name, strerror(err));
 				return -err;
 			}
 		}
@@ -617,8 +617,8 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 	tinynv_sha256_hex(digest, hex);
 	if (strcmp(hex, entry->sha256) != 0) {
 		set_err(err_buf, err_sz,
-			"SHA-256 mismatch for %s/nvidia/%s/gsp/%s: got %s, expected %s", fw_root,
-			entry->chip_dir, entry->name, hex, entry->sha256);
+		        "SHA-256 mismatch for %s/nvidia/%s/gsp/%s: got %s, expected %s", fw_root,
+		        entry->chip_dir, entry->name, hex, entry->sha256);
 		return -EBADMSG;
 	}
 
@@ -626,7 +626,7 @@ static int verify_one_entry(int nvidia_fd, const char *fw_root, const struct mac
 }
 
 int macnv_firmware_verify_chip(const char *fw_root, const char *chip_dir, char *err_buf,
-			       size_t err_sz)
+                               size_t err_sz)
 {
 	const int dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 	char root_norm[PATH_MAX];
@@ -659,7 +659,7 @@ int macnv_firmware_verify_chip(const char *fw_root, const char *chip_dir, char *
 		int err = errno;
 
 		set_err(err_buf, err_sz, "cannot open firmware root %s: %s", root_norm,
-			strerror(err));
+		        strerror(err));
 		return -err;
 	}
 
@@ -669,7 +669,7 @@ int macnv_firmware_verify_chip(const char *fw_root, const char *chip_dir, char *
 		int err = errno;
 
 		set_err(err_buf, err_sz, "cannot open firmware directory %s/nvidia: %s", root_norm,
-			strerror(err));
+		        strerror(err));
 		return -err;
 	}
 
@@ -677,7 +677,7 @@ int macnv_firmware_verify_chip(const char *fw_root, const char *chip_dir, char *
 		const struct macnv_fw_entry *e = &g_fw_manifest[i];
 		bool is_chip = strcmp(e->chip_dir, chip_dir) == 0;
 		bool is_shared_gsp = strcmp(e->chip_dir, "ga102") == 0 &&
-				     strcmp(e->name, "gsp-570.144.bin") == 0;
+		                     strcmp(e->name, "gsp-570.144.bin") == 0;
 
 		if (!is_chip && !is_shared_gsp) {
 			continue;

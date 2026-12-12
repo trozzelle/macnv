@@ -1,6 +1,6 @@
 /*
  * test_macnv_libcublas.c — Offline ASan/UBSan unit tests for libcublas.c
- * against an in-process mock AF_UNIX Wire v2 server.
+ * against an in-process mock AF_UNIX Wire v3 server.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
-/* In-process mock Wire v2 server                                            */
+/* In-process mock Wire v3 server                                            */
 /* ------------------------------------------------------------------------- */
 
 #define MAX_MOCK_ALLOCS 32u

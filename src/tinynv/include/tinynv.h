@@ -202,6 +202,26 @@ typedef struct {
 } tinynv_sensors_t;
 
 tinynv_status_t tinynv_sensors(tinynv_device_t, tinynv_sensors_t* out);
+
+// External pinned host DMA mapping into the GPU virtual address space (TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED).
+// pages_4k holds npages 4 KiB-aligned bus/IOVA addresses owned by an external slab pool; tinynv_unmap_host_dma
+// tears down the GPU MMU mapping without releasing the underlying host DMA allocation. It fails (TINYNV_ERR_DRIVER)
+// when the MMU could not be invalidated: the mapping is forgotten, but the GPU may still reach the host pages, so the
+// caller must never reuse them.
+tinynv_status_t tinynv_map_host_dma(tinynv_device_t, const uint64_t *pages_4k, size_t npages, tinynv_devptr_t *va_out);
+tinynv_status_t tinynv_unmap_host_dma(tinynv_device_t, tinynv_devptr_t va);
+
+// Power limit telemetry and control. GSP-RM 570.144 MIT open-gpu headers expose RUSD read-only limits;
+// writable is 0 until a documented MIT control RPC is available, and tinynv_power_limit_set returns
+// TINYNV_ERR_UNSUPPORTED cleanly so callers degrade gracefully to read-only telemetry. A bound the hardware does not
+// report (default_mw, min_mw, max_mw) is 0, meaning unknown; current_mw is the enforced limit.
+typedef struct {
+  int readable, writable;
+  uint32_t current_mw, default_mw, min_mw, max_mw;
+} tinynv_power_limits_t;
+
+tinynv_status_t tinynv_power_limits_get(tinynv_device_t, tinynv_power_limits_t *out);
+tinynv_status_t tinynv_power_limit_set(tinynv_device_t, uint32_t limit_mw);
 // How much video memory the firmware believes it can still allocate. Diagnostic; see test/test_hw_heap.c.
 int tinynv_device_gsp_free_heap(tinynv_device_t, uint64_t* out);
 // Where the firmware's write-protected region actually is, beside the top of what this driver's manager hands out.

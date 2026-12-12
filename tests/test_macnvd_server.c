@@ -28,7 +28,7 @@ struct mock_gpu {
 };
 
 static int m_init(void *ctx, const struct macnvd_cuda_config *cfg,
-		  struct macnv_cuda_info_resp *info_out, char *chip_out, size_t chip_sz)
+                  struct macnv_cuda_info_resp *info_out, char *chip_out, size_t chip_sz)
 {
 	(void)cfg;
 	struct mock_gpu *g = (struct mock_gpu *)ctx;
@@ -140,7 +140,7 @@ static int m_mod_unload(void *ctx, void *m)
 }
 
 static int m_get_kernel(void *ctx, void *m, const char *name, void **kout,
-			struct macnv_cuda_get_kernel_resp *info)
+                        struct macnv_cuda_get_kernel_resp *info)
 {
 	(void)ctx;
 	(void)m;
@@ -157,8 +157,8 @@ static void m_kernel_release(void *ctx, void *k)
 	free(k);
 }
 
-static int m_launch(void *ctx, void *s, void *k, uint32_t gx, uint32_t gy, uint32_t gz,
-		    uint32_t bx, uint32_t by, uint32_t bz, uint32_t sm, const void *p, size_t plen)
+static int m_launch(void *ctx, void *s, void *k, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
+                    uint32_t by, uint32_t bz, uint32_t sm, const void *p, size_t plen)
 {
 	(void)ctx;
 	(void)s;
@@ -308,11 +308,11 @@ int main(void)
 	int stop_pipe[2];
 	assert(pipe(stop_pipe) == 0);
 	struct macnvd_server_config scfg = {
-		.socket_path             = sockp,
-		.lock_path               = lockp,
-		.preacquired_lock_fd     = -1,
+		.socket_path = sockp,
+		.lock_path = lockp,
+		.preacquired_lock_fd = -1,
 		.install_signal_handlers = false,
-		.stop_pipe_rd_fd         = stop_pipe[0],
+		.stop_pipe_rd_fd = stop_pipe[0],
 	};
 	struct macnvd_server *srv = NULL;
 	assert(macnvd_server_create(dev, &scfg, &srv) == 0);
@@ -339,7 +339,7 @@ int main(void)
 	uint32_t mlen = 0;
 	int32_t mstat = -1;
 	assert(macnv_wire_call(cfd, MACNV_OP_CUDA_MALLOC, 0, 1, &mreq, sizeof(mreq), &mresp, &mlen,
-			       &mstat) == 0);
+	                       &mstat) == 0);
 	assert(mstat == 0 && mlen == sizeof(struct macnv_cuda_malloc_resp));
 	free(mresp);
 	close(cfd);
@@ -366,7 +366,7 @@ int main(void)
 
 		/* Offline dead socket exits non-zero */
 		snprintf(cmd, sizeof(cmd),
-			 "./build/macnv-stat --socket '%s/missing.sock' --sm-arch", dir);
+		         "./build/macnv-stat --socket '%s/missing.sock' --sm-arch", dir);
 		int rc = system(cmd);
 		assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 1);
 	}

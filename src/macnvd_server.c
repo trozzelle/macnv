@@ -166,6 +166,30 @@ static bool peer_uid_allowed(int fd)
 #endif
 }
 
+/*
+ * Process id of the connected peer (LOCAL_PEERPID on Darwin, SO_PEERCRED on Linux), or 0 when it
+ * cannot be determined. The daemon retains a client's slabs until this process exits.
+ */
+static int32_t peer_pid_of(int fd)
+{
+#if defined(__APPLE__) && defined(LOCAL_PEERPID)
+	pid_t pid = 0;
+	socklen_t len = sizeof(pid);
+	if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 || len != sizeof(pid))
+		return 0;
+	return pid > 0 ? (int32_t)pid : 0;
+#elif defined(SO_PEERCRED)
+	struct ucred cred;
+	socklen_t len = sizeof(cred);
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+		return 0;
+	return cred.pid > 0 ? (int32_t)cred.pid : 0;
+#else
+	(void)fd;
+	return 0;
+#endif
+}
+
 static int bind_listen_socket(const char *path)
 {
 	if (!path || !path[0])
@@ -216,14 +240,14 @@ static int bind_listen_socket(const char *path)
 }
 
 int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_server_config *cfg,
-			 struct macnvd_server **out)
+                         struct macnvd_server **out)
 {
 	if (!dev || !cfg || !out)
 		return -EINVAL;
 	*out = NULL;
 
-	const char *sock_path =
-		(cfg->socket_path && cfg->socket_path[0]) ? cfg->socket_path : MACNV_DEFAULT_SOCK_PATH;
+	const char *sock_path = (cfg->socket_path && cfg->socket_path[0]) ? cfg->socket_path
+	                                                                  : MACNV_DEFAULT_SOCK_PATH;
 	if (strlen(sock_path) >= PATH_MAX)
 		return -ENAMETOOLONG;
 
@@ -311,7 +335,7 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 }
 
 static void handle_telemetry(struct macnvd_server *srv, int peer_fd,
-			     const struct macnv_msg_hdr *hdr)
+                             const struct macnv_msg_hdr *hdr)
 {
 	struct macnv_telemetry_resp t;
 	uint32_t others = (srv->npeers > 0) ? (srv->npeers - 1u) : 0u;
@@ -335,7 +359,7 @@ int macnvd_server_run(struct macnvd_server *srv)
 		return -EINVAL;
 
 	for (;;) {
-		struct pollfd pfds[MACNVD_MAX_CLIENTS + 3u];
+		struct pollfd pfds[MACNVD_MAX_CLIENTS + 4u];
 		nfds_t nfds = 0;
 
 		int listen_idx = (int)nfds;
@@ -362,6 +386,17 @@ int macnvd_server_run(struct macnvd_server *srv)
 			nfds++;
 		}
 
+		/* Readable when a peer process holding retained slabs has exited. */
+		int watch_idx = -1;
+		int watch_fd = macnvd_cuda_peer_watch_fd(srv->dev);
+		if (watch_fd >= 0) {
+			watch_idx = (int)nfds;
+			pfds[nfds].fd = watch_fd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+
 		uint32_t peer_base = (uint32_t)nfds;
 		for (uint32_t i = 0; i < srv->npeers; ++i) {
 			pfds[nfds].fd = srv->peers[i].fd;
@@ -382,6 +417,9 @@ int macnvd_server_run(struct macnvd_server *srv)
 			break;
 		}
 
+		if (watch_idx >= 0 && (pfds[watch_idx].revents & POLLIN))
+			(void)macnvd_cuda_reap_exited_peers(srv->dev);
+
 		/* Accept new clients */
 		if (pfds[listen_idx].revents & POLLIN) {
 			int cfd = accept(srv->listen_fd, NULL, NULL);
@@ -390,11 +428,17 @@ int macnvd_server_run(struct macnvd_server *srv)
 				struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
 				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-				if (!peer_uid_allowed(cfd) || srv->npeers >= MACNVD_MAX_CLIENTS) {
+				struct macnv_client *client = NULL;
+				int32_t pid = 0;
+				/* A peer whose process cannot be identified could never have its
+				 * slabs safely reclaimed: refuse it. */
+				if (!peer_uid_allowed(cfd) || srv->npeers >= MACNVD_MAX_CLIENTS ||
+				    (pid = peer_pid_of(cfd)) <= 0 ||
+				    macnvd_cuda_client_create(srv->dev, pid, &client) != 0) {
 					close(cfd);
 				} else {
 					srv->peers[srv->npeers].fd = cfd;
-					srv->peers[srv->npeers].client = NULL;
+					srv->peers[srv->npeers].client = client;
 					srv->npeers++;
 				}
 			}
@@ -410,8 +454,8 @@ int macnvd_server_run(struct macnvd_server *srv)
 
 			struct macnv_msg_hdr hdr;
 			uint8_t *payload = NULL;
-			int rrc = macnv_wire_recv(srv->peers[pidx].fd, &hdr, &payload, NULL, NULL,
-						  0);
+			int rrc =
+				macnv_wire_recv(srv->peers[pidx].fd, &hdr, &payload, NULL, NULL, 0);
 			if (rrc != 0) {
 				drop_peer(srv, pidx);
 				continue;
@@ -421,7 +465,7 @@ int macnvd_server_run(struct macnvd_server *srv)
 				handle_telemetry(srv, srv->peers[pidx].fd, &hdr);
 			} else {
 				macnvd_cuda_handle(srv->dev, srv->peers[pidx].fd,
-						   &srv->peers[pidx].client, &hdr, payload);
+				                   &srv->peers[pidx].client, &hdr, payload);
 			}
 			free(payload);
 		}

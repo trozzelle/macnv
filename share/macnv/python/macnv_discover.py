@@ -26,7 +26,8 @@ import os
 import socket
 import stat
 import sys
-from typing import Any, Dict, Iterable, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 MAX_CONFIG_BYTES = 65536
 DEFAULT_SOCKET = "/tmp/macnvd.sock"
@@ -39,17 +40,17 @@ class MacnvInstall:
     version: str
     prefix: str
     socket_path: str
-    nvcc: Optional[str]
-    pkgconfig_dir: Optional[str]
-    cmake_dir: Optional[str]
-    wire_lib: Optional[str]
-    cuda_lib: Optional[str]
-    cudart_lib: Optional[str]
-    cublas_lib: Optional[str]
-    metal_lib: Optional[str]
+    nvcc: str | None
+    pkgconfig_dir: str | None
+    cmake_dir: str | None
+    wire_lib: str | None
+    cuda_lib: str | None
+    cudart_lib: str | None
+    cublas_lib: str | None
+    metal_lib: str | None
 
-    def to_dict(self) -> Dict[str, Any]:
-        libs: Dict[str, str] = {}
+    def to_dict(self) -> dict[str, Any]:
+        libs: dict[str, str] = {}
         if self.wire_lib:
             libs["wire"] = self.wire_lib
         if self.cuda_lib:
@@ -61,7 +62,7 @@ class MacnvInstall:
         if self.metal_lib:
             libs["metal"] = self.metal_lib
 
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "source": self.source,
             "version": self.version,
             "prefix": self.prefix,
@@ -124,7 +125,7 @@ def _is_valid_prefix(prefix: str) -> bool:
     )
 
 
-def _read_small_file(path: str) -> Optional[str]:
+def _read_small_file(path: str) -> str | None:
     if not _is_safe_abs_path(path):
         return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -153,7 +154,7 @@ def _read_small_file(path: str) -> Optional[str]:
         os.close(fd)
 
 
-def _parse_sdk_json(path: str) -> Optional[Tuple[str, Optional[str], Optional[str]]]:
+def _parse_sdk_json(path: str) -> tuple[str, str | None, str | None] | None:
     text = _read_small_file(path)
     if text is None:
         return None
@@ -177,11 +178,11 @@ def _parse_sdk_json(path: str) -> Optional[Tuple[str, Optional[str], Optional[st
 
 def discover(
     *,
-    user_config_path: Optional[str] = None,
-    system_config_path: Optional[str] = None,
-    search_prefixes: Optional[Iterable[str]] = None,
+    user_config_path: str | None = None,
+    system_config_path: str | None = None,
+    search_prefixes: Iterable[str] | None = None,
     ignore_env: bool = False,
-) -> Optional[MacnvInstall]:
+) -> MacnvInstall | None:
     source = ""
     prefix = ""
     sock = DEFAULT_SOCKET
@@ -239,14 +240,14 @@ def discover(
                 break
 
     ext = _dylib_ext()
-    nvcc: Optional[str] = None
-    pkgconfig_dir: Optional[str] = None
-    cmake_dir: Optional[str] = None
-    wire_lib: Optional[str] = None
-    cuda_lib: Optional[str] = None
-    cudart_lib: Optional[str] = None
-    cublas_lib: Optional[str] = None
-    metal_lib: Optional[str] = None
+    nvcc: str | None = None
+    pkgconfig_dir: str | None = None
+    cmake_dir: str | None = None
+    wire_lib: str | None = None
+    cuda_lib: str | None = None
+    cudart_lib: str | None = None
+    cublas_lib: str | None = None
+    metal_lib: str | None = None
 
     if prefix:
         if _exists_file(f"{prefix}/bin/macnv-nvcc"):
@@ -315,7 +316,7 @@ def discover(
     )
 
 
-def is_daemon_online(socket_path: Optional[str] = None) -> bool:
+def is_daemon_online(socket_path: str | None = None) -> bool:
     path = socket_path or DEFAULT_SOCKET
     if not _is_safe_abs_path(path):
         return False
@@ -330,14 +331,14 @@ def is_daemon_online(socket_path: Optional[str] = None) -> bool:
         sock.close()
 
 
-def load_cuda(inst: Optional[MacnvInstall] = None) -> ctypes.CDLL:
+def load_cuda(inst: MacnvInstall | None = None) -> ctypes.CDLL:
     resolved = inst or discover()
     if resolved is None or not resolved.cuda_lib:
         raise FileNotFoundError("macnv libcuda shared library not found")
     return ctypes.CDLL(resolved.cuda_lib)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     want_json = "--json" in args
     inst = discover()

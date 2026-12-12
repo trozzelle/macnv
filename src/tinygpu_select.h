@@ -15,24 +15,24 @@
 extern "C" {
 #endif
 
-#define MACNV_PCI_VENDOR_NVIDIA	   0x10deu
+#define MACNV_PCI_VENDOR_NVIDIA 0x10deu
 #define MACNV_TINYGPU_MAX_DEVICES 16u
 
 /* TinyGPU.app server wire protocol */
 enum tinygpu_cmd {
-	CMD_PROBE	  = 0,
-	CMD_MAP_BAR	  = 1,
+	CMD_PROBE = 0,
+	CMD_MAP_BAR = 1,
 	CMD_MAP_SYSMEM_FD = 2,
-	CMD_CFG_READ	  = 3,
-	CMD_CFG_WRITE	  = 4,
-	CMD_RESET	  = 5,
-	CMD_MMIO_READ	  = 6,
-	CMD_MMIO_WRITE	  = 7,
-	CMD_MAP_SYSMEM	  = 8,
-	CMD_SYSMEM_READ	  = 9,
-	CMD_SYSMEM_WRITE  = 10,
-	CMD_RESIZE_BAR	  = 11,
-	CMD_PING	  = 12,
+	CMD_CFG_READ = 3,
+	CMD_CFG_WRITE = 4,
+	CMD_RESET = 5,
+	CMD_MMIO_READ = 6,
+	CMD_MMIO_WRITE = 7,
+	CMD_MAP_SYSMEM = 8,
+	CMD_SYSMEM_READ = 9,
+	CMD_SYSMEM_WRITE = 10,
+	CMD_RESIZE_BAR = 11,
+	CMD_PING = 12,
 };
 
 typedef struct __attribute__((packed)) {
@@ -54,8 +54,8 @@ _Static_assert(sizeof(tgpu_req_t) == 33, "request is 33 packed bytes");
 _Static_assert(sizeof(tgpu_resp_t) == 17, "response is 17 packed bytes");
 
 enum macnv_device_match_kind {
-	MACNV_DEV_MATCH_AUTO   = 0,
-	MACNV_DEV_MATCH_INDEX  = 1,
+	MACNV_DEV_MATCH_AUTO = 0,
+	MACNV_DEV_MATCH_INDEX = 1,
 	MACNV_DEV_MATCH_PCI_ID = 2,
 };
 
@@ -99,7 +99,7 @@ int macnv_parse_device_selector(const char *spec, struct macnv_device_selector *
  * socket transport failure, or -EINVAL for bad arguments.
  */
 int macnv_tinygpu_select_fd(int sock_fd, const struct macnv_device_selector *sel,
-			    struct macnv_tinygpu_selected *out);
+                            struct macnv_tinygpu_selected *out);
 
 #ifdef __cplusplus
 }

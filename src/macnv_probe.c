@@ -19,7 +19,7 @@
 static void usage(FILE *out)
 {
 	fprintf(out, "Usage: macnv-probe [--tinygpu-socket PATH] [--device SEL] "
-		     "[--firmware-dir DIR]\n");
+	             "[--firmware-dir DIR]\n");
 }
 
 static void default_tinygpu_sock(char *buf, size_t sz)
@@ -74,9 +74,9 @@ int main(int argc, char **argv)
 	int rc = macnv_firmware_resolve(fw_dir, NULL, fw_root, sizeof(fw_root));
 	if (rc != 0) {
 		fprintf(stderr,
-			"macnv-probe: NVIDIA GSP firmware not found (%s); "
-			"run scripts/fetch-firmware.sh or pass --firmware-dir\n",
-			strerror(-rc));
+		        "macnv-probe: NVIDIA GSP firmware not found (%s); "
+		        "run scripts/fetch-firmware.sh or pass --firmware-dir\n",
+		        strerror(-rc));
 		return 1;
 	}
 	tinynv_fw_set_root(fw_root);
@@ -86,17 +86,17 @@ int main(int argc, char **argv)
 	rc = macnv_pci_open_tinygpu(tg_sock, dev_spec, &sel, &pci);
 	if (rc != 0) {
 		fprintf(stderr, "macnv-probe: failed to open NVIDIA device on %s (%s): %s\n",
-			tg_sock, strerror(-rc), tinynv_last_error());
+		        tg_sock, strerror(-rc), tinynv_last_error());
 		return 1;
 	}
 
-	printf("macnv-probe: selected dev_id=%u PCI %04x:%04x rev 0x%02x class 0x%06x\n", sel.dev_id,
-	       sel.vendor_id, sel.device_id, sel.revision_id, sel.class_code);
+	printf("macnv-probe: selected dev_id=%u PCI %04x:%04x rev 0x%02x class 0x%06x\n",
+	       sel.dev_id, sel.vendor_id, sel.device_id, sel.revision_id, sel.class_code);
 	printf("macnv-probe: firmware root=%s\n", fw_root);
 
 	if (tinynv_init_with_pci(&pci) != TINYNV_OK) {
 		fprintf(stderr, "macnv-probe: tinynv_init_with_pci failed: %s\n",
-			tinynv_last_error());
+		        tinynv_last_error());
 		if (pci.close)
 			pci.close(&pci);
 		return 1;
@@ -120,8 +120,7 @@ int main(int argc, char **argv)
 	(void)tinynv_mem_info(dev, &free_b, &total_b);
 
 	printf("macnv-probe: GPU=%s arch=sm_%d%d SMs=%d VRAM=%llu/%llu MiB\n", props.name,
-	       props.cc_major, props.cc_minor, props.sm_count,
-	       (unsigned long long)(free_b >> 20),
+	       props.cc_major, props.cc_minor, props.sm_count, (unsigned long long)(free_b >> 20),
 	       (unsigned long long)((total_b ? total_b : props.total_mem) >> 20));
 
 	tinynv_sensors_t s;
