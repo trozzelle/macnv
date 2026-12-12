@@ -1,54 +1,175 @@
 # macnv
 
+[![CI](https://github.com/trozzelle/macnv/actions/workflows/ci.yml/badge.svg)](https://github.com/trozzelle/macnv/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Apple%20Silicon-black.svg)
+![SIP: Enabled](https://img.shields.io/badge/SIP-enabled-brightgreen.svg)
+
 **A userspace NVIDIA GPU driver daemon and relocatable CUDA SDK for Apple Silicon Macs over Thunderbolt, with System Integrity Protection enabled.**
 
-`macnv` runs a persistent multi-client userspace daemon (`macnvd`) over stock Apple-signed `TinyGPU.app`, exposing a relocatable CUDA SDK:
+macnv runs a persistent multi-client userspace daemon (`macnvd`) on top of the stock, Apple-signed `TinyGPU.app` DriverKit extension. No kernel extension, no patched DriverKit extension, and no SIP changes. On top of the daemon it ships a relocatable SDK: the CUDA Driver API (`libcuda`), CUDA Runtime API (`libcudart`), cuBLAS v2 (`libcublas`), a `macnv-nvcc` compiler driver, and a zero-copy Apple Silicon Metal ↔ NVIDIA memory fabric, all managed by the `macnv` CLI.
 
-- **Core transport & Driver API:** `libmacnv_wire.dylib`, `libcuda.dylib` (pinned zero-copy DART slabs via `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2`, hardware GPU event timestamps via `cuEventElapsedTime`), `macnv-stat`, `macnv-probe`
-- **CUDA Runtime API:** `libcudart.dylib` (fatbin/ELF64 extraction & demangling, pinned `cudaHostAlloc` / `cudaHostGetDevicePointer`, streams, hardware-timed events, CUDA Graphs, `cudaMemcpy2DAsync` via staged `copy2d.sm_<XY>.cubin`)
-- **cuBLAS v2:** `libcublas.dylib` (FP32/FP16/BF16 GEMM, strided/batched GEMM, TRSM, capture-safe split-K, dynamic `gemm.sm_<XY>.cubin` loading)
-- **Zero-copy Metal fabric & power management:** `libmacnv_metal.dylib` (`<macnv/metal.h>`, `<macnv/metal_ring.h>`, `<macnv/metal_cuda.h>`), persistent DART slab pool (`macnv_slab_pool`), atomic `power.json` persistence & daemon power manager (graceful read-only telemetry fallback when GSP-RM does not expose a writable power-limit RPC)
-- **Compiler & packaging:** `macnv-nvcc` (`-cubin` device-only and `-c` split host+device modes), `macnv-fetch-cuda-headers`, relocatable `pkg-config` (`macnv-wire`, `macnv-cuda`, `macnv-cudart`, `macnv-cublas`, `macnv-metal`), CMake (`macnv::wire`, `macnv::cuda`, `macnv::cudart`, `macnv::cublas`, `macnv::metal`), and 4-tier `sdk.json` discovery
+[Hardware support](#hardware-support) · [Install](#install) · [Quick start](#quick-start) · [SDK](#sdk-quickstart) · [Opt-in apps](#opt-in-app-recipes) · [Documentation](#documentation)
 
-## Hardware Support
+---
+
+## Hardware support
 
 | GPU | PCI ID / target | Status |
 | --- | --- | --- |
-| NVIDIA GeForce RTX 3090 (`GA102`) over Thunderbolt | `10de:2204` / `sm_86` | **Hardware-verified** (`macnvd`, persistent DART slabs, `libcuda`, `libcudart`, `libcublas`, zero-copy Apple Silicon Metal ↔ RTX 3090 ring & cuBLAS SGEMM, CUDA Graphs, GPU event timing, power telemetry) |
-| Other Ampere (`GA10x`), Ada (`AD10x`), Blackwell (`GB20x`) | `10de:XXXX` | Experimental / community-tested |
+| NVIDIA GeForce RTX 3090 (`GA102`, Ampere) over Thunderbolt | `10de:2204` / `sm_86` | **Hardware-verified** |
+| Apple Silicon GPU as the Metal fabric peer | Metal | **Hardware-verified** with the RTX 3090 |
+| Other Ampere (`GA10x`) | `10de:XXXX` / `sm_86` | Experimental / unrun |
+| Ada Lovelace (`AD10x`) | `10de:XXXX` / `sm_89` | Experimental / unrun |
+| Blackwell (`GB20x`) | `10de:XXXX` / `sm_120` | Experimental / unrun |
 
-`macnv` only ever opens NVIDIA (`0x10de`) devices and safely coexists side-by-side with `macrdna` on the same Mac.
+The RTX 3090 is the only NVIDIA GPU the maintainers have run end to end: `macnvd` bring-up with GSP-RM `570.144`, `libcuda`, `libcudart`, `libcublas` (FP32/FP16/BF16 GEMM), CUDA Graphs, hardware event timing, pinned DART slabs, the Metal ↔ RTX 3090 ring and Metal → cuBLAS → Metal round trip, and power telemetry. The driver carries code paths for the other families, but they are unrun here; select a card with `--device pci:10de:XXXX` and report what you see.
 
-## Pinned Host Memory Slabs
+macnv only ever opens NVIDIA (`0x10de`) devices. If other PCI GPUs are attached through `TinyGPU.app`, `macnv doctor` lists them and `macnvd` never resets or maps them. See [docs/HARDWARE.md](docs/HARDWARE.md).
 
-`cuMemHostAlloc` / `cudaHostAlloc` memory comes from shared-memory slabs that `macnvd` maps into the GPU's DMA address space and hands to each client as a file descriptor:
+## Architecture
 
-| `macnvd` option | Default | Meaning |
-| --- | --- | --- |
-| `--slabs N` | `2` | Slabs mapped at startup (max 16) |
-| `--max-slabs N` | `8` | Slab growth ceiling (max 16) |
-| `--max-slabs-per-client N` | `max(1, max-slabs / 2)` (`4` with the defaults) | Slabs one client process may hold at once, over all of its connections and the slabs still reserved for it, clamped to `1..max-slabs` |
-| `--slab-mib N` | `64` | Slab size in MiB (max 512) |
+```text
+   CUDA apps · llama.cpp · stable-diffusion.cpp          Metal apps (Apple GPU)
+        │ libcuda · libcudart · libcublas                     │ libmacnv_metal
+        ▼                                                     ▼
+  ┌────────────────────────────────────────────────────────────────────────────┐
+  │ SDK prefix (~/.local/macnv): libmacnv_wire · libcuda · libcudart ·          │
+  │ libcublas · libmacnv_metal · macnv-nvcc · pkg-config · macnvConfig.cmake    │
+  └─────────────────────────────────────┬──────────────────────────────────────┘
+                                        │ Unix socket (/tmp/macnvd.sock) · Wire v3
+                                        ▼
+  ┌────────────────────────────────────────────────────────────────────────────┐
+  │ macnvd: userspace GSP/MMU/QMD driver (src/tinynv), DART slab pool,          │
+  │ client isolation, power manager                                            │
+  └─────────────────────────────────────┬──────────────────────────────────────┘
+                                        │ private Unix socket
+                                        ▼
+                   TinyGPU.app (stock Apple-signed .dext, SIP enabled)
+                                        │ PCIe over Thunderbolt
+                                        ▼
+                                    NVIDIA GPU
+```
 
-- A slab serves exactly one client at a time, so at most `max-slabs` clients hold pinned memory concurrently, and no single client process can take more than `max-slabs-per-client` of them, however many connections it opens and even while slabs of its closed connections are still reserved for it. One request is at most `MACNV_SLAB_MAX_ALLOC_BYTES` (256 MiB, `<macnv/wire.h>`). When pinned memory is unavailable, plain `cuMemHostAlloc` falls back to pageable memory, while `CU_MEMHOSTALLOC_DEVICEMAP` requests fail with `CUDA_ERROR_OUT_OF_MEMORY`.
-- A slab whose descriptor a client received stays reserved for that client's **process** until the process exits, even after its connection closes, because the process may still have the slab mapped. `macnvd` watches the process (kqueue `NOTE_EXIT`) and then zeroes the slab before any other client can get it. A slab whose descriptor went out on a reply that then failed to send is treated as received, since part of that reply may have arrived; slabs whose descriptor was never sent are zeroed and released immediately. If the process cannot be watched through kqueue, `macnvd` polls it instead and never releases its slabs while it is alive.
-- When `libcuda` loses its daemon connection, it immediately replaces every slab mapping with an inaccessible (`PROT_NONE`) reservation and forgets the slab-backed allocations: stale pointers fault instead of reading or writing memory that may later belong to someone else. On macOS slab mappings are not inherited across `fork()`: a child process of a client never sees the parent's pinned memory, so the slab is free to be reclaimed once the client process itself exits.
-- Accepted residual limit: a same-user process that forwards a received slab descriptor to a third process out of band lets that third process keep the slab mapped after the original client exits. `macnvd` only tracks the process it delivered the descriptor to.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the daemon, Wire v3, and the memory model.
 
-## Power Limits
+## Install
 
-When the GPU only reports its enforced power limit (read-only), `POWER_GET` returns that limit in `power_limit_current_mw` and leaves `power_limit_default_mw`, `power_limit_min_mw` and `power_limit_max_mw` at `0`, meaning unknown; `POWER_SET` of the limit then answers `EOPNOTSUPP`.
+Requires an Apple Silicon Mac on **macOS 15.0 or newer** with **SIP enabled**, and an NVIDIA GPU in a Thunderbolt enclosure.
 
-## Build & Test
+**macOS Installer (`.pkg`):** download `macnv-<version>-macos-arm64.pkg` from the [latest GitHub Release](https://github.com/trozzelle/macnv/releases/latest) and open it. It installs into `/opt/macnv`, adds `/etc/paths.d/macnv`, and registers system `pkg-config`, CMake, and `/Library/Application Support/macnv/sdk.json` discovery metadata. Then run `macnv setup`.
+
+**Homebrew:**
 
 ```sh
-make all
-make test-asan
-make lint
-bash scripts/fetch-firmware.sh
-make install-prefix PREFIX="$HOME/.local/macnv"
-bash tests/test_sdk_consumer.sh
+brew install trozzelle/tap/macnv
+macnv setup
 ```
+
+**Prebuilt release script** (no admin password, installs into `~/.local/macnv`):
+
+```sh
+curl -fsSL https://github.com/trozzelle/macnv/releases/latest/download/install.sh | sh
+```
+
+It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`, and registers `~/.config/macnv/sdk.json`. Re-running it upgrades the prefix in place and keeps installed recipe apps (`apps/`) and CUDA headers (`share/macnv/cuda-sysroot/`). Pass `sh -s -- --prefix /path --version X.Y.Z` to customize, `--no-register` to skip discovery registration, or `--dry-run` to preview.
+
+**From source:**
+
+```sh
+./install.sh            # prerequisites, build, relocatable prefix in ~/.local/macnv, ~/.local/bin/macnv
+./install.sh --dry-run  # preview prerequisites and steps
+```
+
+Options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--stage-existing`, `--no-register`. The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, stages a prefix whose Mach-O load paths are checked with `otool -L`, and registers `~/.config/macnv/sdk.json`.
+
+### Uninstall
+
+```sh
+macnv uninstall          # .pkg and prefix installs: stops the LaunchAgents, removes the prefix and its registrations
+macnv uninstall --purge  # also removes ~/.config, ~/.cache, ~/.local/share, ~/.local/state, and ~/Library/Logs macnv data
+```
+
+For Homebrew: `macnv service uninstall`, `macnv sdk unregister`, then `brew uninstall macnv`. `TinyGPU.app` is a system DriverKit extension and is never removed automatically: disable **TinyGPU** in **System Settings → General → Login Items & Extensions → Driver Extensions** first.
+
+## Quick start
+
+```sh
+macnv setup             # guided: TinyGPU.app, DriverKit approval, GPU check, firmware, sdk.json, LaunchAgent
+macnv doctor            # host, TinyGPU.app, GPU, firmware, CUDA headers, prefix, macnvd, sdk.json
+macnv status            # live telemetry: GPU, SM target, temperatures, power, clocks, utilization
+```
+
+Or run the steps yourself: `macnv runtime install tinygpu`, `macnv runtime install firmware-all`, then `macnv daemon` (foreground) or `macnv service install` (LaunchAgent). Share the GPUs between jobs with `macnv gpu run --device cuda -- <cmd>`.
+
+Never kill the `TinyGPU.app` DriverKit process directly. Restarting `macnvd` is always safe.
+
+## SDK quickstart
+
+```sh
+eval "$(macnv sdk env)"   # MACNV_HOME, MACNV_SOCKET, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, library paths
+cc demo.c $(pkg-config --cflags --libs macnv-cudart macnv-cublas) -o demo
+```
+
+```cmake
+find_package(macnv REQUIRED)
+target_link_libraries(demo PRIVATE macnv::cudart macnv::cublas)   # also macnv::cuda, macnv::wire, macnv::metal
+```
+
+Compile CUDA kernels from macOS. Device code goes through a real NVIDIA `nvcc` over SSH or in a container; host code is compiled locally against CUDA headers staged with `macnv runtime install cuda-headers`:
+
+```sh
+macnv nvcc -cubin -o kernel.cubin kernel.cu   # target resolved from the live macnvd
+macnv nvcc -c -o kernel.o kernel.cu           # split host+device Mach-O object
+macnv exec cuda -- ./your-cuda-app
+```
+
+Details: [docs/SDK.md](docs/SDK.md).
+
+## Opt-in app recipes
+
+Recipes build third-party applications against the installed SDK only. They are never built by `make` or `./install.sh`, keep their source checkouts under `~/.cache/macnv/src/<app>`, and install into `<prefix>/apps/<app>/`, so removing one leaves the SDK untouched.
+
+| Recipe | Upstream | Runs on |
+| --- | --- | --- |
+| `llama` | `llama.cpp` (pinned) | CUDA on the NVIDIA GPU, or NVIDIA + Apple GPU layer split in one process |
+| `sd` | `stable-diffusion.cpp` (pinned) | CUDA on the NVIDIA GPU |
+
+```sh
+macnv app install llama
+macnv app bench llama -m model.gguf
+macnv app serve llama -m model.gguf
+macnv app list
+macnv app remove llama
+```
+
+Details: [docs/RECIPES.md](docs/RECIPES.md).
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Daemon, Wire v3, request path, memory model, device selection |
+| [docs/CLI.md](docs/CLI.md) | `macnv`, `macnvd`, `macnv-stat`, `macnv-nvcc` reference |
+| [docs/SDK.md](docs/SDK.md) | Prefix layout, `pkg-config`, CMake, CUDA APIs, Metal fabric, discovery |
+| [docs/HARDWARE.md](docs/HARDWARE.md) | Supported GPUs, firmware, Thunderbolt notes, `TinyGPU.app`, power and safety |
+| [docs/RECIPES.md](docs/RECIPES.md) | `llama` and `sd` recipe contracts |
+| [docs/adr/](docs/adr/) | Architectural Decision Records (Wire v3 slab bundles, device selection, recipe isolation) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) | Project policies, governance, and history |
+
+## Build and test
+
+```sh
+make -j"$(sysctl -n hw.ncpu)" all macnv   # daemon, probe, stat, CUDA libraries, Metal fabric, CLI
+make test-asan                             # offline ASan/UBSan unit tests
+bash tests/test_sdk_consumer.sh            # relocatable prefix, pkg-config, CMake consumers
+make test-macnv-install                    # installer, packaging, and release tooling
+make lint format-check fuzz
+make install-prefix PREFIX="$HOME/.local/macnv"
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the toolchain and the live RTX 3090 tests.
+
 ## License
 
-MIT License ([LICENSE](LICENSE)). See [LICENSES/THIRD_PARTY_LICENSES.md](LICENSES/THIRD_PARTY_LICENSES.md) for `Davinchy/macuda`, `tinygrad`, and external NVIDIA firmware notices.
+MIT License ([LICENSE](LICENSE)), including the vendored userspace driver in `src/tinynv/`. NVIDIA GSP firmware and CUDA Toolkit headers are fetched under their own terms and never bundled. See [LICENSES/THIRD_PARTY_LICENSES.md](LICENSES/THIRD_PARTY_LICENSES.md).

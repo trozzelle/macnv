@@ -1,0 +1,52 @@
+class Macnv < Formula
+  desc "Userspace NVIDIA GPU driver and relocatable CUDA SDK for Apple Silicon Macs over Thunderbolt"
+  homepage "https://github.com/@GITHUB_REPO@"
+  url "https://github.com/@GITHUB_REPO@/releases/download/v@VERSION@/macnv-@VERSION@-macos-arm64.tar.gz"
+  sha256 "@MACOS_ARM64_SHA256@"
+  version "@VERSION@"
+  # macnv and its vendored userspace driver (src/tinynv) are MIT-licensed. NVIDIA GSP
+  # firmware and CUDA Toolkit headers are never bundled; `macnv setup` fetches and
+  # SHA-256 verifies them. See share/macnv/licenses/.
+  license "MIT"
+
+  depends_on macos: :sequoia
+  depends_on arch: :arm64
+
+  def install
+    libexec.install Dir["*"]
+    bin.install_symlink libexec/"bin/macnv" => "macnv"
+    bin.install_symlink libexec/"bin/macnv-stat" => "macnv-stat"
+    bin.install_symlink libexec/"bin/macnv-nvcc" => "macnv-nvcc"
+
+    if (libexec/"lib/pkgconfig").directory?
+      (lib/"pkgconfig").mkpath
+      Dir[libexec/"lib/pkgconfig/macnv-*.pc"].each do |pc|
+        content = File.read(pc).sub(/^prefix=.*$/, "prefix=#{opt_libexec}")
+        (lib/"pkgconfig/#{File.basename(pc)}").write(content)
+      end
+    end
+
+    if (libexec/"lib/cmake/macnv/macnvConfig.cmake").exist?
+      (lib/"cmake/macnv").install_symlink libexec/"lib/cmake/macnv/macnvConfig.cmake"
+    end
+  end
+
+  def caveats
+    <<~EOS
+      Run the guided setup (installs TinyGPU.app, activates DriverKit, fetches NVIDIA GSP
+      firmware, and configures the background service):
+        macnv setup
+
+      Build against the CUDA SDK:
+        eval "$(macnv sdk env)"
+
+      Optional apps (llama.cpp, stable-diffusion.cpp) are opt-in:
+        macnv app install llama
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/macnv version")
+    assert_predicate libexec/"lib/pkgconfig/macnv-cuda.pc", :exist?
+  end
+end

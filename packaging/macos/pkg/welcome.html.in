@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    margin: 12px 16px;
+  }
+  h1 { font-size: 17px; margin: 0 0 10px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  ul { padding-left: 20px; }
+</style>
+</head>
+<body>
+  <h1>macnv @VERSION@</h1>
+  <p>This installer installs <strong>macnv</strong>, a userspace NVIDIA GPU driver daemon, CLI, and relocatable CUDA SDK for Apple Silicon Macs over Thunderbolt.</p>
+  <p><strong>What will be installed:</strong></p>
+  <ul>
+    <li><code>/opt/macnv</code> &mdash; <code>macnv</code> CLI, <code>macnvd</code> daemon, <code>macnv-stat</code>, <code>macnv-nvcc</code>, the CUDA Driver API (<code>libcuda</code>), CUDA Runtime (<code>libcudart</code>), cuBLAS (<code>libcublas</code>), the zero-copy Metal fabric (<code>libmacnv_metal</code>), prebuilt device kernels, and SDK headers/pkg-config/CMake files.</li>
+    <li><code>/etc/paths.d/macnv</code> &mdash; adds <code>/opt/macnv/bin</code> to <code>PATH</code> in new terminal windows.</li>
+  </ul>
+  <p>NVIDIA GSP firmware is not included in this package. <code>macnv setup</code> downloads it from upstream <code>linux-firmware</code> and verifies its SHA-256 digests.</p>
+  <p><strong>Requirements:</strong> Apple Silicon Mac (<code>arm64</code>), macOS 15.0 or newer, with System Integrity Protection (SIP) enabled.</p>
+</body>
+</html>

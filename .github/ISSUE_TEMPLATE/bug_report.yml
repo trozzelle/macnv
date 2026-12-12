@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug in macnv (macnvd, CLI, CUDA Driver/Runtime/cuBLAS SDK, macnv-nvcc, Metal fabric, or recipes)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use **GitHub Security Advisories** instead of a public issue (see `SECURITY.md`).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, flags, recipe, and environment variables used.
+      placeholder: |
+        1. macnv daemon
+        2. macnv exec cuda -- ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version & Mac model
+      placeholder: "e.g., macOS 15.4, Mac Studio M4 Max (64 GB)"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: NVIDIA GPU model, PCI ID, and Thunderbolt enclosure
+      placeholder: "e.g., NVIDIA GeForce RTX 3090 (10de:2204, sm_86) in TB4 enclosure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `macnv doctor --json` and relevant logs
+      description: Paste `macnv doctor --json` output and any daemon/runtime logs (redact any private paths or tokens).
+      render: json
+    validations:
+      required: false

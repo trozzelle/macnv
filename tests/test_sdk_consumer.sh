@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/test_sdk_consumer.sh — Verify relocatable prefix, pkg-config, CMake, Python discovery, and Mach-O headerpad.
+# tests/test_sdk_consumer.sh — Verify relocatable prefix, staged macnv CLI, pkg-config, CMake, Python discovery, and Mach-O headerpad.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -11,6 +11,40 @@ PREFIX_B="$TMP/relocated-prefix-b"
 
 make -C "$ROOT" install-prefix PREFIX="$PREFIX_A" >/dev/null
 mv "$PREFIX_A" "$PREFIX_B"
+PREFIX_B_REAL="$(cd "$PREFIX_B" && pwd -P)"
+
+# 0. Staged macnv CLI resolves the relocated prefix from its own location
+MACNV_B=(env -u MACNV_HOME MACNV_SOCKET="$TMP/offline.sock" "$PREFIX_B/bin/macnv")
+STAGED_VERSION="$(cat "$PREFIX_B/share/macnv/VERSION")"
+"${MACNV_B[@]}" --version | grep -qF "macnv $STAGED_VERSION" || { echo "FAIL: bin/macnv --version" >&2; exit 1; }
+[[ "$("${MACNV_B[@]}" sdk prefix)" == "$PREFIX_B_REAL" ]] || { echo "FAIL: bin/macnv sdk prefix" >&2; exit 1; }
+python3 - "$PREFIX_B_REAL" "$STAGED_VERSION" "$("${MACNV_B[@]}" sdk info --json)" "$("${MACNV_B[@]}" app list --json)" <<'PYEOF'
+import json, sys
+prefix, version, info_raw, apps_raw = sys.argv[1:5]
+info = json.loads(info_raw)
+assert info["prefix"] == prefix, info
+assert info["version"] == version, info
+assert info["layout"] == "installed", info
+assert info["nvcc"] == prefix + "/bin/macnv-nvcc", info
+assert info["libs"]["cudart"] == prefix + "/lib/libcudart.dylib", info
+assert info["daemon"]["online"] is False, info
+assert info["cuda_sysroot"] is None, info
+apps = json.loads(apps_raw)
+assert apps["prefix"] == prefix, apps
+names = {a["name"]: a for a in apps["apps"]}
+assert set(names) == {"llama", "sd"}, apps
+for name, app in names.items():
+    assert app["installed"] is False, app
+    assert app["recipe_dir"] == f"{prefix}/libexec/macnv/recipes/{name}", app
+PYEOF
+for exe in libexec/macnv/macnvd libexec/macnv/macnv-probe libexec/macnv/macnv-fetch-firmware \
+  libexec/macnv/recipes/llama/install.sh libexec/macnv/recipes/sd/run.sh; do
+  [[ -x "$PREFIX_B/$exe" ]] || { echo "FAIL: missing staged $exe" >&2; exit 1; }
+done
+if find "$PREFIX_B" \( -path '*/share/macnv/firmware*' -o -path '*/share/macnv/cuda-sysroot*' \) -print | grep -q .; then
+  echo "FAIL: staged prefix bundles NVIDIA firmware or CUDA headers" >&2
+  exit 1
+fi
 
 # 1. Python discovery against relocated prefix
 PY_JSON="$(MACNV_HOME="$PREFIX_B" python3 "$PREFIX_B/share/macnv/python/macnv_discover.py" --json)"

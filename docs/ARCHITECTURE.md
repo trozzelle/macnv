@@ -1,0 +1,99 @@
+# Architecture
+
+macnv is a userspace NVIDIA GPU driver stack and relocatable CUDA SDK for Apple Silicon. It keeps System Integrity Protection enabled by never loading kernel code of its own: PCIe access goes through the stock, Apple-signed `TinyGPU.app` DriverKit extension, and everything above it runs as ordinary user processes. Every line of macnv, including the vendored driver core, is MIT-licensed; there is no GPL kernel code anywhere in the stack.
+
+Terminology follows [CONTEXT.md](../CONTEXT.md).
+
+## Components
+
+| Component | Role |
+| --- | --- |
+| `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) | Stock Apple-signed PCIDriverKit host (`TeamIdentifier=9YG3G8543N`). Maps BARs, provides DMA-able system memory, config-space access, and reset over a local socket. Never modified or re-signed. |
+| `macnvd` | Persistent daemon. Owns the selected NVIDIA GPU, boots NVIDIA GSP-RM firmware through the vendored driver core, and serves CUDA clients over Wire v3 on a Unix socket. |
+| `src/tinynv/` (`libtinynv`) | Vendored MIT-licensed C userspace NVIDIA driver (GSP boot, RPC, MMU, QMD compute submission, copy engines) derived from `Davinchy/macuda` and `tinygrad`. Linked only into `macnvd` and `macnv-probe`. |
+| `macnv-probe` | One-shot bring-up diagnostic: opens the GPU through the same host layer and reports probe and boot readiness. |
+| `libmacnv_wire` | Wire v3 client transport: framing, `SCM_RIGHTS` slab bundles, `NOREPLY` pipelining, telemetry and power helpers. |
+| `libcuda` | CUDA Driver API (`cu*`) over `libmacnv_wire`: contexts, device memory, modules (`.cubin`), launches, streams, events with hardware GPU timestamps, CUDA Graphs, and pinned DART slab host memory. |
+| `libcudart` | CUDA Runtime API (`cuda*`) over `libcuda`: fat-binary/ELF64 extraction and kernel registration, streams, events, graphs, `cudaHostAlloc`, and `cudaMemcpy2D*` through a staged `copy2d.sm_<XY>.cubin`. |
+| `libcublas` | cuBLAS v2 over `libcuda`: FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, using a staged `gemm.sm_<XY>.cubin`. |
+| `libmacnv_metal` | Zero-copy bridge between Apple Silicon Metal buffers and NVIDIA-visible pinned host memory, with an N-slot single-producer/single-consumer cross-GPU handoff ring. |
+| `macnv`, `macnv-stat`, `macnv-nvcc` | Unified CLI, telemetry client, and CUDA compiler driver (`.cu` to `.cubin` or split host+device `.o`). |
+
+## Request path
+
+```text
+ client process ──(Wire v3, Unix socket 0600)──▶ macnvd ──(TinyGPU socket)──▶ TinyGPU.app ──▶ PCIe / Thunderbolt
+        ▲                                          │
+        └──────── MAP_SHARED DART slabs (SCM_RIGHTS) ◀──────────┘
+```
+
+`libcuda`, `libcudart`, `libcublas`, `libmacnv_metal`, `macnv-stat`, and `macnv` never link `src/tinynv/`. They reach the GPU only through `macnvd`, so many processes share one warm, already-booted GPU.
+
+Inside the daemon:
+
+- **`macnvd_server`:** the `poll()` loop, socket setup, peer checks, and signal-driven shutdown.
+- **`macnvd_cuda`:** Wire v3 dispatch, per-client resource tables, `NOREPLY` error latching, and disconnect teardown. It drives the GPU only through an injectable `struct macnvd_ops` table, so the whole protocol layer runs offline under ASan/UBSan against a mock.
+- **`macnvd_tinynv`:** the production `macnvd_ops` backend over `libtinynv`.
+- **`macnvd_power`:** the power manager behind an injectable hardware-ops table, with `power.json` persistence.
+
+## Wire v3
+
+Framed little-endian binary RPC over `AF_UNIX` `SOCK_STREAM` with magic `0x4D434E56` (`"MCNV"`) and version `3`. Design rationale: [ADR 0001](adr/0001-uniform-slab-bundle-wire-v3.md).
+
+- Every message starts with one fixed 24-byte header `sendmsg()`; file descriptors (`SCM_RIGHTS`) are attached only to that header.
+- When a reply carries slabs (`MACNV_FLAG_HAS_SLAB_FDS`), its payload begins with a uniform Slab Bundle prefix: a bundle header, one descriptor per attached file descriptor, then the operation payload.
+- Status codes are `0` or a negative canonical Linux `asm-generic` errno magnitude (`-MACNV_LX_*`), so clients decode errors identically on every host.
+- Payloads are capped at 20 MiB, at most 16 slabs travel per message, each copy chunk and module image is at most 16 MiB, and one pinned allocation is at most 256 MiB.
+- **Operation ranges:** `0x000` ping (`0x001`–`0x00F` reserved for a future DRM/NVK path), `0x010`–`0x012` telemetry and power, `0x100`–`0x11A` CUDA compute, `0x200`–`0x202` shared-memory slabs.
+- **`NOREPLY` pipelining:** requests flagged `MACNV_FLAG_NOREPLY` get no reply; `libcuda` sends kernel launches this way. A failed `NOREPLY` request latches its error on the client, and the next synchronizing request reports it (first error wins). Slab operations refuse `NOREPLY`.
+- **Telemetry:** `struct macnv_telemetry_resp` is a fixed 344-byte layout carrying PCI IDs, compute capability, SM count, the live `sm_arch` string (for example `sm_86`), chip and marketing names, sensor validity bits, temperatures, power, clocks, utilization, VRAM, slab-pool usage, client count, and uptime. `macnv-stat --sm-arch` and `macnv-nvcc` use it to choose the device ISA.
+
+The authoritative definition is `include/macnv/wire.h` in the installed prefix.
+
+## Memory model
+
+- **16 KiB pages.** Apple Silicon VM and DART granularity; every shared mapping is 16 KiB aligned.
+- **Two DMA pools.** Stock `TinyGPU.app` keeps at most 128 DMA mappings per session and never unmaps one before the session ends. `macnvd` therefore suballocates all host DMA memory from persistent `MAP_SHARED` slab pools mapped once:
+  - a **daemon-private pool** (`2` to `8` × 64 MiB) for GSP queues, boot memory, sensors, and copy staging, whose descriptors never leave the daemon;
+  - a **client-exportable pool** for pinned host memory (`--slabs`, default `2`; `--max-slabs`, default `8`; `--slab-mib`, default `64`), so client exhaustion can never starve driver DMA.
+- **Whole-slab ownership.** A client slab serves exactly one client process at a time; two clients never share an exported descriptor. Each allocation is mapped into the GPU's MMU, so `cuMemHostGetDevicePointer_v2` and `cudaHostGetDevicePointer` return a real GPU virtual address with no staging copy.
+- **Per-process quota.** `--max-slabs-per-client` (default `max(1, max-slabs / 2)`) caps the slabs one client process holds across all its connections, including slabs still retained for it.
+- **Process-lifetime retention.** A slab whose descriptor reached a client stays retained for that client's process until the process exits, even after its connection closes, because the process may still have the slab mapped. `macnvd` watches the process with a `kqueue` `EVFILT_PROC` / `NOTE_EXIT` watch, then zeroes the slab before any other client can get it. If the watch cannot be armed for any reason other than `ESRCH`, `macnvd` polls the process instead and never releases its slabs while it is alive. A reply that carried a descriptor but failed part-way is treated as delivered.
+- **Client-side fail-closed mappings.** `libcuda` maps each received slab `VM_INHERIT_NONE`, so a `fork()`ed child never inherits pinned memory. When it loses its daemon connection, it replaces every slab mapping in place with an inaccessible `PROT_NONE` reservation and forgets slab-backed allocations, so stale pointers fault instead of touching memory that may later belong to someone else.
+- **Pageable fallback.** When pinned memory is unavailable, plain `cuMemHostAlloc` falls back to pageable memory; `CU_MEMHOSTALLOC_DEVICEMAP` requests fail with `CUDA_ERROR_OUT_OF_MEMORY`.
+- **Zero-copy to Metal.** `libmacnv_metal` wraps a 16 KiB-aligned slab slice with `newBufferWithBytesNoCopy:`, so the Apple GPU and the NVIDIA GPU see the same physical pages without a staging copy. The ring publishes with an ARM64 outer-shareable store barrier (`dmb oshst`) and acquires with the matching load barrier (`dmb oshld`).
+
+The accepted residual limit: a same-user process that forwards a received slab descriptor to a third process out of band lets that third process keep the slab mapped after the original client exits. `macnvd` only tracks the process it delivered the descriptor to.
+
+## Device selection
+
+Before any reset or BAR mapping, `macnvd` probes every device that `TinyGPU.app` exposes using read-only `CMD_PROBE` and `CMD_CFG_READ` requests and selects an NVIDIA (`0x10de`) display or compute device (PCI base class `0x03`). Non-NVIDIA devices, such as an AMD GPU managed by another driver on the same Mac, are never reset or mapped. Design rationale: [ADR 0002](adr/0002-nvidia-safe-multi-device-selection.md).
+
+| Selector | Meaning |
+| --- | --- |
+| `auto` (default) | first NVIDIA display/compute device |
+| `index:N` | `TinyGPU` device index `N` (`0`–`15`), still required to be an NVIDIA display/compute device |
+| `pci:10de:XXXX` | first NVIDIA display/compute device with that PCI device ID, for example `pci:10de:2204` |
+
+Set it with `macnvd --device` or `MACNV_DEVICE`. If no NVIDIA device matches, `macnvd` exits without touching any hardware.
+
+## Process and security model
+
+- **Single GPU owner.** `macnvd` takes an exclusive `flock` on `$MACNV_LOCK_PATH` (`--lock-path`), else `~/.cache/macnv/macnvd.lock`, else `/tmp/macnvd-<uid>.lock`, before it contacts `TinyGPU.app` or boots the GPU. Missing parent directories are created `0700`. The lock is opened `O_CLOEXEC | O_NOFOLLOW` and must be a regular, single-link file owned by the caller.
+- **Same-user clients only.** The listen socket (`/tmp/macnvd.sock`, override `MACNV_SOCKET` or `--socket`) is created `0600`; an existing path is replaced only if it is a socket. Every accepted connection's peer UID is checked with `getpeereid()`, and the peer PID is recorded for slab retention. Concurrent clients are capped at 128. On shared Macs, put the socket in a private directory.
+- **Per-client isolation.** Device pointers, modules, kernels, streams, events, graphs, and slab allocations are tracked per client behind opaque IDs; raw daemon pointers never cross the wire. When a client disconnects, cleanly or by crash, `macnvd` drains its work and destroys everything it owned in reverse dependency order.
+- **Clean restarts.** `SIGINT` and `SIGTERM` wake the `poll()` loop through a self-pipe; `macnvd` drains clients and unloads GSP-RM before exiting, so restarting it is safe. Killing the `TinyGPU.app` DriverKit process is not.
+
+## Bring-up and teardown
+
+`macnvd` acquires the GPU lock, resolves and SHA-256 verifies the GSP firmware, connects to the `TinyGPU.app` server socket (`--tinygpu-socket`, else `$TINYNV_SOCKET`, else `$TMPDIR/tinygpu.sock`, else `/tmp/tinygpu.sock`), selects the NVIDIA device read-only, creates both slab pools, boots the GPU (VBIOS falcon boot on Ampere and Ada, FSP chain of trust on Blackwell, then GSP-RM), starts the power manager, and begins accepting clients. Teardown runs in reverse order.
+
+Firmware is never linked into any binary or committed to the repository. `macnvd` resolves the firmware root (a directory containing `nvidia/<chip>/gsp/*.bin`) from `--firmware-dir`, then `MACNV_FW_DIR`, then the user data directory (`$XDG_DATA_HOME/macnv/firmware`, default `~/.local/share/macnv/firmware`), and finally relative to its own executable (`<prefix>/share/macnv/firmware` when installed). An explicit directory that is invalid is an error; it does not fall through. See [HARDWARE.md](HARDWARE.md#firmware).
+
+## Power
+
+`macnvd_power` owns the power limit and fan PWM behind an injectable hardware-ops table. Settings persist atomically to `power.json` (`$MACNV_POWER_CONFIG`, else `$XDG_CONFIG_HOME/macnv/power.json`, else `~/.config/macnv/power.json`) and are replayed at startup with the precedence `--power-limit`, then `power.json`, then the boot default. When GSP-RM exposes no writable power-limit RPC, as on the RTX 3090 with GSP-RM `570.144`, the manager degrades to read-only telemetry: `POWER_GET` reports the enforced limit and leaves the default, minimum, and maximum bounds at `0` (unknown), and `POWER_SET` answers `EOPNOTSUPP`. `--no-power-control` makes the manager telemetry-only on any GPU.
+
+## Licensing boundary
+
+All macnv source, including vendored `src/tinynv/` and the device kernels under `src/kernels/`, is MIT-licensed. NVIDIA GSP firmware is fetched externally under its own redistribution terms and verified by SHA-256; NVIDIA CUDA Toolkit headers are staged locally by `macnv-fetch-cuda-headers` and never committed. See [LICENSE](../LICENSE) and [LICENSES/THIRD_PARTY_LICENSES.md](../LICENSES/THIRD_PARTY_LICENSES.md).

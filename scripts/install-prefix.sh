@@ -1,19 +1,153 @@
 #!/usr/bin/env bash
-# scripts/install-prefix.sh — Stage a relocatable macnv SDK prefix.
+#
+# scripts/install-prefix.sh — build and stage macnv into a relocatable SDK prefix or a
+# release archive, generate relocatable pkg-config and CMake metadata, and verify every
+# staged Mach-O load path. NVIDIA GSP firmware and CUDA Toolkit headers are never staged.
+
 set -euo pipefail
 
-PREFIX="${1:-${PREFIX:-$HOME/.local/macnv}}"
-VERSION="${VERSION:-0.1.0-dev}"
-BUILD_DIR="${BUILD_DIR:-build}"
-REGISTER_SDK="${MACNV_REGISTER_SDK:-0}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD_DIR="$ROOT/build"
 
-UNAME_S="$(uname -s)"
-if [[ "$UNAME_S" == "Darwin" ]]; then
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-15.0}"
+
+PREFIX="${MACNV_HOME:-$HOME/.local/macnv}"
+PREFIX_SET=0
+BIN_DIR="$HOME/.local/bin"
+CREATE_SYMLINK=1
+STAGE_EXISTING=0
+REGISTER=0
+DIST_DIR=""
+VERSION="${VERSION:-0.1.0-dev}"
+
+usage() {
+  cat <<EOF
+Usage: $0 [options] [PREFIX]
+
+Builds macnv (unless --stage-existing) and stages it into a relocatable prefix:
+bin/ (macnv, macnv-stat, macnv-nvcc, macnv-fetch-cuda-headers), libexec/macnv/
+(macnvd, macnv-probe, macnv-fetch-firmware, opt-in recipes), lib/ (dylibs,
+pkg-config, CMake), include/macnv/, and share/macnv/.
+
+Options:
+  --prefix DIR        Installation prefix (default: \$MACNV_HOME or ~/.local/macnv);
+                      a positional PREFIX is accepted for compatibility
+  --bin-dir DIR       Directory for the 'macnv' symlink (default: ~/.local/bin)
+  --no-symlink        Do not create <bin-dir>/macnv
+  --no-deps           Accepted for installer compatibility (this script installs no dependencies)
+  --stage-existing    Stage already-built artifacts from build/ without rebuilding
+  --version VER       Version string (default: \$VERSION or 0.1.0-dev)
+  --dist-dir DIR      Stage into a clean macnv-<VER>-macos-arm64 tree and write
+                      DIR/macnv-<VER>-macos-arm64.tar.gz, its .sha256, and SHA256SUMS
+  --register          Run '<prefix>/bin/macnv sdk register' (~/.config/macnv/sdk.json)
+  --no-register       Do not register the prefix for SDK discovery (default)
+  -h, --help          Show this help
+EOF
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+die() {
+  printf 'install-prefix: error: %s\n' "$*" >&2
+  exit 1
+}
+require_arg() { [[ "$2" -ge 2 ]] || die "$1 requires a value"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix)
+      require_arg "$1" $#
+      PREFIX="$2"
+      PREFIX_SET=1
+      shift 2
+      ;;
+    --bin-dir)
+      require_arg "$1" $#
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    --no-symlink) CREATE_SYMLINK=0; shift ;;
+    --no-deps) shift ;;
+    --stage-existing) STAGE_EXISTING=1; shift ;;
+    --version)
+      require_arg "$1" $#
+      VERSION="$2"
+      shift 2
+      ;;
+    --dist-dir)
+      require_arg "$1" $#
+      DIST_DIR="$2"
+      shift 2
+      ;;
+    --register) REGISTER=1; shift ;;
+    --no-register) REGISTER=0; shift ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*) die "unknown option: $1" ;;
+    *)
+      ((PREFIX_SET == 0)) || die "unexpected argument: $1"
+      PREFIX="$1"
+      PREFIX_SET=1
+      shift
+      ;;
+  esac
+done
+
+VERSION="${VERSION#v}"
+[[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || die "invalid version '$VERSION' (allowed characters: 0-9A-Za-z._+-)"
+[[ -n "$PREFIX" ]] || die "empty prefix"
+case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+while [[ "$PREFIX" == */ && "$PREFIX" != "/" ]]; do PREFIX="${PREFIX%/}"; done
+[[ "$PREFIX" != "/" ]] || die "refusing to stage into /"
+if [[ -e "$PREFIX/.git" || -L "$PREFIX/.git" || ( -e "$PREFIX/Makefile" && -e "$PREFIX/src/macnvd.c" ) ]]; then
+  die "refusing to stage into source checkout '$PREFIX' (unset MACNV_HOME or pass --prefix ~/.local/macnv)"
+fi
+case "$BIN_DIR" in /*) ;; *) BIN_DIR="$PWD/$BIN_DIR" ;; esac
+BIN_DIR="${BIN_DIR%/}"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
   DYLIB_EXT="dylib"
 else
   DYLIB_EXT="so"
 fi
 
+DIST_TMP=""
+cleanup() {
+  if [[ -n "$DIST_TMP" && -d "$DIST_TMP" ]]; then
+    rm -rf "$DIST_TMP"
+  fi
+}
+trap cleanup EXIT
+
+RELEASE_NAME="macnv-${VERSION}-macos-arm64"
+if [[ -n "$DIST_DIR" ]]; then
+  case "$DIST_DIR" in /*) ;; *) DIST_DIR="$PWD/$DIST_DIR" ;; esac
+  DIST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/macnv-dist.XXXXXX")"
+  PREFIX="$DIST_TMP/$RELEASE_NAME"
+  CREATE_SYMLINK=0
+  REGISTER=0
+fi
+
+# ---------------------------------------------------------------------------
+# Build (unless --stage-existing)
+# ---------------------------------------------------------------------------
+if ((STAGE_EXISTING == 0)); then
+  step "Building macnv ${VERSION}"
+  NCPU="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+  make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" all macnv
+fi
+
+for required in macnv macnvd macnv-probe macnv-stat "libmacnv_wire.$DYLIB_EXT" "libcuda.$DYLIB_EXT" \
+  "libcudart.$DYLIB_EXT" "libcublas.$DYLIB_EXT"; do
+  [[ -f "$BUILD_DIR/$required" ]] || die "missing build/$required (run: make all macnv)"
+done
+
+# ---------------------------------------------------------------------------
+# Stage
+# ---------------------------------------------------------------------------
+step "Staging macnv ${VERSION} into ${PREFIX}"
 mkdir -p \
   "$PREFIX/bin" \
   "$PREFIX/libexec/macnv" \
@@ -24,201 +158,153 @@ mkdir -p \
   "$PREFIX/share/macnv/kernels" \
   "$PREFIX/share/macnv/licenses"
 
-# Binaries & scripts
-[[ -f "$BUILD_DIR/macnvd" ]] && install -m 0755 "$BUILD_DIR/macnvd" "$PREFIX/libexec/macnv/macnvd"
-[[ -f "$BUILD_DIR/macnv-probe" ]] && install -m 0755 "$BUILD_DIR/macnv-probe" "$PREFIX/libexec/macnv/macnv-probe"
-[[ -f "$BUILD_DIR/macnv-stat" ]] && install -m 0755 "$BUILD_DIR/macnv-stat" "$PREFIX/bin/macnv-stat"
-[[ -f "scripts/macnv-nvcc.sh" ]] && install -m 0755 "scripts/macnv-nvcc.sh" "$PREFIX/bin/macnv-nvcc"
-[[ -f "scripts/fetch-cuda-headers.sh" ]] && install -m 0755 "scripts/fetch-cuda-headers.sh" "$PREFIX/bin/macnv-fetch-cuda-headers"
+stage_exec() { install -m 0755 "$1" "$PREFIX/$2"; }
+stage_file() { install -m 0644 "$1" "$PREFIX/$2"; }
+
+# Executables and helper scripts
+stage_exec "$BUILD_DIR/macnv" "bin/macnv"
+stage_exec "$BUILD_DIR/macnv-stat" "bin/macnv-stat"
+stage_exec "$ROOT/scripts/macnv-nvcc.sh" "bin/macnv-nvcc"
+stage_exec "$ROOT/scripts/fetch-cuda-headers.sh" "bin/macnv-fetch-cuda-headers"
+stage_exec "$BUILD_DIR/macnvd" "libexec/macnv/macnvd"
+stage_exec "$BUILD_DIR/macnv-probe" "libexec/macnv/macnv-probe"
+stage_exec "$ROOT/scripts/fetch-firmware.sh" "libexec/macnv/macnv-fetch-firmware"
+
+# Opt-in app recipes (never built by the core; replaced wholesale to drop stale files)
+rm -rf "$PREFIX/libexec/macnv/recipes"
+for recipe_dir in "$ROOT/recipes"/*/; do
+  [[ -d "$recipe_dir" ]] || continue
+  name="$(basename "$recipe_dir")"
+  mkdir -p "$PREFIX/libexec/macnv/recipes/$name"
+  for f in "$recipe_dir"*; do
+    [[ -f "$f" ]] || continue
+    if [[ "$f" == *.sh ]]; then
+      stage_exec "$f" "libexec/macnv/recipes/$name/$(basename "$f")"
+    else
+      stage_file "$f" "libexec/macnv/recipes/$name/$(basename "$f")"
+    fi
+  done
+done
+
 # Libraries
 for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
   if [[ -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
-    install -m 0755 "$BUILD_DIR/${lib}.${DYLIB_EXT}" "$PREFIX/lib/${lib}.${DYLIB_EXT}"
+    stage_exec "$BUILD_DIR/${lib}.${DYLIB_EXT}" "lib/${lib}.${DYLIB_EXT}"
   fi
 done
 
-# Public headers
-for hdr in include/macnv/*.h; do
-  [[ -f "$hdr" ]] && install -m 0644 "$hdr" "$PREFIX/include/macnv/$(basename "$hdr")"
+# Public headers, prebuilt device kernels, Python discovery
+for hdr in "$ROOT"/include/macnv/*.h; do
+  stage_file "$hdr" "include/macnv/$(basename "$hdr")"
 done
-
-# Prebuilt device kernels
-for cubin in share/macnv/kernels/*.cubin; do
-  [[ -f "$cubin" ]] && install -m 0644 "$cubin" "$PREFIX/share/macnv/kernels/$(basename "$cubin")"
+for cubin in "$ROOT"/share/macnv/kernels/*.cubin; do
+  [[ -f "$cubin" ]] && stage_file "$cubin" "share/macnv/kernels/$(basename "$cubin")"
 done
+stage_exec "$ROOT/share/macnv/python/macnv_discover.py" "share/macnv/python/macnv_discover.py"
 
-# Python discovery, licenses, VERSION
-install -m 0755 "share/macnv/python/macnv_discover.py" "$PREFIX/share/macnv/python/macnv_discover.py"
-install -m 0644 "LICENSE" "$PREFIX/share/macnv/licenses/LICENSE"
-install -m 0644 "LICENSES/THIRD_PARTY_LICENSES.md" "$PREFIX/share/macnv/licenses/THIRD_PARTY_LICENSES.md"
-printf '%s\n' "$VERSION" > "$PREFIX/share/macnv/VERSION"
-# Relocatable pkg-config modules
-cat > "$PREFIX/lib/pkgconfig/macnv-wire.pc" <<EOF
-prefix=\${pcfiledir}/../..
-exec_prefix=\${prefix}
-libdir=\${exec_prefix}/lib
-includedir=\${prefix}/include
+# Licenses and VERSION
+stage_file "$ROOT/LICENSE" "share/macnv/licenses/LICENSE"
+stage_file "$ROOT/LICENSES/THIRD_PARTY_LICENSES.md" "share/macnv/licenses/THIRD_PARTY_LICENSES.md"
+printf '%s\n' "$VERSION" >"$PREFIX/share/macnv/VERSION"
 
-Name: macnv-wire
-Description: macnv Wire v3 daemon client transport
-Version: $VERSION
-Cflags: -I\${includedir}
-Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lmacnv_wire
-EOF
-
-cat > "$PREFIX/lib/pkgconfig/macnv-cuda.pc" <<EOF
-prefix=\${pcfiledir}/../..
-exec_prefix=\${prefix}
-libdir=\${exec_prefix}/lib
-includedir=\${prefix}/include
-
-Name: macnv-cuda
-Description: macnv CUDA Driver API over macnvd
-Version: $VERSION
-Requires.private: macnv-wire
-Cflags: -I\${includedir}
-Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcuda
-EOF
-
-cat > "$PREFIX/lib/pkgconfig/macnv-cudart.pc" <<EOF
-prefix=\${pcfiledir}/../..
-exec_prefix=\${prefix}
-libdir=\${exec_prefix}/lib
-includedir=\${prefix}/include
-
-Name: macnv-cudart
-Description: macnv CUDA Runtime API over libcuda
-Version: $VERSION
-Requires.private: macnv-cuda
-Cflags: -I\${includedir}
-Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcudart
-EOF
-
-cat > "$PREFIX/lib/pkgconfig/macnv-cublas.pc" <<EOF
-prefix=\${pcfiledir}/../..
-exec_prefix=\${prefix}
-libdir=\${exec_prefix}/lib
-includedir=\${prefix}/include
-
-Name: macnv-cublas
-Description: macnv cuBLAS v2 API over libcuda
-Version: $VERSION
-Requires.private: macnv-cuda
-Cflags: -I\${includedir}
-Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lcublas
-EOF
-
-if [[ -f "$PREFIX/lib/libmacnv_metal.${DYLIB_EXT}" ]]; then
-  cat > "$PREFIX/lib/pkgconfig/macnv-metal.pc" <<EOF
-prefix=\${pcfiledir}/../..
-exec_prefix=\${prefix}
-libdir=\${exec_prefix}/lib
-includedir=\${prefix}/include
-
-Name: macnv-metal
-Description: macnv zero-copy Apple Silicon Metal and cross-GPU ring fabric
-Version: $VERSION
-Cflags: -I\${includedir}
-Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lmacnv_metal
-EOF
-fi
-
-# Relocatable CMake config (symlink-safe REALPATH resolution)
-cat > "$PREFIX/lib/cmake/macnv/macnvConfig.cmake" <<'EOF'
-get_filename_component(_macnv_cfg_file "${CMAKE_CURRENT_LIST_FILE}" REALPATH)
-get_filename_component(_macnv_cmake_dir "${_macnv_cfg_file}" DIRECTORY)
-get_filename_component(MACNV_PREFIX "${_macnv_cmake_dir}/../../.." ABSOLUTE)
-
-set(MACNV_VERSION "@VERSION@")
-set(MACNV_INCLUDE_DIR "${MACNV_PREFIX}/include")
-set(MACNV_LIB_DIR "${MACNV_PREFIX}/lib")
-set(MACNV_NVCC "${MACNV_PREFIX}/bin/macnv-nvcc")
-
-if(APPLE)
-  set(_macnv_ext "dylib")
-else()
-  set(_macnv_ext "so")
-endif()
-
-if(NOT TARGET macnv::wire AND EXISTS "${MACNV_LIB_DIR}/libmacnv_wire.${_macnv_ext}")
-  add_library(macnv::wire SHARED IMPORTED)
-  set_target_properties(macnv::wire PROPERTIES
-    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libmacnv_wire.${_macnv_ext}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
-  )
-endif()
-
-if(NOT TARGET macnv::cuda AND EXISTS "${MACNV_LIB_DIR}/libcuda.${_macnv_ext}")
-  add_library(macnv::cuda SHARED IMPORTED)
-  set_target_properties(macnv::cuda PROPERTIES
-    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcuda.${_macnv_ext}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
-  )
-  if(TARGET macnv::wire)
-    set_property(TARGET macnv::cuda APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::wire)
-  endif()
-endif()
-
-if(NOT TARGET macnv::cudart AND EXISTS "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}")
-  add_library(macnv::cudart SHARED IMPORTED)
-  set_target_properties(macnv::cudart PROPERTIES
-    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcudart.${_macnv_ext}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
-  )
-  if(TARGET macnv::cuda)
-    set_property(TARGET macnv::cudart APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
-  endif()
-endif()
-
-if(NOT TARGET macnv::cublas AND EXISTS "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}")
-  add_library(macnv::cublas SHARED IMPORTED)
-  set_target_properties(macnv::cublas PROPERTIES
-    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libcublas.${_macnv_ext}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
-  )
-  if(TARGET macnv::cuda)
-    set_property(TARGET macnv::cublas APPEND PROPERTY INTERFACE_LINK_LIBRARIES macnv::cuda)
-  endif()
-endif()
-
-if(NOT TARGET macnv::metal AND EXISTS "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}")
-  add_library(macnv::metal SHARED IMPORTED)
-  set_target_properties(macnv::metal PROPERTIES
-    IMPORTED_LOCATION "${MACNV_LIB_DIR}/libmacnv_metal.${_macnv_ext}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MACNV_INCLUDE_DIR}"
-  )
-endif()
-EOF
-sed -i.bak "s/@VERSION@/$VERSION/g" "$PREFIX/lib/cmake/macnv/macnvConfig.cmake"
-rm -f "$PREFIX/lib/cmake/macnv/macnvConfig.cmake.bak"
-
-if [[ "$REGISTER_SDK" == "1" ]]; then
-  CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/macnv"
-  mkdir -p "$CFG_DIR"
-  ABS_PREFIX="$(cd "$PREFIX" && pwd -P)"
-  METAL_LIB_JSON=""
-  if [[ -f "$PREFIX/lib/libmacnv_metal.${DYLIB_EXT}" ]]; then
-    METAL_LIB_JSON=",
-    \"metal\": \"$ABS_PREFIX/lib/libmacnv_metal.${DYLIB_EXT}\""
-  fi
-  cat > "$CFG_DIR/sdk.json.tmp.$$" <<EOF
-{
-  "schema_version": 1,
-  "version": "$VERSION",
-  "prefix": "$ABS_PREFIX",
-  "socket": "/tmp/macnvd.sock",
-  "nvcc": "$ABS_PREFIX/bin/macnv-nvcc",
-  "pkgconfig_dir": "$ABS_PREFIX/lib/pkgconfig",
-  "cmake_dir": "$ABS_PREFIX/lib/cmake/macnv",
-  "libs": {
-    "wire": "$ABS_PREFIX/lib/libmacnv_wire.${DYLIB_EXT}",
-    "cuda": "$ABS_PREFIX/lib/libcuda.${DYLIB_EXT}",
-    "cudart": "$ABS_PREFIX/lib/libcudart.${DYLIB_EXT}",
-    "cublas": "$ABS_PREFIX/lib/libcublas.${DYLIB_EXT}"${METAL_LIB_JSON}
-  }
+# ---------------------------------------------------------------------------
+# Relocatable pkg-config and CMake metadata
+# ---------------------------------------------------------------------------
+step "Generating relocatable pkg-config and CMake package metadata"
+# pkg-config expands ${pcfiledir}/${prefix}; they must stay literal here.
+# shellcheck disable=SC2016
+write_pc() {
+  local name="$1" desc="$2" requires="$3" lib="$4"
+  {
+    printf 'prefix=${pcfiledir}/../..\n'
+    printf 'exec_prefix=${prefix}\n'
+    printf 'libdir=${exec_prefix}/lib\n'
+    printf 'includedir=${prefix}/include\n\n'
+    printf 'Name: %s\n' "$name"
+    printf 'Description: %s\n' "$desc"
+    printf 'Version: %s\n' "$VERSION"
+    [[ -z "$requires" ]] || printf 'Requires.private: %s\n' "$requires"
+    printf 'Cflags: -I${includedir}\n'
+    printf 'Libs: -L${libdir} -Wl,-rpath,${libdir} -l%s\n' "$lib"
+  } >"$PREFIX/lib/pkgconfig/${name}.pc"
 }
-EOF
-  mv "$CFG_DIR/sdk.json.tmp.$$" "$CFG_DIR/sdk.json"
+write_pc macnv-wire "macnv Wire v3 daemon client transport" "" macnv_wire
+write_pc macnv-cuda "macnv CUDA Driver API over macnvd" macnv-wire cuda
+write_pc macnv-cudart "macnv CUDA Runtime API over libcuda" macnv-cuda cudart
+write_pc macnv-cublas "macnv cuBLAS v2 API over libcuda" macnv-cuda cublas
+if [[ -f "$PREFIX/lib/libmacnv_metal.${DYLIB_EXT}" ]]; then
+  write_pc macnv-metal "macnv zero-copy Apple Silicon Metal and cross-GPU ring fabric" "" macnv_metal
 fi
 
-echo "macnv SDK staged at $PREFIX"
+sed "s|@MACNV_VERSION@|${VERSION}|g" "$ROOT/packaging/cmake/macnvConfig.cmake.in" \
+  >"$PREFIX/lib/cmake/macnv/macnvConfig.cmake"
+if grep -qE '@[A-Z0-9_]+@' "$PREFIX/lib/cmake/macnv/macnvConfig.cmake"; then
+  die "unreplaced placeholder in macnvConfig.cmake"
+fi
+
+# ---------------------------------------------------------------------------
+# Verify: no bundled firmware or CUDA headers in release trees, relocatable Mach-O
+# ---------------------------------------------------------------------------
+if [[ -n "$DIST_TMP" ]]; then
+  leaks="$(find "$PREFIX" \( -path '*/nvidia/*/gsp/*' -o -path '*/share/macnv/firmware*' \
+    -o -path '*/share/macnv/cuda-sysroot*' -o -name '*-570.*.bin' \) -print)"
+  [[ -z "$leaks" ]] || die "release staging must not bundle NVIDIA firmware or CUDA headers: $leaks"
+fi
+
+version_le() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    if (x[1] + 0 != y[1] + 0) exit !(x[1] + 0 < y[1] + 0)
+    exit !(x[2] + 0 <= y[2] + 0)
+  }'
+}
+
+verify_macho() {
+  local f="$1" bad dep_lines rpaths minos
+  dep_lines="$(otool -L "$f" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//')"
+  bad="$(grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' <<<"$dep_lines" || true)"
+  [[ -z "$bad" ]] || die "non-relocatable load path in ${f#"$PREFIX"/}: $bad"
+  rpaths="$(otool -l "$f" | awk '/cmd LC_RPATH/ {r = 1; next} r && $1 == "path" {print $2; r = 0}')"
+  bad="$(grep -v -E '^(@loader_path|@executable_path)' <<<"$rpaths" || true)"
+  [[ -z "$bad" ]] || die "non-relocatable LC_RPATH in ${f#"$PREFIX"/}: $bad"
+  minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/ {b = 1} b && $1 == "minos" {print $2; exit}')"
+  if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then
+    die "${f#"$PREFIX"/} minos is '${minos:-unset}', above macOS $MACOS_MIN_VERSION"
+  fi
+}
+
+if [[ "$DYLIB_EXT" == "dylib" ]]; then
+  step "Verifying Mach-O load paths and deployment target (macOS ${MACOS_MIN_VERSION})"
+  while IFS= read -r -d '' f; do
+    file -b "$f" | grep -q 'Mach-O' || continue
+    verify_macho "$f"
+  done < <(find "$PREFIX/bin" "$PREFIX/libexec/macnv" "$PREFIX/lib" -maxdepth 1 -type f -print0)
+fi
+
+# ---------------------------------------------------------------------------
+# Symlink, discovery registration, release archive
+# ---------------------------------------------------------------------------
+if ((CREATE_SYMLINK)); then
+  mkdir -p "$BIN_DIR"
+  ln -sfn "$PREFIX/bin/macnv" "$BIN_DIR/macnv"
+  echo "Symlinked $BIN_DIR/macnv -> $PREFIX/bin/macnv"
+fi
+
+if ((REGISTER)); then
+  step "Registering SDK discovery (~/.config/macnv/sdk.json)"
+  env -u MACNV_HOME "$PREFIX/bin/macnv" sdk register
+fi
+
+if [[ -n "$DIST_DIR" ]]; then
+  mkdir -p "$DIST_DIR"
+  ARCHIVE="$DIST_DIR/${RELEASE_NAME}.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$DIST_TMP" "$RELEASE_NAME"
+  (
+    cd "$DIST_DIR"
+    shasum -a 256 "${RELEASE_NAME}.tar.gz" >"${RELEASE_NAME}.tar.gz.sha256"
+    cp "${RELEASE_NAME}.tar.gz.sha256" SHA256SUMS
+  )
+  step "Release archive ready: $ARCHIVE"
+else
+  step "Relocatable macnv SDK prefix ready: $PREFIX"
+fi
