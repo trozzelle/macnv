@@ -107,8 +107,9 @@ When `macnvd` is unreachable, `macnv status` reports the LaunchAgent state, whet
 | `--firmware-dir DIR` | External GSP firmware root (default `$MACNV_FW_DIR`, else the user data directory, else relative to the executable) |
 | `--tinygpu-socket PATH` | `TinyGPU.app` server socket (default `$TINYNV_SOCKET`, else `$TMPDIR/tinygpu.sock`, else `/tmp/tinygpu.sock`) |
 | `--lock-path PATH` | Single-GPU lockfile (default `$MACNV_LOCK_PATH`, else `~/.cache/macnv/macnvd.lock`) |
-| `--slabs N` | Pinned-memory slabs mapped at startup (default `2`, max `16`) |
-| `--max-slabs N` | Slab growth ceiling (default `8`, max `16`) |
+| `--gaming` | Gaming DART preset (also `MACNV_GAMING=1`): `4` initial and `12` maximum slabs of `128` MiB, so one client sees at most `1,536` MiB of DART-backed memory, below the `1,792` MiB safe ceiling. Explicit slab flags override it |
+| `--slabs N` | Pinned-memory slabs mapped at startup (default `2`, max `24`) |
+| `--max-slabs N` | Slab growth ceiling (default `8`, max `24`) |
 | `--max-slabs-per-client N` | Slabs one client process may hold across all its connections, including slabs still retained for it (default `max(1, max-slabs / 2)`) |
 | `--slab-mib N` | Slab size in MiB (default `64`, max `512`) |
 | `--power-limit WATTS` | Boot-time power limit override, 1–2000 W, not persisted (needs a writable limit) |
@@ -156,7 +157,7 @@ macnv service uninstall
 macnv logs [macnvd|llama-server|all] [-n N] [-f]          # ~/Library/Logs/macnv/
 ```
 
-`macnv service install` writes and bootstraps `com.macnv.macnvd` (`RunAtLoad`, `KeepAlive`) pointing at the prefix's `libexec/macnv/macnvd`, and bakes in `--socket`, `--device`, `--slabs`, `--max-slabs`, `--slab-mib`, `--power-limit`, `--allow-over-default`, and `--no-power-control`. With `--server llama` (implied by `--model PATH`) it also installs a `com.macnv.llama-server` agent that runs `<prefix>/apps/llama/bin/llama-server` from `macnv app install llama` (from a source checkout, the target prefix is `$MACNV_HOME`, else `~/.local/macnv`), configured by `--host` (default `127.0.0.1`), `--port` (default `18080`), or `--listen HOST:PORT` (`:PORT` stays on `127.0.0.1`; pass `0.0.0.0:PORT` to listen on every interface). A relative `--model` path is resolved against the current directory; `--no-server` installs only the daemon. Logs go to `~/Library/Logs/macnv/macnvd.log` and `llama-server.log`. The repository also contains `scripts/macnv-service.sh`, a source-tree helper that renders `packaging/macos/com.macnv.macnvd.plist.in`. Keep model files used by LaunchAgents on internal storage; headless agents cannot answer the macOS permission prompt for `/Volumes/*`.
+`macnv service install` writes and bootstraps `com.macnv.macnvd` (`RunAtLoad`, `KeepAlive`) pointing at the prefix's `libexec/macnv/macnvd`, and bakes in `--socket`, `--device`, `--slabs`, `--max-slabs`, `--slab-mib`, `--max-slabs-per-client`, `--gaming` (the gaming preset: `4`..`12` x `128` MiB = `1,536` MiB; only explicitly passed slab flags are written alongside it; slab counts go up to `24`), `--power-limit`, `--allow-over-default`, and `--no-power-control`. With `--server llama` (implied by `--model PATH`) it also installs a `com.macnv.llama-server` agent that runs `<prefix>/apps/llama/bin/llama-server` from `macnv app install llama` (from a source checkout, the target prefix is `$MACNV_HOME`, else `~/.local/macnv`), configured by `--host` (default `127.0.0.1`), `--port` (default `18080`), or `--listen HOST:PORT` (`:PORT` stays on `127.0.0.1`; pass `0.0.0.0:PORT` to listen on every interface). A relative `--model` path is resolved against the current directory; `--no-server` installs only the daemon. Logs go to `~/Library/Logs/macnv/macnvd.log` and `llama-server.log`. The repository also contains `scripts/macnv-service.sh`, a source-tree helper that renders `packaging/macos/com.macnv.macnvd.plist.in`. Keep model files used by LaunchAgents on internal storage; headless agents cannot answer the macOS permission prompt for `/Volumes/*`.
 
 ### GPU scheduling
 

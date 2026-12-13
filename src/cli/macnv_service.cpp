@@ -341,10 +341,17 @@ void print_service_usage()
 		"  --socket PATH              macnvd Unix socket (default: $MACNV_SOCKET or "
 		"/tmp/macnvd.sock)\n"
 		"  --device SEL               macnvd GPU selector: auto | index:N | pci:10de:XXXX\n"
-		"  --slabs N                  Pinned-memory slabs mapped at startup (1-16, "
-		"default: 2)\n"
-		"  --max-slabs M              Pinned-memory slab ceiling (1-16, default: 8)\n"
-		"  --slab-mib S               Slab size in MiB (1-512, default: 64)\n"
+		"  --gaming                   Run macnvd with its gaming DART preset (4..12 x 128 "
+		"MiB "
+		"= 1536 MiB; explicit slab flags override it)\n"
+		"  --slabs N                  Pinned-memory slabs mapped at startup (1-24, "
+		"default: 2; gaming preset when --gaming)\n"
+		"  --max-slabs M              Pinned-memory slab ceiling (1-24, default: 8; gaming "
+		"preset when --gaming)\n"
+		"  --max-slabs-per-client N   Slabs one client process may hold (1-24, macnvd "
+		"default unless set)\n"
+		"  --slab-mib S               Slab size in MiB (1-512, default: 64; gaming preset "
+		"when --gaming)\n"
 		"  --power-limit W            GPU power limit in watts applied at startup "
 		"(1-2000)\n"
 		"  --allow-over-default       Permit a --power-limit above the board default\n"
@@ -603,14 +610,23 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 				return -EINVAL;
 			}
 		} else if (a == "--slabs") {
-			if (!need_u32(1u, 16u, cfg.slabs))
+			if (!need_u32(1u, 24u, cfg.slabs))
 				return -EINVAL;
+			cfg.slabs_explicit = true;
 		} else if (a == "--max-slabs") {
-			if (!need_u32(1u, 16u, cfg.max_slabs))
+			if (!need_u32(1u, 24u, cfg.max_slabs))
 				return -EINVAL;
+			cfg.max_slabs_explicit = true;
+		} else if (a == "--max-slabs-per-client") {
+			if (!need_u32(1u, 24u, cfg.max_slabs_per_client))
+				return -EINVAL;
+			cfg.max_per_client_explicit = true;
+		} else if (a == "--gaming") {
+			cfg.gaming = true;
 		} else if (a == "--slab-mib") {
 			if (!need_u32(1u, 512u, cfg.slab_mib))
 				return -EINVAL;
+			cfg.slab_mib_explicit = true;
 		} else if (a == "--power-limit") {
 			if (!need_u32(1u, 2000u, cfg.power_limit_w))
 				return -EINVAL;
@@ -662,7 +678,9 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 	if (!server_explicit && !cfg.model_path.empty())
 		cfg.server_kind = ServiceServerKind::LlamaServer;
 
-	if (cfg.max_slabs < cfg.slabs) {
+	/* Under --gaming only explicitly passed slab flags are compared; macnvd checks the rest. */
+	if ((!cfg.gaming || (cfg.slabs_explicit && cfg.max_slabs_explicit)) &&
+	    cfg.max_slabs < cfg.slabs) {
 		err = "--max-slabs must be >= --slabs";
 		return -EINVAL;
 	}
@@ -737,13 +755,27 @@ int render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfi
 		macnvd_bin,
 		"--socket",
 		cfg.socket_path,
-		"--slabs",
-		std::to_string(cfg.slabs),
-		"--max-slabs",
-		std::to_string(cfg.max_slabs),
-		"--slab-mib",
-		std::to_string(cfg.slab_mib),
 	};
+	/* --gaming first: macnvd applies flags in order, so explicit slab flags that follow
+	 * override the gaming preset. Without --gaming the 2/8/64 defaults apply. */
+	if (cfg.gaming)
+		spec.program_args.push_back("--gaming");
+	if (!cfg.gaming || cfg.slabs_explicit) {
+		spec.program_args.push_back("--slabs");
+		spec.program_args.push_back(std::to_string(cfg.slabs));
+	}
+	if (!cfg.gaming || cfg.max_slabs_explicit) {
+		spec.program_args.push_back("--max-slabs");
+		spec.program_args.push_back(std::to_string(cfg.max_slabs));
+	}
+	if (cfg.max_per_client_explicit) {
+		spec.program_args.push_back("--max-slabs-per-client");
+		spec.program_args.push_back(std::to_string(cfg.max_slabs_per_client));
+	}
+	if (!cfg.gaming || cfg.slab_mib_explicit) {
+		spec.program_args.push_back("--slab-mib");
+		spec.program_args.push_back(std::to_string(cfg.slab_mib));
+	}
 	if (!cfg.device_spec.empty()) {
 		spec.program_args.push_back("--device");
 		spec.program_args.push_back(cfg.device_spec);

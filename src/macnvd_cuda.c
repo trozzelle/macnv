@@ -63,7 +63,7 @@ struct peer_watch {
 	struct peer_watch *next;
 };
 
-_Static_assert(MACNV_MAX_WIRE_SLABS <= 16u, "slab masks are 16 bits wide");
+_Static_assert(MACNV_MAX_WIRE_SLABS <= 32u, "slab masks are 32 bits wide");
 
 struct macnv_client {
 	struct macnvd_cuda_device *dev;
@@ -80,8 +80,8 @@ struct macnv_client {
 	struct htab events;  /* id = event id, drv = driver event */
 	struct htab graphs;  /* id = graph id, drv = driver graph, aux = capture stream id */
 	struct htab slabs;   /* id = handle, drv = driver handle, aux = devptr, aux2 = alloc_size */
-	uint16_t sent_slab_mask; /* slabs whose fd went out on a fully sent reply */
-	uint16_t
+	uint32_t sent_slab_mask; /* slabs whose fd went out on a fully sent reply */
+	uint32_t
 		fd_offered_mask; /* slabs whose fd went out on a reply, even one that then failed */
 	/* Exit-watch entry, allocated up front for a known peer so retention never needs memory. */
 	struct peer_watch *watch;
@@ -774,7 +774,7 @@ void macnvd_cuda_client_note_slab_fd_offered(struct macnv_client *c, uint32_t sl
 	if (!c || slab_id >= MACNV_MAX_WIRE_SLABS)
 		return;
 	pthread_mutex_lock(&c->dev->lock);
-	c->fd_offered_mask |= (uint16_t)(1u << slab_id);
+	c->fd_offered_mask |= 1u << slab_id;
 	pthread_mutex_unlock(&c->dev->lock);
 }
 
@@ -783,8 +783,8 @@ void macnvd_cuda_client_note_slab_fd_sent(struct macnv_client *c, uint32_t slab_
 	if (!c || slab_id >= MACNV_MAX_WIRE_SLABS)
 		return;
 	pthread_mutex_lock(&c->dev->lock);
-	c->fd_offered_mask |= (uint16_t)(1u << slab_id);
-	c->sent_slab_mask |= (uint16_t)(1u << slab_id);
+	c->fd_offered_mask |= 1u << slab_id;
+	c->sent_slab_mask |= 1u << slab_id;
 	pthread_mutex_unlock(&c->dev->lock);
 }
 
@@ -1798,7 +1798,7 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 		tab_push(&c->slabs, resp.handle, sa.drv_handle, sa.devptr, sa.alloc_size);
 		send_fd = (c->sent_slab_mask & (1u << sa.slab_id)) == 0;
 		if (send_fd)
-			c->fd_offered_mask |= (uint16_t)(1u << sa.slab_id);
+			c->fd_offered_mask |= 1u << sa.slab_id;
 	}
 	pthread_mutex_unlock(&dev->lock);
 
@@ -1839,7 +1839,7 @@ static void handle_slab_alloc(struct macnvd_cuda_device *dev, int peer_fd,
 		return;
 	}
 	pthread_mutex_lock(&dev->lock);
-	c->sent_slab_mask |= (uint16_t)(1u << resp.slab_id);
+	c->sent_slab_mask |= 1u << resp.slab_id;
 	pthread_mutex_unlock(&dev->lock);
 }
 

@@ -35,6 +35,12 @@ struct ServiceInstallConfig {
 	uint32_t slabs = 2u;
 	uint32_t max_slabs = 8u;
 	uint32_t slab_mib = 64u;
+	uint32_t max_slabs_per_client = 0u; /* 0 = macnvd default */
+	bool gaming = false;                /* macnvd --gaming preset (4..12 x 128 MiB) */
+	bool slabs_explicit = false;
+	bool max_slabs_explicit = false;
+	bool max_per_client_explicit = false;
+	bool slab_mib_explicit = false;
 	uint32_t power_limit_w = 0u; /* 0 = keep the saved/boot power limit */
 	bool allow_over_default = false;
 	bool no_power_control = false;

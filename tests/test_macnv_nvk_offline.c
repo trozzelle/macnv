@@ -149,8 +149,9 @@ static int fork_mapping(void)
 	return failed;
 }
 
-static uint64_t vram_budget(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
-                            VkPhysicalDevice device)
+/* Query the device-local (VRAM) or the system-memory (GART) heap. */
+static uint64_t heap_budget(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+                            VkPhysicalDevice device, int device_local, uint64_t *size)
 {
 	PFN_vkGetPhysicalDeviceMemoryProperties2 query =
 		(PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(
@@ -162,10 +163,20 @@ static uint64_t vram_budget(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
 	query(device, &props);
 	for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++) {
-		if (props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-			return budget.heapBudget[i];
+		const VkMemoryHeap *heap = &props.memoryProperties.memoryHeaps[i];
+		if (!!(heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != device_local)
+			continue;
+		if (size)
+			*size = heap->size;
+		return budget.heapBudget[i];
 	}
 	return 0;
+}
+
+static uint64_t vram_budget(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+                            VkPhysicalDevice device)
+{
+	return heap_budget(gipa, instance, device, 1, NULL);
 }
 
 /* Leave the request unanswered until the ICD's deadline closes the socket. */
@@ -213,6 +224,7 @@ static int silent_peer(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPh
 
 static int entered[2];
 static atomic_uint free_gib = 18;
+static atomic_uint gart_free_mib = 1024;
 
 static int gpu_info(void *ctx, struct macnv_vk_info_resp *info)
 {
@@ -220,6 +232,7 @@ static int gpu_info(void *ctx, struct macnv_vk_info_resp *info)
 	info->chipset = 0x172;
 	info->max_warps_per_sm = 48;
 	info->vram_free_bytes = (uint64_t)atomic_load(&free_gib) << 30;
+	info->gart_free_bytes = (uint64_t)atomic_load(&gart_free_mib) << 20;
 	return 0;
 }
 
@@ -280,7 +293,12 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	assert(enumerate(instance, &count, &device) == VK_SUCCESS && count == 1);
 	VkInstance newcomer;
 	assert(create(&ci, NULL, &newcomer) == VK_SUCCESS);
+	/* Idle daemon: the budget follows 1024 MiB free of the 1536 MiB GART. */
+	uint64_t gart_size = 0;
+	uint64_t gart_budget = heap_budget(gipa, instance, device, 0, &gart_size);
+	/* The busy daemon snapshots both before stalling in the CUDA sync. */
 	atomic_store(&free_gib, 10);
+	atomic_store(&gart_free_mib, 512);
 	int fd;
 	assert(macnv_wire_connect(path, &fd) == 0);
 	struct macnv_cuda_handle_req req = {0};
@@ -297,12 +315,19 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	VkResult result = enumerate(newcomer, &count, &discovered);
 	uint64_t budget = vram_budget(gipa, instance, device);
+	uint64_t gart_budget_low = heap_budget(gipa, instance, device, 0, NULL);
 	double ms = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6;
+	printf("GART heap %llu MiB, budget %llu -> %llu MiB\n", gart_size >> 20, gart_budget >> 20,
+	       gart_budget_low >> 20);
 	printf("500 ms CUDA sync: %.3f ms enumeration + budget, result %d, %u devices, %llu "
 	       "bytes\n",
 	       ms, result, count, budget);
 	int failed = result != VK_SUCCESS || count != 1 || ms >= 300 || budget < (8ull << 30) ||
 	             budget > (10ull << 30);
+	/* The sysmem heap is the daemon's GART bound, not host RAM, and its budget
+	 * tracks the daemon's free GART: 1024 MiB free (90%), then 512 MiB free. */
+	failed |= gart_size != (1536ull << 20) || gart_budget != (921ull << 20) ||
+	          gart_budget_low != (460ull << 20);
 	/* Shutdown must drain the accepted CUDA request before destroying its client. */
 	assert(write(stop[1], "x", 1) == 1);
 	assert(pthread_join(thread, NULL) == 0);

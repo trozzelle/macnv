@@ -38,7 +38,7 @@ extern "C" {
 #define MACNV_LOCK_PATH_ENV "MACNV_LOCK_PATH"
 /* Last-resort lockfile location when neither MACNV_LOCK_PATH nor HOME is set; %u is the user id. */
 #define MACNV_LOCK_FALLBACK_FMT "/tmp/macnvd-%u.lock"
-#define MACNV_MAX_WIRE_SLABS 16u
+#define MACNV_MAX_WIRE_SLABS 24u
 /* Largest single MACNV_OP_SLAB_ALLOC request; larger ones fail with -MACNV_LX_ENOMEM. */
 #define MACNV_SLAB_MAX_ALLOC_BYTES (256ull << 20)
 #define MACNV_MAX_MMAP_EXTENTS 4096u
@@ -695,8 +695,10 @@ struct macnv_vk_info_resp {
 	uint64_t vram_free_bytes;
 	uint64_t va_start; /* the client's range of every VM: [va_start, va_end) */
 	uint64_t va_end;
-	uint64_t sem_va; /* GPU address of semaphore slot 0 in every VM */
-	uint64_t reserved_tail[4];
+	uint64_t sem_va;           /* GPU address of semaphore slot 0 in every VM */
+	uint64_t gart_total_bytes; /* per-client DART-backed GTT ceiling (0 = unknown/legacy) */
+	uint64_t gart_free_bytes;  /* live free bytes within gart_total_bytes */
+	uint64_t reserved_tail[2];
 	char chip_name[16];    /* e.g. "GA102" */
 	char device_name[128]; /* marketing name */
 };

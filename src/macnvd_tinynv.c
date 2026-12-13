@@ -12,6 +12,7 @@
 #include "macnv_firmware.h"
 #include "macnv_pci.h"
 #include "macnv_slab_pool.h"
+#include "macnvd_gaming.h"
 #include "tinynv.h"
 
 #include <errno.h>
@@ -28,6 +29,7 @@ static struct {
 		[PATH_MAX]; /* tinynv_fw_set_root() keeps the pointer: must outlive the device */
 	/* Client-exportable MACNV_OP_SLAB_* pool; libtinynv DMA uses the separate internal pool. */
 	struct macnv_slab_pool *client_pool;
+	uint64_t client_slab_size_bytes;
 } g_tnv;
 
 /* ------------------------------------------------------------------------- */
@@ -177,6 +179,7 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		return host_errno_to_lx(rc);
 	}
 	g_tnv.client_pool = macnv_pci_get_client_slab_pool(&pci);
+	g_tnv.client_slab_size_bytes = ccfg.slab_size_bytes;
 
 	st = tinynv_init_with_pci(&pci);
 	if (st != TINYNV_OK) {
@@ -852,6 +855,14 @@ static int tnv_vk_get_info(void *ctx, struct macnv_vk_info_resp *out)
 	 * add PCI configuration round trips to every synchronization. */
 	if (g_tnv.vk_info.vram_total_bytes) {
 		*out = g_tnv.vk_info;
+		if (g_tnv.client_pool) {
+			struct macnv_slab_pool_stats pool_stats;
+			macnv_slab_pool_get_stats(g_tnv.client_pool, &pool_stats);
+			macnvd_gaming_compute_gart_budget(&pool_stats, g_tnv.client_slab_size_bytes,
+			                                  MACNV_DART_SAFE_CEILING_BYTES,
+			                                  &out->gart_total_bytes,
+			                                  &out->gart_free_bytes);
+		}
 		return tnv_mem_info(ctx, &out->vram_free_bytes, &out->vram_total_bytes);
 	}
 	if ((st = tinynv_vk_get_info(g_tnv.dev, &vi)) != TINYNV_OK) {
@@ -883,6 +894,13 @@ static int tnv_vk_get_info(void *ctx, struct macnv_vk_info_resp *out)
 	out->va_start = vi.va_start;
 	out->va_end = vi.va_end;
 	out->sem_va = vi.sem_va;
+	if (g_tnv.client_pool) {
+		struct macnv_slab_pool_stats pool_stats;
+		macnv_slab_pool_get_stats(g_tnv.client_pool, &pool_stats);
+		macnvd_gaming_compute_gart_budget(&pool_stats, g_tnv.client_slab_size_bytes,
+		                                  MACNV_DART_SAFE_CEILING_BYTES,
+		                                  &out->gart_total_bytes, &out->gart_free_bytes);
+	}
 	snprintf(out->chip_name, sizeof(out->chip_name), "%s", vi.chip_name);
 	if (tinynv_device_props(g_tnv.dev, &p) == TINYNV_OK)
 		snprintf(out->device_name, sizeof(out->device_name), "%s", p.name);

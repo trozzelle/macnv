@@ -357,6 +357,8 @@ static void test_info_and_timestamp(void)
 	CHECK_EQ(info.tpc_count, 41u);
 	CHECK_EQ(info.sem_slots, 2048u);
 	CHECK_EQ(info.class_3d, 0xc797u);
+	CHECK_EQ(info.gart_total_bytes, 1536ull << 20);
+	CHECK_EQ(info.gart_free_bytes, 1024ull << 20);
 	CHECK(strcmp(info.chip_name, "GA102") == 0);
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_TIMESTAMP, NULL, 0, &ts, sizeof(ts)), 0);
 	CHECK_EQ(ts.ptimer_ns, 123456789ull);
