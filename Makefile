@@ -404,9 +404,9 @@ $(ASAN_DIR)/test_macnv_firmware: tests/test_macnv_firmware.c $(ASAN_DIR)/src/mac
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(TINYNV_INC) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -o $@
 
-$(ASAN_DIR)/test_macnv_wire: tests/test_macnv_wire.c $(ASAN_DIR)/src/macnv_wire.o
+$(ASAN_DIR)/test_macnv_wire: tests/test_macnv_wire.c $(ASAN_DIR)/src/macnv_wire.o $(VERSION_STAMP)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
+	$(CC) $(CFLAGS_STRICT) $(VERSION_DEFS) $(ASAN_FLAGS) $(filter %.c %.o %.a,$^) -lpthread -o $@
 
 $(ASAN_DIR)/test_macnv_discover: tests/test_macnv_discover.c include/macnv/discover.h
 	@mkdir -p $(@D)

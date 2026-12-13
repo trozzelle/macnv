@@ -15,6 +15,22 @@ static void usage(FILE *out)
 	fprintf(out, "Usage: macnv-stat [--socket PATH] [--json] [--sm-arch] [--watch [SEC]]\n");
 }
 
+static size_t sanitize_daemon_version(const char *raw, char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return 0;
+	size_t n = 0;
+	if (raw) {
+		for (size_t i = 0; raw[i] != '\0' && n + 1u < out_sz; ++i) {
+			unsigned char c = (unsigned char)raw[i];
+			if (c >= 0x21u && c <= 0x7eu)
+				out[n++] = (char)c;
+		}
+	}
+	out[n] = '\0';
+	return n;
+}
+
 static void print_json_escaped(const char *s)
 {
 	putchar('"');
@@ -31,11 +47,12 @@ static void print_json_escaped(const char *s)
 
 static void print_json(const struct macnv_telemetry_resp *t)
 {
+	char daemon_ver[sizeof(t->daemon_version)];
 	printf("{\n");
 	printf("  \"version\": %u,\n", t->version);
 	printf("  \"daemon_version\": ");
-	if (t->daemon_version[0])
-		print_json_escaped(t->daemon_version);
+	if (sanitize_daemon_version(t->daemon_version, daemon_ver, sizeof(daemon_ver)) > 0)
+		print_json_escaped(daemon_ver);
 	else
 		printf("null");
 	printf(",\n");
@@ -143,16 +160,9 @@ static void print_human(const struct macnv_telemetry_resp *t)
 	printf("\n");
 
 	printf("Daemon:   ");
-	if (t->daemon_version[0]) {
+	{
 		char ver[sizeof(t->daemon_version)];
-		size_t n = 0;
-		for (size_t i = 0; i + 1 < sizeof(ver) && t->daemon_version[i] != '\0'; ++i) {
-			unsigned char c = (unsigned char)t->daemon_version[i];
-			if (c >= 0x21u && c <= 0x7eu)
-				ver[n++] = (char)c;
-		}
-		ver[n] = '\0';
-		if (n > 0)
+		if (sanitize_daemon_version(t->daemon_version, ver, sizeof(ver)) > 0)
 			printf("v%s, ", ver);
 	}
 	printf("%u active client(s), uptime %.1f s\n", t->active_clients,

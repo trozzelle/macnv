@@ -219,34 +219,45 @@ bool daemon_version_matches(const struct macnv_telemetry_resp &resp,
 	mismatch_detail_out.clear();
 	fix_out.clear();
 
+	constexpr size_t kMaxWireVerLen = sizeof(resp.daemon_version) - 1u;
 	bool has_raw_bytes = false;
 	for (size_t i = 0u; i < sizeof(resp.daemon_version) && resp.daemon_version[i] != '\0';
 	     ++i) {
 		has_raw_bytes = true;
 		const unsigned char c = static_cast<unsigned char>(resp.daemon_version[i]);
-		if (c >= 0x21u && c <= 0x7eu)
+		if (c >= 0x21u && c <= 0x7eu && daemon_ver_out.size() < kMaxWireVerLen)
 			daemon_ver_out.push_back(static_cast<char>(c));
 	}
 
-	if (!daemon_ver_out.empty() && daemon_ver_out == installed_ver)
+	std::string installed_clean;
+	installed_clean.reserve(installed_ver.size());
+	for (const unsigned char c : installed_ver) {
+		if (c >= 0x21u && c <= 0x7eu)
+			installed_clean.push_back(static_cast<char>(c));
+	}
+	const std::string installed_wire = installed_clean.substr(0u, kMaxWireVerLen);
+
+	if (!daemon_ver_out.empty() && daemon_ver_out == installed_wire)
 		return true;
 
+	const std::string &installed_disp =
+		installed_clean.empty() ? installed_ver : installed_clean;
 	if (daemon_ver_out.empty()) {
 		if (has_raw_bytes)
 			mismatch_detail_out = "running macnvd reported an invalid version, "
 			                      "installed macnv is " +
-			                      installed_ver;
+			                      installed_disp;
 		else
 			mismatch_detail_out = "running macnvd did not report its version "
 			                      "(<= 0.3.2), installed macnv is " +
-			                      installed_ver;
+			                      installed_disp;
 	} else {
 		mismatch_detail_out = "running macnvd " + daemon_ver_out +
-		                      " does not match installed macnv " + installed_ver;
+		                      " does not match installed macnv " + installed_disp;
 	}
 	fix_out = "Run 'macnv service restart' (or restart your manually started macnvd) so "
 	          "the daemon matches installed macnv " +
-	          installed_ver;
+	          installed_disp;
 	return false;
 }
 

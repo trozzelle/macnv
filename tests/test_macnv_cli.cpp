@@ -14,6 +14,7 @@
 
 #include "cli/json.h"
 #include "cli/macnv_app.h"
+#include "cli/macnv_daemon_check.h"
 #include "cli/macnv_doctor.h"
 #include "cli/macnv_nvcc.h"
 #include "cli/macnv_paths.h"
@@ -1140,6 +1141,22 @@ void test_doctor_checks()
 	CHECK(d && d->status == CheckStatus::Warn && contains(d->detail, "invalid version") &&
 	              contains(d->fix, "macnv service restart"),
 	      "invalid daemon version warning: %s", d ? d->detail.c_str() : "");
+
+	/* Versions >= 16 bytes match their 15-char wire-truncated daemon_version. */
+	{
+		struct macnv_telemetry_resp resp = {};
+		std::snprintf(resp.daemon_version, sizeof(resp.daemon_version), "%s",
+		              "0.3.3-preview.10");
+		std::string daemon_ver, detail, fix;
+		CHECK(daemon_version_matches(resp, "0.3.3-preview.10", daemon_ver, detail, fix),
+		      "16-byte installed version matches 15-char wire version: %s", detail.c_str());
+		CHECK(daemon_ver == "0.3.3-preview.1", "truncated wire version: %s",
+		      daemon_ver.c_str());
+		CHECK(!daemon_version_matches(resp, "0.3.3-preview.2", daemon_ver, detail, fix) &&
+		              contains(detail, "0.3.3-preview.1") &&
+		              contains(detail, "0.3.3-preview.2"),
+		      "distinct long version still mismatches: %s", detail.c_str());
+	}
 	host.daemon_version = "9.8.7";
 	gpu = find_doctor_check(checks, "nvidia_gpu");
 	CHECK(gpu && gpu->status == CheckStatus::Warn && contains(gpu->detail, "experimental"),

@@ -424,7 +424,9 @@ done
 
 WAS_UPGRADE=0
 if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
-  WAS_UPGRADE=1
+  if is_macnv_prefix "$PREFIX"; then
+    WAS_UPGRADE=1
+  fi
   BACKUP_DIR="${PREFIX}.bak.$$"
   rm -rf "$BACKUP_DIR"
   mv "$PREFIX" "$BACKUP_DIR"

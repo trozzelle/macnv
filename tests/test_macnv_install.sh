@@ -357,6 +357,8 @@ printf '/* cuda_runtime.h */\n' > "$REL_PREFIX/share/macnv/cuda-sysroot/include/
 user_state_before="$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)"
 upgrade_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
   sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN")"
+grep -q 'Upgraded an existing macnv installation' <<<"$upgrade_out" ||
+  fail "in-place upgrade output must print upgrade banner"
 grep -q 'macnv service restart' <<<"$upgrade_out" ||
   fail "in-place upgrade output must remind user to run macnv service restart"
 [[ -x "$REL_PREFIX/bin/macnv" ]] || fail "in-place upgrade lost bin/macnv"
@@ -561,17 +563,23 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 EMPTY_PREFIX="$TMP_ROOT/empty-prefix"
 mkdir -p "$EMPTY_PREFIX"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$EMPTY_PREFIX" --no-symlink --no-register >/dev/null ||
+empty_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$EMPTY_PREFIX" --no-symlink --no-register)" ||
   fail "install-release.sh must install into an existing empty directory"
 [[ -f "$EMPTY_PREFIX/share/macnv/VERSION" ]] || fail "install into an empty directory missing VERSION"
+if grep -q 'Upgraded an existing macnv installation' <<<"$empty_out"; then
+  fail "fresh install into an empty directory must not print upgrade banner"
+fi
 
 DANGLING_PREFIX="$TMP_ROOT/dangling_prefix"
 ln -s "$TMP_ROOT/does_not_exist" "$DANGLING_PREFIX"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$DANGLING_PREFIX" --no-symlink >/dev/null
+dangling_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$DANGLING_PREFIX" --no-symlink)"
 [[ -d "$DANGLING_PREFIX" && ! -L "$DANGLING_PREFIX" && -x "$DANGLING_PREFIX/bin/macnv" ]] ||
   fail "install-release.sh did not replace dangling symlink prefix"
+if grep -q 'Upgraded an existing macnv installation' <<<"$dangling_out"; then
+  fail "fresh install over dangling symlink must not print upgrade banner"
+fi
 
 TAMPER_DIST="$TMP_ROOT/tamper_dist"
 mkdir -p "$TAMPER_DIST"

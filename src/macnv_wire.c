@@ -61,16 +61,18 @@ int macnv_wire_check_version_match(const char *client_version, const char *daemo
                                    char *msg, size_t msg_sz)
 {
 	char client_clean[32];
-	char daemon_clean[16];
+	char client_wire[sizeof(((struct macnv_telemetry_resp *)0)->daemon_version)];
+	char daemon_clean[sizeof(((struct macnv_telemetry_resp *)0)->daemon_version)];
 	const char *cv = (client_version && client_version[0]) ? client_version : MACNV_VERSION;
 	sanitize_version_str(cv, client_clean, sizeof(client_clean));
+	sanitize_version_str(cv, client_wire, sizeof(client_wire));
 	sanitize_version_str(daemon_version, daemon_clean, sizeof(daemon_clean));
 
 	if (msg && msg_sz > 0)
 		msg[0] = '\0';
 
 	if (daemon_clean[0] != '\0') {
-		if (strcmp(daemon_clean, client_clean) == 0)
+		if (strcmp(daemon_clean, client_wire) == 0)
 			return 0;
 		if (msg && msg_sz > 0)
 			snprintf(msg, msg_sz,
