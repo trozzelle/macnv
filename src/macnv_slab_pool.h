@@ -105,6 +105,11 @@ struct macnv_slab_pool_stats {
 	uint64_t max_iova_end;
 };
 
+struct macnv_slab_pid_usage {
+	size_t quota_slabs;         /* ACTIVE/SCRUBBING slabs of pid + RETAINED(pid) slabs */
+	uint64_t active_free_bytes; /* free bytes inside pid's own ACTIVE slabs */
+};
+
 struct macnv_slab_state_info {
 	enum macnv_slab_state state;
 	uint64_t owner_id;  /* ACTIVE / SCRUBBING: the owner it is (or will be) bound to, else 0 */
@@ -185,6 +190,9 @@ int macnv_slab_pool_expand_4k_pages(struct macnv_slab_pool *pool, uint32_t slab_
                                     uint64_t slab_off, size_t len, uint64_t *pages_out,
                                     size_t max_pages, size_t *npages_out);
 void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_pool_stats *out);
+void macnv_slab_pool_get_stats_for_pid(struct macnv_slab_pool *pool, int32_t pid,
+                                       struct macnv_slab_pool_stats *out,
+                                       struct macnv_slab_pid_usage *pid_out);
 
 #ifdef __cplusplus
 }

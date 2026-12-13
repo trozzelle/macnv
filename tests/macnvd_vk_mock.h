@@ -162,9 +162,10 @@ static int mvk_carve(uint32_t slab, uint64_t size, struct macnvd_vk_mem *out)
 	return 0;
 }
 
-static int mvk_get_info(void *ctx, struct macnv_vk_info_resp *out)
+static int mvk_get_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *out)
 {
 	(void)ctx;
+	(void)peer_pid;
 	memset(out, 0, sizeof(*out));
 	out->pci_vendor_id = 0x10de;
 	out->pci_device_id = 0x2204;

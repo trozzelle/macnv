@@ -59,14 +59,18 @@ void macnvd_gaming_resolve_slab_opts(struct macnv_gaming_slab_opts *opts);
 
 /*
  * Compute the DART-backed host-visible GTT budget (total and live free bytes)
- * from client slab pool statistics.
+ * from client slab pool statistics and optional requesting-process usage.
  *
  * Total is bounded by min(per-client slab capacity, dart_ceiling_bytes).
- * Free counts whole slabs available to a new client, including pool growth,
- * capped by the per-client quota and the reported total.
+ * When pid_usage is non-NULL, free counts claimable whole slabs remaining under
+ * both the pool limit and the caller's per-process quota, plus the free bytes
+ * inside the caller's own ACTIVE slabs, clamped to total. When pid_usage is
+ * NULL (snapshot / unknown caller), free falls back to pool-wide claimable
+ * whole slabs capped by the per-client quota and total.
  * If stats is NULL or yields zero capacity, both outputs are set to zero.
  */
 void macnvd_gaming_compute_gart_budget(const struct macnv_slab_pool_stats *stats,
+                                       const struct macnv_slab_pid_usage *pid_usage,
                                        uint64_t slab_size_bytes, uint64_t dart_ceiling_bytes,
                                        uint64_t *gart_total_out, uint64_t *gart_free_out);
 

@@ -227,10 +227,10 @@ static atomic_uint info_calls;
 static atomic_uint free_gib = 18;
 static atomic_uint gart_free_mib = 1024;
 
-static int gpu_info(void *ctx, struct macnv_vk_info_resp *info)
+static int gpu_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *info)
 {
 	atomic_fetch_add(&info_calls, 1);
-	mvk_get_info(ctx, info);
+	mvk_get_info(ctx, peer_pid, info);
 	info->chipset = 0x172;
 	info->max_warps_per_sm = 48;
 	info->vram_free_bytes = (uint64_t)atomic_load(&free_gib) << 30;

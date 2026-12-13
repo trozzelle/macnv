@@ -1107,9 +1107,21 @@ static void test_process_quota(void)
 	CHECK(macnv_slab_pool_slab_state(pool, u.slab_id, &si) == 0);
 	CHECK(si.owner_id == 5 && si.owner_pid == 0);
 
+	/* Per-PID stats count active slabs + their free bytes, and retained slabs as quota only. */
+	struct macnv_slab_pool_stats ps;
+	struct macnv_slab_pid_usage pu;
+	macnv_slab_pool_get_stats_for_pid(pool, 900, &ps, &pu);
+	CHECK(ps.bound_slab_count == 4);
+	CHECK(pu.quota_slabs == 2);
+	CHECK(pu.active_free_bytes == KIB(256) - KIB(192));
+
 	/* Connection 1 goes away while process 900 lives: its retained slab still counts. */
 	CHECK(macnv_slab_pool_free(pool, p1.cpu_addr) == 0);
+	macnv_slab_pool_get_stats_for_pid(pool, 900, &ps, &pu);
+	CHECK(pu.quota_slabs == 2 && pu.active_free_bytes == KIB(256) - KIB(96));
 	CHECK(macnv_slab_pool_retain_owner(pool, 1, 900) == 1);
+	macnv_slab_pool_get_stats_for_pid(pool, 900, &ps, &pu);
+	CHECK(pu.quota_slabs == 2 && pu.active_free_bytes == KIB(128) - KIB(96));
 	CHECK(macnv_slab_pool_slab_state(pool, p1.slab_id, &si) == 0);
 	CHECK(si.state == MACNV_SLAB_STATE_RETAINED && si.retain_pid == 900 && si.owner_pid == 0);
 	CHECK(macnv_slab_pool_free(pool, o.cpu_addr) == 0);

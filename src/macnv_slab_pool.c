@@ -43,6 +43,7 @@ struct slab_block {
 struct pool_slab {
 	struct macnv_slab_backing backing;
 	uint64_t usable_bytes; /* [0, usable_bytes) is covered by valid segments */
+	uint64_t used_bytes;   /* live allocated bytes in this slab */
 	enum macnv_slab_state state;
 	uint64_t owner_id;    /* ACTIVE / SCRUBBING: bound (or binding) owner; otherwise 0 */
 	int32_t owner_pid;    /* ACTIVE / SCRUBBING: that owner's process, or 0 when unknown */
@@ -438,6 +439,7 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, 
 		s->state = scrub ? MACNV_SLAB_STATE_SCRUBBING : MACNV_SLAB_STATE_ACTIVE;
 	}
 	s->active_allocs++;
+	s->used_bytes += need;
 	s->dirty = true;
 	out->cpu_addr = best->cpu;
 	out->first_iova = iova_at_locked(s, best->slab_off);
@@ -556,6 +558,7 @@ int macnv_slab_pool_free(struct macnv_slab_pool *pool, void *cpu_addr)
 	pool->used_bytes -= b->size;
 	pool->free_count++;
 	pool->slabs[b->slab_id].active_allocs--;
+	pool->slabs[b->slab_id].used_bytes -= b->size;
 	struct slab_block *prev = b->prev;
 	coalesce_with_next_locked(b);
 	coalesce_with_next_locked(prev);
@@ -761,28 +764,58 @@ int macnv_slab_pool_expand_4k_pages(struct macnv_slab_pool *pool, uint32_t slab_
 	return 0;
 }
 
-void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_pool_stats *out)
+void macnv_slab_pool_get_stats_for_pid(struct macnv_slab_pool *pool, int32_t pid,
+                                       struct macnv_slab_pool_stats *out,
+                                       struct macnv_slab_pid_usage *pid_out)
 {
-	if (!out)
-		return;
-	memset(out, 0, sizeof(*out));
+	if (out)
+		memset(out, 0, sizeof(*out));
+	if (pid_out)
+		memset(pid_out, 0, sizeof(*pid_out));
 	if (!pool)
 		return;
 
 	pthread_mutex_lock(&pool->dma_lock);
-	out->pool_bytes = pool->pool_bytes;
-	out->used_bytes = pool->used_bytes;
-	out->peak_bytes = pool->peak_bytes;
-	out->alloc_count = pool->alloc_count;
-	out->free_count = pool->free_count;
-	out->slab_count = pool->slab_count;
-	out->max_slab_count = pool->max_slab_count;
-	out->max_slabs_per_owner = pool->max_per_owner;
-	for (size_t i = 0; i < pool->slab_count; i++) {
-		enum macnv_slab_state state = pool->slabs[i].state;
-		out->bound_slab_count += state != MACNV_SLAB_STATE_UNOWNED;
-		out->retained_slab_count += state == MACNV_SLAB_STATE_RETAINED;
+	if (out) {
+		out->pool_bytes = pool->pool_bytes;
+		out->used_bytes = pool->used_bytes;
+		out->peak_bytes = pool->peak_bytes;
+		out->alloc_count = pool->alloc_count;
+		out->free_count = pool->free_count;
+		out->slab_count = pool->slab_count;
+		out->max_slab_count = pool->max_slab_count;
+		out->max_slabs_per_owner = pool->max_per_owner;
+		out->max_iova_end = pool->max_iova_end;
 	}
-	out->max_iova_end = pool->max_iova_end;
+	for (size_t i = 0; i < pool->slab_count; i++) {
+		const struct pool_slab *s = &pool->slabs[i];
+		enum macnv_slab_state state = s->state;
+		if (out) {
+			out->bound_slab_count += state != MACNV_SLAB_STATE_UNOWNED;
+			out->retained_slab_count += state == MACNV_SLAB_STATE_RETAINED;
+		}
+		if (pid_out && pid > 0) {
+			if (s->owner_id != 0 && s->owner_pid == pid &&
+			    (state == MACNV_SLAB_STATE_ACTIVE ||
+			     state == MACNV_SLAB_STATE_SCRUBBING)) {
+				pid_out->quota_slabs++;
+				if (state == MACNV_SLAB_STATE_ACTIVE &&
+				    s->usable_bytes > s->used_bytes) {
+					uint64_t avail = s->usable_bytes - s->used_bytes;
+					if (avail > UINT64_MAX - pid_out->active_free_bytes)
+						pid_out->active_free_bytes = UINT64_MAX;
+					else
+						pid_out->active_free_bytes += avail;
+				}
+			} else if (state == MACNV_SLAB_STATE_RETAINED && s->retain_pid == pid) {
+				pid_out->quota_slabs++;
+			}
+		}
+	}
 	pthread_mutex_unlock(&pool->dma_lock);
+}
+
+void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_pool_stats *out)
+{
+	macnv_slab_pool_get_stats_for_pid(pool, 0, out, NULL);
 }
