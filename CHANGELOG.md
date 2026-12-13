@@ -4,6 +4,16 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-13
+
+### Fixed
+- **Vulkan graphics channel restricted priv access map (`bufferId` 10):** Vulkan VMs now map and promote the restricted priv access map (`PRIV_ACCESS_MAP`, `bufferId` 10) alongside the unrestricted map (`bufferId` 11). Removed the macOS `#ifndef __APPLE__` workaround skipping `NV9097_SET_FALCON04` (`NVK_MME_SET_PRIV_REG`) in `patches/mesa/0001-nvk-macos-build.patch` so Mesa NVK natively configures conservative rasterization, FP helper-invocation memory loads, and warp exception masks without GSP-RM channel faults or SM/MMU faults on non-fullscreen triangles (fixing D3D11/DXVK rendering).
+- **Faulted Vulkan wait wakeup (`VK_SYNC_WAIT`):** Added throttled, idle-channel-skipping per-VM fault detection (`tinynv_vk_vm_faulted` / `macnvd_vk_ops.vm_faulted`) so unsatisfied `VK_SYNC_WAIT` requests on a faulted VM wake immediately with `-EIO` (`VK_ERROR_DEVICE_LOST`) following `WAIT_ANY`/`WAIT_ALL` and satisfied-wins semantics instead of hanging until deadline.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: `test-nvk-live`, `test_macnvd_vk_live`, native `arm64` and Rosetta 2 `x86_64` helper-invocation shader readback, and D3D11/DXVK gaming via universal `libvulkan_nouveau.dylib` with zero channel faults.
+- **Unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed
@@ -80,7 +90,8 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/trozzelle/macnv/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/trozzelle/macnv/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/trozzelle/macnv/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/trozzelle/macnv/compare/v0.1.1...v0.2.0
