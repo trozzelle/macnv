@@ -12,7 +12,7 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 - **Gaming launcher:** The generated `macnv-wine` launcher forwards CrossOver Vulkan environment variables whenever CrossOver is selected (auto-detected, `--crossover`, or `--wine`) with caller `CX_ENV` applied last.
 
 ### Added
-- **Source installer NVK flags:** `./install.sh` still installs the core, CUDA SDK, and Metal fabric without requiring Vulkan build tools. Use `--with-nvk` to include NVK or `--universal` for arm64 + x86_64 NVK and client libraries. `--stage-existing` includes an existing NVK build unless `--no-nvk` is set. `scripts/install-prefix.sh` accepts the same options.
+- **Source installer NVK flags:** `./install.sh` still installs the core, CUDA SDK, and Metal fabric without requiring Vulkan build tools. Use `--with-nvk` to build NVK or `--universal` for arm64 + x86_64 NVK and client libraries. Both normal installs and `--stage-existing` include NVK from `build/nvk/install` if present unless `--no-nvk` is set. `scripts/install-prefix.sh` accepts the same options.
 
 ## [0.3.0] - 2026-12-13
 

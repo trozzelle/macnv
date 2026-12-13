@@ -161,14 +161,22 @@ static void *mock_tgpu_thread(void *arg)
 	return NULL;
 }
 
+static FILE *create_record(const char *path)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	assert(fd >= 0 && fchmod(fd, 0600) == 0);
+	FILE *fp = fdopen(fd, "w");
+	assert(fp);
+	return fp;
+}
+
 /* Re-exec this binary as the private server. Record the actual child and socket
  * before listen so even failed opens can be checked for leaked resources. */
 static int mock_server(const char *path)
 {
 	alarm(10);
 	const char *mode = getenv("MOCK_TGPU_MODE");
-	FILE *fp = fopen(getenv("MOCK_TGPU_RECORD"), "w");
-	assert(fp);
+	FILE *fp = create_record(getenv("MOCK_TGPU_RECORD"));
 	fprintf(fp, "%d %s\n", (int)getpid(), path);
 	assert(fclose(fp) == 0);
 	if (!strcmp(mode, "exit"))
@@ -215,7 +223,12 @@ static void test_owner_death(const char *record, const char *sidecar, int sig)
 	assert(unlink(record) == 0);
 	char *slash = strrchr(sock, '/');
 	assert(slash && !strcmp(slash, "/s"));
-	if (sig == SIGKILL) {
+	if (sig != SIGKILL) {
+		assert(access(sock, F_OK) == -1 && errno == ENOENT);
+		assert(access(sidecar, F_OK) == 0);
+	}
+	bool needs_reap = sig == SIGKILL || !strcmp(getenv("MOCK_TGPU_MODE"), "ignore-term");
+	if (needs_reap) {
 		struct stat st;
 		assert(lstat(sidecar, &st) == 0 && S_ISREG(st.st_mode));
 		assert((st.st_mode & 0777) == 0600 && st.st_uid == geteuid());
@@ -225,16 +238,21 @@ static void test_owner_death(const char *record, const char *sidecar, int sig)
 		assert(fp && fread(actual, 1, sizeof(actual), fp) == strlen(expected));
 		assert(!memcmp(actual, expected, strlen(expected)));
 		fclose(fp);
-		assert(kill(pid, 0) == 0 && access(sock, F_OK) == 0);
+		assert(kill(pid, 0) == 0);
+		if (sig == SIGKILL)
+			assert(access(sock, F_OK) == 0);
 		macnv_pci_reap_stale_server(sidecar);
 	}
-	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
 	assert(access(sock, F_OK) == -1 && errno == ENOENT);
 	*slash = '\0';
 	assert(access(sock, F_OK) == -1 && errno == ENOENT);
 	for (int i = 0; i < 100 && kill(pid, 0) == 0; ++i)
 		usleep(10000);
 	assert(kill(pid, 0) == -1 && errno == ESRCH);
+	/* Do not let the reaper mask a missing SIGTERM for a responsive server. */
+	if (!needs_reap)
+		macnv_pci_reap_stale_server(sidecar);
+	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
 }
 
 static void test_unrelated_pid(const char *tmp, const char *sidecar)
@@ -251,8 +269,8 @@ static void test_unrelated_pid(const char *tmp, const char *sidecar)
 	char dir[128];
 	snprintf(dir, sizeof(dir), "%s/macnv-tgpu.XXXXXX", tmp);
 	assert(mkdtemp(dir));
-	FILE *fp = fopen(sidecar, "w");
-	assert(fp && fprintf(fp, "%d\n%s\n", (int)child, dir) > 0);
+	FILE *fp = create_record(sidecar);
+	assert(fprintf(fp, "%d\n%s\n", (int)child, dir) > 0);
 	assert(fclose(fp) == 0);
 	macnv_pci_reap_stale_server(sidecar);
 	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
@@ -296,8 +314,8 @@ static void test_unsafe_record(const char *tmp, const char *record, const char *
 	char dir[128];
 	snprintf(dir, sizeof(dir), "%s/macnv-tgpu.XXXXXX", tmp);
 	assert(mkdtemp(dir));
-	FILE *fp = fopen(record, "w");
-	assert(fp && fprintf(fp, "2147483647\n%s\n", dir) > 0);
+	FILE *fp = create_record(record);
+	assert(fprintf(fp, "2147483647\n%s\n", dir) > 0);
 	assert(fclose(fp) == 0);
 	assert(symlink(record, sidecar) == 0);
 	macnv_pci_reap_stale_server(sidecar);
@@ -312,8 +330,8 @@ static void test_unsafe_record(const char *tmp, const char *record, const char *
 	int fd = open(sentinel, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	assert(fd >= 0);
 	close(fd);
-	fp = fopen(sidecar, "w");
-	assert(fp && fprintf(fp, "2147483647\n%s\n", dir) > 0);
+	fp = create_record(sidecar);
+	assert(fprintf(fp, "2147483647\n%s\n", dir) > 0);
 	assert(fclose(fp) == 0);
 	macnv_pci_reap_stale_server(sidecar);
 	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
@@ -395,6 +413,7 @@ static void test_private_server(const char *exe)
 	test_owner_death(record, sidecar, SIGKILL);
 	assert(setenv("MOCK_TGPU_MODE", "ignore-term", 1) == 0);
 	test_owner_death(record, sidecar, SIGKILL);
+	test_owner_death(record, sidecar, SIGQUIT);
 #endif
 	test_unrelated_pid(tmp, sidecar);
 	test_unsafe_record(tmp, record, sidecar);

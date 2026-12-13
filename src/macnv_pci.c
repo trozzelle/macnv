@@ -609,11 +609,21 @@ int macnv_pci_set_server_record_path(const char *path)
 	return 0;
 }
 
-static void remove_server_socket(const struct tg_server *server)
+static pid_t poll_child(pid_t pid, int *status)
+{
+	pid_t rc;
+	do {
+		rc = waitpid(pid, status, WNOHANG);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static void remove_server_socket(const struct tg_server *server, bool exited)
 {
 	(void)unlink(server->sock_path);
 	(void)rmdir(server->sock_dir);
-	if (server->recorded)
+	/* The next lock holder needs the record if the server ignores SIGTERM. */
+	if (exited && server->recorded)
 		(void)unlink(server_record_path);
 }
 
@@ -621,9 +631,11 @@ void macnv_pci_crash_cleanup_async_safe(void)
 {
 	pid_t pid = atomic_exchange(&active_pid, 0);
 	if (pid > 0) {
-		if (waitpid(pid, NULL, WNOHANG) == 0)
+		pid_t rc = poll_child(pid, NULL);
+		bool exited = rc == pid || (rc == -1 && errno == ECHILD);
+		if (rc == 0)
 			(void)kill(pid, SIGTERM);
-		remove_server_socket(&active_server);
+		remove_server_socket(&active_server, exited);
 	}
 }
 
@@ -650,15 +662,6 @@ void macnv_pci_install_crash_handlers(bool include_stop)
 	}
 }
 
-static pid_t poll_child(pid_t pid, int *status)
-{
-	pid_t rc;
-	do {
-		rc = waitpid(pid, status, WNOHANG);
-	} while (rc < 0 && errno == EINTR);
-	return rc;
-}
-
 static void stop_server(struct tg_server *server)
 {
 	if (!server->sock_dir[0])
@@ -676,7 +679,7 @@ static void stop_server(struct tg_server *server)
 			usleep(10000);
 		}
 	}
-	remove_server_socket(server);
+	remove_server_socket(server, true);
 	atomic_store(&active_pid, 0);
 }
 

@@ -51,7 +51,8 @@ Usage: $0 [options]
 Builds macnv from source and stages a relocatable SDK prefix. The default
 install is the core daemon (macnvd), the CUDA Driver API (libcuda), CUDA
 Runtime (libcudart), cuBLAS (libcublas), the Metal fabric (libmacnv_metal),
-macnv-nvcc, and the macnv CLI. The NVK Vulkan driver is optional.
+macnv-nvcc, and the macnv CLI. An existing NVK Vulkan driver in
+build/nvk/install is staged by default, but NVK is not built unless requested.
 
 Options:
   --prefix PATH     Installation prefix (default: \$MACNV_HOME or ~/.local/macnv)
@@ -120,7 +121,7 @@ if (( UNIVERSAL_NVK )); then
   INSTALL_PREFIX_ARGS+=(--universal)
 elif (( WITH_NVK )); then
   INSTALL_PREFIX_ARGS+=(--with-nvk)
-elif (( NO_NVK || ! STAGE_EXISTING )); then
+elif (( NO_NVK )); then
   INSTALL_PREFIX_ARGS+=(--no-nvk)
 fi
 
@@ -142,7 +143,7 @@ if (( DRY_RUN )); then
   else
     echo "  Discovery:  skipped (--no-register)"
   fi
-  if (( NO_NVK || (! WITH_NVK && ! STAGE_EXISTING) )); then
+  if (( NO_NVK )); then
     echo "  NVK:        skipped (--no-nvk)"
   elif (( STAGE_EXISTING )); then
     if (( UNIVERSAL_NVK )); then
@@ -154,8 +155,10 @@ if (( DRY_RUN )); then
     fi
   elif (( UNIVERSAL_NVK )); then
     echo "  NVK:        Vulkan driver, universal arm64 + x86_64 (scripts/build-nvk.sh --universal)"
-  else
+  elif (( WITH_NVK )); then
     echo "  NVK:        Vulkan driver (scripts/build-nvk.sh)"
+  else
+    echo "  NVK:        stage build/nvk/install if present (pass --with-nvk to build from source)"
   fi
   echo "  Core stack: macnv CLI, macnvd, macnv-probe, macnv-stat, macnv-nvcc, libmacnv_wire, libcuda, libcudart, libcublas, libmacnv_metal"
   if (( NO_DEPS )); then
@@ -258,7 +261,7 @@ install_tinygpu_app() {
 if (( WITH_NVK && ! STAGE_EXISTING )); then
   for _tool in rustc cargo bindgen cbindgen meson ninja pkg-config glslangValidator; do
     command -v "$_tool" >/dev/null 2>&1 ||
-      die "missing '$_tool' required to build NVK (install it, or pass --no-nvk to skip the Vulkan driver)"
+      die "missing '$_tool' required to build NVK (install it, or omit --with-nvk and --universal)"
   done
 fi
 

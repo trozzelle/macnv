@@ -83,7 +83,7 @@ It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`
 ./install.sh --dry-run    # preview prerequisites and steps
 ```
 
-Only `--with-nvk` and `--universal` need the [Vulkan build dependencies](#headless-vulkan-14). For `--universal`, also run `rustup target add x86_64-apple-darwin`. `--stage-existing` skips the build and includes NVK if present in `build/nvk/install`. Pass `--no-nvk` to skip NVK even when staging existing builds.
+Only `--with-nvk` and `--universal` need the [Vulkan build dependencies](#headless-vulkan-14). For `--universal`, also run `rustup target add x86_64-apple-darwin`. Both `./install.sh` and `make install` stage an existing NVK build from `build/nvk/install` by default. Use `./install.sh --no-nvk` to skip NVK or `./install.sh --stage-existing` to skip all builds.
 
 The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, checks Mach-O load paths with `otool -L`, and registers `~/.config/macnv/sdk.json`. The default prefix is `~/.local/macnv` with a symlink at `~/.local/bin/macnv`. Other options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--no-register`.
 

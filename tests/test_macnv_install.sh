@@ -87,7 +87,10 @@ grep -q -- "--prefix $TMP_ROOT/pfx" <<<"$dry_min" || fail "--prefix not forwarde
 grep -q -- "--no-symlink" <<<"$dry_min" || fail "--no-symlink not forwarded to install-prefix.sh"
 grep -q -- "--stage-existing" <<<"$dry_min" || fail "--stage-existing not forwarded to install-prefix.sh"
 grep -q "GSP firmware: skipped (--no-firmware)" <<<"$dry_min" || fail "--no-firmware not honored"
-if grep -Eq -- '--with-nvk|build-nvk\.sh' <<<"$dry_default"; then fail "default install must not build NVK"; fi
+if grep -Eq -- 'Stage cmd:.*(--with-nvk|--universal)|--no-nvk|build-nvk\.sh' <<<"$dry_default"; then
+  fail "default install must neither build NVK nor opt out of staging it"
+fi
+grep -q 'NVK:.*build/nvk/install.*if present' <<<"$dry_default" || fail "default plan must describe cached NVK staging"
 dry_nvk="$("$ROOT/install.sh" --dry-run --with-nvk)"
 grep -q "Vulkan driver (scripts/build-nvk.sh)" <<<"$dry_nvk" || fail "--with-nvk must plan the NVK build"
 grep -q -- "Stage cmd:.*--with-nvk" <<<"$dry_nvk" || fail "--with-nvk not forwarded to install-prefix.sh"
@@ -1025,6 +1028,32 @@ if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
     --prefix "$UNI_DIR/core" >/dev/null || fail "--no-nvk must ignore cached NVK and its slice requirements"
   [[ ! -e "$UNI_DIR/core/lib/libvulkan_nouveau.dylib" && ! -e "$UNI_DIR/core/share/vulkan/icd.d/nouveau_icd.json" ]] ||
     fail "--no-nvk staged a cached driver or ICD"
+
+  # Exercise the normal build path with prebuilt core targets and a stale client slice.
+  cat >"$fixture/Makefile" <<'MAKEEOF'
+all: build/macnvd
+macnv: build/macnv
+%-x86_64: build/nvk/install/lib/%.dylib
+	lipo "$<" -thin x86_64 -output "build/x86_64/$*.dylib"
+MAKEEOF
+  bash "$fixture/scripts/install-prefix.sh" --no-symlink --no-nvk --prefix "$UNI_DIR/core" >/dev/null ||
+    fail "--no-nvk must allow a core build without staging cached NVK"
+  [[ ! -e "$UNI_DIR/core/lib/libvulkan_nouveau.dylib" && ! -e "$UNI_DIR/core/share/vulkan/icd.d/nouveau_icd.json" ]] ||
+    fail "--no-nvk staged a cached driver or ICD during a source install"
+
+  upgrade="$UNI_DIR/upgrade"
+  mkdir -p "$upgrade/lib" "$upgrade/share/vulkan/icd.d"
+  cp "$UNI_DIR/fat/libvulkan_nouveau.dylib" "$upgrade/lib/"
+  codesign --force --sign - --identifier old.driver "$upgrade/lib/libvulkan_nouveau.dylib" 2>/dev/null
+  echo '{"old":true}' >"$upgrade/share/vulkan/icd.d/nouveau_icd.json"
+  bash "$fixture/scripts/install-prefix.sh" --no-symlink --prefix "$upgrade" >/dev/null ||
+    fail "default install failed with an existing universal NVK build"
+  for file in lib/libvulkan_nouveau.dylib share/vulkan/icd.d/nouveau_icd.json; do
+    cmp "$fixture/build/nvk/install/$file" "$upgrade/$file" || fail "default install did not refresh $file"
+  done
+  for lib in "${clients[@]}"; do
+    is_universal "$upgrade/lib/$lib.dylib" || fail "default install lost the x86_64 slice of $lib"
+  done
 
   expect_universal=1
   archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" 2>/dev/null || true) "

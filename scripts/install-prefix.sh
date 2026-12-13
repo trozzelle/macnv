@@ -40,6 +40,7 @@ Builds macnv (unless --stage-existing) and stages it into a relocatable prefix:
 bin/ (macnv, macnv-stat, macnv-nvcc, macnv-fetch-cuda-headers), libexec/macnv/
 (macnvd, macnv-probe, macnv-fetch-firmware, opt-in recipes), lib/ (dylibs,
 pkg-config, CMake), include/macnv/, and share/macnv/.
+An existing build/nvk/install is staged by default unless --no-nvk is set.
 
 Options:
   --prefix DIR        Installation prefix (default: \$MACNV_HOME or ~/.local/macnv);
@@ -122,7 +123,7 @@ if ((NO_NVK && REQUIRE_NVK)); then
   die "--no-nvk conflicts with --with-nvk, --universal, --require-nvk, and --require-universal"
 fi
 STAGE_NVK=$REQUIRE_NVK
-if ((STAGE_EXISTING && ! NO_NVK)) && [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
+if ((! NO_NVK)) && [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
   STAGE_NVK=1
 fi
 VERSION="${VERSION#v}"

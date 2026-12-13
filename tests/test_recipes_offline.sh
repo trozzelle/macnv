@@ -976,11 +976,10 @@ $(cat "$STUB_CX_LOG")"; fi
   expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'MACNV_SOCKET=/tmp/parity.sock' 'DXVK_HUD=fps' 'CX_GRAPHICS_BACKEND=dxvk' 'MY_VAR=1'" -- game.exe)"
   if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then ok "gaming run.sh --wine <CrossOver> gets the full --env payload with the caller's CX_ENV last"; else bad "gaming run.sh --wine <CrossOver> gets the full --env payload with the caller's CX_ENV last (rc=$rc)" "$out
 $(cat "$STUB_CX_LOG")"; fi
-  # `macnv app run gaming -- --dry-run game.exe` hands run.sh `run --dry-run game.exe` (the CLI
-  # consumes one leading --): the flag is run.sh's own. After a second -- it reaches Wine.
+  # run.sh handles a leading --dry-run itself and passes it through to Wine after --.
   rm -f "$STUB_WINE_ARGS"
   out="$(wine_run run --dry-run game.exe 2>&1)"; rc=$?
-  if [[ $rc -eq 0 && ! -e "$STUB_WINE_ARGS" && "$out" == *"macnv-wine game.exe"* ]]; then ok "gaming run.sh run --dry-run (macnv app run gaming -- --dry-run) prints the command"; else bad "gaming run.sh run --dry-run (macnv app run gaming -- --dry-run) prints the command (rc=$rc)" "$out"; fi
+  if [[ $rc -eq 0 && ! -e "$STUB_WINE_ARGS" && "$out" == *"macnv-wine game.exe"* ]]; then ok "gaming run.sh run --dry-run prints the command"; else bad "gaming run.sh run --dry-run prints the command (rc=$rc)" "$out"; fi
   out="$(wine_run run -- --dry-run game.exe 2>&1)"; rc=$?
   if [[ $rc -eq 0 && "$(head -n 2 "$STUB_WINE_ARGS")" == "--dry-run
 game.exe" ]]; then ok "gaming run.sh passes arguments after -- to Wine unchanged"; else bad "gaming run.sh passes arguments after -- to Wine unchanged (rc=$rc)" "$out"; fi
