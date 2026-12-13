@@ -87,17 +87,22 @@ grep -q -- "--prefix $TMP_ROOT/pfx" <<<"$dry_min" || fail "--prefix not forwarde
 grep -q -- "--no-symlink" <<<"$dry_min" || fail "--no-symlink not forwarded to install-prefix.sh"
 grep -q -- "--stage-existing" <<<"$dry_min" || fail "--stage-existing not forwarded to install-prefix.sh"
 grep -q "GSP firmware: skipped (--no-firmware)" <<<"$dry_min" || fail "--no-firmware not honored"
-grep -q "NVK:        Vulkan driver (scripts/build-nvk.sh)" <<<"$dry_default" || fail "default dry-run must plan the NVK build"
-grep -q -- "--with-nvk" <<<"$dry_default" || fail "default dry-run must forward --with-nvk"
+if grep -Eq -- '--with-nvk|build-nvk\.sh' <<<"$dry_default"; then fail "default install must not build NVK"; fi
+dry_nvk="$("$ROOT/install.sh" --dry-run --with-nvk)"
+grep -q "Vulkan driver (scripts/build-nvk.sh)" <<<"$dry_nvk" || fail "--with-nvk must plan the NVK build"
+grep -q -- "Stage cmd:.*--with-nvk" <<<"$dry_nvk" || fail "--with-nvk not forwarded to install-prefix.sh"
 dry_nonvk="$(bash "$ROOT/install.sh" --dry-run --no-nvk)"
 grep -q "skipped (--no-nvk)" <<<"$dry_nonvk" || fail "--no-nvk not honored in dry-run"
-grep -q -- "--no-nvk" <<<"$dry_nonvk" || fail "--no-nvk not forwarded to install-prefix.sh"
+grep -q -- "Stage cmd:.*--no-nvk" <<<"$dry_nonvk" || fail "--no-nvk not forwarded to install-prefix.sh"
 if grep -q -- "--with-nvk" <<<"$dry_nonvk"; then fail "--no-nvk must not forward --with-nvk"; fi
 dry_uni="$(bash "$ROOT/install.sh" --dry-run --universal)"
-grep -q -- "--universal" <<<"$dry_uni" || fail "--universal not forwarded to install-prefix.sh"
+grep -q -- "Stage cmd:.*--universal" <<<"$dry_uni" || fail "--universal not forwarded to install-prefix.sh"
 grep -q "universal arm64 + x86_64" <<<"$dry_uni" || fail "--universal dry-run missing universal NVK plan"
 dry_stage_nvk="$(bash "$ROOT/install.sh" --dry-run --stage-existing)"
-if grep -q -- "--with-nvk" <<<"$dry_stage_nvk"; then fail "--stage-existing must never request an NVK build"; fi
+if grep -Eq -- '--with-nvk|--no-nvk' <<<"$dry_stage_nvk"; then fail "--stage-existing must stage any existing NVK build"; fi
+if bash "$ROOT/install.sh" --dry-run --with-nvk --no-nvk >/dev/null 2>&1; then
+  fail "install.sh should reject --with-nvk with --no-nvk"
+fi
 if bash "$ROOT/install.sh" --dry-run --no-nvk --universal >/dev/null 2>&1; then
   fail "install.sh should reject --no-nvk with --universal"
 fi
@@ -111,7 +116,7 @@ grep -q "skipped (--no-deps)" <<<"$dry_nodeps" || fail "--no-deps not honored"
 grep -q -- "--no-deps" <<<"$dry_nodeps" || fail "--no-deps not forwarded to install-prefix.sh"
 if grep -q "TeamIdentifier" <<<"$dry_nodeps"; then fail "--no-deps must skip TinyGPU.app installation"; fi
 install_help="$(bash "$ROOT/install.sh" --help)"
-for flag in --prefix --bin-dir --no-symlink --no-firmware --no-deps --no-nvk --universal --stage-existing --no-register --dry-run; do
+for flag in --prefix --bin-dir --no-symlink --no-firmware --no-deps --with-nvk --no-nvk --universal --stage-existing --no-register --dry-run; do
   grep -q -- "$flag" <<<"$install_help" || fail "install.sh --help missing $flag"
 done
 dry_noreg="$(bash "$ROOT/install.sh" --dry-run --no-register)"
@@ -129,7 +134,7 @@ TINYGPU_TMP_SANDBOX="$TMP_ROOT/tinygpu-tmp"
 mkdir -p "$TINYGPU_TMP_SANDBOX"
 TAMPER_TINYGPU_APP="$TMP_ROOT/TamperTinyGPU.app"
 TAMPER_FW_DIR="$TMP_ROOT/tamper-fw"
-if tiny_out="$(TMPDIR="$TINYGPU_TMP_SANDBOX" \
+if tiny_out="$(PATH=/usr/bin:/bin TMPDIR="$TINYGPU_TMP_SANDBOX" \
     MACNV_TINYGPU_APP="$TAMPER_TINYGPU_APP" \
     MACNV_TINYGPU_ZIP_URL="file://$FAKE_TINYGPU_ZIP" \
     MACNV_FW_DIR="$TAMPER_FW_DIR" \
@@ -867,6 +872,17 @@ else
   [[ -x "$STAGE_PREFIX/bin/macnv-stat" ]] || fail "missing staged bin/macnv-stat"
   [[ -x "$STAGE_PREFIX/bin/macnv-nvcc" ]] || fail "missing staged bin/macnv-nvcc"
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnvd" ]] || fail "missing staged libexec/macnv/macnvd"
+  # A missing external transport keeps both socket checks offline, even with firmware installed.
+  daemon="$STAGE_PREFIX/libexec/macnv/macnvd"
+  lock="$TMP_ROOT/daemon.lock"
+  printf 'untouched\n' >"$lock.tinygpu"
+  rc=0
+  MACNV_SOCKET='' TINYNV_SOCKET="$TMP_ROOT/missing" "$daemon" --lock-path "$lock" >"$TMP_ROOT/daemon.log" 2>&1 || rc=$?
+  [[ $rc == 1 && -s "$lock" ]] || fail "empty MACNV_SOCKET should allow startup with the default socket"
+  [[ "$(cat "$lock.tinygpu")" == untouched ]] || fail "external transport touched the private server record"
+  rc=0
+  "$daemon" --socket '' --tinygpu-socket "$TMP_ROOT/missing" --lock-path "$lock" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 2 ]] || fail "explicitly empty --socket must be rejected"
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnv-probe" ]] || fail "missing staged libexec/macnv/macnv-probe"
   [[ -f "$STAGE_PREFIX/share/macnv/VERSION" ]] || fail "missing staged share/macnv/VERSION"
   for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
@@ -1005,6 +1021,10 @@ if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
     fail "accepted a stale x86_64 slice alongside universal libvulkan_nouveau"
   fi
   grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale-auto.out" || fail "no stale slice repair guidance (auto): $(cat "$UNI_DIR/stale-auto.out")"
+  bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink --no-nvk \
+    --prefix "$UNI_DIR/core" >/dev/null || fail "--no-nvk must ignore cached NVK and its slice requirements"
+  [[ ! -e "$UNI_DIR/core/lib/libvulkan_nouveau.dylib" && ! -e "$UNI_DIR/core/share/vulkan/icd.d/nouveau_icd.json" ]] ||
+    fail "--no-nvk staged a cached driver or ICD"
 
   expect_universal=1
   archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" 2>/dev/null || true) "

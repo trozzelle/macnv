@@ -173,6 +173,8 @@ static int mock_server(const char *path)
 	assert(fclose(fp) == 0);
 	if (!strcmp(mode, "exit"))
 		return 17;
+	if (!strcmp(mode, "ignore-term"))
+		assert(signal(SIGTERM, SIG_IGN) != SIG_ERR);
 
 	struct sockaddr_un addr = {.sun_family = AF_UNIX};
 	assert(strlen(path) < sizeof(addr.sun_path));
@@ -189,11 +191,142 @@ static int mock_server(const char *path)
 		pause();
 }
 
+/* The server outlives a disconnected transport. Kill the owner, not the server,
+ * and compare the backend's sidecar with the child's independent observation. */
+static void test_owner_death(const char *record, const char *sidecar, int sig)
+{
+	pid_t owner = fork();
+	assert(owner >= 0);
+	if (!owner) {
+		macnv_pci_install_crash_handlers(sig == SIGHUP);
+		tinynv_pci_t pci = {0};
+		assert(macnv_pci_open_tinygpu(NULL, NULL, NULL, &pci) == 0);
+		raise(sig);
+		_exit(1);
+	}
+	int status;
+	assert(waitpid(owner, &status, 0) == owner);
+	assert(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+	FILE *fp = fopen(record, "r");
+	int pid;
+	char sock[128];
+	assert(fp && fscanf(fp, "%d %127s", &pid, sock) == 2 && pid > 1);
+	fclose(fp);
+	assert(unlink(record) == 0);
+	char *slash = strrchr(sock, '/');
+	assert(slash && !strcmp(slash, "/s"));
+	if (sig == SIGKILL) {
+		struct stat st;
+		assert(lstat(sidecar, &st) == 0 && S_ISREG(st.st_mode));
+		assert((st.st_mode & 0777) == 0600 && st.st_uid == geteuid());
+		char expected[160], actual[160];
+		snprintf(expected, sizeof(expected), "%d\n%.*s\n", pid, (int)(slash - sock), sock);
+		fp = fopen(sidecar, "r");
+		assert(fp && fread(actual, 1, sizeof(actual), fp) == strlen(expected));
+		assert(!memcmp(actual, expected, strlen(expected)));
+		fclose(fp);
+		assert(kill(pid, 0) == 0 && access(sock, F_OK) == 0);
+		macnv_pci_reap_stale_server(sidecar);
+	}
+	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
+	assert(access(sock, F_OK) == -1 && errno == ENOENT);
+	*slash = '\0';
+	assert(access(sock, F_OK) == -1 && errno == ENOENT);
+	for (int i = 0; i < 100 && kill(pid, 0) == 0; ++i)
+		usleep(10000);
+	assert(kill(pid, 0) == -1 && errno == ESRCH);
+}
+
+static void test_unrelated_pid(const char *tmp, const char *sidecar)
+{
+	/* The live child is the test binary, no longer configured as TinyGPU. */
+	assert(unsetenv("MACNV_TINYGPU_APP") == 0);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		alarm(10);
+		for (;;)
+			pause();
+	}
+	char dir[128];
+	snprintf(dir, sizeof(dir), "%s/macnv-tgpu.XXXXXX", tmp);
+	assert(mkdtemp(dir));
+	FILE *fp = fopen(sidecar, "w");
+	assert(fp && fprintf(fp, "%d\n%s\n", (int)child, dir) > 0);
+	assert(fclose(fp) == 0);
+	macnv_pci_reap_stale_server(sidecar);
+	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
+	assert(access(dir, F_OK) == -1 && errno == ENOENT);
+	assert(waitpid(child, NULL, WNOHANG) == 0);
+	assert(kill(child, SIGKILL) == 0);
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+static void test_external_server(const char *path)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	assert(strlen(path) < sizeof(addr.sun_path));
+	strcpy(addr.sun_path, path);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	assert(listen(fd, 1) == 0);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		alarm(10);
+		struct mock_tgpu mock = {.fd = accept(fd, NULL, NULL)};
+		assert(mock.fd >= 0);
+		mock_tgpu_thread(&mock);
+		_exit(0);
+	}
+	close(fd);
+	tinynv_pci_t pci = {0};
+	assert(macnv_pci_open_tinygpu(path, NULL, NULL, &pci) == 0);
+	pci.close(&pci);
+	int status;
+	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	       WEXITSTATUS(status) == 0);
+	assert(unlink(path) == 0);
+}
+
+static void test_unsafe_record(const char *tmp, const char *record, const char *sidecar)
+{
+	char dir[128];
+	snprintf(dir, sizeof(dir), "%s/macnv-tgpu.XXXXXX", tmp);
+	assert(mkdtemp(dir));
+	FILE *fp = fopen(record, "w");
+	assert(fp && fprintf(fp, "2147483647\n%s\n", dir) > 0);
+	assert(fclose(fp) == 0);
+	assert(symlink(record, sidecar) == 0);
+	macnv_pci_reap_stale_server(sidecar);
+	struct stat st;
+	assert(lstat(sidecar, &st) == -1 && errno == ENOENT);
+	assert(unlink(record) == 0 && rmdir(dir) == 0);
+
+	/* A private-looking symlink must not authorize unlinking its target's s. */
+	assert(symlink(tmp, dir) == 0);
+	char sentinel[128];
+	snprintf(sentinel, sizeof(sentinel), "%s/s", tmp);
+	int fd = open(sentinel, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	assert(fd >= 0);
+	close(fd);
+	fp = fopen(sidecar, "w");
+	assert(fp && fprintf(fp, "2147483647\n%s\n", dir) > 0);
+	assert(fclose(fp) == 0);
+	macnv_pci_reap_stale_server(sidecar);
+	assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
+	assert(unlink(sentinel) == 0 && unlink(dir) == 0);
+}
+
 static void test_private_server(const char *exe)
 {
 	char tmp[] = "/tmp/macnv-pci.XXXXXX";
-	char record[128], bin[PATH_MAX];
+	char record[128], bin[PATH_MAX], sidecar[128];
 	assert(mkdtemp(tmp));
+	snprintf(sidecar, sizeof(sidecar), "%s/gpu.lock.tinygpu", tmp);
+	assert(macnv_pci_set_server_record_path(sidecar) == 0);
 	snprintf(record, sizeof(record), "%s/child", tmp);
 	assert(setenv("TMPDIR", tmp, 1) == 0);
 	assert(setenv("MOCK_TGPU_RECORD", record, 1) == 0);
@@ -204,10 +337,20 @@ static void test_private_server(const char *exe)
 
 	assert(realpath(exe, bin));
 	assert(setenv("MACNV_TINYGPU_APP", bin, 1) == 0);
-	/* A missing explicit socket must never cause a spawn. */
+	/* An external socket must never cause a spawn or consume a private record. */
+	int sentinel = open(sidecar, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	assert(sentinel >= 0 && write(sentinel, "keep", 4) == 4);
+	close(sentinel);
 	assert(setenv("MOCK_TGPU_MODE", "exit", 1) == 0);
 	assert(macnv_pci_open_tinygpu(record, NULL, NULL, &pci) == -ENOENT);
 	assert(access(record, F_OK) == -1 && errno == ENOENT);
+	test_external_server(record);
+	char data[5];
+	sentinel = open(sidecar, O_RDONLY);
+	assert(sentinel >= 0 && read(sentinel, data, sizeof(data)) == 4 &&
+	       !memcmp(data, "keep", 4));
+	close(sentinel);
+	assert(unlink(sidecar) == 0);
 
 	const char *modes[] = {"exit", "fail", "serve"};
 	const int expected[] = {-ECHILD, -EIO, 0};
@@ -241,10 +384,21 @@ static void test_private_server(const char *exe)
 			pci.close(&pci);
 		}
 		assert(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+		assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
 		assert(access(path, F_OK) == -1 && errno == ENOENT);
 		*slash = '\0';
 		assert(access(path, F_OK) == -1 && errno == ENOENT);
 	}
+	test_owner_death(record, sidecar, SIGHUP);
+	test_owner_death(record, sidecar, SIGQUIT);
+#ifdef __APPLE__
+	test_owner_death(record, sidecar, SIGKILL);
+	assert(setenv("MOCK_TGPU_MODE", "ignore-term", 1) == 0);
+	test_owner_death(record, sidecar, SIGKILL);
+#endif
+	test_unrelated_pid(tmp, sidecar);
+	test_unsafe_record(tmp, record, sidecar);
+	assert(macnv_pci_set_server_record_path(NULL) == 0);
 	assert(rmdir(tmp) == 0);
 }
 

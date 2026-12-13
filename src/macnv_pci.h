@@ -67,7 +67,13 @@ int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
                                          struct macnv_tinygpu_selected *selected_out,
                                          tinynv_pci_t *pci_out);
 
-/* Install before opening the GPU. Only one-shot tools also use this for SIGINT/SIGTERM. */
+/* Private daemon mode only, under the GPU lock and before opening the GPU.
+ * The setter copies the path (NULL disables recording) and returns a negative
+ * errno on failure. Keep the lock until the backend closes. */
+int macnv_pci_set_server_record_path(const char *path);
+void macnv_pci_reap_stale_server(const char *path);
+
+/* Install before opening the GPU. Only one-shot tools also use this for stop signals. */
 void macnv_pci_install_crash_handlers(bool include_stop);
 
 /* Fatal signal handlers only: stop the private server without waiting or freeing memory. */

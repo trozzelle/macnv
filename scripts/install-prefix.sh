@@ -47,10 +47,9 @@ Options:
   --bin-dir DIR       Directory for the 'macnv' symlink (default: ~/.local/bin)
   --no-symlink        Do not create <bin-dir>/macnv
   --no-deps           Accepted for installer compatibility (this script installs no dependencies)
-  --stage-existing    Stage already-built artifacts from build/ without rebuilding
-  --with-nvk          Also build the Vulkan driver (scripts/build-nvk.sh) before staging; ignored with
-                      --stage-existing, which never builds
-  --no-nvk            Do not build the Vulkan driver (a previously built one is still staged)
+  --stage-existing    Stage build/ without rebuilding, including NVK if present
+  --with-nvk          Build and stage the Vulkan driver; with --stage-existing require it instead
+  --no-nvk            Skip building and staging NVK, even with --stage-existing
   --universal         Build the Vulkan driver and client dylibs as arm64 + x86_64 (build-nvk.sh --universal);
                       implies --with-nvk and --require-universal
   --require-nvk       Require the Vulkan driver and ICD produced by make nvk
@@ -88,7 +87,7 @@ while [[ $# -gt 0 ]]; do
     --no-symlink) CREATE_SYMLINK=0; shift ;;
     --no-deps) shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
-    --with-nvk) BUILD_NVK=1; shift ;;
+    --with-nvk) BUILD_NVK=1; REQUIRE_NVK=1; shift ;;
     --no-nvk) NO_NVK=1; shift ;;
     --universal) UNIVERSAL=1; BUILD_NVK=1; REQUIRE_UNIVERSAL=1; REQUIRE_NVK=1; shift ;;
     --require-nvk) REQUIRE_NVK=1; shift ;;
@@ -119,8 +118,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if ((NO_NVK && (BUILD_NVK || REQUIRE_NVK))); then
+if ((NO_NVK && REQUIRE_NVK)); then
   die "--no-nvk conflicts with --with-nvk, --universal, --require-nvk, and --require-universal"
+fi
+STAGE_NVK=$REQUIRE_NVK
+if ((STAGE_EXISTING && ! NO_NVK)) && [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
+  STAGE_NVK=1
 fi
 VERSION="${VERSION#v}"
 [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || die "invalid version '$VERSION' (allowed characters: 0-9A-Za-z._+-)"
@@ -176,24 +179,24 @@ if ((STAGE_EXISTING == 0)); then
       bash "$ROOT/scripts/build-nvk.sh"
     fi
   fi
-  if ((REQUIRE_UNIVERSAL)) || { [[ -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
-    make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" \
-      libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
-  fi
 fi
 
 for required in macnv macnvd macnv-probe macnv-stat "libmacnv_wire.$DYLIB_EXT" "libcuda.$DYLIB_EXT" \
   "libcudart.$DYLIB_EXT" "libcublas.$DYLIB_EXT"; do
   [[ -f "$BUILD_DIR/$required" ]] || die "missing build/$required (run: make all macnv)"
 done
-if ((REQUIRE_NVK)) || [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
+NEED_UNIVERSAL_CLIENTS=$REQUIRE_UNIVERSAL
+if ((STAGE_NVK)); then
   [[ -s "$NVK_DIR/$NVK_LIB" && -s "$NVK_DIR/$NVK_ICD" ]] || die "missing NVK driver or ICD (run: make nvk)"
-fi
-NEED_UNIVERSAL_CLIENTS=0
-if ((REQUIRE_UNIVERSAL)) || { [[ "$DYLIB_EXT" == "dylib" && -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
-  NEED_UNIVERSAL_CLIENTS=1
+  if [[ "$DYLIB_EXT" == "dylib" ]] && is_universal "$NVK_DIR/$NVK_LIB"; then
+    NEED_UNIVERSAL_CLIENTS=1
+  fi
 fi
 if ((NEED_UNIVERSAL_CLIENTS)); then
+  if ((! STAGE_EXISTING)); then
+    make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" \
+      libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
+  fi
   for lib in $UNIVERSAL_CLIENTS; do
     arm="$BUILD_DIR/$lib.dylib"
     x86="$BUILD_DIR/x86_64/$lib.dylib"
@@ -238,7 +241,7 @@ done
 for patch in "$ROOT"/patches/mesa/{manifest.json,*.patch}; do
   stage_file "$patch" "$NVK_TOOLS/patches/mesa/$(basename "$patch")"
 done
-if [[ -f "$NVK_DIR/$NVK_LIB" ]]; then
+if ((STAGE_NVK)); then
   mkdir -p "$PREFIX/share/vulkan/icd.d"
   stage_exec "$NVK_DIR/$NVK_LIB" "$NVK_LIB"
   stage_file "$NVK_DIR/$NVK_ICD" "$NVK_ICD"
@@ -272,7 +275,7 @@ for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi
     if [[ -f "$x86" && ! "$x86" -ot "$native" ]]; then
       stage_universal_client "$native" "$x86" "$PREFIX/$dest"
       continue
-    elif [[ ! -f "$x86" && -f "$nvk_copy" && ! "$nvk_copy" -ot "$native" ]] && is_universal "$nvk_copy"; then
+    elif ((STAGE_NVK)) && [[ ! -f "$x86" && -f "$nvk_copy" && ! "$nvk_copy" -ot "$native" ]] && is_universal "$nvk_copy"; then
       stage_exec "$nvk_copy" "$dest"
       continue
     fi
@@ -439,7 +442,7 @@ if [[ "$DYLIB_EXT" == "dylib" ]]; then
       codesign --verify --strict "$f" || die "invalid signature: lib/${lib}.dylib"
     done
   fi
-  if [[ -f "$PREFIX/$NVK_LIB" ]]; then
+  if ((STAGE_NVK)); then
     if ((REQUIRE_UNIVERSAL)); then
       "$ROOT/scripts/verify-nvk.sh" --require-universal "$PREFIX/$NVK_LIB"
     else

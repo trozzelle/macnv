@@ -179,16 +179,19 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		 * teardown handlers. Queue stops until the daemon's self-pipe handlers
 		 * are restored; never tear down the GPU from inside a boot operation. */
 		sigset_t stops, previous;
-		struct sigaction on_int, on_term;
+		struct sigaction on_int, on_term, on_hup;
 		sigemptyset(&stops);
 		sigaddset(&stops, SIGINT);
 		sigaddset(&stops, SIGTERM);
+		sigaddset(&stops, SIGHUP);
 		sigaction(SIGINT, NULL, &on_int);
 		sigaction(SIGTERM, NULL, &on_term);
+		sigaction(SIGHUP, NULL, &on_hup);
 		sigprocmask(SIG_BLOCK, &stops, &previous);
 		st = tinynv_device_props(g_tnv.dev, &props);
 		sigaction(SIGINT, &on_int, NULL);
 		sigaction(SIGTERM, &on_term, NULL);
+		sigaction(SIGHUP, &on_hup, NULL);
 		sigprocmask(SIG_SETMASK, &previous, NULL);
 	}
 	if (st != TINYNV_OK) {

@@ -21,8 +21,9 @@ NO_DEPS=0
 WITH_FIRMWARE=1
 DRY_RUN=0
 STAGE_EXISTING=0
-WITH_NVK=1
-UNIVERSAL=0
+WITH_NVK=0
+NO_NVK=0
+UNIVERSAL_NVK=0
 REGISTER=1
 
 TINYGPU_PINNED_COMMIT="c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
@@ -50,8 +51,7 @@ Usage: $0 [options]
 Builds macnv from source and stages a relocatable SDK prefix. The default
 install is the core daemon (macnvd), the CUDA Driver API (libcuda), CUDA
 Runtime (libcudart), cuBLAS (libcublas), the Metal fabric (libmacnv_metal),
-macnv-nvcc, and the macnv CLI. The NVK Vulkan driver is built too (needs Rust,
-Meson, Ninja; see scripts/build-nvk.sh) unless --no-nvk or --stage-existing is given.
+macnv-nvcc, and the macnv CLI. The NVK Vulkan driver is optional.
 
 Options:
   --prefix PATH     Installation prefix (default: \$MACNV_HOME or ~/.local/macnv)
@@ -59,10 +59,13 @@ Options:
   --no-symlink      Do not create <bin-dir>/macnv
   --no-firmware     Skip fetching NVIDIA GSP firmware (run scripts/fetch-firmware.sh later)
   --no-deps         Skip automatic prerequisite installation (CLT, TinyGPU.app, GSP firmware)
-  --no-nvk          Do not build the NVK Vulkan driver (default: built unless --stage-existing)
-  --universal       Build and require arm64 + x86_64 NVK and client libraries (Rosetta 2 clients);
-                    needs: rustup target add x86_64-apple-darwin
-  --stage-existing  Stage already-built artifacts from build/ without rebuilding
+  --with-nvk        Build and stage the NVK Vulkan driver (needs Rust, bindgen, Meson, Ninja,
+                    pkg-config and glslang; see scripts/build-nvk.sh)
+  --no-nvk          Skip building and staging NVK, even with --stage-existing
+  --universal       Include arm64 + x86_64 NVK and client libraries for Rosetta 2;
+                    building requires: rustup target add x86_64-apple-darwin
+  --stage-existing  Stage build/ without rebuilding, including NVK if present;
+                    --with-nvk or --universal requires the corresponding build
   --no-register     Skip post-install 'macnv sdk register' (~/.config/macnv/sdk.json)
   --dry-run         Print planned installation actions without modifying the system
   -h, --help        Show this help
@@ -88,8 +91,9 @@ while [[ $# -gt 0 ]]; do
     --no-symlink)     NO_SYMLINK=1; shift ;;
     --no-firmware)    WITH_FIRMWARE=0; shift ;;
     --no-deps)        NO_DEPS=1; shift ;;
-    --no-nvk)         WITH_NVK=0; shift ;;
-    --universal)      UNIVERSAL=1; shift ;;
+    --with-nvk)       WITH_NVK=1; shift ;;
+    --no-nvk)         NO_NVK=1; shift ;;
+    --universal)      WITH_NVK=1; UNIVERSAL_NVK=1; shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
     --no-register)    REGISTER=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
@@ -98,7 +102,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-(( UNIVERSAL && ! WITH_NVK )) && die "--universal conflicts with --no-nvk"
+(( NO_NVK && WITH_NVK )) && die "--no-nvk conflicts with --with-nvk and --universal"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 if [[ "$HOST_OS" != "Darwin" || "$HOST_ARCH" != "arm64" ]]; then
@@ -112,12 +116,12 @@ INSTALL_PREFIX_ARGS=(--prefix "$PREFIX" --bin-dir "$BIN_DIR")
 (( NO_SYMLINK ))     && INSTALL_PREFIX_ARGS+=(--no-symlink)
 (( NO_DEPS ))        && INSTALL_PREFIX_ARGS+=(--no-deps)
 (( STAGE_EXISTING )) && INSTALL_PREFIX_ARGS+=(--stage-existing)
-if (( UNIVERSAL )); then
+if (( UNIVERSAL_NVK )); then
   INSTALL_PREFIX_ARGS+=(--universal)
-elif (( ! WITH_NVK )); then
-  INSTALL_PREFIX_ARGS+=(--no-nvk)
-elif (( ! STAGE_EXISTING )); then
+elif (( WITH_NVK )); then
   INSTALL_PREFIX_ARGS+=(--with-nvk)
+elif (( NO_NVK || ! STAGE_EXISTING )); then
+  INSTALL_PREFIX_ARGS+=(--no-nvk)
 fi
 
 # ---------------------------------------------------------------------------
@@ -138,12 +142,18 @@ if (( DRY_RUN )); then
   else
     echo "  Discovery:  skipped (--no-register)"
   fi
-  if (( ! WITH_NVK )); then
+  if (( NO_NVK || (! WITH_NVK && ! STAGE_EXISTING) )); then
     echo "  NVK:        skipped (--no-nvk)"
-  elif (( UNIVERSAL )); then
-    echo "  NVK:        Vulkan driver, universal arm64 + x86_64 (scripts/build-nvk.sh --universal)"
   elif (( STAGE_EXISTING )); then
-    echo "  NVK:        staged from build/nvk if present (--stage-existing never builds)"
+    if (( UNIVERSAL_NVK )); then
+      echo "  NVK:        require existing universal arm64 + x86_64 driver and clients"
+    elif (( WITH_NVK )); then
+      echo "  NVK:        require existing driver and ICD"
+    else
+      echo "  NVK:        staged from build/nvk if present (--stage-existing never builds)"
+    fi
+  elif (( UNIVERSAL_NVK )); then
+    echo "  NVK:        Vulkan driver, universal arm64 + x86_64 (scripts/build-nvk.sh --universal)"
   else
     echo "  NVK:        Vulkan driver (scripts/build-nvk.sh)"
   fi

@@ -12,6 +12,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -44,6 +47,7 @@ int tinynv_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 struct tg_server {
 	pid_t child_pid;
+	bool recorded;
 	char sock_dir[sizeof(((struct sockaddr_un *)0)->sun_path) - 2];
 	char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 };
@@ -590,14 +594,27 @@ static void tg_quiesce(tinynv_pci_t *p)
 }
 
 /* libtinynv owns one device. Keep a static copy for fatal signals, independent
- * of the PCI allocation. A positive pid publishes both complete paths. */
+ * of the PCI allocation. A positive pid publishes all cleanup paths. */
 static _Atomic pid_t active_pid;
 static struct tg_server active_server;
+static char server_record_path[PATH_MAX];
+
+int macnv_pci_set_server_record_path(const char *path)
+{
+	if (atomic_load(&active_pid) != 0)
+		return -EBUSY;
+	if (path && strlen(path) >= sizeof(server_record_path))
+		return -ENAMETOOLONG;
+	strcpy(server_record_path, path ? path : "");
+	return 0;
+}
 
 static void remove_server_socket(const struct tg_server *server)
 {
 	(void)unlink(server->sock_path);
 	(void)rmdir(server->sock_dir);
+	if (server->recorded)
+		(void)unlink(server_record_path);
 }
 
 void macnv_pci_crash_cleanup_async_safe(void)
@@ -625,9 +642,11 @@ void macnv_pci_install_crash_handlers(bool include_stop)
 	sigaction(SIGSEGV, &sa, NULL);
 	sigaction(SIGILL, &sa, NULL);
 	sigaction(SIGFPE, &sa, NULL);
+	sigaction(SIGQUIT, &sa, NULL);
 	if (include_stop) {
 		sigaction(SIGINT, &sa, NULL);
 		sigaction(SIGTERM, &sa, NULL);
+		sigaction(SIGHUP, &sa, NULL);
 	}
 }
 
@@ -661,7 +680,7 @@ static void stop_server(struct tg_server *server)
 	atomic_store(&active_pid, 0);
 }
 
-static int spawn_server(struct tg_server *server)
+static int server_binary(char bin[PATH_MAX])
 {
 	const char *app = getenv("MACNV_TINYGPU_APP");
 	if (!app || !app[0])
@@ -672,10 +691,107 @@ static int spawn_server(struct tg_server *server)
 	struct stat st;
 	bool bundle = (len >= 4 && !memcmp(app + len - 4, ".app", 4)) ||
 	              (stat(app, &st) == 0 && S_ISDIR(st.st_mode));
-	char bin[PATH_MAX];
-	int n = snprintf(bin, sizeof(bin), "%.*s%s", (int)len, app,
+	int n = snprintf(bin, PATH_MAX, "%.*s%s", (int)len, app,
 	                 bundle ? "/Contents/MacOS/TinyGPU" : "");
-	if (n < 0 || (size_t)n >= sizeof(bin)) {
+	return n < 0 || n >= PATH_MAX ? -ENAMETOOLONG : 0;
+}
+
+#ifdef __APPLE__
+/* Recheck before escalation, since an orphan is no longer our waitable child.
+ * A process born after the record was written cannot be the original server. */
+static bool is_recorded_server(pid_t pid, const struct stat *record)
+{
+	struct proc_bsdinfo info;
+	char path[PROC_PIDPATHINFO_MAXSIZE], bin[PATH_MAX], resolved[PATH_MAX];
+	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
+	    info.pbi_uid != geteuid() ||
+	    info.pbi_start_tvsec > (uint64_t)record->st_mtimespec.tv_sec ||
+	    proc_pidpath(pid, path, sizeof(path)) <= 0)
+		return false;
+	const char suffix[] = "/Contents/MacOS/TinyGPU";
+	size_t len = strlen(path);
+	if (len >= sizeof(suffix) - 1 && !strcmp(path + len - (sizeof(suffix) - 1), suffix))
+		return true;
+	return server_binary(bin) == 0 && realpath(bin, resolved) && !strcmp(path, resolved);
+}
+#endif
+
+static void reap_record(int fd)
+{
+	struct stat st;
+	char buf[32 + sizeof(((struct tg_server *)0)->sock_dir)];
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+	    (st.st_mode & 0022) || st.st_size <= 0 || st.st_size >= (off_t)sizeof(buf))
+		return;
+	ssize_t n = read(fd, buf, sizeof(buf));
+	if (n != st.st_size || buf[n - 1] != '\n' || memchr(buf, '\0', (size_t)n))
+		return;
+	buf[n - 1] = '\0';
+	char *end;
+	long value = strtol(buf, &end, 10);
+	if (value <= 1 || value > INT_MAX || value == getpid() || *end != '\n' ||
+	    end != buf + strspn(buf, "0123456789"))
+		return;
+	const char *dir = end + 1;
+	const char *base = strrchr(dir, '/');
+	if (*dir != '/' || !base || strncmp(base + 1, "macnv-tgpu.", 11) || strchr(dir, '\n'))
+		return;
+#ifdef __APPLE__
+	pid_t pid = (pid_t)value;
+	if (kill(pid, 0) == 0 && is_recorded_server(pid, &st) && kill(pid, SIGTERM) == 0) {
+		for (int i = 0; i < 50 && kill(pid, 0) == 0; ++i)
+			usleep(10000);
+		if (kill(pid, 0) == 0 && is_recorded_server(pid, &st))
+			(void)kill(pid, SIGKILL);
+	}
+#endif
+	if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+		return;
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0)
+		return;
+	struct stat opened;
+	if (!fstat(dfd, &opened) && opened.st_dev == st.st_dev && opened.st_ino == st.st_ino) {
+		(void)unlinkat(dfd, "s", 0);
+		(void)rmdir(dir);
+	}
+	close(dfd);
+}
+
+void macnv_pci_reap_stale_server(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd >= 0) {
+		reap_record(fd);
+		close(fd);
+	}
+	(void)unlink(path);
+}
+
+static int record_server(struct tg_server *server)
+{
+	if (!server_record_path[0])
+		return 0;
+	/* The lock owner has already consumed the previous record. Never open an
+	 * existing inode for writing, even if a new link appeared since then. */
+	int fd = open(server_record_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+	              0600);
+	if (fd < 0)
+		return -errno;
+	server->recorded = true;
+	char buf[32 + sizeof(server->sock_dir)];
+	int n = snprintf(buf, sizeof(buf), "%d\n%s\n", (int)server->child_pid, server->sock_dir);
+	ssize_t written = write(fd, buf, (size_t)n);
+	int rc = written < 0 ? -errno : (written == n ? 0 : -EIO);
+	if (close(fd) && !rc)
+		rc = -errno;
+	return rc;
+}
+
+static int start_server(struct tg_server *server, const sigset_t *child_mask)
+{
+	char bin[PATH_MAX];
+	if (server_binary(bin) != 0) {
 		tinynv_fail("tinygpu: MACNV_TINYGPU_APP path too long");
 		return -ENAMETOOLONG;
 	}
@@ -693,10 +809,11 @@ static int spawn_server(struct tg_server *server)
 		return -EBUSY;
 	}
 	const char *tmp = getenv("TMPDIR");
-	len = tmp ? strlen(tmp) : 0;
+	size_t len = tmp ? strlen(tmp) : 0;
 	while (len && tmp[len - 1] == '/')
 		len--;
-	if (!len || len + sizeof("/macnv-tgpu.XXXXXX") > sizeof(server->sock_dir)) {
+	if (!len || tmp[0] != '/' || strchr(tmp, '\n') ||
+	    len + sizeof("/macnv-tgpu.XXXXXX") > sizeof(server->sock_dir)) {
 		tmp = "/tmp";
 		len = 4;
 	}
@@ -708,6 +825,7 @@ static int spawn_server(struct tg_server *server)
 		atomic_store(&active_pid, 0);
 		return -err;
 	}
+	struct stat st;
 	if (lstat(server->sock_dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
 	    (st.st_mode & 0077)) {
 		tinynv_fail("tinygpu: unsafe socket directory %s", server->sock_dir);
@@ -723,7 +841,10 @@ static int spawn_server(struct tg_server *server)
 	posix_spawn_file_actions_t actions;
 	int rc = posix_spawnattr_init(&attr);
 	if (!rc) {
-		rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+		rc = posix_spawnattr_setflags(&attr,
+		                              POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+		if (!rc)
+			rc = posix_spawnattr_setsigmask(&attr, child_mask);
 		if (!rc)
 			rc = posix_spawnattr_setpgroup(&attr, 0);
 		if (!rc) {
@@ -748,9 +869,32 @@ static int spawn_server(struct tg_server *server)
 		stop_server(server);
 		return -rc;
 	}
+	rc = record_server(server);
+	if (rc) {
+		tinynv_fail("tinygpu: cannot record private server: %s", strerror(-rc));
+		stop_server(server);
+		return rc;
+	}
 	active_server = *server;
 	atomic_store(&active_pid, server->child_pid);
 	return 0;
+}
+
+/* Defer terminal signals until the handler can see both the child and its
+ * cleanup paths. The child must inherit the original mask, not our guard. */
+static int spawn_server(struct tg_server *server)
+{
+	sigset_t guard, previous;
+	sigemptyset(&guard);
+	sigaddset(&guard, SIGINT);
+	sigaddset(&guard, SIGTERM);
+	sigaddset(&guard, SIGHUP);
+	sigaddset(&guard, SIGQUIT);
+	if (sigprocmask(SIG_BLOCK, &guard, &previous) != 0)
+		return -errno;
+	int rc = start_server(server, &previous);
+	sigprocmask(SIG_SETMASK, &previous, NULL);
+	return rc;
 }
 
 static int connect_server(struct tg_server *server, const char *path)

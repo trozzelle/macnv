@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -430,6 +431,15 @@ static void test_listener(struct macnvd_cuda_device *dev, const char *sockp, con
 
 int main(void)
 {
+	int wake_pipe[2];
+	assert(macnvd_open_stop_pipe(wake_pipe) == 0);
+	assert(raise(SIGHUP) == 0);
+	uint8_t byte;
+	assert(read(wake_pipe[0], &byte, 1) == 1);
+	macnvd_close_stop_pipe(wake_pipe);
+	struct sigaction action;
+	assert(sigaction(SIGHUP, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+
 	char dir[] = "/tmp/macnvd_srv_XXXXXX";
 	assert(mkdtemp(dir) != NULL);
 

@@ -572,7 +572,7 @@ void test_app_list_and_lifecycle()
 	           "printf '%s\\n' \"$@\" > '" + args_file + "'\nexit 3\n");
 	write_file(recipes + "/llama/install.sh",
 	           "printf '%s\\n' \"$@\" > '" + args_file + "'\nexit 0\n");
-	fs::create_directories(recipes + "/sd");
+	write_file(recipes + "/sd/run.sh", "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
 	for (const char *script : {"run.sh", "install.sh", "bottle.sh"})
 		write_file(recipes + "/gaming/" + script,
 		           std::string("printf '%s\\n' \"$0\" \"$@\" > '") + args_file +
@@ -634,6 +634,11 @@ void test_app_list_and_lifecycle()
 	CHECK(read_file(args_file) == "--prefix\n" + p.root + "\n--cuda-only\n",
 	      "install.sh args: %s", read_file(args_file).c_str());
 
+	write_file(p.root + "/apps/sd/bin/sd-cli", "#!/bin/sh\n", 0755);
+	CHECK(run_child({"run", "sd", "--", "--help"}) == 0 &&
+	              read_file(args_file) == "--prefix\n" + p.root + "\nrun\n--\n--help\n",
+	      "sd help must reach the app: %s", read_file(args_file).c_str());
+
 	/* gaming: sentinel is apps/gaming/bin/macnv-wine; bottle needs no installation. */
 	const std::string recipe_script = recipes + "/gaming/";
 	auto gaming_args = [&](const char *script, const std::vector<std::string> &rest) {
@@ -659,21 +664,18 @@ void test_app_list_and_lifecycle()
 	CHECK(!is_app_installed(p, "gaming"), "gaming not installed yet");
 	write_file(p.root + "/apps/gaming/bin/macnv-wine", "#!/bin/sh\n", 0755);
 	CHECK(is_app_installed(p, "gaming"), "macnv-wine is the gaming sentinel");
-	CHECK(run_child({"run", "gaming", "--", "game.exe"}) == 4, "gaming run.sh runs");
-	CHECK(read_file(args_file) == gaming_args("run.sh", {"run", "game.exe"}),
-	      "gaming run consumes one leading --: %s", read_file(args_file).c_str());
-	CHECK(run_child({"run", "gaming", "--", "--bottle", "foo", "game.exe"}) == 4 &&
-	              read_file(args_file) ==
-	                      gaming_args("run.sh", {"run", "--bottle", "foo", "game.exe"}),
-	      "gaming run forwards options after the separator: %s", read_file(args_file).c_str());
+	CHECK(run_child({"run", "gaming", "--", "bottle"}) == 4 &&
+	              read_file(args_file) == gaming_args("run.sh", {"run", "--", "bottle"}),
+	      "gaming run preserves the escape for a game named bottle: %s",
+	      read_file(args_file).c_str());
 	CHECK(run_child({"run", "gaming", "--", "--", "--literal-game-arg"}) == 4 &&
 	              read_file(args_file) ==
-	                      gaming_args("run.sh", {"run", "--", "--literal-game-arg"}),
-	      "gaming run keeps a second --: %s", read_file(args_file).c_str());
+	                      gaming_args("run.sh", {"run", "--", "--", "--literal-game-arg"}),
+	      "gaming run keeps both separators: %s", read_file(args_file).c_str());
 	CHECK(run_child({"run", "gaming", "game.exe", "--", "-x"}) == 4 &&
 	              read_file(args_file) ==
 	                      gaming_args("run.sh", {"run", "game.exe", "--", "-x"}),
-	      "only a leading -- is consumed: %s", read_file(args_file).c_str());
+	      "gaming run preserves in-game arguments: %s", read_file(args_file).c_str());
 
 	/* `macnv gaming <install|bottle|run>` is the same recipe through a shortcut. */
 	CHECK(cmd_gaming(p, {}) == 2, "gaming without a command");

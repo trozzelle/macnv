@@ -60,6 +60,9 @@ static void macnvd_sig_handler(int sig)
 void macnvd_close_stop_pipe(int fds[2])
 {
 	g_sig_write_fd = -1;
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
 	close(fds[0]);
 	close(fds[1]);
 	fds[0] = fds[1] = -1;
@@ -80,7 +83,7 @@ int macnvd_open_stop_pipe(int fds[2])
 	struct sigaction sa = {.sa_handler = macnvd_sig_handler, .sa_flags = SA_RESTART};
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL) ||
-	    signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+	    sigaction(SIGHUP, &sa, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
 		goto fail;
 	return 0;
 

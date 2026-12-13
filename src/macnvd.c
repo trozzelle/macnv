@@ -13,6 +13,7 @@
 #include "macnv_slab_pool.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,9 +83,11 @@ static bool parse_u32_arg(const char *s, uint32_t *out)
 int main(int argc, char **argv)
 {
 	const char *sock_path = getenv("MACNV_SOCKET");
+	if (!sock_path || !sock_path[0])
+		sock_path = MACNV_DEFAULT_SOCK_PATH;
 	const char *dev_spec = getenv("MACNV_DEVICE");
 	const char *fw_dir = NULL;
-	const char *tg_sock = getenv("TINYNV_SOCKET");
+	const char *tg_sock = NULL;
 	const char *lock_path = NULL;
 	const char *power_cfg_path = NULL;
 	struct macnv_gaming_slab_opts slab_opts;
@@ -166,8 +169,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (!sock_path)
-		sock_path = MACNV_DEFAULT_SOCK_PATH;
 	if (!sock_path[0] || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
 		fprintf(stderr, "[macnvd] invalid socket path: %s\n", sock_path);
 		return 2;
@@ -201,6 +202,20 @@ int main(int argc, char **argv)
 	}
 	if (macnvd_lock_acquire(effective_lock, &lock_fd) != 0)
 		goto out;
+	/* Match the backend's fallback for an empty --tinygpu-socket. External
+	 * transports never own or consume a private server record. */
+	if (!tg_sock || !tg_sock[0])
+		tg_sock = getenv("TINYNV_SOCKET");
+	if (!tg_sock || !tg_sock[0]) {
+		char record[PATH_MAX];
+		int n = snprintf(record, sizeof(record), "%s.tinygpu", effective_lock);
+		if (n < 0 || (size_t)n >= sizeof(record) ||
+		    macnv_pci_set_server_record_path(record)) {
+			fprintf(stderr, "macnvd: invalid private TinyGPU server record path\n");
+			goto out;
+		}
+		macnv_pci_reap_stale_server(record);
+	}
 	if (stop_pending(stop_pipe[0]))
 		goto stopped;
 
