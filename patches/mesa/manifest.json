@@ -8,11 +8,11 @@
     },
     {
       "file": "0002-nvk-apple-silicon-heaps.patch",
-      "sha256": "8159d874f0a62a0ca225e9df9eb771b3097d94c4769443003c5b12351f927380"
+      "sha256": "3e5be77d16af1712938bd4bd763adae8bc285cffe9be0da29f5d1b48404813ac"
     },
     {
       "file": "0003-nvk-macnv-backend.patch",
-      "sha256": "19a29c739cb9d6e4059325bdcd269a758035e3c3eed62288b39025cd3949f327"
+      "sha256": "ae51c314ad5b599099aa5b71bac437e113a0b43383655b7cdb422aecabfeeb82"
     },
     {
       "file": "0004-nvk-macnv-metal-wsi.patch",

@@ -2,6 +2,7 @@
  * macnvd: Persistent userspace NVIDIA GPU driver daemon for macOS over TinyGPU.app.
  */
 #include "macnvd_cuda.h"
+#include "macnvd_gaming.h"
 #include "macnvd_server.h"
 #include "macnvd_tinynv.h"
 #include "macnvd_vk.h"
@@ -25,7 +26,8 @@ static void usage(FILE *out)
 	        "Usage: macnvd [--socket PATH] [--device SEL] [--firmware-dir DIR]\n"
 	        "              [--tinygpu-socket PATH] [--lock-path PATH]\n"
 	        "              [--slabs N] [--max-slabs N] [--max-slabs-per-client N]\n"
-	        "              [--slab-mib N] [--power-limit WATTS] [--allow-over-default]\n"
+	        "              [--slab-mib N] [--gaming] [--power-limit WATTS] "
+	        "[--allow-over-default]\n"
 	        "              [--power-config PATH] [--no-power-control] [--version]\n"
 	        "\n"
 	        "Pinned host memory (cuMemHostAlloc / cudaHostAlloc) comes from shared slabs:\n"
@@ -36,6 +38,8 @@ static void usage(FILE *out)
 	        "                            for it (default max(1, max-slabs / 2); clamped to\n"
 	        "                            1..max-slabs)\n"
 	        "  --slab-mib N              slab size in MiB (default 64, max 512)\n"
+	        "  --gaming                  gaming DART preset (4..12 x 128 MiB slabs, 1,536 MiB\n"
+	        "                            ceiling, full budget per client; MACNV_GAMING=1)\n"
 	        "A slab serves one client at a time: at most max-slabs clients hold pinned\n"
 	        "memory concurrently, and one request is at most %llu MiB. A slab whose fd a\n"
 	        "client received stays reserved until that client's process exits.\n",
@@ -64,10 +68,11 @@ int main(int argc, char **argv)
 	const char *tg_sock = getenv("TINYNV_SOCKET");
 	const char *lock_path = NULL;
 	const char *power_cfg_path = NULL;
-	uint32_t slabs = 2u;          /* client pinned-memory slabs mapped at startup */
-	uint32_t max_slabs = 8u;      /* client slab growth ceiling */
-	uint32_t max_per_client = 0u; /* 0: max(1, max_slabs / 2) */
-	uint32_t slab_mib = 64u;
+	struct macnv_gaming_slab_opts slab_opts;
+	memset(&slab_opts, 0, sizeof(slab_opts));
+	const char *env_gaming = getenv("MACNV_GAMING");
+	if (env_gaming && strcmp(env_gaming, "1") == 0)
+		slab_opts.gaming = true;
 	bool has_power_limit = false;
 	uint32_t power_limit_w = 0;
 	bool allow_over_default = false;
@@ -85,30 +90,38 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--lock-path") == 0 && i + 1 < argc) {
 			lock_path = argv[++i];
 		} else if (strcmp(argv[i], "--slabs") == 0 && i + 1 < argc) {
-			if (!parse_u32_arg(argv[++i], &slabs) || slabs > MACNV_SLAB_MAX_SLABS) {
+			if (!parse_u32_arg(argv[++i], &slab_opts.slabs) ||
+			    slab_opts.slabs > MACNV_SLAB_MAX_SLABS) {
 				fprintf(stderr, "macnvd: invalid --slabs (1..%u)\n",
 				        MACNV_SLAB_MAX_SLABS);
 				return 2;
 			}
+			slab_opts.slabs_explicit = true;
 		} else if (strcmp(argv[i], "--max-slabs") == 0 && i + 1 < argc) {
-			if (!parse_u32_arg(argv[++i], &max_slabs) ||
-			    max_slabs > MACNV_SLAB_MAX_SLABS) {
+			if (!parse_u32_arg(argv[++i], &slab_opts.max_slabs) ||
+			    slab_opts.max_slabs > MACNV_SLAB_MAX_SLABS) {
 				fprintf(stderr, "macnvd: invalid --max-slabs (1..%u)\n",
 				        MACNV_SLAB_MAX_SLABS);
 				return 2;
 			}
+			slab_opts.max_slabs_explicit = true;
 		} else if (strcmp(argv[i], "--max-slabs-per-client") == 0 && i + 1 < argc) {
-			if (!parse_u32_arg(argv[++i], &max_per_client) ||
-			    max_per_client > MACNV_SLAB_MAX_SLABS) {
+			if (!parse_u32_arg(argv[++i], &slab_opts.max_per_client) ||
+			    slab_opts.max_per_client > MACNV_SLAB_MAX_SLABS) {
 				fprintf(stderr, "macnvd: invalid --max-slabs-per-client (1..%u)\n",
 				        MACNV_SLAB_MAX_SLABS);
 				return 2;
 			}
+			slab_opts.max_per_client_explicit = true;
 		} else if (strcmp(argv[i], "--slab-mib") == 0 && i + 1 < argc) {
-			if (!parse_u32_arg(argv[++i], &slab_mib) || slab_mib > 512u) {
+			if (!parse_u32_arg(argv[++i], &slab_opts.slab_mib) ||
+			    slab_opts.slab_mib > 512u) {
 				fprintf(stderr, "macnvd: invalid --slab-mib (1..512)\n");
 				return 2;
 			}
+			slab_opts.slab_mib_explicit = true;
+		} else if (strcmp(argv[i], "--gaming") == 0) {
+			slab_opts.gaming = true;
 		} else if (strcmp(argv[i], "--power-limit") == 0 && i + 1 < argc) {
 			if (!parse_u32_arg(argv[++i], &power_limit_w) || power_limit_w > 2000u) {
 				fprintf(stderr, "macnvd: invalid --power-limit watts\n");
@@ -158,10 +171,20 @@ int main(int argc, char **argv)
 	dcfg.device_spec = dev_spec;
 	dcfg.firmware_dir = fw_dir;
 	dcfg.exe_path = NULL;
-	dcfg.slab_initial_slabs = slabs;
-	dcfg.slab_max_slabs = max_slabs < slabs ? slabs : max_slabs;
-	dcfg.slab_size_bytes = (size_t)slab_mib * 1024u * 1024u;
-	dcfg.slab_max_per_client = max_per_client;
+	macnvd_gaming_resolve_slab_opts(&slab_opts);
+	if ((uint64_t)slab_opts.max_slabs * ((uint64_t)slab_opts.slab_mib << 20) >
+	    MACNV_DART_SAFE_CEILING_BYTES) {
+		fprintf(stderr,
+		        "macnvd: warning: %u x %u MiB client slabs exceed the recommended "
+		        "1,792 MiB client DART budget. This caps reported GTT, not mappings. "
+		        "The daemon's private pool (2..8 x 64 MiB) shares the same TinyGPU "
+		        "DART session.\n",
+		        slab_opts.max_slabs, slab_opts.slab_mib);
+	}
+	dcfg.slab_initial_slabs = slab_opts.slabs;
+	dcfg.slab_max_slabs = slab_opts.max_slabs;
+	dcfg.slab_size_bytes = (size_t)slab_opts.slab_mib * 1024u * 1024u;
+	dcfg.slab_max_per_client = slab_opts.max_per_client;
 
 	struct macnvd_cuda_device *dev = NULL;
 	rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);

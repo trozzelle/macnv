@@ -60,6 +60,8 @@ void macnv_metal_barrier_publish(void)
 {
 #if defined(__aarch64__)
 	__asm__ volatile("dmb oshst" ::: "memory");
+#elif defined(__x86_64__)
+	atomic_thread_fence(memory_order_seq_cst);
 #else
 	atomic_thread_fence(memory_order_release);
 #endif
@@ -69,6 +71,8 @@ void macnv_metal_barrier_acquire(void)
 {
 #if defined(__aarch64__)
 	__asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__x86_64__)
+	atomic_thread_fence(memory_order_seq_cst);
 #else
 	atomic_thread_fence(memory_order_acquire);
 #endif

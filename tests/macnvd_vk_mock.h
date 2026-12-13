@@ -162,9 +162,10 @@ static int mvk_carve(uint32_t slab, uint64_t size, struct macnvd_vk_mem *out)
 	return 0;
 }
 
-static int mvk_get_info(void *ctx, struct macnv_vk_info_resp *out)
+static int mvk_get_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *out)
 {
 	(void)ctx;
+	(void)peer_pid;
 	memset(out, 0, sizeof(*out));
 	out->pci_vendor_id = 0x10de;
 	out->pci_device_id = 0x2204;
@@ -184,6 +185,8 @@ static int mvk_get_info(void *ctx, struct macnv_vk_info_resp *out)
 	out->va_start = 4ull << 20;
 	out->va_end = 1ull << 39;
 	out->sem_va = 1ull << 39;
+	out->gart_total_bytes = 1536ull << 20;
+	out->gart_free_bytes = 1024ull << 20;
 	snprintf(out->chip_name, sizeof(out->chip_name), "GA102");
 	snprintf(out->device_name, sizeof(out->device_name), "Mock RTX 3090");
 	return 0;

@@ -1,52 +1,5 @@
-diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
---- a/src/nouveau/vulkan/nvkmd/nvkmd.c
-+++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
-@@ -4,7 +4,11 @@
-  */
-
- #include "nvkmd.h"
-+#ifdef __APPLE__
-+#include "macnv/nvkmd_macnv.h"
-+#else
- #include "nouveau/nvkmd_nouveau.h"
-+#endif
- #include "nv_push.h"
- #include "util/cache_ops.h"
- #include "util/u_math.h"
-@@ -88,8 +92,12 @@
-                               enum nvk_debug debug_flags,
-                               struct nvkmd_pdev **pdev_out)
- {
-+#ifdef __APPLE__
-+   return nvkmd_macnv_try_create_pdev(debug_flags, pdev_out);
-+#else
-    return nvkmd_nouveau_try_create_pdev(drm_device, log_obj,
-                                         debug_flags, pdev_out);
-+#endif
- }
-
- VkResult MUST_CHECK
-@@ -454,6 +462,9 @@
- nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
-                       uint64_t offset_B, uint64_t range_B)
- {
-+#ifdef __APPLE__
-+   return mem->ops->sync_to_gpu(mem, offset_B, range_B);
-+#endif
-    if (mem->flags & NVKMD_MEM_COHERENT)
-       return;
-
-@@ -473,6 +484,9 @@
- nvkmd_mem_sync_from_gpu(struct nvkmd_mem *mem, bool client_map,
-                         uint64_t offset_B, uint64_t range_B)
- {
-+#ifdef __APPLE__
-+   return mem->ops->sync_from_gpu(mem, offset_B, range_B);
-+#endif
-    if (mem->flags & NVKMD_MEM_COHERENT)
-       return;
-
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+index 257ced8..3fcfd72 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
 @@ -12,6 +12,9 @@
@@ -56,22 +9,23 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 +#ifdef __APPLE__
 +#include "nvkmd/macnv/nvkmd_macnv.h"
 +#endif
-
+ 
  #include "vk_common_entrypoints.h"
  #ifndef __APPLE__
-@@ -160,6 +163,11 @@
- {
+@@ -161,6 +164,11 @@ nvk_device_check_status(struct vk_device *vk_dev)
     VkResult status = VK_SUCCESS;
     struct nvk_device *dev = container_of(vk_dev, struct nvk_device, vk);
-+
+ 
 +#ifdef __APPLE__
 +   if (dev->nvkmd && macnv_connection_lost(nvkmd_macnv_dev(dev->nvkmd)->conn))
 +      return vk_device_set_lost(vk_dev, "macnvd connection lost");
 +#endif
-
++
     if (NAK_CAN_PRINTF)
        status = vk_check_printf_status(&dev->vk, &dev->printf);
+ 
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c14532c..444dd20 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
 @@ -9,6 +9,9 @@
@@ -81,20 +35,21 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_dev
 +#ifdef __APPLE__
 +#include "nvkmd/macnv/nvkmd_macnv.h"
 +#endif
-
+ 
  #include "util/u_atomic.h"
-
-@@ -335,6 +338,9 @@
+ 
+@@ -335,6 +338,9 @@ nvk_FreeMemory(VkDevice device,
     struct nvk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
     p_atomic_add(&heap->used, -((int64_t)mem->mem->size_B));
-
+ 
 +#ifdef __APPLE__
 +   macnv_reap_aliases(nvkmd_macnv_dev(dev->nvkmd));
 +#endif
     nvkmd_mem_unref(mem->mem);
-
+ 
     vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 4061705..e05f869 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -105,14 +60,13 @@ diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
 +#include "nvk_entrypoints.h"
 +#include "vk_common_entrypoints.h"
 +#endif
-
+ 
  #include "nvk_buffer.h"
  #include "nvk_cmd_buffer.h"
-@@ -282,6 +286,22 @@
- fail:
+@@ -283,6 +287,22 @@ fail:
     return result;
  }
-+
+ 
 +#ifdef __APPLE__
 +VKAPI_ATTR VkResult VKAPI_CALL
 +nvk_QueueWaitIdle(VkQueue _queue)
@@ -128,14 +82,16 @@ diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
 +   return nvkmd_ctx_sync(queue->bind_ctx, &vk->base);
 +}
 +#endif
-
++
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
+                  struct vk_queue_submit *submit)
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
+index 0000000..532cba8
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,108 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -150,6 +106,8 @@ new file mode 100644
 +   struct nvkmd_pdev base;
 +   uint32_t max_push;
 +   uint64_t vram_used_B;
++   uint64_t gart_used_B;
++   uint64_t last_refresh_ns;
 +   pthread_mutex_t mutex;
 +   struct macnv_connection *conn;
 +};
@@ -244,6 +202,7 @@ new file mode 100644
 +                              uint64_t, struct nvkmd_va **);
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
 new file mode 100644
+index 0000000..f723436
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
 @@ -0,0 +1,430 @@
@@ -679,6 +638,7 @@ new file mode 100644
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
+index 0000000..4b8453c
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 @@ -0,0 +1,326 @@
@@ -1010,9 +970,10 @@ new file mode 100644
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
+index 0000000..361e9eb
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,206 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -1191,13 +1152,21 @@ new file mode 100644
 +static void
 +sync_to_gpu(struct nvkmd_mem *mem, uint64_t offset, uint64_t range)
 +{
++#if defined(__aarch64__)
 +   __asm__ volatile("dmb oshst" ::: "memory");
++#else
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
 +}
 +
 +static void
 +sync_from_gpu(struct nvkmd_mem *mem, uint64_t offset, uint64_t range)
 +{
++#if defined(__aarch64__)
 +   __asm__ volatile("dmb oshld" ::: "memory");
++#else
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
 +}
 +
 +static uint32_t
@@ -1213,11 +1182,13 @@ new file mode 100644
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
 new file mode 100644
+index 0000000..0dac46d
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,135 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
++#include "util/os_time.h"
 +#include <unistd.h>
 +
 +static VkResult
@@ -1231,15 +1202,48 @@ new file mode 100644
 +}
 +
 +static uint64_t
++used_bytes(uint64_t total, uint64_t free_B)
++{
++   return total > free_B ? total - free_B : 0;
++}
++
++/* Share a successful VK_INFO sample between the VRAM and GART heap queries. */
++static void
++refresh_used(struct nvkmd_macnv_pdev *p)
++{
++   const uint64_t last = __atomic_load_n(&p->last_refresh_ns, __ATOMIC_ACQUIRE);
++   if (last && os_time_get_nano() - last < 1000000) /* 1 ms */
++      return;
++
++   struct macnv_vk_info_resp info;
++   if (get_info(&info) != VK_SUCCESS)
++      return;
++   __atomic_store_n(&p->vram_used_B,
++                    used_bytes(info.vram_total_bytes, info.vram_free_bytes),
++                    __ATOMIC_RELAXED);
++   if (info.gart_total_bytes)
++      __atomic_store_n(&p->gart_used_B,
++                       MIN2(used_bytes(info.gart_total_bytes,
++                                       info.gart_free_bytes),
++                            info.gart_total_bytes),
++                       __ATOMIC_RELAXED);
++   __atomic_store_n(&p->last_refresh_ns, os_time_get_nano(), __ATOMIC_RELEASE);
++}
++
++static uint64_t
 +vram_used(struct nvkmd_pdev *pdev)
 +{
 +   struct nvkmd_macnv_pdev *p = nvkmd_macnv_pdev(pdev);
-+   struct macnv_vk_info_resp info;
-+   if (get_info(&info) != VK_SUCCESS)
-+      return __atomic_load_n(&p->vram_used_B, __ATOMIC_RELAXED);
-+   const uint64_t used = info.vram_total_bytes - info.vram_free_bytes;
-+   __atomic_store_n(&p->vram_used_B, used, __ATOMIC_RELAXED);
-+   return used;
++   refresh_used(p);
++   return __atomic_load_n(&p->vram_used_B, __ATOMIC_RELAXED);
++}
++
++static uint64_t
++gart_used(struct nvkmd_pdev *pdev)
++{
++   struct nvkmd_macnv_pdev *p = nvkmd_macnv_pdev(pdev);
++   refresh_used(p);
++   return __atomic_load_n(&p->gart_used_B, __ATOMIC_RELAXED);
 +}
 +
 +static void
@@ -1254,6 +1258,7 @@ new file mode 100644
 +const struct nvkmd_pdev_ops nvkmd_macnv_pdev_ops = {
 +   .destroy = destroy,
 +   .get_vram_used = vram_used,
++   .get_gart_used = gart_used,
 +   .create_dev = nvkmd_macnv_create_dev,
 +};
 +
@@ -1281,12 +1286,16 @@ new file mode 100644
 +   static const struct vk_sync_type *const types[] = { &nvkmd_macnv_sync_type, NULL };
 +   pthread_mutex_init(&pdev->mutex, NULL);
 +   pdev->max_push = MIN2(i.max_push, MACNV_VK_MAX_PUSHES);
-+   pdev->vram_used_B = i.vram_total_bytes - i.vram_free_bytes;
++   pdev->vram_used_B = used_bytes(i.vram_total_bytes, i.vram_free_bytes);
++   pdev->gart_used_B = MIN2(used_bytes(i.gart_total_bytes, i.gart_free_bytes),
++                            i.gart_total_bytes);
 +   pdev->base = (struct nvkmd_pdev) {
 +      .ops = &nvkmd_macnv_pdev_ops,
 +      .debug_flags = debug,
 +      .kmd_info.has_get_vram_used = true,
 +      .bind_align_B = 64 * 1024,
++      /* 0 (older daemon) keeps upstream sysmem heap sizing. */
++      .gart_size_B = i.gart_total_bytes,
 +      .sync_types = types,
 +      .dev_info = {
 +         .type = NV_DEVICE_TYPE_DIS,
@@ -1314,6 +1323,7 @@ new file mode 100644
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
 new file mode 100644
+index 0000000..b9dcbc1
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
 @@ -0,0 +1,330 @@
@@ -1649,6 +1659,7 @@ new file mode 100644
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
 new file mode 100644
+index 0000000..cd50d52
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
 @@ -0,0 +1,236 @@
@@ -1888,3 +1899,52 @@ new file mode 100644
 +   *out = va;
 +   return VK_SUCCESS;
 +}
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+index c6ffb94..619e28f 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -4,7 +4,11 @@
+  */
+ 
+ #include "nvkmd.h"
++#ifdef __APPLE__
++#include "macnv/nvkmd_macnv.h"
++#else
+ #include "nouveau/nvkmd_nouveau.h"
++#endif
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+@@ -88,8 +92,12 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                               enum nvk_debug debug_flags,
+                               struct nvkmd_pdev **pdev_out)
+ {
++#ifdef __APPLE__
++   return nvkmd_macnv_try_create_pdev(debug_flags, pdev_out);
++#else
+    return nvkmd_nouveau_try_create_pdev(drm_device, log_obj,
+                                         debug_flags, pdev_out);
++#endif
+ }
+ 
+ VkResult MUST_CHECK
+@@ -454,6 +462,9 @@ void
+ nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+                       uint64_t offset_B, uint64_t range_B)
+ {
++#ifdef __APPLE__
++   return mem->ops->sync_to_gpu(mem, offset_B, range_B);
++#endif
+    if (mem->flags & NVKMD_MEM_COHERENT)
+       return;
+ 
+@@ -473,6 +484,9 @@ void
+ nvkmd_mem_sync_from_gpu(struct nvkmd_mem *mem, bool client_map,
+                         uint64_t offset_B, uint64_t range_B)
+ {
++#ifdef __APPLE__
++   return mem->ops->sync_from_gpu(mem, offset_B, range_B);
++#endif
+    if (mem->flags & NVKMD_MEM_COHERENT)
+       return;
+ 

@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #define MACNV_SLAB_PAGE_SIZE 16384ULL
-#define MACNV_SLAB_MAX_SLABS 16u
+#define MACNV_SLAB_MAX_SLABS 24u
 #define MACNV_SLAB_MAX_SEGMENTS 32u
 #define MACNV_SLAB_MMU_PAGE_SIZE 4096ULL
 
@@ -84,8 +84,8 @@ struct macnv_slab_pool_config {
 	/*
 	 * Slabs one non-zero owner may hold at once: bound to it (ACTIVE, or being scrubbed for it)
 	 * or, when its process is known, bound to any owner of that process or RETAINED for it. No
-	 * single owner or process can take every slab. 0 => max(1, max_slabs / 2); clamped to
-	 * [1, max_slabs].
+	 * single owner or process can take every slab by default. 0 => max(1, max_slabs / 2);
+	 * clamped to [1, max_slabs].
 	 */
 	size_t max_slabs_per_owner;
 	bool verbose; /* stderr diagnostics on slab add / OOM */
@@ -100,8 +100,14 @@ struct macnv_slab_pool_stats {
 	size_t slab_count;
 	size_t max_slab_count;
 	size_t max_slabs_per_owner;
+	size_t bound_slab_count;    /* ACTIVE, RETAINED or SCRUBBING */
 	size_t retained_slab_count; /* RETAINED slabs */
 	uint64_t max_iova_end;
+};
+
+struct macnv_slab_pid_usage {
+	size_t quota_slabs;         /* ACTIVE/SCRUBBING slabs of pid + RETAINED(pid) slabs */
+	uint64_t active_free_bytes; /* free bytes inside pid's own ACTIVE slabs */
 };
 
 struct macnv_slab_state_info {
@@ -184,6 +190,9 @@ int macnv_slab_pool_expand_4k_pages(struct macnv_slab_pool *pool, uint32_t slab_
                                     uint64_t slab_off, size_t len, uint64_t *pages_out,
                                     size_t max_pages, size_t *npages_out);
 void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_pool_stats *out);
+void macnv_slab_pool_get_stats_for_pid(struct macnv_slab_pool *pool, int32_t pid,
+                                       struct macnv_slab_pool_stats *out,
+                                       struct macnv_slab_pid_usage *pid_out);
 
 #ifdef __cplusplus
 }

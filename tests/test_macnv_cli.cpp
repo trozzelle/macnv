@@ -1356,6 +1356,73 @@ void test_service_plist_and_flags()
 	CHECK(parse_service_install_args({"--socket", "rel.sock"}, bad, err) == -EINVAL,
 	      "socket must be absolute");
 
+	{
+		ServiceInstallConfig g;
+		std::string gerr;
+		CHECK(parse_service_install_args({"--gaming"}, g, gerr) == 0 && g.gaming &&
+		              !g.slabs_explicit && !g.max_slabs_explicit && !g.slab_mib_explicit,
+		      "--gaming parses: %s", gerr.c_str());
+		TempDir gt("plist-gaming");
+		const InstallPaths gp = make_fake_prefix(gt.path() + "/prefix");
+		std::string gout;
+		CHECK(render_macnvd_plist(gp, g, "/logs", gout, gerr) == 0, "render gaming: %s",
+		      gerr.c_str());
+		CHECK(contains(gout, "<string>--gaming</string>") &&
+		              !contains(gout, "<string>--slabs</string>") &&
+		              !contains(gout, "<string>--max-slabs</string>") &&
+		              !contains(gout, "<string>--slab-mib</string>"),
+		      "gaming plist omits default slab flags: %s", gout.c_str());
+
+		ServiceInstallConfig g2;
+		CHECK(parse_service_install_args(
+			      {"--gaming", "--max-slabs", "16", "--slab-mib", "64"}, g2, gerr) == 0,
+		      "--gaming overrides: %s", gerr.c_str());
+		std::string gout2;
+		CHECK(render_macnvd_plist(gp, g2, "/logs", gout2, gerr) == 0, "render gaming2");
+		CHECK(contains(gout2, "<string>--gaming</string>") &&
+		              contains(gout2, "<string>--max-slabs</string>") &&
+		              contains(gout2, "<string>16</string>") &&
+		              contains(gout2, "<string>--slab-mib</string>") &&
+		              contains(gout2, "<string>64</string>") &&
+		              !contains(gout2, "<string>--slabs</string>"),
+		      "gaming explicit overrides: %s", gout2.c_str());
+
+		ServiceInstallConfig small_max, large_initial, expanded;
+		CHECK(parse_service_install_args({"--gaming", "--max-slabs", "2"}, small_max,
+		                                 gerr) == -EINVAL &&
+		              contains(gerr, "--max-slabs"),
+		      "gaming max below preset initial count: %s", gerr.c_str());
+		CHECK(parse_service_install_args({"--gaming", "--slabs", "16"}, large_initial,
+		                                 gerr) == -EINVAL &&
+		              contains(gerr, "--slabs"),
+		      "gaming initial count above preset max: %s", gerr.c_str());
+		CHECK(parse_service_install_args({"--gaming", "--slabs", "16", "--max-slabs", "16"},
+		                                 expanded, gerr) == 0 &&
+		              expanded.slabs == 16 && expanded.max_slabs == 16,
+		      "matching explicit gaming slab counts: %s", gerr.c_str());
+
+		ServiceInstallConfig m;
+		CHECK(parse_service_install_args({"--max-slabs", "24"}, m, gerr) == 0 &&
+		              m.max_slabs == 24u,
+		      "--max-slabs 24 accepted");
+		ServiceInstallConfig m2;
+		CHECK(parse_service_install_args({"--max-slabs", "25"}, m2, gerr) == -EINVAL,
+		      "--max-slabs 25 rejected");
+
+		ServiceInstallConfig d;
+		CHECK(parse_service_install_args({}, d, gerr) == 0 && !d.gaming, "default parse");
+		std::string dout;
+		CHECK(render_macnvd_plist(gp, d, "/logs", dout, gerr) == 0, "render default");
+		CHECK(!contains(dout, "<string>--gaming</string>") &&
+		              contains(dout, "<string>--slabs</string>") &&
+		              contains(dout, "<string>--max-slabs</string>") &&
+		              contains(dout, "<string>--slab-mib</string>") &&
+		              contains(dout, "<string>2</string>") &&
+		              contains(dout, "<string>8</string>") &&
+		              contains(dout, "<string>64</string>"),
+		      "default plist keeps slab flags: %s", dout.c_str());
+	}
+
 	TempDir t("plist");
 	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
 	std::string daemon;

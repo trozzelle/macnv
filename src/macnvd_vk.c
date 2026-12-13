@@ -1172,7 +1172,7 @@ static int take_latch(struct vk_req *r)
 const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
 {
 	struct macnv_vk_info_resp info = {0};
-	if (vk->ops->get_info(vk->ops->ctx, &info) == 0)
+	if (vk->ops->get_info(vk->ops->ctx, 0, &info) == 0)
 		vk->snapshot = info;
 	return &vk->snapshot;
 }
@@ -1181,7 +1181,8 @@ static int op_info(struct vk_req *r)
 {
 	if (r->in_len != 0)
 		return -MACNV_LX_EINVAL;
-	int rc = r->ops->get_info(r->ops->ctx, &r->out.info);
+	int32_t peer_pid = r->c ? macnvd_cuda_client_peer_pid(r->c->cc) : 0;
+	int rc = r->ops->get_info(r->ops->ctx, peer_pid, &r->out.info);
 	if (rc == 0)
 		r->out_len = sizeof(r->out.info);
 	return rc;
@@ -1690,7 +1691,7 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 	    !ops->chan_destroy || !ops->chan_idle || !ops->submit)
 		return -MACNV_LX_EINVAL;
 	memset(&info, 0, sizeof(info));
-	if ((rc = ops->get_info(ops->ctx, &info)) != 0)
+	if ((rc = ops->get_info(ops->ctx, 0, &info)) != 0)
 		return rc;
 	if (info.va_start >= info.va_end)
 		return -MACNV_LX_EIO;

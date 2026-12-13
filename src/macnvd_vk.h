@@ -75,7 +75,7 @@ struct macnvd_vk_sem_op {
  */
 struct macnvd_vk_ops {
 	void *ctx;
-	int (*get_info)(void *ctx, struct macnv_vk_info_resp *out);
+	int (*get_info)(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *out);
 	int (*timestamp)(void *ctx, uint64_t *ns_out);
 
 	/*

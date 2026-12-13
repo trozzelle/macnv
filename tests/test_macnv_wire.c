@@ -178,7 +178,7 @@ static void test_layout(void)
 
 	CHECK(MACNV_WIRE_MAGIC == 0x4D434E56u);
 	CHECK(MACNV_WIRE_VERSION == 3u);
-	CHECK(MACNV_MAX_WIRE_SLABS == 16u);
+	CHECK(MACNV_MAX_WIRE_SLABS == 24u);
 	CHECK(MACNV_MAX_PAYLOAD_BYTES == 20u * 1024u * 1024u);
 	CHECK(strcmp(MACNV_DEFAULT_SOCK_PATH, "/tmp/macnvd.sock") == 0);
 
@@ -521,7 +521,7 @@ static void test_bundle_pack_unpack(void)
 	CHECK_RC(macnv_wire_unpack_slab_bundle(bad, sizeof(bad), 2, out, 4, &op, &ol),
 	         -MACNV_LX_EPROTO);
 	memcpy(bad, buf, sizeof(bad));
-	bad[8] = 16; /* descs[0].slab_id out of range */
+	bad[8] = (uint8_t)MACNV_MAX_WIRE_SLABS; /* descs[0].slab_id out of range */
 	CHECK_RC(macnv_wire_unpack_slab_bundle(bad, sizeof(bad), 2, out, 4, &op, &ol),
 	         -MACNV_LX_EPROTO);
 	memcpy(bad, buf, sizeof(bad));
@@ -534,8 +534,9 @@ static void test_bundle_pack_unpack(void)
 	CHECK_RC(macnv_wire_unpack_slab_bundle(bad, sizeof(bad), 0, out, 4, &op, &ol),
 	         -MACNV_LX_EPROTO);
 	memcpy(bad, buf, sizeof(bad));
-	bad[0] = 17; /* nslab_fds above the protocol cap */
-	CHECK_RC(macnv_wire_unpack_slab_bundle(bad, sizeof(bad), 17, out, 32, &op, &ol),
+	bad[0] = (uint8_t)(MACNV_MAX_WIRE_SLABS + 1u); /* nslab_fds above the protocol cap */
+	CHECK_RC(macnv_wire_unpack_slab_bundle(bad, sizeof(bad), MACNV_MAX_WIRE_SLABS + 1u, out, 32,
+	                                       &op, &ol),
 	         -MACNV_LX_EPROTO);
 	free(buf);
 
@@ -550,17 +551,20 @@ static void test_bundle_pack_unpack(void)
 	CHECK_RC(macnv_wire_pack_slab_bundle(&one, 1, NULL, 0, NULL, &len), -MACNV_LX_EINVAL);
 	CHECK_RC(macnv_wire_pack_slab_bundle(&one, 1, NULL, 0, &buf, NULL), -MACNV_LX_EINVAL);
 
-	struct macnv_slab_desc seventeen[17];
-	for (uint32_t i = 0; i < 17; i++)
-		seventeen[i] = (struct macnv_slab_desc){.slab_id = i % 16, .slab_size = 1};
-	CHECK_RC(macnv_wire_pack_slab_bundle(seventeen, 17, NULL, 0, &buf, &len), -MACNV_LX_EINVAL);
+	struct macnv_slab_desc over_cap[MACNV_MAX_WIRE_SLABS + 1u];
+	for (uint32_t i = 0; i < MACNV_MAX_WIRE_SLABS + 1u; i++)
+		over_cap[i] = (struct macnv_slab_desc){.slab_id = i % MACNV_MAX_WIRE_SLABS,
+		                                       .slab_size = 1};
+	CHECK_RC(macnv_wire_pack_slab_bundle(over_cap, MACNV_MAX_WIRE_SLABS + 1u, NULL, 0, &buf,
+	                                     &len),
+	         -MACNV_LX_EINVAL);
 
 	struct macnv_slab_desc dup[2] = {{.slab_id = 2, .slab_size = 1},
 	                                 {.slab_id = 2, .slab_size = 1}};
 	CHECK_RC(macnv_wire_pack_slab_bundle(dup, 2, NULL, 0, &buf, &len), -MACNV_LX_EINVAL);
 	struct macnv_slab_desc zero = {.slab_id = 2, .slab_size = 0};
 	CHECK_RC(macnv_wire_pack_slab_bundle(&zero, 1, NULL, 0, &buf, &len), -MACNV_LX_EINVAL);
-	struct macnv_slab_desc oob = {.slab_id = 16, .slab_size = 1};
+	struct macnv_slab_desc oob = {.slab_id = MACNV_MAX_WIRE_SLABS, .slab_size = 1};
 	CHECK_RC(macnv_wire_pack_slab_bundle(&oob, 1, NULL, 0, &buf, &len), -MACNV_LX_EINVAL);
 
 	/* the op payload must fit the wire limit together with the prefix */
@@ -859,12 +863,13 @@ static void test_malformed(void)
 	close(sv[1]);
 	CHECK(count_open_fds() == base);
 
-	/* more fds than the protocol allows (17 and 40), all closed */
-	static const int too_many[] = {17, 40};
+	/* more fds than the protocol allows (cap + 1 and 40), all closed */
+	static const int too_many[] = {(int)(MACNV_MAX_WIRE_SLABS + 1u), 40};
 	for (size_t k = 0; k < sizeof(too_many) / sizeof(too_many[0]); k++) {
 		make_pair(sv);
 		open_null_fds(fds, too_many[k]);
-		h = make_hdr(MACNV_OP_SLAB_ALLOC, MACNV_FLAG_HAS_SLAB_FDS, 1, 8 + 17 * 16);
+		h = make_hdr(MACNV_OP_SLAB_ALLOC, MACNV_FLAG_HAS_SLAB_FDS, 1,
+		             8u + (MACNV_MAX_WIRE_SLABS + 1u) * 16u);
 		raw_send(sv[0], &h, sizeof(h), NULL, 0, fds, too_many[k], 0, 0);
 		close_all(fds, too_many[k]);
 		CHECK_RC(recv_expect(sv[1], MACNV_MAX_WIRE_SLABS), -MACNV_LX_EPROTO);
@@ -956,8 +961,8 @@ static void test_send_validation(void)
 	int sv[2];
 	make_pair(sv);
 	uint8_t buf[16] = {0};
-	int fds[17];
-	open_null_fds(fds, 17);
+	int fds[MACNV_MAX_WIRE_SLABS + 1u];
+	open_null_fds(fds, (int)(MACNV_MAX_WIRE_SLABS + 1u));
 
 	struct macnv_msg_hdr h = make_hdr(MACNV_OP_PING, 0, 1, 0);
 
@@ -979,7 +984,8 @@ static void test_send_validation(void)
 	h = make_hdr(MACNV_OP_PING, 0, 1, 0);
 	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, fds, 1), -MACNV_LX_EINVAL);
 	h = make_hdr(MACNV_OP_SLAB_ALLOC, MACNV_FLAG_HAS_SLAB_FDS, 1, 0);
-	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, fds, 17), -MACNV_LX_EINVAL);
+	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, fds, MACNV_MAX_WIRE_SLABS + 1u),
+	         -MACNV_LX_EINVAL);
 	CHECK_RC(macnv_wire_send(sv[0], &h, NULL, NULL, 1), -MACNV_LX_EINVAL);
 
 	/* a bad descriptor is a transport error and sends nothing */
@@ -990,7 +996,7 @@ static void test_send_validation(void)
 	char c;
 	CHECK(recv(sv[1], &c, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
 
-	close_all(fds, 17);
+	close_all(fds, (int)(MACNV_MAX_WIRE_SLABS + 1u));
 	close(sv[0]);
 	close(sv[1]);
 }
