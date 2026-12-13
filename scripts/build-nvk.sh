@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/nvk-clients.sh
+source "$root/scripts/nvk-clients.sh"
+clients=(libmacnv_wire.dylib libmacnv_metal.dylib libmacnv_wsi_metal.dylib)
 build=$root/build/nvk
 patches=$root/patches/mesa
 sdk=
@@ -31,11 +34,20 @@ while (($#)); do
     shift
 done
 [[ $(uname -sm) == 'Darwin arm64' ]] || fail 'requires Apple Silicon macOS'
+if ((universal)); then
+    command -v lipo >/dev/null || fail 'missing lipo'
+    if [[ -n $sdk ]]; then
+        for name in "${clients[@]}"; do
+            [[ -f $sdk/lib/$name ]] || fail "missing SDK library: $sdk/lib/$name"
+            is_universal "$sdk/lib/$name" || \
+                fail "$sdk/lib/$name is not universal (arm64 + x86_64); install a universal SDK or omit --universal"
+        done
+    fi
+fi
 for tool in git make python3 rustc cargo bindgen cbindgen meson ninja pkg-config glslangValidator otool codesign install_name_tool; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 if ((universal)); then
-    command -v lipo >/dev/null || fail 'missing lipo'
     [[ -d $(rustc --print sysroot)/lib/rustlib/x86_64-apple-darwin ]] || \
         fail 'missing Rust x86_64 target; run: rustup target add x86_64-apple-darwin'
 fi
@@ -99,16 +111,10 @@ if [[ -z $sdk ]]; then
     libdir=$root/build
 else
     libdir=$sdk/lib
-    if ((universal)); then
-        [[ -f $libdir/libmacnv_wire.dylib ]] || fail "missing runtime library: $libdir/libmacnv_wire.dylib"
-        [[ " $(lipo -archs "$libdir/libmacnv_wire.dylib") " == *' x86_64 '* ]] || \
-            fail "SDK prefix $sdk is arm64-only; install a universal prefix (scripts/install-prefix.sh --require-universal) or omit --sdk-prefix"
-        x86_libdir=$libdir
-    fi
+    x86_libdir=$libdir
 fi
-runtime=("$libdir/libmacnv_wire.dylib" "$libdir/libmacnv_metal.dylib" "$libdir/libmacnv_wsi_metal.dylib")
-for dylib in "${runtime[@]}"; do
-    [[ -f $dylib ]] || fail "missing runtime library: $dylib"
+for name in "${clients[@]}"; do
+    [[ -f $libdir/$name ]] || fail "missing runtime library: $libdir/$name"
 done
 write_pc() {
     mkdir -p "$1"
@@ -201,12 +207,13 @@ XEOF
     cp -R "$arm_prefix/share/vulkan" "$prefix/share/"
     lipo -create "$arm_prefix/lib/libvulkan_nouveau.dylib" "$x86_prefix/lib/libvulkan_nouveau.dylib" \
         -output "$prefix/lib/libvulkan_nouveau.dylib"
-    for name in libmacnv_wire libmacnv_metal libmacnv_wsi_metal; do
-        lipo -create "$libdir/$name.dylib" "$x86_libdir/$name.dylib" -output "$prefix/lib/$name.dylib"
-        codesign -f -s - "$prefix/lib/$name.dylib"
+    for name in "${clients[@]}"; do
+        stage_universal_client "$libdir/$name" "$x86_libdir/$name" "$prefix/lib/$name"
     done
 else
-    cp "${runtime[@]}" "$prefix/lib/"
+    for name in "${clients[@]}"; do
+        cp "$libdir/$name" "$prefix/lib/"
+    done
 fi
 lib=$prefix/lib/libvulkan_nouveau.dylib
 codesign -f -s - "$lib"

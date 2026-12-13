@@ -9,6 +9,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT/build"
+# shellcheck source=scripts/nvk-clients.sh
+source "$SCRIPT_DIR/nvk-clients.sh"
+NVK_DIR="$BUILD_DIR/nvk/install"
+NVK_LIB=lib/libvulkan_nouveau.dylib
+NVK_ICD=share/vulkan/icd.d/nouveau_icd.json
+UNIVERSAL_CLIENTS="libmacnv_wire libmacnv_metal libmacnv_wsi_metal"
 
 MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-15.0}"
 
@@ -148,17 +154,27 @@ if ((STAGE_EXISTING == 0)); then
   step "Building macnv ${VERSION}"
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
   make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" all macnv
+  if ((REQUIRE_UNIVERSAL)) || { [[ -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
+    make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" \
+      libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
+  fi
 fi
 
 for required in macnv macnvd macnv-probe macnv-stat "libmacnv_wire.$DYLIB_EXT" "libcuda.$DYLIB_EXT" \
   "libcudart.$DYLIB_EXT" "libcublas.$DYLIB_EXT"; do
   [[ -f "$BUILD_DIR/$required" ]] || die "missing build/$required (run: make all macnv)"
 done
-NVK_DIR="$BUILD_DIR/nvk/install"
-NVK_LIB=lib/libvulkan_nouveau.dylib
-NVK_ICD=share/vulkan/icd.d/nouveau_icd.json
 if ((REQUIRE_NVK)) || [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
   [[ -s "$NVK_DIR/$NVK_LIB" && -s "$NVK_DIR/$NVK_ICD" ]] || die "missing NVK driver or ICD (run: make nvk)"
+fi
+if ((REQUIRE_UNIVERSAL)); then
+  for lib in $UNIVERSAL_CLIENTS; do
+    arm="$BUILD_DIR/$lib.dylib"
+    x86="$BUILD_DIR/x86_64/$lib.dylib"
+    [[ -f "$arm" ]] || die "missing $lib.dylib (run: make nvk-universal)"
+    [[ -f "$x86" && ! "$x86" -ot "$arm" ]] ||
+      die "missing or stale x86_64 slice for $lib.dylib (run: make $lib-x86_64 or make nvk-universal)"
+  done
 fi
 
 # ---------------------------------------------------------------------------
@@ -190,7 +206,7 @@ stage_exec "$ROOT/scripts/fetch-firmware.sh" "libexec/macnv/macnv-fetch-firmware
 NVK_TOOLS=libexec/macnv/nvk
 rm -rf "${PREFIX:?}/${NVK_TOOLS:?}"
 mkdir -p "$PREFIX/$NVK_TOOLS/scripts" "$PREFIX/$NVK_TOOLS/patches/mesa"
-for tool in scripts/build-nvk.sh scripts/verify-nvk.sh; do
+for tool in scripts/build-nvk.sh scripts/verify-nvk.sh scripts/nvk-clients.sh; do
   stage_exec "$ROOT/$tool" "$NVK_TOOLS/$tool"
 done
 for patch in "$ROOT"/patches/mesa/{manifest.json,*.patch}; do
@@ -219,25 +235,23 @@ for recipe_dir in "$ROOT/recipes"/*/; do
   done < <(find "$recipe_dir" -type f -print0)
 done
 
-# Libraries. The Vulkan client libraries ship as universal arm64 + x86_64 dylibs when an
-# x86_64 slice exists (make nvk-universal output, or make libmacnv_*-x86_64).
-has_arch() { [[ " $(lipo -archs "$1" 2>/dev/null) " == *" $2 "* ]]; }
-UNIVERSAL_CLIENTS="libmacnv_wire libmacnv_metal libmacnv_wsi_metal"
+# Prefer current build products to the copies cached with NVK.
 for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
   dest="lib/${lib}.${DYLIB_EXT}"
-  nvk_copy="$NVK_DIR/$dest"
-  x86_copy="$BUILD_DIR/x86_64/${lib}.${DYLIB_EXT}"
-  if [[ " $UNIVERSAL_CLIENTS " == *" $lib "* && "$DYLIB_EXT" == "dylib" ]] \
-    && [[ -f "$nvk_copy" ]] && has_arch "$nvk_copy" arm64 && has_arch "$nvk_copy" x86_64; then
-    stage_exec "$nvk_copy" "$dest"
-  elif [[ " $UNIVERSAL_CLIENTS " == *" $lib "* && "$DYLIB_EXT" == "dylib" && -f "$x86_copy" \
-    && -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
-    lipo -create "$BUILD_DIR/${lib}.${DYLIB_EXT}" "$x86_copy" -output "$PREFIX/$dest"
-    chmod 0755 "$PREFIX/$dest"
-    codesign --force --sign - "$PREFIX/$dest"
-  elif [[ -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
-    stage_exec "$BUILD_DIR/${lib}.${DYLIB_EXT}" "$dest"
+  native="$BUILD_DIR/${lib}.${DYLIB_EXT}"
+  [[ -f "$native" ]] || continue
+  if [[ " $UNIVERSAL_CLIENTS " == *" $lib "* && "$DYLIB_EXT" == dylib ]]; then
+    x86="$BUILD_DIR/x86_64/$lib.dylib"
+    nvk_copy="$NVK_DIR/$dest"
+    if [[ -f "$x86" && ! "$x86" -ot "$native" ]]; then
+      stage_universal_client "$native" "$x86" "$PREFIX/$dest"
+      continue
+    elif [[ ! -f "$x86" && -f "$nvk_copy" && ! "$nvk_copy" -ot "$native" ]] && is_universal "$nvk_copy"; then
+      stage_exec "$nvk_copy" "$dest"
+      continue
+    fi
   fi
+  stage_exec "$native" "$dest"
 done
 if [[ -f "$PREFIX/lib/libcublas.${DYLIB_EXT}" ]]; then
   ln -sfn "libcublas.${DYLIB_EXT}" "$PREFIX/lib/libcublasLt.${DYLIB_EXT}"
@@ -393,7 +407,7 @@ if [[ "$DYLIB_EXT" == "dylib" ]]; then
     for lib in $UNIVERSAL_CLIENTS libvulkan_nouveau; do
       f="$PREFIX/lib/${lib}.dylib"
       [[ -f "$f" ]] || die "missing lib/${lib}.dylib (run: make nvk-universal)"
-      if ! has_arch "$f" arm64 || ! has_arch "$f" x86_64; then
+      if ! is_universal "$f"; then
         die "lib/${lib}.dylib is not universal (arm64 + x86_64): $(lipo -archs "$f") (run: make nvk-universal)"
       fi
       codesign --verify --strict "$f" || die "invalid signature: lib/${lib}.dylib"

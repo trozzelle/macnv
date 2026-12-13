@@ -850,10 +850,29 @@ $(cat "$STUB_WINE_ARGS")"
   # System Integrity Protection strips DYLD_* from the stand-in scripts, so the fallback path is
   # checked in the printed environment.
   out="$(wine_run --dry-run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
-  if [[ $rc -eq 0 && "$out" == *"DYLD_FALLBACK_LIBRARY_PATH=$FP/apps/gaming/lib "* ]]; then
+  if [[ $rc -eq 0 && "$out" == *"DYLD_FALLBACK_LIBRARY_PATH=$FP/apps/gaming/lib:/usr/local/lib:/usr/lib "* ]]; then
     ok "gaming run.sh puts the loader directory in DYLD_FALLBACK_LIBRARY_PATH"
   else
     bad "gaming run.sh puts the loader directory in DYLD_FALLBACK_LIBRARY_PATH (rc=$rc)" "$out"
+  fi
+  # A native executable sees the actual launcher environment even under SIP.
+  if command -v cc >/dev/null 2>&1; then
+    cc -x c -o "$FX/print-fallback" - <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    const char *path = getenv("DYLD_FALLBACK_LIBRARY_PATH");
+    if (!path) return 1;
+    puts(path);
+    return 0;
+}
+EOF
+    out="$(MACNV_WINE_BIN="$FX/print-fallback" "$FP/apps/gaming/bin/macnv-wine" game.exe 2>&1)"; rc=$?
+    if [[ $rc -eq 0 && "$out" == "$FP/apps/gaming/lib:/usr/local/lib:/usr/lib" ]]; then
+      ok "macnv-wine preserves dyld fallback directories"
+    else
+      bad "macnv-wine preserves dyld fallback directories (rc=$rc)" "$out"
+    fi
   fi
 
   # --dry-run prints the command and runs nothing.
@@ -970,10 +989,14 @@ for dll in d3d12 d3d12core; do
   echo "vkd3d-x64-$dll" > "$BP/apps/gaming/vkd3d-proton/x64/$dll.dll"
   echo "vkd3d-x86-$dll" > "$BP/apps/gaming/vkd3d-proton/x86/$dll.dll"
 done
-# A stub lsof that reports whatever LSOF_STUB_OUT holds, as `lsof -F pcn` would.
+# Only a query for the bottle directory can see this open file descriptor.
 cat > "$BT/stubbin/lsof" <<'EOF'
 #!/usr/bin/env bash
-[[ -z "${LSOF_STUB_OUT:-}" ]] || cat "$LSOF_STUB_OUT"
+for path in "$@"; do
+  if [[ -n "${LSOF_DIR_FD:-}" && "$path" == "$LSOF_DIR_FD" ]]; then
+    printf 'p4242\ncwineserver\nf7\nn%s\n' "$path"
+  fi
+done
 exit 1
 EOF
 chmod +x "$BT/stubbin/lsof"
@@ -1122,16 +1145,40 @@ out="$(bottle disable "$EXTRA/Plain" 2>&1)"; rc=$?
 if [[ $rc -eq 0 ]] && same_tree "$EXTRA/Plain" "$BT/plain.orig"; then ok "bottle disable removes the sections it created"; else bad "bottle disable removes the sections it created (rc=$rc)" "$out
 $(diff -r "$EXTRA/Plain" "$BT/plain.orig" 2>&1 | head)"; fi
 
+# Both an explicit opt prefix and a script launched from its keg must survive upgrades.
+keg="$BT/Cellar/macnv/0.2.0"
+opt="$BT/opt/macnv/libexec"
+mkdir -p "$BT/opt" "$keg"
+cp -R "$BP" "$keg/libexec"
+ln -s "$keg" "$BT/opt/macnv"
+installed="$keg/libexec/libexec/macnv/recipes/gaming"
+mkdir -p "$installed" "$keg/libexec/bin"
+cp "$BS" "$installed/bottle.sh"
+touch "$keg/libexec/bin/macnv"; chmod +x "$keg/libexec/bin/macnv"
+for mode in explicit installed; do
+  mk_bottle "$BT/$mode"
+  if [[ "$mode" == explicit ]]; then
+    cmd=("$BS" --prefix "$opt/")
+  else
+    cmd=("$installed/bottle.sh")
+  fi
+  out="$(MACNV_HOME='' "${cmd[@]}" enable "$BT/$mode" 2>&1)"; rc=$?
+  conf="$BT/$mode/cxbottle.conf"
+  if [[ $rc -eq 0 ]] && ! grep -Fq '/Cellar/' "$conf" &&
+     grep -Fq "\"VK_DRIVER_FILES\" = \"$opt/share/vulkan/icd.d/macnv_nouveau_icd.json\"" "$conf" &&
+     grep -Fq "\"VK_ICD_FILENAMES\" = \"$opt/share/vulkan/icd.d/macnv_nouveau_icd.json\"" "$conf" &&
+     { [[ -n "${CX_LIBVULKAN:-}" ]] || grep -Fq "\"CX_LIBVULKAN\" = \"$opt/apps/gaming/lib/libvulkan.1.dylib\"" "$conf"; }; then
+    ok "bottle enable persists stable Homebrew paths ($mode)"
+  else
+    bad "bottle enable persists stable Homebrew paths ($mode)" "$out $(cat "$conf")"
+  fi
+done
+
 # running wineserver: refuse unless --force
 STEAM_REAL="$(cd "$STEAM" && pwd -P)"
-cat > "$BT/lsof.out" <<EOF
-p4242
-cwineserver
-n$STEAM_REAL/system.reg
-EOF
-out="$(PATH="$BT/stubbin:$PATH" LSOF_STUB_OUT="$BT/lsof.out" bottle enable "Steam Test" 2>&1)"; rc=$?
+out="$(PATH="$BT/stubbin:$PATH" LSOF_DIR_FD="$STEAM_REAL" bottle enable "Steam Test" 2>&1)"; rc=$?
 if [[ $rc -eq 1 && "$out" == *"running wineserver (pid 4242)"* ]] && same_tree "$STEAM" "$BT/steam.orig"; then ok "bottle enable refuses a bottle held by a running wineserver"; else bad "bottle enable refuses a bottle held by a running wineserver (rc=$rc)" "$out"; fi
-out="$(PATH="$BT/stubbin:$PATH" LSOF_STUB_OUT="$BT/lsof.out" bottle enable "Steam Test" --force 2>&1)"; rc=$?
+out="$(PATH="$BT/stubbin:$PATH" LSOF_DIR_FD="$STEAM_REAL" bottle enable "Steam Test" --force 2>&1)"; rc=$?
 if [[ $rc -eq 0 && "$out" == *"continuing because of --force"* ]]; then ok "bottle enable --force proceeds despite a running wineserver"; else bad "bottle enable --force proceeds despite a running wineserver (rc=$rc)" "$out"; fi
 bottle disable "Steam Test" >/dev/null 2>&1
 

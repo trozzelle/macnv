@@ -717,10 +717,10 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		    ::access(loader.c_str(), R_OK) == 0) {
 			if (!env_nonempty("SDL_VULKAN_LIBRARY"))
 				out.emplace_back("SDL_VULKAN_LIBRARY", loader);
-			std::string fallback = gaming_lib;
-			if (const char *prev = env_nonempty("DYLD_FALLBACK_LIBRARY_PATH"))
-				fallback += std::string(":") + prev;
-			out.emplace_back("DYLD_FALLBACK_LIBRARY_PATH", fallback);
+			const char *prev = env_nonempty("DYLD_FALLBACK_LIBRARY_PATH");
+			out.emplace_back("DYLD_FALLBACK_LIBRARY_PATH",
+			                 gaming_lib + ":" +
+			                         (prev ? prev : "/usr/local/lib:/usr/lib"));
 		}
 		return 0;
 	}

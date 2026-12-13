@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Wraps 16 KiB-aligned host mappings that the NVIDIA GPU also reaches (macnv slabs,
+ * Wraps page-aligned host mappings that the NVIDIA GPU also reaches (macnv slabs,
  * CUDA mapped host allocations) as zero-copy Apple Silicon MTLBuffers, with explicit
  * release-before-free teardown, a staged-copy A/B baseline mode, ring attachment, and
  * pure-C Metal compute helpers.
@@ -44,9 +44,9 @@ struct macnv_metal_device_info {
 };
 
 struct macnv_metal_buf_info {
-	void *cpu_ptr;     /* 16 KiB-aligned host virtual address */
+	void *cpu_ptr;     /* host virtual address aligned to the host page size */
 	uint64_t nv_gpuva; /* NVIDIA GPU virtual address of the same memory */
-	size_t size;       /* non-zero multiple of MACNV_METAL_PAGE_SIZE */
+	size_t size;       /* non-zero multiple of the host page size */
 	void *mtl_buffer;  /* opaque id<MTLBuffer>, owned by the macnv_metal_buf_t */
 	bool is_zero_copy; /* true iff backed by newBufferWithBytesNoCopy: */
 };
@@ -61,7 +61,8 @@ void *macnv_metal_ctx_mtl_device(const macnv_metal_ctx_t *ctx);
 void *macnv_metal_ctx_mtl_queue(const macnv_metal_ctx_t *ctx);
 
 /*
- * Wrap a 16 KiB-aligned host mapping into an MTLBuffer.
+ * Wrap a host mapping into an MTLBuffer. Align cpu_ptr and size to the host page
+ * size (sysconf(_SC_PAGESIZE): 16 KiB on native arm64, 4 KiB on x86_64 under Rosetta 2).
  *
  * MACNV_METAL_FLAG_ZERO_COPY_ONLY (default) requires newBufferWithBytesNoCopy: and returns
  * -EXDEV when Metal refuses the range. ALLOW_STAGED falls back to a private shared-storage

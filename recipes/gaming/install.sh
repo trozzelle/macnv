@@ -514,7 +514,7 @@ fi
 if [[ -f "$LIB_ROOT/libvulkan.1.dylib" ]]; then
   case ":${DYLD_FALLBACK_LIBRARY_PATH:-}:" in
     *":$LIB_ROOT:"*) ;;
-    *) export DYLD_FALLBACK_LIBRARY_PATH="$LIB_ROOT${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}" ;;
+    *) export DYLD_FALLBACK_LIBRARY_PATH="$LIB_ROOT:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/local/lib:/usr/lib}" ;;
   esac
 fi
 exec "$wine_bin" "$@"

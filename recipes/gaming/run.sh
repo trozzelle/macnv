@@ -59,7 +59,7 @@ die() { printf 'run.sh (%s): error: %s\n' "$APP" "$*" >&2; exit 1; }
 default_prefix() {
   if [[ -n "${MACNV_HOME:-}" ]]; then printf '%s\n' "$MACNV_HOME"; return; fi
   local installed
-  installed="$(cd "$SCRIPT_DIR/../../../.." 2>/dev/null && pwd || true)"
+  installed="$(if cd "$SCRIPT_DIR/../../../.." 2>/dev/null; then pwd; fi)"
   if [[ -n "$installed" && -x "$installed/bin/macnv" ]]; then printf '%s\n' "$installed"; return; fi
   printf '%s\n' "$HOME/.local/macnv"
 }
@@ -161,7 +161,7 @@ if [[ -f "$LOADER" ]]; then
     env_args+=("SDL_VULKAN_LIBRARY=$LOADER")
     cx_env+=("SDL_VULKAN_LIBRARY=$LOADER")
   fi
-  env_args+=("DYLD_FALLBACK_LIBRARY_PATH=$APP_ROOT/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}")
+  env_args+=("DYLD_FALLBACK_LIBRARY_PATH=$APP_ROOT/lib:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/local/lib:/usr/lib}")
 fi
 if (( crossover )); then
   icd="${MACNV_VULKAN_ICD:-}"

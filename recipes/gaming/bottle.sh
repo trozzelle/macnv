@@ -89,7 +89,7 @@ trap 'exit 143' TERM
 default_prefix() {
   if [[ -n "${MACNV_HOME:-}" ]]; then printf '%s\n' "$MACNV_HOME"; return; fi
   local installed
-  installed="$(cd "$SCRIPT_DIR/../../../.." 2>/dev/null && pwd || true)"
+  installed="$(if cd "$SCRIPT_DIR/../../../.." 2>/dev/null; then pwd; fi)"
   if [[ -n "$installed" && -x "$installed/bin/macnv" ]]; then printf '%s\n' "$installed"; return; fi
   printf '%s\n' "$HOME/.local/macnv"
 }
@@ -403,14 +403,14 @@ check_bottle_safety() {
 }
 
 # --- live wineserver detection ----------------------------------------------------------------
-# A wineserver that serves the bottle either holds system.reg/user.reg open or runs with the
-# bottle as its working directory. Without lsof nothing can be detected.
+# Wine keeps the bottle directory open after changing its working directory.
+# Registry files may only be open briefly during a load or save.
 wineserver_pids() {
   local lsof_bin
   lsof_bin="$(command -v lsof 2>/dev/null || { [[ -x /usr/sbin/lsof ]] && echo /usr/sbin/lsof; } || true)"
   [[ -n "$lsof_bin" ]] || return 0
   {
-    "$lsof_bin" -n -P -F pcn -- "$BOTTLE/system.reg" "$BOTTLE/user.reg" 2>/dev/null || true
+    "$lsof_bin" -n -P -F pcn -- "$BOTTLE" "$BOTTLE/system.reg" "$BOTTLE/user.reg" 2>/dev/null || true
     "$lsof_bin" -n -P -a -c wineserver -d cwd -F pcn 2>/dev/null || true
   } | awk -v b="$BOTTLE" '
     /^p/ { pid = substr($0, 2); cmd = "" }
@@ -547,8 +547,14 @@ esac
 (( ! force )) || [[ "$command_name" == enable || "$command_name" == disable ]] || usage_error "--force only applies to enable and disable"
 
 [[ -n "$PREFIX" ]] || PREFIX="$(default_prefix)"
-case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-PREFIX="${PREFIX%/}"
+if [[ -d "$PREFIX" ]]; then
+  PREFIX="$(cd "$PREFIX" && pwd -L)"
+  # Persist Homebrew's opt path only if it still refers to this keg.
+  if [[ "$PREFIX" == */Cellar/macnv/*/libexec ]]; then
+    stable="${PREFIX%/Cellar/macnv/*/libexec}/opt/macnv/libexec"
+    if [[ "$stable" -ef "$PREFIX" ]]; then PREFIX="$stable"; fi
+  fi
+fi
 
 [[ -x "$PERL_BIN" ]] || die "perl is required to edit cxbottle.conf and user.reg"
 

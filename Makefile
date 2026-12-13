@@ -298,15 +298,17 @@ $(X86_DIR)/src/%.o: src/%.mm
 	@mkdir -p $(@D)
 	$(CXX) $(X86_ARCH) $(CXXFLAGS_STRICT) -fno-objc-arc -x objective-c++ -c $< -o $@
 
-$(LIBWIRE_X86): $(X86_DIR)/src/macnv_wire.o
+# Staging compares slice timestamps. Link each x86_64 client after its native
+# counterpart, even when both architectures are built in parallel.
+$(LIBWIRE_X86): $(X86_DIR)/src/macnv_wire.o $(LIBWIRE)
 	@mkdir -p $(@D)
 	$(CC) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_wire.$(DYLIB_EXT)) $(DYLIB_RPATH) $< -o $@
 
-$(LIBMETAL_X86): $(X86_DIR)/src/macnv_metal.o $(X86_DIR)/src/macnv_metal_ring.o
+$(LIBMETAL_X86): $(X86_DIR)/src/macnv_metal.o $(X86_DIR)/src/macnv_metal_ring.o $(LIBMETAL)
 	@mkdir -p $(@D)
-	$(CXX) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
+	$(CXX) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(filter %.o,$^) -framework Metal -framework Foundation -lpthread -o $@
 
-$(LIBWSI_METAL_X86): $(X86_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL_X86)
+$(LIBWSI_METAL_X86): $(X86_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL_X86) $(LIBWSI_METAL)
 	@mkdir -p $(@D)
 	$(CXX) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(X86_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(X86_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
 

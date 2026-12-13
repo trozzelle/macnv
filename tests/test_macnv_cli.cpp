@@ -672,22 +672,32 @@ void test_app_list_and_lifecycle()
 	              contains(gaming_help, "install") && contains(gaming_help, "bottle") &&
 	              contains(gaming_help, "run"),
 	      "gaming --help: %s", gaming_help.c_str());
-	auto gaming_child = [&](const std::vector<std::string> &argv) {
+	auto gaming_child = [&](const InstallPaths &paths, const std::vector<std::string> &argv) {
 		std::fflush(stdout);
 		const pid_t pid = ::fork();
 		if (pid == 0)
-			_exit(cmd_gaming(p, argv));
+			_exit(cmd_gaming(paths, argv));
 		int ws = 0;
 		while (::waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
 		return WIFEXITED(ws) ? WEXITSTATUS(ws) : -1;
 	};
-	CHECK(gaming_child({"install", "--reconfigure"}) == 4 &&
+	CHECK(gaming_child(p, {"install", "--reconfigure"}) == 4 &&
 	              read_file(args_file) == gaming_args("install.sh", {"--reconfigure"}),
 	      "gaming install shortcut: %s", read_file(args_file).c_str());
-	CHECK(gaming_child({"bottle", "list"}) == 4 &&
+	CHECK(gaming_child(p, {"bottle", "list"}) == 4 &&
 	              read_file(args_file) == gaming_args("bottle.sh", {"list"}),
 	      "gaming bottle shortcut: %s", read_file(args_file).c_str());
-	CHECK(gaming_child({"run", "--crossover", "game.exe"}) == 4 &&
+	const auto keg = t.path() + "/Cellar/macnv/0.2.0";
+	const auto brew = make_fake_prefix(keg + "/libexec");
+	fs::create_directories(t.path() + "/opt");
+	fs::create_directory_symlink(keg, t.path() + "/opt/macnv");
+	write_file(brew.libexec_dir + "/recipes/gaming/bottle.sh",
+	           "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
+	CHECK(gaming_child(brew, {"bottle", "enable", "Steam"}) == 0 &&
+	              read_file(args_file) ==
+	                      "--prefix\n" + t.path() + "/opt/macnv/libexec\nenable\nSteam\n",
+	      "bottle configuration needs a stable prefix: %s", read_file(args_file).c_str());
+	CHECK(gaming_child(p, {"run", "--crossover", "game.exe"}) == 4 &&
 	              read_file(args_file) ==
 	                      gaming_args("run.sh", {"run", "--crossover", "game.exe"}),
 	      "gaming run shortcut: %s", read_file(args_file).c_str());
@@ -2026,8 +2036,8 @@ void test_exec_vulkan_universal_loader()
 	      err.c_str());
 	CHECK(value_of("SDL_VULKAN_LIBRARY") == loader, "SDL_VULKAN_LIBRARY %s",
 	      value_of("SDL_VULKAN_LIBRARY").c_str());
-	CHECK(value_of("DYLD_FALLBACK_LIBRARY_PATH") == gaming_lib, "DYLD_FALLBACK_LIBRARY_PATH %s",
-	      value_of("DYLD_FALLBACK_LIBRARY_PATH").c_str());
+	CHECK(value_of("DYLD_FALLBACK_LIBRARY_PATH") == gaming_lib + ":/usr/local/lib:/usr/lib",
+	      "DYLD_FALLBACK_LIBRARY_PATH %s", value_of("DYLD_FALLBACK_LIBRARY_PATH").c_str());
 	{
 		ScopedEnv mine_sdl("SDL_VULKAN_LIBRARY", "/mine/libvulkan.dylib");
 		ScopedEnv mine_dyld("DYLD_FALLBACK_LIBRARY_PATH", "/prev/lib");
@@ -2056,7 +2066,8 @@ void test_exec_vulkan_universal_loader()
 	CHECK(tree.mode == LayoutMode::InTree, "source checkout layout");
 	CHECK(build_exec_env(tree, "vulkan", env, err) == 0, "in-tree vulkan env: %s", err.c_str());
 	CHECK(value_of("SDL_VULKAN_LIBRARY") == target + "/apps/gaming/lib/libvulkan.1.dylib" &&
-	              value_of("DYLD_FALLBACK_LIBRARY_PATH") == target + "/apps/gaming/lib",
+	              value_of("DYLD_FALLBACK_LIBRARY_PATH") ==
+	                      target + "/apps/gaming/lib:/usr/local/lib:/usr/lib",
 	      "in-tree uses the target prefix loader: %s", value_of("SDL_VULKAN_LIBRARY").c_str());
 	report("exec_vulkan_universal_loader");
 }
@@ -2103,47 +2114,72 @@ void test_doctor_vulkan_arch_slices()
 	auto env = make_default_sdk_registration_env();
 	env.homebrew_icds.clear();
 	probes.sdk_env = env;
-	auto icd_check = [&]() {
-		auto checks = run_doctor_checks(p, "/tmp/none.sock", probes);
+	auto icd_check = [&](const InstallPaths &paths) {
+		auto checks = run_doctor_checks(paths, t.path() + "/none.sock", probes);
 		const DoctorCheck *c = find_doctor_check(checks, "vulkan_icd");
 		CHECK(c != nullptr, "vulkan_icd check present");
 		return c ? *c : DoctorCheck{};
 	};
 
 	write_file(lib, fake_thin_macho(kArm64));
-	DoctorCheck c = icd_check();
+	DoctorCheck c = icd_check(p);
 	CHECK(c.status == CheckStatus::Pass && contains(c.detail, "libvulkan_nouveau: arm64;") &&
 	              !contains(c.detail, "x86_64") &&
 	              contains(c.detail, "libmacnv_wsi_metal: not installed"),
 	      "single-arch driver, no WSI: %s", c.detail.c_str());
 	write_file(wsi, fake_thin_macho(kArm64));
-	c = icd_check();
+	c = icd_check(p);
 	CHECK(c.status == CheckStatus::Pass && contains(c.detail, "libvulkan_nouveau: arm64;") &&
 	              contains(c.detail, "libmacnv_wsi_metal: arm64") &&
 	              !contains(c.detail, "x86_64"),
 	      "arm64 driver and WSI: %s", c.detail.c_str());
 
+	const auto universal = fake_fat_macho({kX86_64, kArm64});
 	write_file(lib, fake_fat_macho({kArm64, kX86_64}));
-	c = icd_check();
-	CHECK(c.status == CheckStatus::Warn &&
-	              contains(c.detail, "libvulkan_nouveau: arm64 + x86_64") &&
-	              contains(c.detail, "libmacnv_wsi_metal: arm64") &&
-	              contains(c.fix, "--universal"),
-	      "universal driver with an arm64-only WSI warns: %s / %s", c.detail.c_str(),
-	      c.fix.c_str());
-	write_file(wsi, fake_fat_macho({kX86_64, kArm64}));
-	c = icd_check();
+	for (const char *name : {"libmacnv_wire", "libmacnv_metal", "libmacnv_wsi_metal"})
+		write_file(p.lib_dir + "/" + name + ".dylib", universal);
+	for (const char *name : {"libmacnv_wire", "libmacnv_metal", "libmacnv_wsi_metal"}) {
+		const std::string client = p.lib_dir + "/" + name + ".dylib";
+		fs::remove(client);
+		c = icd_check(p);
+		CHECK(c.status == CheckStatus::Warn &&
+		              contains(c.detail, std::string(name) + ": not installed"),
+		      "missing %s: %s", name, c.detail.c_str());
+		write_file(client, fake_thin_macho(kArm64));
+		c = icd_check(p);
+		CHECK(c.status == CheckStatus::Warn &&
+		              contains(c.detail, std::string(name) + ": arm64") &&
+		              contains(c.fix, "release package") &&
+		              !contains(c.fix, "runtime install"),
+		      "thin %s: %s / %s", name, c.detail.c_str(), c.fix.c_str());
+		write_file(client, universal);
+	}
+	c = icd_check(p);
 	CHECK(c.status == CheckStatus::Pass &&
 	              contains(c.detail, "libvulkan_nouveau: arm64 + x86_64") &&
 	              contains(c.detail, "libmacnv_wsi_metal: x86_64 + arm64"),
-	      "universal driver and WSI: %s", c.detail.c_str());
+	      "universal driver and clients: %s", c.detail.c_str());
+	const auto brew = make_fake_prefix(t.path() + "/Cellar/macnv/0.2.0/libexec");
+	const auto tree = resolve_install_paths_from_exe(t.path() + "/src/build/macnv");
+	for (const auto &layout : {brew, tree}) {
+		write_file(vulkan_root(layout) + "/" + kVulkanLibrary, universal);
+		write_file(vulkan_root(layout) + "/" + kVulkanIcd,
+		           read_file(p.root + "/" + kVulkanIcd));
+		c = icd_check(layout);
+		CHECK(c.status == CheckStatus::Warn &&
+		              contains(c.detail, "libmacnv_metal: not installed") &&
+		              contains(c.fix, layout.mode == LayoutMode::InTree
+		                                      ? "make nvk-universal"
+		                                      : "brew reinstall macnv"),
+		      "universal client repair: %s / %s", c.detail.c_str(), c.fix.c_str());
+	}
 	write_file(lib, "not a mach-o file");
-	c = icd_check();
+	c = icd_check(p);
 	CHECK(c.status == CheckStatus::Pass &&
 	              contains(c.detail, "libvulkan_nouveau: unknown architecture"),
 	      "non-Mach-O driver is reported, not fatal: %s", c.detail.c_str());
 	write_file(lib, std::string("\xca\xfe\xba\xbe\x00\x00", 6));
-	c = icd_check();
+	c = icd_check(p);
 	CHECK(contains(c.detail, "unknown architecture"), "truncated fat header: %s",
 	      c.detail.c_str());
 	report("doctor_vulkan_arch_slices");

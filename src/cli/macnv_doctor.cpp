@@ -613,18 +613,27 @@ void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
 	if (staged) {
 		DoctorCheck c{"vulkan_icd", CheckStatus::Pass, icd, {}};
 		const auto drv = macho_architectures(lib);
-		const auto wsi_path =
-			lib.substr(0u, lib.rfind('/')) + "/libmacnv_wsi_metal" + kDylibExt;
-		const bool wsi_present = is_regular_file(wsi_path);
-		const auto wsi =
-			wsi_present ? macho_architectures(wsi_path) : std::vector<std::string>{};
-		c.detail += "; libvulkan_nouveau: " + join_archs(drv) + "; libmacnv_wsi_metal: " +
-		            (wsi_present ? join_archs(wsi) : "not installed");
-		if (has_arch(drv, "x86_64") && wsi_present && !has_arch(wsi, "x86_64")) {
-			c.status = CheckStatus::Warn;
-			c.fix = "Rosetta 2 and CrossOver cannot load the arm64-only "
-				"libmacnv_wsi_metal; "
-				"reinstall with 'macnv runtime install nvk --universal'";
+		c.detail += "; libvulkan_nouveau: " + join_archs(drv);
+		const auto dir = lib.substr(0u, lib.rfind('/') + 1u);
+		const bool rosetta = has_arch(drv, "x86_64");
+		for (const char *name : {"libmacnv_wire", "libmacnv_metal", "libmacnv_wsi_metal"}) {
+			const auto path = dir + name + kDylibExt;
+			const bool present = is_regular_file(path);
+			const auto archs =
+				present ? macho_architectures(path) : std::vector<std::string>{};
+			c.detail += std::string("; ") + name + ": " +
+			            (present ? join_archs(archs) : "not installed");
+			if (rosetta && !has_arch(archs, "x86_64"))
+				c.status = CheckStatus::Warn;
+		}
+		if (c.status == CheckStatus::Warn) {
+			c.fix = "Rosetta 2 and CrossOver require x86_64 client libraries. ";
+			if (paths.mode == LayoutMode::InTree)
+				c.fix += "Run 'make nvk-universal'";
+			else if (is_homebrew_install(paths))
+				c.fix += "Run 'brew reinstall macnv'";
+			else
+				c.fix += "Reinstall or upgrade the macnv release package";
 		}
 		checks.push_back(std::move(c));
 	} else
