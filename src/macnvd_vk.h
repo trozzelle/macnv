@@ -69,9 +69,9 @@ struct macnvd_vk_sem_op {
 
 /*
  * Driver operations. Every callback returns 0 or a negated Linux errno (-MACNV_LX_*); every one
- * is required. Driver handles (void *) never leave the daemon. -MACNV_LX_EINVAL from a map,
- * unmap or sparse call means nothing was changed; any other failure may have changed part of
- * the range.
+ * except the optional vm_faulted check is required. Driver handles (void *) never leave the
+ * daemon. -MACNV_LX_EINVAL from a map, unmap or sparse call means nothing was changed; any other
+ * failure may have changed part of the range.
  */
 struct macnvd_vk_ops {
 	void *ctx;
@@ -124,6 +124,9 @@ struct macnvd_vk_ops {
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
 	              const struct macnv_vk_push *pushes, uint32_t npushes,
 	              const struct macnvd_vk_sem_op *signals, uint32_t nsignals);
+	/* Optional: returns true if any channel in vm has entered a hardware fault state so
+	 * unsatisfied waits on that VM fail immediately with -MACNV_LX_EIO instead of hanging. */
+	bool (*vm_faulted)(void *ctx, void *vm);
 };
 
 /*

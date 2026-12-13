@@ -630,6 +630,7 @@ static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t s
 	ch->fence_slot = slot;
 	ch->token = 0x40001234u;
 	vm->chan_slots |= 1ull << slot;
+	vm->chans[slot] = ch;
 
 	const uint64_t slot_va = TINYNV_VK_CHAN_VA_BASE + (uint64_t)slot * TINYNV_VK_CHAN_VA_STRIDE;
 	ch->fifo_paddr = tinynv_mm_palloc(mm, 0x4000ull, 0x1000ull, 1, TINYNV_REGION_PTABLE);
@@ -1647,15 +1648,20 @@ static void test_nowait_faulted_channel(void)
 	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4};
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 28, 0xffff0000u);
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 3);
+	CHECK(TINYNV_VK_GLOBAL_CTX_MAX == 7u);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
 	ch->scratch_pos = TINYNV_VK_SCRATCH_BYTES / 4;
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_NOT_READY);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0003u);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
 	gpu_retire(&m, ch, 1);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
 	CHECK(m.hw.doorbells == 1);
 	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
 }

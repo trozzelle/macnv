@@ -1612,6 +1612,54 @@ static void test_ranges_at_scale(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+/* A hardware channel fault reported via vm_faulted wakes unsatisfied pending waits on that VM
+ * with -EIO instead of hanging until deadline, fails new unsatisfied waits immediately, leaves
+ * already-satisfied waits succeeding, and does not disturb waits on other VMs. */
+static void test_vm_faulted_wakes_waits(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	const uint32_t vm_a = dev_create(&a, NULL, NULL);
+	const uint32_t vm_b = dev_create(&a, NULL, NULL);
+	const uint32_t ch_a = chan_new(&a, vm_a, MACNV_VK_ENGINE_3D);
+	const uint32_t ch_b = chan_new(&a, vm_b, MACNV_VK_ENGINE_3D);
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op gate = {.sync_id = sync_new(&a, vm_a, 0), .value = 1};
+	struct macnv_vk_sync_op done_a = {.sync_id = sync_new(&a, vm_a, 0), .value = 1};
+	struct macnv_vk_sync_op ready_a = {.sync_id = sync_new(&a, vm_a, 5), .value = 5};
+	struct macnv_vk_sync_op done_b = {.sync_id = sync_new(&a, vm_b, 0), .value = 1};
+
+	/* Single in-flight exec on ch_a (ring not full) plus an infinite wait on each VM. */
+	CHECK_EQ(vk_exec(&a, ch_a, &push, 1, &gate, 1, &done_a, 1), 0);
+	CHECK_EQ(vk_exec(&a, ch_b, &push, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t wa = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &done_a, 1);
+	const uint32_t wb = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &done_b, 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
+	CHECK(!readable(&a));
+
+	/* Fault ch_a: poll timeout drops to 0 and tick wakes only wa with -EIO. */
+	g_mvk.subs[0].ch->faulted = true;
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 2 * SEC_NS);
+	CHECK_EQ(wait_reply(&a, wa), -MACNV_LX_EIO);
+	CHECK(!readable(&a)); /* wb on vm_b is unaffected */
+
+	/* Immediate waits on the faulted VM: unsatisfied returns -EIO, satisfied still returns 0. */
+	const uint32_t wa2 = wait_send(&a, 0, 0, &done_a, 1);
+	CHECK_EQ(wait_reply(&a, wa2), -MACNV_LX_EIO);
+	const uint32_t wa_ok = wait_send(&a, 0, 0, &ready_a, 1);
+	CHECK_EQ(wait_reply(&a, wa_ok), 0);
+
+	/* Satisfy wb on vm_b to confirm healthy VMs keep working. */
+	sync_signal(&a, done_b.sync_id, 1);
+	CHECK_EQ(wait_reply(&a, wb), 0);
+
+	mvk_gpu_retire();
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -1649,6 +1697,7 @@ int main(void)
 	test_waits_answered_in_arrival_order();
 	test_bind_checked_before_running();
 	test_ranges_at_scale();
+	test_vm_faulted_wakes_waits();
 
 	macnvd_vk_destroy(g_vk);
 	g_peer_alive = false;

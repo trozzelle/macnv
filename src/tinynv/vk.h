@@ -37,7 +37,7 @@
 /* The graphics engine's global context buffers, mapped into every VM above the channel slices (see vk.c). */
 #define TINYNV_VK_GLOBAL_CTX_VA    ((1ull << 39) + (8ull << 30))
 #define TINYNV_VK_GLOBAL_CTX_BYTES (4ull << 30)
-#define TINYNV_VK_GLOBAL_CTX_MAX   6u
+#define TINYNV_VK_GLOBAL_CTX_MAX   7u
 #define TINYNV_VK_RING_ENTRIES     1024u
 #define TINYNV_VK_SCRATCH_BYTES    (64u * 1024u)
 /* The page tables one VM may hold (16 MiB). They come out of the region CUDA's own tables and every channel's ring
@@ -103,6 +103,7 @@ typedef struct tinynv_vk_vm {
    * is never reused and the VM can only be given up (tinynv_vk_vm_destroy), never released. */
   uint64_t chan_slots;
   uint64_t leaked_chan_slots;
+  struct tinynv_vk_chan *chans[TINYNV_VK_MAX_CHANS];
 } tinynv_vk_vm_t;
 
 typedef struct tinynv_vk_bo {
@@ -136,6 +137,7 @@ typedef struct tinynv_vk_chan {
 
   /* BAR1-visible channel state (from TINYNV_REGION_PTABLE) and VRAM method buffer. */
   uint64_t notifier_paddr;
+  int fault_reported;
   uint64_t ramfc_paddr;
   uint64_t mthdbuf_paddr;
   uint64_t fifo_paddr; /* 16 KiB: 1024-entry GPFIFO ring (+0) + USERD (+8192) */
@@ -169,6 +171,7 @@ typedef struct tinynv_vk_chan {
 } tinynv_vk_chan_t;
 
 int tinynv_vk_validate_engines(uint32_t engine_mask);
+int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm);
 
 /* A VM whose client semaphore page is its own (sem_cpu NULL) or the caller's: sem_cpu and n_4k_pages 4 KiB pages at
  * sem_iova_4k, TINYNV_VK_SEM_PAGE_BYTES in all. The caller keeps such a page allocated - and where the GPU can reach

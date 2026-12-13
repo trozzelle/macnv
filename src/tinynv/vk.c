@@ -102,6 +102,30 @@ int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *s
   return VK_ERR(TINYNV_ERR_OOM, "Vulkan VM semaphore page exhausted (%u client slots)", TINYNV_VK_SEM_SLOTS);
 }
 
+static int vk_chan_faulted(tinynv_vk_chan_t *ch) {
+  if (!ch || ch->notifier_paddr == TINYNV_BAD_ADDR) return 0;
+  if (ch->fault_reported) return 1;
+  tinynv_gpu_t *g = ch->vm->gpu;
+  uint32_t n1 = nv_rd32(&g->dev.vram, ch->notifier_paddr + 12);
+  if ((n1 >> 16) != 0xffffu) return 0;
+  ch->fault_reported = 1;
+  uint32_t n0 = nv_rd32(&g->dev.vram, ch->notifier_paddr + 8);
+  fprintf(stderr, "tinynv: Vulkan channel %#x faulted (notifier info32=%#x info16=%#x status=0xffff)\n",
+          ch->rm_channel, n0, n1 & 0xffffu);
+  return 1;
+}
+
+int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm) {
+  if (!vm) return 0;
+  uint64_t mask = vm->chan_slots;
+  while (mask) {
+    uint32_t s = (uint32_t)__builtin_ctzll(mask);
+    mask &= mask - 1;
+    if (vk_chan_faulted(vm->chans[s])) return 1;
+  }
+  return 0;
+}
+
 int tinynv_vk_vm_sem_check(const tinynv_vk_vm_t *vm, uint32_t slot) {
   if (!vm || !vm->sem_cpu) return VK_ERR(TINYNV_ERR_INVALID, "invalid VM for a semaphore");
   if (slot >= TINYNV_VK_SEM_SLOTS)
@@ -215,17 +239,18 @@ int tinynv_vk_vm_map_sem_pages(tinynv_vk_vm_t *vm, void *sem_cpu, const uint64_t
   return rc;
 }
 
-/* The graphics engine's global context buffers - bundle CB, pagepool, attribute CB, RTV CB, the FECS event buffer and
- * the unrestricted priv access map, by promotion bufferId - are allocated once at boot and promoted for the driver's
- * own channel at addresses in the driver's own tree. A channel in a VM walks the VM's tree instead, where those
- * addresses mean nothing (or, worse, whatever the client mapped there: they sit inside the client range). So each VM
- * maps the same physical buffers at addresses of its own reserved region, and every GR channel in it is promoted at
- * those (tinynv_vk_chan_create). The VM maps them; it never owns or frees them. `idx` is the buffer's place in
- * gsp->grctx, which follows tinynv_gsp_init_gr_context's WANT table. */
+/* The graphics engine's global context buffers - bundle CB, pagepool, attribute CB, RTV CB, the FECS event buffer, the
+ * restricted priv access map (id 10, used by FECS SET_FALCON04 on unprivileged user channels), and the unrestricted
+ * priv access map (id 11), by promotion bufferId - are allocated once at boot and promoted for the driver's own channel
+ * at addresses in the driver's own tree. A channel in a VM walks the VM's tree instead, where those addresses mean
+ * nothing (or, worse, whatever the client mapped there: they sit inside the client range). So each VM maps the same
+ * physical buffers at addresses of its own reserved region, and every GR channel in it is promoted at those
+ * (tinynv_vk_chan_create). The VM maps them; it never owns or frees them. `idx` is the buffer's place in gsp->grctx,
+ * which follows tinynv_gsp_init_gr_context's WANT table. */
 static const struct {
   int idx;
   uint16_t id;
-} VK_GLOBAL_CTX[TINYNV_VK_GLOBAL_CTX_MAX] = {{2, 3}, {3, 4}, {4, 5}, {5, 6}, {6, 9}, {8, 11}};
+} VK_GLOBAL_CTX[TINYNV_VK_GLOBAL_CTX_MAX] = {{2, 3}, {3, 4}, {4, 5}, {5, 6}, {6, 9}, {7, 10}, {8, 11}};
 
 static int vk_vm_map_global_ctx(tinynv_vk_vm_t *vm) {
   tinynv_gpu_t *g = vm->gpu;
@@ -1048,6 +1073,7 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
     goto fail;
   }
 
+  vm->chans[slot] = ch;
   *out = ch;
   return TINYNV_OK;
 
@@ -1093,6 +1119,7 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
                 "leaked in %llu mappings so far)",
                 ch->rm_channel, (unsigned long long)kept, ch->slot, (unsigned long long)g->mm.leaked_bytes,
                 (unsigned long long)g->mm.leaked_n);
+    vm->chans[ch->slot] = NULL;
     vm->chan_slots &= ~(1ull << ch->slot);
     vm->leaked_chan_slots |= 1ull << ch->slot;
     free(ch);
@@ -1116,6 +1143,7 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
   tinynv_mm_pfree(&g->mm, ch->ramfc_paddr);
   tinynv_mm_pfree(&g->mm, ch->notifier_paddr);
 
+  vm->chans[ch->slot] = NULL;
   vm->chan_slots &= ~(1ull << ch->slot);
   free(ch);
   return TINYNV_OK;
@@ -1217,7 +1245,7 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
   /* GSP-RM writes 0xffff last, in the status halfword at byte 14 of NvNotification[0] (ERROR), on a robust
    * channel fault. Check it before touching the ring, including on a nowait retry: a stopped channel cannot
    * make room, whereas a healthy channel waiting on a host semaphore may take arbitrarily long to do so. */
-  if ((nv_rd32(&ch->vm->gpu->dev.vram, ch->notifier_paddr + 12) >> 16) == 0xffffu)
+  if (vk_chan_faulted(ch))
     return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
 
   /* Room in the ring and at the scratch buffer's write position. Without it, everything submitted so far has to retire

@@ -661,7 +661,28 @@ static void wait_free(struct macnvd_vk_client *c, struct vk_wait *w)
 	c->vk->npending--;
 }
 
-/* Answer every pending wait of the client that is satisfied or past its deadline, oldest first. */
+static bool wait_faulted(const struct macnvd_vk_device *vk, const struct vk_wait *w)
+{
+	if (!vk->ops->vm_faulted)
+		return false;
+	for (uint32_t i = 0; i < w->count; i++) {
+		void *drv = w->e[i].sync->vm->drv;
+		bool seen = false;
+
+		for (uint32_t j = 0; j < i; j++) {
+			if (w->e[j].sync->vm->drv == drv) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && vk->ops->vm_faulted(vk->ops->ctx, drv))
+			return true;
+	}
+	return false;
+}
+
+/* Answer every pending wait of the client that is satisfied, faulted or past its deadline,
+ * oldest first. */
 static void answer_waits(struct macnvd_vk_client *c, uint64_t now_ns)
 {
 	for (struct vk_wait **pp = &c->waits; *pp;) {
@@ -670,6 +691,8 @@ static void answer_waits(struct macnvd_vk_client *c, uint64_t now_ns)
 
 		if (wait_satisfied(c->vk, w))
 			status = 0;
+		else if (wait_faulted(c->vk, w))
+			status = -MACNV_LX_EIO;
 		else if (now_ns >= w->deadline_ns)
 			status = -MACNV_LX_ETIME;
 		else {
@@ -1142,7 +1165,7 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 	const uint64_t now = macnvd_vk_now_ns();
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next) {
 		for (const struct vk_wait *w = c->waits; w; w = w->next) {
-			if (now >= w->deadline_ns || wait_satisfied(vk, w))
+			if (now >= w->deadline_ns || wait_satisfied(vk, w) || wait_faulted(vk, w))
 				return 0;
 		}
 		for (uint32_t i = 0; i < c->nvms; i++) {
@@ -1576,6 +1599,10 @@ static int op_sync_wait(struct vk_req *r)
 	if (wait_satisfied(r->vk, w)) {
 		free(w);
 		return 0;
+	}
+	if (wait_faulted(r->vk, w)) {
+		free(w);
+		return -MACNV_LX_EIO;
 	}
 	if (wv.hdr.timeout_ns == 0) {
 		free(w);
