@@ -152,6 +152,7 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libmacnv_wsi_metal.dylib"
             "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           test -x "$EXTRACTED/bin/macnv-nvcc"
@@ -681,6 +682,7 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libmacnv_wsi_metal.dylib"
             "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           for lib in "${LIBS[@]}"; do
@@ -712,6 +714,7 @@ jobs:
           test "$(cat "$PAYLOAD/etc/paths.d/macnv")" = "/opt/macnv/bin"
           test -s "$PAYLOAD/Library/Application Support/macnv/sdk.json"
           codesign --verify --strict "$PAYLOAD/opt/macnv/bin/macnv"
+          codesign --verify --strict "$PAYLOAD/opt/macnv/lib/libmacnv_wsi_metal.dylib"
           scripts/verify-nvk.sh "$PAYLOAD/opt/macnv/lib/libvulkan_nouveau.dylib"
           test -s "$PAYLOAD/opt/macnv/share/vulkan/icd.d/nouveau_icd.json"
           if [[ "${SIGNED:-false}" == "true" ]]; then

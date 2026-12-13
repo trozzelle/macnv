@@ -14,10 +14,11 @@ The macnv SDK is the installed prefix (`~/.local/macnv` for `install.sh`, `/opt/
 │   ├── libcudart.dylib         CUDA Runtime API over libcuda
 │   ├── libcublas.dylib         cuBLAS v2 over libcuda
 │   ├── libmacnv_metal.dylib    zero-copy Metal <-> NVIDIA fabric and cross-GPU ring
+│   ├── libmacnv_wsi_metal.dylib zero-copy CAMetalLayer presenter for Vulkan WSI
 │   ├── libvulkan_nouveau.dylib optional NVK Vulkan driver
 │   ├── pkgconfig/              macnv-wire.pc · macnv-cuda.pc · macnv-cudart.pc · macnv-cublas.pc · macnv-metal.pc
 │   └── cmake/macnv/macnvConfig.cmake
-├── include/macnv/              wire.h · discover.h · cuda_driver.h · cuda_runtime.h · cublas_v2.h · metal.h · metal_ring.h · metal_cuda.h
+├── include/macnv/              wire.h · discover.h · cuda_driver.h · cuda_runtime.h · cublas_v2.h · metal.h · metal_ring.h · metal_cuda.h · wsi_metal.h
 ├── apps/<app>/bin/             opt-in recipe binaries (llama, sd)
 ├── share/vulkan/icd.d/         nouveau_icd.json (when NVK is installed)
 └── share/macnv/                VERSION · licenses/ · python/ · kernels/ · cuda-sysroot/ (after `macnv runtime install cuda-headers`)

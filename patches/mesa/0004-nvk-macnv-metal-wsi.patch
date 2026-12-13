@@ -1,0 +1,1002 @@
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+index 2e40f18..6e8d159 100644
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -35,6 +35,14 @@ static const struct vk_instance_extension_table instance_extensions = {
+    .EXT_surface_maintenance1 = true,
+    .EXT_swapchain_colorspace = true,
+ #endif
++#if defined(__APPLE__) && defined(VK_USE_PLATFORM_METAL_EXT)
++   /* Presenting loads libmacnv_wsi_metal.dylib on first swapchain use, never
++    * at instance creation. */
++   .EXT_metal_surface = true,
++#endif
++#if defined(__APPLE__) && defined(VK_USE_PLATFORM_MACOS_MVK)
++   .MVK_macos_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface = true,
+ #endif
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index 167dffc..9e016ac 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -271,7 +271,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_pipeline_robustness = true,
+       .EXT_physical_device_drm = MESA_SYSTEM_HAS_KMS_DRM,
+       .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
+-#ifdef NVK_USE_WSI_PLATFORM
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(__APPLE__)
+       .EXT_present_timing = true,
+ #endif
+       .EXT_primitive_topology_list_restart = true,
+@@ -807,6 +807,9 @@ nvk_get_device_features(const struct nv_device_info *info,
+       /* VK_KHR_present_wait2 */
+       .presentWait2 = true,
+ 
++#endif
++
++#if defined(NVK_USE_WSI_PLATFORM) && !defined(__APPLE__)
+       /* VK_EXT_present_timing */
+       .presentTiming = true,
+       .presentAtRelativeTime = true,
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+index 4e122e5..d42807e 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -98,7 +98,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    (defined(__APPLE__) && defined(VK_USE_PLATFORM_METAL_EXT))
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index 614a33a..2135e06 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -73,7 +73,7 @@ if with_platform_macos
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+   vulkan_wsi_deps += dependency(
+     'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
++    modules : ['QuartzCore', 'AppKit', 'CoreGraphics', 'Foundation']
+   )
+ endif
+ 
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 411ee3e..c101cb9 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -3629,10 +3629,20 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
+       return result;
+ 
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++#ifdef __APPLE__
++      /* Metal wraps the staging buffer zero-copy as a linear texture: rows must
++       * be 256 B aligned and the size a multiple of the 16 KiB Apple Silicon
++       * page. */
++      wsi_configure_buffer_image(chain, pCreateInfo,
++                                 256 /* stride_align */,
++                                 16384 /* size_align */,
++                                 info);
++#else
+       wsi_configure_buffer_image(chain, pCreateInfo,
+                                  1 /* stride_align */,
+                                  1 /* size_align */,
+                                  info);
++#endif
+ 
+       info->select_blit_dst_memory_type = wsi_select_host_memory_type;
+       info->select_image_memory_type = wsi_select_device_memory_type;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 4fae988..15c03cd 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -18,6 +18,14 @@
+ #include "vulkan/vulkan_core.h"
+ 
+ #include <assert.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <pthread.h>
++#include <string.h>
++#include <time.h>
++
++#include "util/macros.h"
++#include "util/simple_mtx.h"
+ 
+ struct wsi_metal {
+    struct wsi_interface base;
+@@ -28,12 +36,216 @@ struct wsi_metal {
+    VkPhysicalDevice physical_device;
+ };
+ 
++/* ---- macnv zero-copy Metal CAMetalLayer presenter (lazy dlopen) ----
++ *
++ * Hardware drivers without a native Metal binding (no
++ * wsi_device::metal.bind_drawable_to_vkimage) render into 16 KiB aligned
++ * staging buffers. libmacnv_wsi_metal.dylib wraps those buffers as linear
++ * MTLTextures (no copy) and presents them on the CAMetalLayer. The library is
++ * loaded on first use, never at instance or device creation. */
++
++#define MACNV_WSI_METAL_ABI_VERSION 1u
++#define MACNV_WSI_PRESENT_FIFO      0u
++#define MACNV_WSI_PRESENT_MAILBOX   1u
++#define MACNV_WSI_PRESENT_IMMEDIATE 2u
++
++/* Image limit of the presenter (MACNV_WSI_METAL_MAX_IMAGES). */
++#define MACNV_WSI_MAX_IMAGES 16u
++
++/* Timeouts at or above a year are treated as "forever": they are never
++ * reached and must not overflow the relative timeout handed to the kernel. */
++#define MACNV_WSI_FOREVER_NS (365ull * 86400ull * 1000000000ull)
++
++/* Mirror of struct macnv_wsi_image_desc in include/macnv/wsi_metal.h. */
++struct macnv_wsi_image_desc {
++   void    *cpu_ptr;
++   size_t   map_size;
++   uint32_t width;
++   uint32_t height;
++   uint32_t bytes_per_row;
++   uint32_t vk_format;
++};
++
++struct macnv_wsi_metal;
++typedef int  (*macnv_wsi_wait_fence_fn)(void *ctx, uint64_t fence_token, uint64_t timeout_ns);
++typedef void (*macnv_wsi_release_image_fn)(void *ctx, uint32_t image_index);
++
++struct macnv_wsi_metal_api {
++   bool attempted;
++   bool loaded;
++   void *handle;
++   uint32_t (*abi_version)(void);
++   int  (*query_layer_extent)(const void *layer, uint32_t *w, uint32_t *h, float *scale);
++   int  (*create)(const void *layer, const struct macnv_wsi_image_desc *images, uint32_t count,
++                  uint32_t present_mode, macnv_wsi_wait_fence_fn wait_fn,
++                  macnv_wsi_release_image_fn release_fn, void *cb_ctx,
++                  struct macnv_wsi_metal **out);
++   int  (*present)(struct macnv_wsi_metal *wsi, uint32_t image_index, uint64_t fence_token);
++   void (*destroy)(struct macnv_wsi_metal *wsi);
++};
++
++static simple_mtx_t macnv_wsi_load_lock = SIMPLE_MTX_INITIALIZER;
++static struct macnv_wsi_metal_api macnv_wsi_api;
++
++/* Hardware drivers that cannot bind a CAMetalDrawable to a VkImage present
++ * through libmacnv_wsi_metal. */
++static bool
++wsi_macnv_metal_selected(const struct wsi_device *wsi_device)
++{
++   return !wsi_device->sw && !wsi_device->metal.bind_drawable_to_vkimage;
++}
++
++static bool
++macnv_wsi_metal_ensure_loaded(void)
++{
++   simple_mtx_lock(&macnv_wsi_load_lock);
++   if (macnv_wsi_api.attempted) {
++      bool ok = macnv_wsi_api.loaded;
++      simple_mtx_unlock(&macnv_wsi_load_lock);
++      return ok;
++   }
++   macnv_wsi_api.attempted = true;
++
++   void *h = NULL;
++   Dl_info dli;
++   if (dladdr((const void *)&macnv_wsi_metal_ensure_loaded, &dli) && dli.dli_fname) {
++      const char *slash = strrchr(dli.dli_fname, '/');
++      if (slash) {
++         char sibling[1024];
++         size_t dir_len = (size_t)(slash - dli.dli_fname);
++         if (dir_len + sizeof("/libmacnv_wsi_metal.dylib") < sizeof(sibling)) {
++            memcpy(sibling, dli.dli_fname, dir_len);
++            strcpy(sibling + dir_len, "/libmacnv_wsi_metal.dylib");
++            h = dlopen(sibling, RTLD_LOCAL | RTLD_LAZY);
++         }
++      }
++   }
++   if (!h)
++      h = dlopen("@loader_path/libmacnv_wsi_metal.dylib", RTLD_LOCAL | RTLD_LAZY);
++   /* Never the bare file name: dyld would search the working directory for it. */
++   if (!h)
++      h = dlopen("@rpath/libmacnv_wsi_metal.dylib", RTLD_LOCAL | RTLD_LAZY);
++   if (!h) {
++      simple_mtx_unlock(&macnv_wsi_load_lock);
++      return false;
++   }
++
++   macnv_wsi_api.abi_version = dlsym(h, "macnv_wsi_metal_abi_version");
++   macnv_wsi_api.query_layer_extent = dlsym(h, "macnv_wsi_metal_query_layer_extent");
++   macnv_wsi_api.create = dlsym(h, "macnv_wsi_metal_create");
++   macnv_wsi_api.present = dlsym(h, "macnv_wsi_metal_present");
++   macnv_wsi_api.destroy = dlsym(h, "macnv_wsi_metal_destroy");
++
++   if (!macnv_wsi_api.abi_version ||
++       macnv_wsi_api.abi_version() != MACNV_WSI_METAL_ABI_VERSION ||
++       !macnv_wsi_api.query_layer_extent || !macnv_wsi_api.create ||
++       !macnv_wsi_api.present || !macnv_wsi_api.destroy) {
++      dlclose(h);
++      memset(&macnv_wsi_api, 0, sizeof(macnv_wsi_api));
++      macnv_wsi_api.attempted = true;
++      simple_mtx_unlock(&macnv_wsi_load_lock);
++      return false;
++   }
++   macnv_wsi_api.handle = h;
++   macnv_wsi_api.loaded = true;
++   simple_mtx_unlock(&macnv_wsi_load_lock);
++   return true;
++}
++
++static const VkFormat macnv_metal_formats[] = {
++   VK_FORMAT_B8G8R8A8_UNORM,
++   VK_FORMAT_B8G8R8A8_SRGB,
++   VK_FORMAT_R8G8B8A8_UNORM,
++   VK_FORMAT_R8G8B8A8_SRGB,
++   VK_FORMAT_A2B10G10R10_UNORM_PACK32,
++   VK_FORMAT_R16G16B16A16_SFLOAT,
++};
++
++static const VkPresentModeKHR macnv_metal_present_modes[] = {
++   VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
++};
++
++/* Bounded waits run on CLOCK_MONOTONIC so a wall-clock step cannot stretch or
++ * cut them short. */
++struct macnv_wsi_wait {
++   bool timed;
++   uint64_t deadline_ns;
++};
++
++static uint64_t
++macnv_wsi_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static struct macnv_wsi_wait
++macnv_wsi_wait_start(uint64_t timeout_ns)
++{
++   struct macnv_wsi_wait w = { .timed = timeout_ns < MACNV_WSI_FOREVER_NS };
++   if (w.timed)
++      w.deadline_ns = macnv_wsi_now_ns() + timeout_ns;
++   return w;
++}
++
++/* Nanoseconds left on the wait: 0 once it expired, UINT64_MAX when untimed. */
++static uint64_t
++macnv_wsi_wait_remaining(const struct macnv_wsi_wait *w)
++{
++   if (!w->timed)
++      return UINT64_MAX;
++   const uint64_t now = macnv_wsi_now_ns();
++   return now < w->deadline_ns ? w->deadline_ns - now : 0;
++}
++
++/* Sleeps on cond, with lock held, until it is signalled or the wait ends.
++ * Returns false when the deadline passed or the timed wait failed: the caller
++ * then re-checks its condition once and reports VK_TIMEOUT. A failed wait is
++ * never retried, which would spin while holding the lock. */
++static bool
++macnv_wsi_cond_wait(pthread_cond_t *cond, pthread_mutex_t *lock,
++                    const struct macnv_wsi_wait *w)
++{
++   if (!w->timed) {
++      pthread_cond_wait(cond, lock);
++      return true;
++   }
++   const uint64_t remaining = macnv_wsi_wait_remaining(w);
++   if (remaining == 0)
++      return false;
++   const struct timespec rel_ts = {
++      .tv_sec = (time_t)(remaining / 1000000000ull),
++      .tv_nsec = (long)(remaining % 1000000000ull),
++   };
++   return pthread_cond_timedwait_relative_np(cond, lock, &rel_ts) == 0;
++}
++
++/* Current drawable extent of the layer in pixels. */
++static void
++wsi_macnv_metal_layer_extent(const CAMetalLayer *layer, uint32_t *width, uint32_t *height)
++{
++   if (macnv_wsi_metal_ensure_loaded() &&
++       macnv_wsi_api.query_layer_extent(layer, width, height, NULL) == 0)
++      return;
++   wsi_metal_layer_size(layer, width, height);
++}
++
+ static VkResult
+ wsi_metal_surface_get_support(VkIcdSurfaceBase *surface,
+                                  struct wsi_device *wsi_device,
+                                  uint32_t queueFamilyIndex,
+                                  VkBool32* pSupported)
+ {
++   if (wsi_macnv_metal_selected(wsi_device)) {
++      *pSupported = macnv_wsi_metal_ensure_loaded();
++      if (!*pSupported)
++         wsi_common_vk_warn_once("presenting on macOS needs libmacnv_wsi_metal.dylib "
++                                 "next to the Vulkan driver\n");
++      return VK_SUCCESS;
++   }
+    *pSupported = true;
+    return VK_SUCCESS;
+ }
+@@ -51,15 +263,22 @@ wsi_metal_surface_get_capabilities(VkIcdSurfaceBase *surface,
+    VkIcdSurfaceMetal *metal_surface = (VkIcdSurfaceMetal *)surface;
+    assert(metal_surface->pLayer);
+ 
+-   wsi_metal_layer_size(metal_surface->pLayer,
+-      &caps->surfaceCapabilities.currentExtent.width,
+-      &caps->surfaceCapabilities.currentExtent.height);
++   const bool macnv = wsi_macnv_metal_selected(wsi_device);
++   if (macnv) {
++      wsi_macnv_metal_layer_extent(metal_surface->pLayer,
++         &caps->surfaceCapabilities.currentExtent.width,
++         &caps->surfaceCapabilities.currentExtent.height);
++   } else {
++      wsi_metal_layer_size(metal_surface->pLayer,
++         &caps->surfaceCapabilities.currentExtent.width,
++         &caps->surfaceCapabilities.currentExtent.height);
++   }
+ 
+    if (!caps->surfaceCapabilities.currentExtent.width && !caps->surfaceCapabilities.currentExtent.height)
+       caps->surfaceCapabilities.currentExtent.width = caps->surfaceCapabilities.currentExtent.height = UINT32_MAX;
+ 
+    caps->surfaceCapabilities.minImageCount = 2;
+-   caps->surfaceCapabilities.maxImageCount = 3;
++   caps->surfaceCapabilities.maxImageCount = macnv ? MACNV_WSI_MAX_IMAGES : 3;
+ 
+    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
+    caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
+@@ -193,6 +412,9 @@ static const VkColorSpaceKHR available_surface_color_spaces[] = {
+    VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT,
+ };
+ 
++#define WSI_METAL_MAX_FORMATS MAX2(ARRAY_SIZE(available_surface_formats), \
++                                   ARRAY_SIZE(macnv_metal_formats))
++
+ static void
+ get_sorted_vk_formats(bool force_bgra8_unorm_first, VkFormat *sorted_formats)
+ {
+@@ -210,23 +432,42 @@ get_sorted_vk_formats(bool force_bgra8_unorm_first, VkFormat *sorted_formats)
+    }
+ }
+ 
++/* Fills sorted_formats (WSI_METAL_MAX_FORMATS entries) and returns the count.
++ * The macnv presenter only takes its own formats, and its layer is always
++ * sRGB non-linear. */
++static unsigned
++wsi_metal_get_formats(const struct wsi_device *wsi_device, VkFormat *sorted_formats,
++                      unsigned *color_space_count)
++{
++   if (wsi_macnv_metal_selected(wsi_device)) {
++      memcpy(sorted_formats, macnv_metal_formats, sizeof(macnv_metal_formats));
++      *color_space_count = 1;
++      return ARRAY_SIZE(macnv_metal_formats);
++   }
++
++   VK_FROM_HANDLE(vk_physical_device, pdev, wsi_device->pdevice);
++   get_sorted_vk_formats(wsi_device->force_bgra8_unorm_first, sorted_formats);
++   *color_space_count =
++      pdev->instance->enabled_extensions.EXT_swapchain_colorspace
++         ? ARRAY_SIZE(available_surface_color_spaces)
++         : 1u;
++   return ARRAY_SIZE(available_surface_formats);
++}
++
+ static VkResult
+ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+                                  struct wsi_device *wsi_device,
+                                  uint32_t* pSurfaceFormatCount,
+                                  VkSurfaceFormatKHR* pSurfaceFormats)
+ {
+-   VK_FROM_HANDLE(vk_physical_device, pdev, wsi_device->pdevice);
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
+-   VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
+-   get_sorted_vk_formats(wsi_device->force_bgra8_unorm_first, sorted_formats);
+-   unsigned color_space_count =
+-      pdev->instance->enabled_extensions.EXT_swapchain_colorspace
+-         ? ARRAY_SIZE(available_surface_color_spaces)
+-         : 1u;
++   VkFormat sorted_formats[WSI_METAL_MAX_FORMATS];
++   unsigned color_space_count;
++   const unsigned format_count =
++      wsi_metal_get_formats(wsi_device, sorted_formats, &color_space_count);
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
++   for (unsigned i = 0; i < format_count; i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
+          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+             f->format = sorted_formats[i];
+@@ -245,17 +486,14 @@ wsi_metal_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+                                   uint32_t* pSurfaceFormatCount,
+                                   VkSurfaceFormat2KHR* pSurfaceFormats)
+ {
+-   VK_FROM_HANDLE(vk_physical_device, pdev, wsi_device->pdevice);
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
+-   VkFormat sorted_formats[ARRAY_SIZE(available_surface_formats)];
+-   get_sorted_vk_formats(wsi_device->force_bgra8_unorm_first, sorted_formats);
+-   unsigned color_space_count =
+-      pdev->instance->enabled_extensions.EXT_swapchain_colorspace
+-         ? ARRAY_SIZE(available_surface_color_spaces)
+-         : 1u;
++   VkFormat sorted_formats[WSI_METAL_MAX_FORMATS];
++   unsigned color_space_count;
++   const unsigned format_count =
++      wsi_metal_get_formats(wsi_device, sorted_formats, &color_space_count);
+ 
+-   for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
++   for (unsigned i = 0; i < format_count; i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
+          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+             assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+@@ -274,15 +512,22 @@ wsi_metal_surface_get_present_modes(VkIcdSurfaceBase *surface,
+                                        uint32_t* pPresentModeCount,
+                                        VkPresentModeKHR* pPresentModes)
+ {
++   const VkPresentModeKHR *modes = present_modes;
++   uint32_t mode_count = ARRAY_SIZE(present_modes);
++   if (wsi_macnv_metal_selected(wsi_device)) {
++      modes = macnv_metal_present_modes;
++      mode_count = ARRAY_SIZE(macnv_metal_present_modes);
++   }
++
+    if (pPresentModes == NULL) {
+-      *pPresentModeCount = ARRAY_SIZE(present_modes);
++      *pPresentModeCount = mode_count;
+       return VK_SUCCESS;
+    }
+ 
+-   *pPresentModeCount = MIN2(*pPresentModeCount, ARRAY_SIZE(present_modes));
+-   typed_memcpy(pPresentModes, present_modes, *pPresentModeCount);
++   *pPresentModeCount = MIN2(*pPresentModeCount, mode_count);
++   typed_memcpy(pPresentModes, modes, *pPresentModeCount);
+ 
+-   return *pPresentModeCount < ARRAY_SIZE(present_modes) ? VK_INCOMPLETE : VK_SUCCESS;
++   return *pPresentModeCount < mode_count ? VK_INCOMPLETE : VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -687,6 +932,387 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++
++struct wsi_macnv_metal_swapchain {
++   struct wsi_swapchain base;
++   VkIcdSurfaceMetal *surface;
++   VkExtent2D extent;
++   struct macnv_wsi_metal *presenter;
++   /* lock guards everything below. The presenter calls back from its own
++    * threads, so lock is never held across a presenter or Vulkan call. */
++   pthread_mutex_t lock;
++   pthread_cond_t cond;
++   bool retired;
++   bool image_busy[MACNV_WSI_MAX_IMAGES];
++   /* The blit queue's copy for the image's last present is known to be
++    * finished: its fence was waited on, or the image was never presented. */
++   bool fence_waited[MACNV_WSI_MAX_IMAGES];
++   uint32_t next_idx;
++   /* Present id of each image's last present, and the highest id whose frame
++    * the presenter is done with (shown, dropped or skipped). */
++   uint64_t image_present_id[MACNV_WSI_MAX_IMAGES];
++   uint64_t completed_present_id;
++   struct wsi_image images[0];
++};
++
++static struct wsi_image *
++wsi_macnv_metal_get_wsi_image(struct wsi_swapchain *wsi_chain, uint32_t image_index)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   return &chain->images[image_index];
++}
++
++static int
++wsi_macnv_metal_wait_fence(void *ctx, uint64_t fence_token, uint64_t timeout_ns)
++{
++   struct wsi_macnv_metal_swapchain *chain = ctx;
++   uint32_t idx = (uint32_t)fence_token;
++   if (idx >= chain->base.image_count)
++      return -EINVAL;
++   VkFence fence = chain->base.fences[idx];
++   if (fence != VK_NULL_HANDLE &&
++       chain->base.wsi->WaitForFences(chain->base.device, 1, &fence, VK_TRUE,
++                                      timeout_ns) != VK_SUCCESS)
++      return -ETIMEDOUT;
++
++   /* The copy into this image is finished: acquire need not wait for it. */
++   pthread_mutex_lock(&chain->lock);
++   chain->fence_waited[idx] = true;
++   pthread_mutex_unlock(&chain->lock);
++   return 0;
++}
++
++/* The presenter no longer reads the image: it was shown, dropped or skipped. */
++static void
++wsi_macnv_metal_release_cb(void *ctx, uint32_t image_index)
++{
++   struct wsi_macnv_metal_swapchain *chain = ctx;
++   if (image_index >= chain->base.image_count)
++      return;
++   pthread_mutex_lock(&chain->lock);
++   chain->image_busy[image_index] = false;
++   chain->completed_present_id = MAX2(chain->completed_present_id,
++                                      chain->image_present_id[image_index]);
++   pthread_cond_broadcast(&chain->cond);
++   pthread_mutex_unlock(&chain->lock);
++}
++
++static VkResult
++wsi_macnv_metal_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                   const VkAcquireNextImageInfoKHR *info,
++                                   uint32_t *image_index)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   const struct macnv_wsi_wait wait = macnv_wsi_wait_start(info->timeout);
++   uint32_t idx = 0;
++   bool timed_out = false;
++
++   pthread_mutex_lock(&chain->lock);
++   for (;;) {
++      if (chain->retired || !chain->presenter) {
++         pthread_mutex_unlock(&chain->lock);
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      }
++
++      bool found = false;
++      for (uint32_t k = 0; k < chain->base.image_count && !found; k++) {
++         idx = (chain->next_idx + k) % chain->base.image_count;
++         found = !chain->image_busy[idx];
++      }
++      if (found)
++         break;
++
++      if (info->timeout == 0) {
++         pthread_mutex_unlock(&chain->lock);
++         return VK_NOT_READY;
++      }
++      if (timed_out) {
++         pthread_mutex_unlock(&chain->lock);
++         return VK_TIMEOUT;
++      }
++      timed_out = !macnv_wsi_cond_wait(&chain->cond, &chain->lock, &wait);
++   }
++
++   chain->image_busy[idx] = true;
++   chain->next_idx = (idx + 1u) % chain->base.image_count;
++   /* The presenter releases a frame it dropped or skipped without waiting for
++    * the blit queue, which may still be reading this image. */
++   const VkFence pending = !chain->fence_waited[idx] && chain->base.fences ?
++                           chain->base.fences[idx] : VK_NULL_HANDLE;
++   pthread_mutex_unlock(&chain->lock);
++
++   if (pending != VK_NULL_HANDLE) {
++      const VkResult r =
++         chain->base.wsi->WaitForFences(chain->base.device, 1, &pending, VK_TRUE,
++                                        macnv_wsi_wait_remaining(&wait));
++      pthread_mutex_lock(&chain->lock);
++      if (r == VK_SUCCESS) {
++         chain->fence_waited[idx] = true;
++      } else {
++         chain->image_busy[idx] = false;
++         chain->next_idx = idx;
++         pthread_cond_broadcast(&chain->cond);
++      }
++      pthread_mutex_unlock(&chain->lock);
++      if (r != VK_SUCCESS) {
++         if (r != VK_TIMEOUT)
++            return r;
++         return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
++      }
++   }
++
++   *image_index = idx;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_macnv_metal_release_images(struct wsi_swapchain *wsi_chain,
++                               uint32_t count, const uint32_t *indices)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   pthread_mutex_lock(&chain->lock);
++   for (uint32_t i = 0; i < count; i++) {
++      if (indices[i] < chain->base.image_count)
++         chain->image_busy[indices[i]] = false;
++   }
++   pthread_cond_broadcast(&chain->cond);
++   pthread_mutex_unlock(&chain->lock);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_macnv_metal_queue_present(struct wsi_swapchain *wsi_chain,
++                              uint32_t image_index,
++                              uint64_t present_id,
++                              const VkPresentRegionKHR *damage)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   if (image_index >= chain->base.image_count)
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   /* Record the frame before the presenter can see it: it may finish and call
++    * back before present() returns. */
++   pthread_mutex_lock(&chain->lock);
++   struct macnv_wsi_metal *presenter = chain->presenter;
++   const bool retired = chain->retired || !presenter;
++   if (!retired) {
++      chain->image_present_id[image_index] = present_id;
++      chain->fence_waited[image_index] = false;
++   }
++   pthread_mutex_unlock(&chain->lock);
++   if (retired) {
++      wsi_macnv_metal_release_cb(chain, image_index);
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   }
++
++   int r = macnv_wsi_api.present(presenter, image_index, (uint64_t)image_index);
++   if (r != 0) {
++      wsi_macnv_metal_release_cb(chain, image_index);
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++
++   uint32_t lw = 0, lh = 0;
++   if (macnv_wsi_api.query_layer_extent(chain->surface->pLayer, &lw, &lh, NULL) == 0 &&
++       lw > 0 && lh > 0 &&
++       (lw != chain->extent.width || lh != chain->extent.height))
++      return VK_SUBOPTIMAL_KHR;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_macnv_metal_wait_for_present(struct wsi_swapchain *wsi_chain,
++                                 uint64_t present_id, uint64_t timeout)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   if (present_id == 0)
++      return VK_SUCCESS;
++
++   /* One deadline covers both waits. */
++   const struct macnv_wsi_wait wait = macnv_wsi_wait_start(timeout);
++
++   /* The timeline passes present_id once that present's GPU work is done; the
++    * presenter still has to show or drop the frame. */
++   VkResult result =
++      wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   bool timed_out = false;
++   pthread_mutex_lock(&chain->lock);
++   for (;;) {
++      if (chain->completed_present_id >= present_id) {
++         result = VK_SUCCESS;
++         break;
++      }
++      if (chain->retired) {
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++         break;
++      }
++      if (timed_out) {
++         result = VK_TIMEOUT;
++         break;
++      }
++      timed_out = !macnv_wsi_cond_wait(&chain->cond, &chain->lock, &wait);
++   }
++   pthread_mutex_unlock(&chain->lock);
++   return result;
++}
++
++static VkResult
++wsi_macnv_metal_destroy(struct wsi_swapchain *wsi_chain,
++                        const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_macnv_metal_swapchain *chain =
++      (struct wsi_macnv_metal_swapchain *)wsi_chain;
++   /* Strict reverse teardown: destroy the presenter (joins its worker, waits
++    * for the GPU, releases the textures wrapping the slabs) before the
++    * slabs are unmapped. */
++   if (chain->presenter) {
++      macnv_wsi_api.destroy(chain->presenter);
++      chain->presenter = NULL;
++   }
++   /* The presenter drops and discards frames without waiting for them, so the
++    * blit queue may still be copying one whose images are about to be freed. */
++   if (chain->base.fences) {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (chain->base.fences[i] != VK_NULL_HANDLE)
++            chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                           &chain->base.fences[i], VK_TRUE,
++                                           UINT64_MAX);
++      }
++   }
++   for (uint32_t i = 0; i < chain->base.image_count; i++)
++      wsi_destroy_image(&chain->base, &chain->images[i]);
++   wsi_swapchain_finish(&chain->base);
++   pthread_cond_destroy(&chain->cond);
++   pthread_mutex_destroy(&chain->lock);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++/* Creating a swapchain retires oldSwapchain, whether or not creation succeeds.
++ * Stop its presenter so only one drives the layer, and make its acquires,
++ * presents and present waits report VK_ERROR_OUT_OF_DATE_KHR. Acquire and
++ * present on oldSwapchain are externally synchronized with its replacement;
++ * waits only use the lock and condition. */
++static void
++wsi_macnv_metal_retire(struct wsi_macnv_metal_swapchain *chain)
++{
++   pthread_mutex_lock(&chain->lock);
++   struct macnv_wsi_metal *presenter = chain->presenter;
++   chain->retired = true;
++   chain->presenter = NULL;
++   pthread_cond_broadcast(&chain->cond);
++   pthread_mutex_unlock(&chain->lock);
++
++   /* Joins the presenter's threads, which call back into release_cb. */
++   if (presenter)
++      macnv_wsi_api.destroy(presenter);
++}
++
++static VkResult
++wsi_macnv_metal_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
++                                 struct wsi_device *wsi_device,
++                                 const VkSwapchainCreateInfoKHR *pCreateInfo,
++                                 const VkAllocationCallbacks *pAllocator,
++                                 struct wsi_swapchain **swapchain_out)
++{
++   /* The new presenter takes the layer over: the old one must be gone first. */
++   if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
++      VK_FROM_HANDLE(wsi_swapchain, old_base, pCreateInfo->oldSwapchain);
++      if (old_base->destroy == wsi_macnv_metal_destroy)
++         wsi_macnv_metal_retire((struct wsi_macnv_metal_swapchain *)old_base);
++   }
++   if (!macnv_wsi_metal_ensure_loaded())
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkIcdSurfaceMetal *surface = (VkIcdSurfaceMetal *)icd_surface;
++   const uint32_t num_images =
++      CLAMP(MAX2(pCreateInfo->minImageCount, 3u), 3u, MACNV_WSI_MAX_IMAGES);
++   struct wsi_macnv_metal_swapchain *chain =
++      vk_zalloc(pAllocator, sizeof(*chain) + num_images * sizeof(chain->images[0]),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   pthread_mutex_init(&chain->lock, NULL);
++   pthread_cond_init(&chain->cond, NULL);
++   /* Nothing is presented yet, so no blit is pending on any image. */
++   for (uint32_t i = 0; i < ARRAY_SIZE(chain->fence_waited); i++)
++      chain->fence_waited[i] = true;
++   chain->surface = surface;
++   chain->extent = pCreateInfo->imageExtent;
++
++   struct wsi_cpu_image_params cpu_params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
++                                        pCreateInfo, &cpu_params.base, pAllocator);
++   if (result != VK_SUCCESS) {
++      pthread_cond_destroy(&chain->cond);
++      pthread_mutex_destroy(&chain->lock);
++      vk_free(pAllocator, chain);
++      return result;
++   }
++
++   chain->base.destroy = wsi_macnv_metal_destroy;
++   chain->base.get_wsi_image = wsi_macnv_metal_get_wsi_image;
++   chain->base.acquire_next_image = wsi_macnv_metal_acquire_next_image;
++   chain->base.release_images = wsi_macnv_metal_release_images;
++   chain->base.queue_present = wsi_macnv_metal_queue_present;
++   chain->base.wait_for_present = wsi_macnv_metal_wait_for_present;
++   chain->base.wait_for_present2 = wsi_macnv_metal_wait_for_present;
++   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.image_count = num_images;
++
++   struct macnv_wsi_image_desc descs[MACNV_WSI_MAX_IMAGES];
++   memset(descs, 0, sizeof(descs));
++   uint32_t created = 0;
++   for (; created < num_images; created++) {
++      result = wsi_create_image(&chain->base, &chain->base.image_info,
++                                &chain->images[created]);
++      if (result != VK_SUCCESS)
++         goto fail_images;
++      descs[created].cpu_ptr       = chain->images[created].cpu_map;
++      descs[created].map_size      = chain->images[created].sizes[0];
++      descs[created].width         = pCreateInfo->imageExtent.width;
++      descs[created].height        = pCreateInfo->imageExtent.height;
++      descs[created].bytes_per_row = chain->images[created].row_pitches[0];
++      descs[created].vk_format     = (uint32_t)pCreateInfo->imageFormat;
++   }
++
++   uint32_t pmode = MACNV_WSI_PRESENT_FIFO;
++   if (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
++      pmode = MACNV_WSI_PRESENT_MAILBOX;
++   else if (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR)
++      pmode = MACNV_WSI_PRESENT_IMMEDIATE;
++
++   int r = macnv_wsi_api.create(surface->pLayer, descs, num_images, pmode,
++                                wsi_macnv_metal_wait_fence,
++                                wsi_macnv_metal_release_cb,
++                                chain, &chain->presenter);
++   if (r != 0) {
++      result = VK_ERROR_INITIALIZATION_FAILED;
++      goto fail_images;
++   }
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++
++fail_images:
++   for (uint32_t i = 0; i < created; i++)
++      wsi_destroy_image(&chain->base, &chain->images[i]);
++   wsi_swapchain_finish(&chain->base);
++   pthread_cond_destroy(&chain->cond);
++   pthread_mutex_destroy(&chain->lock);
++   vk_free(pAllocator, chain);
++   return result;
++}
++
+ static VkResult
+ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                       VkDevice device,
+@@ -695,6 +1321,11 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                       const VkAllocationCallbacks* pAllocator,
+                                       struct wsi_swapchain **swapchain_out)
+ {
++   if (wsi_macnv_metal_selected(wsi_device))
++      return wsi_macnv_metal_create_swapchain(icd_surface, device, wsi_device,
++                                              pCreateInfo, pAllocator,
++                                              swapchain_out);
++
+    VkIcdSurfaceMetal *metal_surface = (VkIcdSurfaceMetal *)icd_surface;
+    assert(metal_surface->pLayer);
+ 
+@@ -854,6 +1485,35 @@ wsi_CreateMetalSurfaceEXT(
+    return VK_SUCCESS;
+ }
+ 
++#ifdef VK_USE_PLATFORM_MACOS_MVK
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateMacOSSurfaceMVK(
++   VkInstance _instance,
++   const VkMacOSSurfaceCreateInfoMVK* pCreateInfo,
++   const VkAllocationCallbacks* pAllocator,
++   VkSurfaceKHR* pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++
++   /* pView is an NSView or a CAMetalLayer. */
++   const CAMetalLayer *layer = wsi_metal_layer_from_native_view(pCreateInfo->pView);
++   if (!layer)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkIcdSurfaceMetal *surface =
++      vk_alloc2(&instance->alloc, pAllocator, sizeof *surface, 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (surface == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_METAL;
++   surface->pLayer = layer;
++
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++#endif
++
+ static VkResult
+ wsi_metal_create_mem(const struct wsi_swapchain *chain,
+                      const struct wsi_image_info *info,
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index e9473b1..12c9445 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -9,6 +9,9 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ #include <vulkan/vulkan_metal.h>
++#ifdef VK_USE_PLATFORM_MACOS_MVK
++#include <vulkan/vulkan_macos.h>
++#endif
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
+@@ -19,6 +22,13 @@ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height);
+ 
++/* Resolve the CAMetalLayer backing a VK_MVK_macos_surface pView: the pView
++ * itself when it already is a CAMetalLayer, otherwise the NSView's layer,
++ * installing a CAMetalLayer first if the view has none. Returns NULL when
++ * pView is neither. */
++const CAMetalLayer *
++wsi_metal_layer_from_native_view(const void *view);
++
+ void
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate);
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 67c3e7f..df29603 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -6,9 +6,56 @@
+ 
+ #include "wsi_common_metal_layer.h"
+ 
++#include <dlfcn.h>
++
++#import <AppKit/AppKit.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ 
++/* Metal.framework is resolved lazily: only the software blit context needs a
++ * device of its own, so the driver does not link the framework. */
++static id<MTLDevice>
++wsi_metal_create_system_default_device(void)
++{
++   static id<MTLDevice> (*create_device)(void);
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      void *handle = dlopen("/System/Library/Frameworks/Metal.framework/Metal",
++                            RTLD_LAZY | RTLD_LOCAL);
++      if (handle)
++         create_device = dlsym(handle, "MTLCreateSystemDefaultDevice");
++   });
++   return create_device ? create_device() : nil;
++}
++
++const CAMetalLayer *
++wsi_metal_layer_from_native_view(const void *native)
++{
++   id object = (id)native;
++   if (!object)
++      return NULL;
++   if ([object isKindOfClass:[CAMetalLayer class]])
++      return (const CAMetalLayer *)object;
++   if (![object isKindOfClass:[NSView class]])
++      return NULL;
++
++   NSView *view = (NSView *)object;
++   __block CAMetalLayer *layer = nil;
++   void (^resolve)(void) = ^{
++      if (![view.layer isKindOfClass:[CAMetalLayer class]]) {
++         view.layer = [CAMetalLayer layer];
++         view.wantsLayer = YES;
++      }
++      layer = (CAMetalLayer *)view.layer;
++   };
++   /* AppKit view and layer state is main-thread only. */
++   if ([NSThread isMainThread])
++      resolve();
++   else
++      dispatch_sync(dispatch_get_main_queue(), resolve);
++   return layer;
++}
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height)
+@@ -293,7 +340,7 @@ wsi_create_metal_layer_blit_context()
+       struct wsi_metal_layer_blit_context *context = malloc(sizeof(struct wsi_metal_layer_blit_context));
+       memset((void*)context, 0, sizeof(*context));
+ 
+-      context->device = MTLCreateSystemDefaultDevice();
++      context->device = wsi_metal_create_system_default_device();
+       context->commandQueue = [context->device newCommandQueue];
+ 
+       return context;
