@@ -4,13 +4,19 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
 ### Added
-- **Universal `arm64 + x86_64` Vulkan client stack & gaming recipe:** `make nvk-universal`, `macnv runtime install nvk --universal`, release archives, `.pkg`, and Homebrew now support universal `arm64 + x86_64` slices for `libvulkan_nouveau.dylib`, `libmacnv_wire.dylib`, `libmacnv_metal.dylib`, and `libmacnv_wsi_metal.dylib` so Rosetta 2 applications can talk to native `arm64` `macnvd` (verified by `make test-wire-abi` and per-slice `scripts/verify-nvk.sh --require-universal`). Added the opt-in `gaming` recipe (`recipes/gaming/`, DXVK `2.6.1`, `vkd3d-proton` `2.14.1`, universal Khronos `Vulkan-Loader` `1.4.363.0`, CrossOver bottle routing), the `macnv gaming <install|bottle|run>` CLI shortcut, universal Vulkan loader preference in `macnv exec vulkan`, and architecture slice / presenter checks in `macnv doctor`.
+- **Universal `arm64 + x86_64` Vulkan client stack & gaming recipe:** `make nvk-universal`, `macnv runtime install nvk --universal`, release archives, `.pkg`, and Homebrew now ship universal `arm64 + x86_64` slices for `libvulkan_nouveau.dylib`, `libmacnv_wire.dylib`, `libmacnv_metal.dylib`, and `libmacnv_wsi_metal.dylib` so Rosetta 2 applications can talk to native `arm64` `macnvd` (verified by `make test-wire-abi` and per-slice `scripts/verify-nvk.sh --require-universal`). Added the opt-in `gaming` recipe (`recipes/gaming/`, DXVK `2.6.1`, `vkd3d-proton` `2.14.1`, universal Khronos `Vulkan-Loader` `1.4.363.0`, CrossOver bottle routing), the `macnv gaming <install|bottle|run>` CLI shortcut, universal Vulkan loader preference in `macnv exec vulkan`, and architecture slice / presenter checks in `macnv doctor`.
 - **Gaming DART budget:** `macnvd --gaming`, `MACNV_GAMING=1`, or `macnv service install --gaming` selects `4` initial and `12` maximum `128` MiB slabs. The `1,536` MiB client cap leaves room for active daemon-private slabs in Apple Silicon's shared DART IOVA window (about `2,047` MiB per TinyGPU session). `macnvd` warns above the recommended `1,792` MiB client budget, which caps reported GTT but does not limit mappings. The slab limit rises from `16` to `24`.
 - **Zero-copy Mac-screen Vulkan WSI (`libmacnv_wsi_metal`):** Mesa 26.2.4 NVK presents NVIDIA-rendered frames on macOS via `MTLBuffer` → `MTLTexture` → `CAMetalLayer` (`VK_KHR_surface`, `VK_EXT_metal_surface`, `VK_MVK_macos_surface`, `VK_KHR_swapchain`, `VK_KHR_swapchain_mutable_format`, `VK_KHR_present_id`, `VK_KHR_present_wait`). The driver loads `libmacnv_wsi_metal.dylib` on the first surface support or capabilities query, or when creating a swapchain. Headless compute and surface creation do not load the presenter, and the driver no longer links AppKit directly.
 
 ### Changed
-- **Vulkan host-visible memory:** Even without `--gaming`, `macnvd` now reports the per-client DART slab quota and free whole slabs through Wire v3 `VK_INFO`. NVK caps its system-memory heap at that quota instead of host RAM size (`256` MiB by default, `1,536` MiB with `--gaming`) and reports the live budget through `VK_EXT_memory_budget`.
+- **Vulkan host-visible memory:** Even without `--gaming`, `macnvd` now reports the per-client DART slab quota and live per-process free capacity through Wire v3 `VK_INFO`. NVK caps its system-memory heap at that quota instead of host RAM size (`256` MiB by default, `1,536` MiB with `--gaming`) and reports the live budget through `VK_EXT_memory_budget`.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: zero-copy Mac-screen Metal WSI presentation (`FIFO`, `MAILBOX`, `vkWaitForPresentKHR`, `NSWindow` resize with `VK_SUBOPTIMAL_KHR`, `VK_MVK_macos_surface` Retina scaling, `vkcube`), `macnvd --gaming` `1,536` MiB DART GTT heap clamping and live `VK_EXT_memory_budget` drop and recovery across multi-slab allocations, `arch -x86_64` Rosetta 2 Vulkan enumeration and 20-frame zero-copy Metal WSI presentation against native `arm64` `macnvd --gaming` through the universal Khronos Vulkan loader, real `macnv gaming install` staging and isolated CrossOver bottle lifecycle (`cmd /c ver`, `enable`, `status`, `disable`), concurrent CUDA + Vulkan coexistence, and clean GSP-RM unloads.
+- **Unrun:** end-to-end Direct3D game rendering inside CrossOver on hardware; other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs.
 
 ## [0.2.0] - 2026-12-12
 
@@ -58,7 +64,8 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/trozzelle/macnv/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/trozzelle/macnv/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/trozzelle/macnv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/trozzelle/macnv/releases/tag/v0.1.0
