@@ -120,6 +120,10 @@ struct vk_vm {
 	struct vk_range *spare;  /* nodes reserved for the op being run, linked through kid[0] */
 	uint32_t nranges, nspare;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
+	/* vm_faulted answers, cached: asking the driver can cost a device round trip */
+	bool faulted;
+	bool fault_checked;
+	uint64_t last_fault_check_ns;
 };
 
 struct vk_wait_entry {
@@ -661,24 +665,57 @@ static void wait_free(struct macnvd_vk_client *c, struct vk_wait *w)
 	c->vk->npending--;
 }
 
-static bool wait_faulted(const struct macnvd_vk_device *vk, const struct vk_wait *w)
+/* How long a vm_faulted answer is reused. A fault is noticed within this, and a faulted channel
+ * that is closed stops failing waits within it. */
+#define VK_FAULT_RECHECK_NS 10000000ull
+
+/* Whether the driver reports vm faulted. now_ns is macnvd_vk_now_ns() time; the driver is asked
+ * at most once per VK_FAULT_RECHECK_NS per VM, the cached answer serving in between. refresh
+ * false never asks: it returns the cached answer (false before the first check). */
+static bool vm_is_faulted(const struct macnvd_vk_device *vk, struct vk_vm *vm, uint64_t now_ns,
+                          bool refresh)
 {
 	if (!vk->ops->vm_faulted)
 		return false;
-	for (uint32_t i = 0; i < w->count; i++) {
-		void *drv = w->e[i].sync->vm->drv;
-		bool seen = false;
-
-		for (uint32_t j = 0; j < i; j++) {
-			if (w->e[j].sync->vm->drv == drv) {
-				seen = true;
-				break;
-			}
-		}
-		if (!seen && vk->ops->vm_faulted(vk->ops->ctx, drv))
-			return true;
+	if (refresh && (!vm->fault_checked || now_ns < vm->last_fault_check_ns ||
+	                now_ns - vm->last_fault_check_ns >= VK_FAULT_RECHECK_NS)) {
+		vm->faulted = vk->ops->vm_faulted(vk->ops->ctx, vm->drv);
+		vm->fault_checked = true;
+		vm->last_fault_check_ns = now_ns;
 	}
-	return false;
+	return vm->faulted;
+}
+
+/*
+ * Whether w can no longer complete because of a VM fault. Only entries not yet reached count: an
+ * ALL wait fails once any of them sits on a faulted VM, an ANY wait only when every one does.
+ */
+static bool wait_faulted(const struct macnvd_vk_device *vk, const struct vk_wait *w,
+                         uint64_t now_ns, bool refresh)
+{
+	const bool any = (w->flags & MACNV_VK_WAIT_ANY) != 0;
+	bool unmet = false;
+
+	if (!vk->ops->vm_faulted)
+		return false;
+	for (uint32_t i = 0; i < w->count; i++) {
+		if (sync_reached(vk, w->e[i].sync, w->e[i].value))
+			continue;
+		unmet = true;
+		const bool faulted = vm_is_faulted(vk, w->e[i].sync->vm, now_ns, refresh);
+
+		if (faulted && !any)
+			return true;
+		if (!faulted && any)
+			return false;
+	}
+	return any && unmet;
+}
+
+/* A wait that saw a fault may still have been satisfied since: that wins. */
+static int32_t wait_fault_status(const struct macnvd_vk_device *vk, const struct vk_wait *w)
+{
+	return wait_satisfied(vk, w) ? 0 : -MACNV_LX_EIO;
 }
 
 /* Answer every pending wait of the client that is satisfied, faulted or past its deadline,
@@ -691,8 +728,8 @@ static void answer_waits(struct macnvd_vk_client *c, uint64_t now_ns)
 
 		if (wait_satisfied(c->vk, w))
 			status = 0;
-		else if (wait_faulted(c->vk, w))
-			status = -MACNV_LX_EIO;
+		else if (wait_faulted(c->vk, w, now_ns, true))
+			status = wait_fault_status(c->vk, w);
 		else if (now_ns >= w->deadline_ns)
 			status = -MACNV_LX_ETIME;
 		else {
@@ -1165,7 +1202,8 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 	const uint64_t now = macnvd_vk_now_ns();
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next) {
 		for (const struct vk_wait *w = c->waits; w; w = w->next) {
-			if (now >= w->deadline_ns || wait_satisfied(vk, w) || wait_faulted(vk, w))
+			if (now >= w->deadline_ns || wait_satisfied(vk, w) ||
+			    wait_faulted(vk, w, now, false))
 				return 0;
 		}
 		for (uint32_t i = 0; i < c->nvms; i++) {
@@ -1600,9 +1638,11 @@ static int op_sync_wait(struct vk_req *r)
 		free(w);
 		return 0;
 	}
-	if (wait_faulted(r->vk, w)) {
+	const uint64_t now = macnvd_vk_now_ns();
+	if (wait_faulted(r->vk, w, now, true)) {
+		rc = wait_fault_status(r->vk, w);
 		free(w);
-		return -MACNV_LX_EIO;
+		return rc;
 	}
 	if (wv.hdr.timeout_ns == 0) {
 		free(w);
@@ -1612,7 +1652,6 @@ static int op_sync_wait(struct vk_req *r)
 		free(w);
 		return -MACNV_LX_ENOSPC;
 	}
-	const uint64_t now = macnvd_vk_now_ns();
 	w->deadline_ns =
 		wv.hdr.timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + wv.hdr.timeout_ns;
 	for (uint32_t i = 0; i < w->count; i++)

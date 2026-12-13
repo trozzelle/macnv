@@ -80,6 +80,10 @@ struct mvk {
 	int gpu_auto; /* the GPU runs on every submit and idle check, as a real one runs alone */
 	struct mvk_call log[MVK_LOG];
 	int nlog;
+	/* vm_faulted calls so far, and a hook run once (then cleared) inside the next one, before it
+	 * answers: the GPU making progress while the driver is asked */
+	int vm_faulted_calls;
+	void (*vm_faulted_hook)(struct mvk_vm *vm);
 };
 
 static struct mvk g_mvk;
@@ -527,6 +531,13 @@ static bool mvk_vm_faulted(void *ctx, void *p)
 	const struct mvk_vm *vm = p;
 
 	(void)ctx;
+	g_mvk.vm_faulted_calls++;
+	if (g_mvk.vm_faulted_hook) {
+		void (*hook)(struct mvk_vm *) = g_mvk.vm_faulted_hook;
+
+		g_mvk.vm_faulted_hook = NULL;
+		hook((struct mvk_vm *)vm);
+	}
 	for (const struct mvk_chan *ch = vm->chans; ch; ch = ch->next) {
 		if (ch->faulted)
 			return true;

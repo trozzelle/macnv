@@ -171,6 +171,8 @@ typedef struct tinynv_vk_chan {
 } tinynv_vk_chan_t;
 
 int tinynv_vk_validate_engines(uint32_t engine_mask);
+/* Whether any open channel with work not yet retired has a GSP-RM fault. Idle channels are not read, so this is cheap
+ * to poll. */
 int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm);
 
 /* A VM whose client semaphore page is its own (sem_cpu NULL) or the caller's: sem_cpu and n_4k_pages 4 KiB pages at
@@ -187,6 +189,9 @@ int tinynv_vk_vm_destroy(tinynv_vk_vm_t *vm);
 /* The part of tinynv_vk_vm_create after the GSP-RM objects: give the VM its semaphore page (as there) and its fence
  * page, and map both. On failure tinynv_vk_vm_destroy takes back whatever was set up. */
 int tinynv_vk_vm_map_sem_pages(tinynv_vk_vm_t *vm, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages);
+/* Map the graphics engine's global context buffers (gsp.grctx) into the VM's reserved region and record their
+ * promotion ids and addresses in vm->gctx_id/gctx_va/ngctx. A no-op while no graphics context was set up. */
+int tinynv_vk_vm_map_global_ctx(tinynv_vk_vm_t *vm);
 
 /* Client semaphore slots, [0, TINYNV_VK_SEM_SLOTS). */
 int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *slot_out);

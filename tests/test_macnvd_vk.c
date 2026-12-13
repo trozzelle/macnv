@@ -1638,9 +1638,11 @@ static void test_vm_faulted_wakes_waits(void)
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
 	CHECK(!readable(&a));
 
-	/* Fault ch_a: poll timeout drops to 0 and tick wakes only wa with -EIO. */
+	/* Fault ch_a: the poll timeout never asks the driver, and tick wakes only wa with -EIO. */
 	g_mvk.subs[0].ch->faulted = true;
-	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	const int asked = g_mvk.vm_faulted_calls;
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	CHECK_EQ(g_mvk.vm_faulted_calls, asked);
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 2 * SEC_NS);
 	CHECK_EQ(wait_reply(&a, wa), -MACNV_LX_EIO);
 	CHECK(!readable(&a)); /* wb on vm_b is unaffected */
@@ -1654,6 +1656,168 @@ static void test_vm_faulted_wakes_waits(void)
 	/* Satisfy wb on vm_b to confirm healthy VMs keep working. */
 	sync_signal(&a, done_b.sync_id, 1);
 	CHECK_EQ(wait_reply(&a, wb), 0);
+
+	mvk_gpu_retire();
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+static void mvk_hook_reach_all(struct mvk_vm *vm)
+{
+	for (uint32_t i = 0; i < MVK_SEM_SLOTS; i++) {
+		if (vm->used[i])
+			__atomic_store_n(&vm->sem[i], UINT64_MAX, __ATOMIC_RELEASE);
+	}
+}
+
+/* Queue an exec on chan that waits on a sync nobody signals, and return the mock channel it
+ * stays in flight on, to fault it. */
+static struct mvk_chan *exec_stuck(struct cl *a, uint32_t chan, uint32_t stuck_sync)
+{
+	struct macnv_vk_push push = {.va = VA(8), .size_bytes = 16};
+	struct macnv_vk_sync_op gate = {.sync_id = stuck_sync, .value = 1};
+
+	CHECK_EQ(vk_exec(a, chan, &push, 1, &gate, 1, NULL, 0), 0);
+	CHECK(g_mvk.nsubs > 0);
+	return g_mvk.subs[g_mvk.nsubs - 1].ch;
+}
+
+/* A VM with one stuck channel and a sync on it. */
+struct fvm {
+	uint32_t vm;
+	struct mvk_chan *ch;
+	struct macnv_vk_sync_op done, ready; /* done: never signalled; ready: already reached */
+};
+
+static struct fvm fvm_new(struct cl *a)
+{
+	struct fvm f;
+
+	f.vm = dev_create(a, NULL, NULL);
+	f.ch = exec_stuck(a, chan_new(a, f.vm, MACNV_VK_ENGINE_3D), sync_new(a, f.vm, 0));
+	f.done = (struct macnv_vk_sync_op){.sync_id = sync_new(a, f.vm, 0), .value = 1};
+	f.ready = (struct macnv_vk_sync_op){.sync_id = sync_new(a, f.vm, 1), .value = 1};
+	return f;
+}
+
+/* A wait for any entry fails only once every unmet entry is on a faulted VM, a wait for all
+ * entries ignores entries already reached, and neither fails while a healthy VM can finish. */
+static void test_vm_faulted_wait_any_and_all(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	struct fvm fa = fvm_new(&a), fb = fvm_new(&a), fc = fvm_new(&a);
+	struct macnv_vk_sync_op any1[] = {fa.done, fb.done}, any2[] = {fa.done, fc.done};
+	struct macnv_vk_sync_op all[] = {fa.ready, fb.done};
+
+	const uint32_t w1 = wait_send(&a, MACNV_VK_WAIT_ANY, MACNV_VK_TIMEOUT_INFINITE, any1, 2);
+	const uint32_t w2 = wait_send(&a, MACNV_VK_WAIT_ANY, MACNV_VK_TIMEOUT_INFINITE, any2, 2);
+	const uint32_t w3 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, all, 2);
+	uint64_t t = macnvd_vk_now_ns() + SEC_NS;
+
+	macnvd_vk_tick(g_vk, t);
+	CHECK(!readable(&a));
+
+	/* fa faults: every wait still has a healthy VM to wait for (w3's fa entry is reached) */
+	fa.ch->faulted = true;
+	macnvd_vk_tick(g_vk, t += SEC_NS);
+	CHECK(!readable(&a));
+
+	/* the healthy side signals: w1 and w3 are satisfied, w2 is not */
+	CHECK_EQ(sync_signal(&a, fb.done.sync_id, 1), 0);
+	macnvd_vk_tick(g_vk, t += SEC_NS);
+	CHECK_EQ(wait_reply(&a, w1), 0);
+	CHECK_EQ(wait_reply(&a, w3), 0);
+	CHECK(!readable(&a));
+
+	/* fc faults too: nothing can satisfy w2 any more */
+	fc.ch->faulted = true;
+	macnvd_vk_tick(g_vk, t += SEC_NS);
+	CHECK_EQ(wait_reply(&a, w2), -MACNV_LX_EIO);
+
+	/* the same decisions for waits that arrive after the fault */
+	struct macnv_vk_sync_op any3[] = {fa.done, fb.ready};
+	CHECK_EQ(wait_reply(&a, wait_send(&a, MACNV_VK_WAIT_ANY, 0, any3, 2)), 0);
+	struct macnv_vk_sync_op all2[] = {fa.ready, fb.ready};
+	CHECK_EQ(wait_reply(&a, wait_send(&a, 0, 0, all2, 2)), 0);
+	struct macnv_vk_sync_op any4[] = {fa.done, fc.done};
+	CHECK_EQ(wait_reply(&a, wait_send(&a, MACNV_VK_WAIT_ANY, 0, any4, 2)), -MACNV_LX_EIO);
+
+	mvk_gpu_retire();
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* A fault seen while the target is reached by the GPU at the same moment does not fail the wait,
+ * whether it is pending or arrives as a new request. */
+static void test_vm_faulted_rechecks_satisfied(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	struct fvm fa = fvm_new(&a), fb = fvm_new(&a);
+
+	const uint32_t w = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &fa.done, 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a));
+	fa.ch->faulted = true;
+	g_mvk.vm_faulted_hook = mvk_hook_reach_all;
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
+	CHECK(g_mvk.vm_faulted_hook == NULL);
+	CHECK_EQ(wait_reply(&a, w), 0);
+
+	fb.ch->faulted = true;
+	g_mvk.vm_faulted_hook = mvk_hook_reach_all;
+	CHECK_EQ(wait_reply(&a, wait_send(&a, 0, 0, &fb.done, 1)), 0);
+	CHECK(g_mvk.vm_faulted_hook == NULL);
+
+	mvk_gpu_retire();
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* The driver is asked about a VM at most once per 10 ms, and never by the poll timeout; a
+ * cleared fault is seen again after that. */
+static void test_vm_faulted_check_is_throttled(void)
+{
+	struct cl a;
+
+	cl_open(&a);
+	struct fvm fa = fvm_new(&a);
+
+	const uint32_t w = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &fa.done, 1);
+	uint64_t t = macnvd_vk_now_ns() + SEC_NS;
+	const int base = g_mvk.vm_faulted_calls;
+
+	macnvd_vk_tick(g_vk, t);
+	CHECK_EQ(g_mvk.vm_faulted_calls, base + 1);
+	for (int i = 1; i < 10; i++) {
+		macnvd_vk_tick(g_vk, t + (uint64_t)i * 1000000ull);
+		CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	}
+	CHECK_EQ(g_mvk.vm_faulted_calls, base + 1);
+	macnvd_vk_tick(g_vk, t + 10000000ull);
+	CHECK_EQ(g_mvk.vm_faulted_calls, base + 2);
+	CHECK(!readable(&a));
+
+	/* a fault between checks waits for the next one */
+	fa.ch->faulted = true;
+	macnvd_vk_tick(g_vk, t + 15000000ull);
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.vm_faulted_calls, base + 2);
+	macnvd_vk_tick(g_vk, t + 20000000ull);
+	CHECK_EQ(wait_reply(&a, w), -MACNV_LX_EIO);
+
+	/* a fault that went away is dropped at the next check */
+	fa.ch->faulted = false;
+	macnvd_vk_tick(g_vk, t + 30000000ull);
+	const uint32_t w2 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &fa.done, 1);
+	macnvd_vk_tick(g_vk, t + 40000000ull);
+	CHECK(!readable(&a));
+	CHECK_EQ(sync_signal(&a, fa.done.sync_id, 1), 0);
+	macnvd_vk_tick(g_vk, t + 50000000ull);
+	CHECK_EQ(wait_reply(&a, w2), 0);
 
 	mvk_gpu_retire();
 	cl_close(&a);
@@ -1698,6 +1862,9 @@ int main(void)
 	test_bind_checked_before_running();
 	test_ranges_at_scale();
 	test_vm_faulted_wakes_waits();
+	test_vm_faulted_wait_any_and_all();
+	test_vm_faulted_rechecks_satisfied();
+	test_vm_faulted_check_is_throttled();
 
 	macnvd_vk_destroy(g_vk);
 	g_peer_alive = false;

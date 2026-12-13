@@ -102,9 +102,15 @@ int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *s
   return VK_ERR(TINYNV_ERR_OOM, "Vulkan VM semaphore page exhausted (%u client slots)", TINYNV_VK_SEM_SLOTS);
 }
 
-static int vk_chan_faulted(tinynv_vk_chan_t *ch) {
+static int vk_fence_retired(const tinynv_vk_chan_t *ch, uint64_t target);
+
+/* skip_idle: a channel whose submitted work has all retired is not read. A faulted channel's trailing fence never
+ * completes, so an idle one has nothing a fault could be stopping, and skipping it keeps a poll to host memory: the
+ * notifier lives in video memory, one TinyGPU round trip per read. A fault already reported always counts. */
+static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
   if (!ch || ch->notifier_paddr == TINYNV_BAD_ADDR) return 0;
   if (ch->fault_reported) return 1;
+  if (skip_idle && vk_fence_retired(ch, ch->fence_seq)) return 0;
   tinynv_gpu_t *g = ch->vm->gpu;
   uint32_t n1 = nv_rd32(&g->dev.vram, ch->notifier_paddr + 12);
   if ((n1 >> 16) != 0xffffu) return 0;
@@ -121,7 +127,7 @@ int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm) {
   while (mask) {
     uint32_t s = (uint32_t)__builtin_ctzll(mask);
     mask &= mask - 1;
-    if (vk_chan_faulted(vm->chans[s])) return 1;
+    if (vk_chan_faulted(vm->chans[s], 1)) return 1;
   }
   return 0;
 }
@@ -252,7 +258,7 @@ static const struct {
   uint16_t id;
 } VK_GLOBAL_CTX[TINYNV_VK_GLOBAL_CTX_MAX] = {{2, 3}, {3, 4}, {4, 5}, {5, 6}, {6, 9}, {7, 10}, {8, 11}};
 
-static int vk_vm_map_global_ctx(tinynv_vk_vm_t *vm) {
+int tinynv_vk_vm_map_global_ctx(tinynv_vk_vm_t *vm) {
   tinynv_gpu_t *g = vm->gpu;
   if (g->gsp.ngrctx < 9) return TINYNV_OK; /* no graphics context was set up: nothing a channel could promote */
   uint64_t va = TINYNV_VK_GLOBAL_CTX_VA;
@@ -339,7 +345,7 @@ int tinynv_vk_vm_create(tinynv_gpu_t *g, void *sem_cpu, const uint64_t *sem_iova
   }
 
   if ((rc = tinynv_vk_vm_map_sem_pages(vm, sem_cpu, sem_iova_4k, n_4k_pages))) goto fail;
-  if ((rc = vk_vm_map_global_ctx(vm))) goto fail;
+  if ((rc = tinynv_vk_vm_map_global_ctx(vm))) goto fail;
 
   *out = vm;
   return TINYNV_OK;
@@ -1245,7 +1251,7 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
   /* GSP-RM writes 0xffff last, in the status halfword at byte 14 of NvNotification[0] (ERROR), on a robust
    * channel fault. Check it before touching the ring, including on a nowait retry: a stopped channel cannot
    * make room, whereas a healthy channel waiting on a host semaphore may take arbitrarily long to do so. */
-  if (vk_chan_faulted(ch))
+  if (vk_chan_faulted(ch, 0))
     return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
 
   /* Room in the ring and at the scratch buffer's write position. Without it, everything submitted so far has to retire
