@@ -407,10 +407,13 @@ check_bottle_safety() {
 # Registry files may only be open briefly during a load or save.
 wineserver_pids() {
   local lsof_bin
+  local -a lsof_paths=("$BOTTLE")
   lsof_bin="$(command -v lsof 2>/dev/null || { [[ -x /usr/sbin/lsof ]] && echo /usr/sbin/lsof; } || true)"
   [[ -n "$lsof_bin" ]] || return 0
+  [[ -e "$BOTTLE/system.reg" ]] && lsof_paths+=("$BOTTLE/system.reg")
+  [[ -e "$BOTTLE/user.reg" ]] && lsof_paths+=("$BOTTLE/user.reg")
   {
-    "$lsof_bin" -n -P -F pcn -- "$BOTTLE" "$BOTTLE/system.reg" "$BOTTLE/user.reg" 2>/dev/null || true
+    "$lsof_bin" -n -P -F pcn -- "${lsof_paths[@]}" 2>/dev/null || true
     "$lsof_bin" -n -P -a -c wineserver -d cwd -F pcn 2>/dev/null || true
   } | awk -v b="$BOTTLE" '
     /^p/ { pid = substr($0, 2); cmd = "" }

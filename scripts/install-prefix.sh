@@ -167,7 +167,11 @@ done
 if ((REQUIRE_NVK)) || [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
   [[ -s "$NVK_DIR/$NVK_LIB" && -s "$NVK_DIR/$NVK_ICD" ]] || die "missing NVK driver or ICD (run: make nvk)"
 fi
-if ((REQUIRE_UNIVERSAL)); then
+NEED_UNIVERSAL_CLIENTS=0
+if ((REQUIRE_UNIVERSAL)) || { [[ "$DYLIB_EXT" == "dylib" && -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
+  NEED_UNIVERSAL_CLIENTS=1
+fi
+if ((NEED_UNIVERSAL_CLIENTS)); then
   for lib in $UNIVERSAL_CLIENTS; do
     arm="$BUILD_DIR/$lib.dylib"
     x86="$BUILD_DIR/x86_64/$lib.dylib"
@@ -403,7 +407,7 @@ if [[ "$DYLIB_EXT" == "dylib" ]]; then
     file -b "$f" | grep -q 'Mach-O' || continue
     verify_macho "$f"
   done < <(find "$PREFIX/bin" "$PREFIX/libexec/macnv" "$PREFIX/lib" -maxdepth 1 -type f -print0)
-  if ((REQUIRE_UNIVERSAL)); then
+  if ((NEED_UNIVERSAL_CLIENTS)); then
     for lib in $UNIVERSAL_CLIENTS libvulkan_nouveau; do
       f="$PREFIX/lib/${lib}.dylib"
       [[ -f "$f" ]] || die "missing lib/${lib}.dylib (run: make nvk-universal)"

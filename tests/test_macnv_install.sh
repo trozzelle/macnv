@@ -869,9 +869,14 @@ if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
   touch -t 200001010000 "$fixture/build/x86_64/libmacnv_wire.dylib"
   if bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink --require-universal \
     --prefix "$UNI_DIR/stale" >"$UNI_DIR/stale.out" 2>&1; then
-    fail "accepted a stale x86_64 slice"
+    fail "accepted a stale x86_64 slice with --require-universal"
   fi
   grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale.out" || fail "no stale slice repair guidance: $(cat "$UNI_DIR/stale.out")"
+  if bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink \
+    --prefix "$UNI_DIR/stale-auto" >"$UNI_DIR/stale-auto.out" 2>&1; then
+    fail "accepted a stale x86_64 slice alongside universal libvulkan_nouveau"
+  fi
+  grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale-auto.out" || fail "no stale slice repair guidance (auto): $(cat "$UNI_DIR/stale-auto.out")"
 
   expect_universal=1
   archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" 2>/dev/null || true) "

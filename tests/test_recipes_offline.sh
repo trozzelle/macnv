@@ -989,10 +989,21 @@ for dll in d3d12 d3d12core; do
   echo "vkd3d-x64-$dll" > "$BP/apps/gaming/vkd3d-proton/x64/$dll.dll"
   echo "vkd3d-x86-$dll" > "$BP/apps/gaming/vkd3d-proton/x86/$dll.dll"
 done
-# Only a query for the bottle directory can see this open file descriptor.
+# Only a query for the bottle directory can see this open file descriptor;
+# match macOS lsof, which aborts with no output if any named path after -- is missing.
 cat > "$BT/stubbin/lsof" <<'EOF'
 #!/usr/bin/env bash
-for path in "$@"; do
+after_dd=0
+paths=()
+for arg in "$@"; do
+  if (( after_dd )); then
+    [[ -e "$arg" ]] || exit 1
+    paths+=("$arg")
+  elif [[ "$arg" == "--" ]]; then
+    after_dd=1
+  fi
+done
+for path in "${paths[@]}"; do
   if [[ -n "${LSOF_DIR_FD:-}" && "$path" == "$LSOF_DIR_FD" ]]; then
     printf 'p4242\ncwineserver\nf7\nn%s\n' "$path"
   fi
@@ -1181,6 +1192,11 @@ if [[ $rc -eq 1 && "$out" == *"running wineserver (pid 4242)"* ]] && same_tree "
 out="$(PATH="$BT/stubbin:$PATH" LSOF_DIR_FD="$STEAM_REAL" bottle enable "Steam Test" --force 2>&1)"; rc=$?
 if [[ $rc -eq 0 && "$out" == *"continuing because of --force"* ]]; then ok "bottle enable --force proceeds despite a running wineserver"; else bad "bottle enable --force proceeds despite a running wineserver (rc=$rc)" "$out"; fi
 bottle disable "Steam Test" >/dev/null 2>&1
+mk_bottle "$BT/NoUserReg" bare
+rm -f "$BT/NoUserReg/user.reg"
+NO_UREG_REAL="$(cd "$BT/NoUserReg" && pwd -P)"
+out="$(PATH="$BT/stubbin:$PATH" LSOF_DIR_FD="$NO_UREG_REAL" bottle enable "$BT/NoUserReg" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"running wineserver (pid 4242)"* ]]; then ok "bottle enable detects running wineserver even when user.reg is absent"; else bad "bottle enable detects running wineserver even when user.reg is absent (rc=$rc)" "$out"; fi
 
 # symlink hardening
 SC="$BT/symlinks"
