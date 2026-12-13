@@ -76,45 +76,55 @@ static void test_gart_budget_computation(void)
 	macnvd_gaming_compute_gart_budget(NULL, 0, MACNV_DART_SAFE_CEILING_BYTES, &total, &free_b);
 	assert(total == 0 && free_b == 0);
 
-	/* Gaming pool: 12 * 128 MiB = 1,536 MiB (under 1,792 MiB ceiling), 200 MiB used, 1 retained */
-	struct macnv_slab_pool_stats st;
-	memset(&st, 0, sizeof(st));
-	st.slab_count = 4u;
-	st.max_slab_count = 12u;
-	st.max_slabs_per_owner = 12u;
-	st.pool_bytes = 4ULL * (128ULL << 20);
-	st.used_bytes = 200ULL << 20;
-	st.retained_slab_count = 1u;
-
+	/* Twelve 65 MiB allocations each bind a separate 128 MiB slab. */
+	struct macnv_slab_pool_stats st = {.slab_count = 12,
+	                                   .max_slab_count = 12,
+	                                   .max_slabs_per_owner = 12,
+	                                   .bound_slab_count = 12,
+	                                   .used_bytes = 780ULL << 20};
 	macnvd_gaming_compute_gart_budget(&st, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES, &total,
 	                                  &free_b);
 	assert(total == (1536ULL << 20));
-	assert(free_b == ((1536ULL - 200ULL - 128ULL) << 20));
+	assert(free_b == 0);
 
-	/* Default non-gaming pool: 8 * 64 MiB, max_slabs_per_owner = 4 => 256 MiB per-client total */
-	memset(&st, 0, sizeof(st));
-	st.slab_count = 2u;
-	st.max_slab_count = 8u;
-	st.max_slabs_per_owner = 4u;
-	st.pool_bytes = 2ULL * (64ULL << 20);
-	st.used_bytes = 64ULL << 20;
-
-	macnvd_gaming_compute_gart_budget(&st, 0, MACNV_DART_SAFE_CEILING_BYTES, &total, &free_b);
-	assert(total == (256ULL << 20));
-	assert(free_b == (192ULL << 20));
-
-	/* Pool exceeding DART safe ceiling clamps total to 1,792 MiB and saturates free at 0. */
-	memset(&st, 0, sizeof(st));
-	st.slab_count = 24u;
-	st.max_slab_count = 24u;
-	st.max_slabs_per_owner = 24u;
-	st.pool_bytes = 24ULL * (128ULL << 20);
-	st.used_bytes = 1900ULL << 20;
-
+	/* Three active slabs and one retained leave room to grow by eight. */
+	st.slab_count = 4;
+	st.bound_slab_count = 4;
+	st.retained_slab_count = 1;
+	st.used_bytes = 200ULL << 20;
 	macnvd_gaming_compute_gart_budget(&st, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES, &total,
 	                                  &free_b);
-	assert(total == MACNV_DART_SAFE_CEILING_BYTES);
-	assert(free_b == 0);
+	assert(total == (1536ULL << 20));
+	assert(free_b == (1024ULL << 20));
+
+	/* Other clients occupy half the default pool, leaving a full process quota. */
+	st = (struct macnv_slab_pool_stats){.slab_count = 4,
+	                                    .max_slab_count = 8,
+	                                    .max_slabs_per_owner = 4,
+	                                    .bound_slab_count = 4,
+	                                    .pool_bytes = 256ULL << 20,
+	                                    .used_bytes = 256ULL << 20};
+	macnvd_gaming_compute_gart_budget(&st, 0, MACNV_DART_SAFE_CEILING_BYTES, &total, &free_b);
+	assert(total == (256ULL << 20));
+	assert(free_b == (256ULL << 20));
+
+	/* Clamp both figures, but don't subtract bound slabs from the reporting cap. */
+	st = (struct macnv_slab_pool_stats){.slab_count = 24,
+	                                    .max_slab_count = 24,
+	                                    .max_slabs_per_owner = 24,
+	                                    .bound_slab_count = 4};
+	macnvd_gaming_compute_gart_budget(&st, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES, &total,
+	                                  &free_b);
+	assert(total == (1792ULL << 20) && free_b == total);
+	st.bound_slab_count = 16;
+	macnvd_gaming_compute_gart_budget(&st, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES, &total,
+	                                  &free_b);
+	assert(total == (1792ULL << 20) && free_b == (1024ULL << 20));
+
+	/* With no configured limits, use the current pool and saturate both products. */
+	st = (struct macnv_slab_pool_stats){.slab_count = 3, .bound_slab_count = 1};
+	macnvd_gaming_compute_gart_budget(&st, 1ULL << 63, 0, &total, &free_b);
+	assert(total == UINT64_MAX && free_b == UINT64_MAX);
 
 	printf("[PASS] gart_budget_computation\n");
 }

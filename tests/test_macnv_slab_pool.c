@@ -861,6 +861,7 @@ static void *pool_probe_thread(void *arg)
 	struct macnv_slab_pool_stats st;
 	(void)arg;
 	macnv_slab_pool_get_stats(g_scrub.pool, &st);
+	CHECK(st.bound_slab_count >= 1);
 	atomic_store(&g_probe_done, 1);
 	return NULL;
 }
@@ -935,10 +936,13 @@ static void test_retention_and_scrub(void)
 	struct macnv_slab_pool_stats st;
 	macnv_slab_pool_get_stats(pool, &st);
 	CHECK(st.retained_slab_count == 1);
+	CHECK(st.bound_slab_count == 1);
 
 	/* Nobody claims the retained slab, not even when the pool is exhausted. */
 	CHECK(macnv_slab_pool_alloc_owned(pool, 22, 0, KIB(16), &y) == 0);
 	CHECK(y.slab_id != x.slab_id);
+	macnv_slab_pool_get_stats(pool, &st);
+	CHECK(st.bound_slab_count == 2);
 	CHECK(macnv_slab_pool_alloc_owned(pool, 33, 0, KIB(16), &z) == -1);
 	CHECK(macnv_slab_pool_alloc(pool, KIB(16), &z) == -1);
 	CHECK(all_bytes(slab_x, KIB(128), 0xAB));
@@ -951,6 +955,8 @@ static void test_retention_and_scrub(void)
 	CHECK(g_scrub.calls == 1 && g_scrub.lock_busy == 0 && g_scrub.bad_state == 0);
 	CHECK(all_bytes(slab_x, KIB(128), 0));
 	CHECK(slab_state_of(pool, x.slab_id, &pid) == MACNV_SLAB_STATE_UNOWNED && pid == 0);
+	macnv_slab_pool_get_stats(pool, &st);
+	CHECK(st.bound_slab_count == 1);
 	CHECK(macnv_slab_pool_release_retained(pool, 777) == 0);
 	CHECK(macnv_slab_pool_alloc_owned(pool, 33, 0, KIB(16), &z) == 0);
 	CHECK(z.slab_id == x.slab_id);

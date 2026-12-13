@@ -91,7 +91,7 @@ new file mode 100644
 index 0000000..532cba8
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,108 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -107,6 +107,7 @@ index 0000000..532cba8
 +   uint32_t max_push;
 +   uint64_t vram_used_B;
 +   uint64_t gart_used_B;
++   uint64_t last_refresh_ns;
 +   pthread_mutex_t mutex;
 +   struct macnv_connection *conn;
 +};
@@ -1184,9 +1185,10 @@ new file mode 100644
 index 0000000..0dac46d
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,135 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
++#include "util/os_time.h"
 +#include <unistd.h>
 +
 +static VkResult
@@ -1205,10 +1207,14 @@ index 0000000..0dac46d
 +   return total > free_B ? total - free_B : 0;
 +}
 +
-+/* One VK_INFO round trip refreshes both caches; on failure keep the last. */
++/* Share a successful VK_INFO sample between the VRAM and GART heap queries. */
 +static void
 +refresh_used(struct nvkmd_macnv_pdev *p)
 +{
++   const uint64_t last = __atomic_load_n(&p->last_refresh_ns, __ATOMIC_ACQUIRE);
++   if (last && os_time_get_nano() - last < 1000000) /* 1 ms */
++      return;
++
 +   struct macnv_vk_info_resp info;
 +   if (get_info(&info) != VK_SUCCESS)
 +      return;
@@ -1221,6 +1227,7 @@ index 0000000..0dac46d
 +                                       info.gart_free_bytes),
 +                            info.gart_total_bytes),
 +                       __ATOMIC_RELAXED);
++   __atomic_store_n(&p->last_refresh_ns, os_time_get_nano(), __ATOMIC_RELEASE);
 +}
 +
 +static uint64_t

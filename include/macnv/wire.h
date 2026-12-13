@@ -38,6 +38,7 @@ extern "C" {
 #define MACNV_LOCK_PATH_ENV "MACNV_LOCK_PATH"
 /* Last-resort lockfile location when neither MACNV_LOCK_PATH nor HOME is set; %u is the user id. */
 #define MACNV_LOCK_FALLBACK_FMT "/tmp/macnvd-%u.lock"
+/* Older Wire v3 clients remain compatible when the daemon configures at most 16 slabs. */
 #define MACNV_MAX_WIRE_SLABS 24u
 /* Largest single MACNV_OP_SLAB_ALLOC request; larger ones fail with -MACNV_LX_ENOMEM. */
 #define MACNV_SLAB_MAX_ALLOC_BYTES (256ull << 20)

@@ -45,6 +45,11 @@ void macnvd_gaming_resolve_slab_opts(struct macnv_gaming_slab_opts *opts)
 		opts->max_per_client = opts->max_slabs;
 }
 
+static uint64_t slab_bytes(size_t count, uint64_t slab_size)
+{
+	return slab_size && count > UINT64_MAX / slab_size ? UINT64_MAX : count * slab_size;
+}
+
 void macnvd_gaming_compute_gart_budget(const struct macnv_slab_pool_stats *stats,
                                        uint64_t slab_size_bytes, uint64_t dart_ceiling_bytes,
                                        uint64_t *gart_total_out, uint64_t *gart_free_out)
@@ -65,29 +70,18 @@ void macnvd_gaming_compute_gart_budget(const struct macnv_slab_pool_stats *stats
 		if (cap_slabs == 0)
 			cap_slabs = stats->slab_count;
 
-		if (slab_sz > 0 && cap_slabs > 0) {
-			if ((uint64_t)cap_slabs > UINT64_MAX / slab_sz)
-				total = UINT64_MAX;
-			else
-				total = (uint64_t)cap_slabs * slab_sz;
-		}
+		total = slab_bytes(cap_slabs, slab_sz);
 		if (dart_ceiling_bytes > 0 && total > dart_ceiling_bytes)
 			total = dart_ceiling_bytes;
 
-		uint64_t retained_bytes = 0;
-		if (slab_sz > 0 && stats->retained_slab_count > 0) {
-			if ((uint64_t)stats->retained_slab_count > UINT64_MAX / slab_sz)
-				retained_bytes = UINT64_MAX;
-			else
-				retained_bytes = (uint64_t)stats->retained_slab_count * slab_sz;
-		}
-		uint64_t consumed = stats->used_bytes;
-		if (retained_bytes > UINT64_MAX - consumed)
-			consumed = UINT64_MAX;
-		else
-			consumed += retained_bytes;
-
-		free_bytes = (total > consumed) ? (total - consumed) : 0;
+		/* A new client can claim unowned slabs and grow the pool up to its limit. */
+		size_t limit = stats->max_slab_count ? stats->max_slab_count : stats->slab_count;
+		size_t claimable =
+			limit > stats->bound_slab_count ? limit - stats->bound_slab_count : 0;
+		size_t free_slabs = claimable < cap_slabs ? claimable : cap_slabs;
+		free_bytes = slab_bytes(free_slabs, slab_sz);
+		if (free_bytes > total)
+			free_bytes = total;
 	}
 
 	if (gart_total_out)

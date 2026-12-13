@@ -778,8 +778,11 @@ void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_p
 	out->slab_count = pool->slab_count;
 	out->max_slab_count = pool->max_slab_count;
 	out->max_slabs_per_owner = pool->max_per_owner;
-	for (size_t i = 0; i < pool->slab_count; i++)
-		out->retained_slab_count += pool->slabs[i].state == MACNV_SLAB_STATE_RETAINED;
+	for (size_t i = 0; i < pool->slab_count; i++) {
+		enum macnv_slab_state state = pool->slabs[i].state;
+		out->bound_slab_count += state != MACNV_SLAB_STATE_UNOWNED;
+		out->retained_slab_count += state == MACNV_SLAB_STATE_RETAINED;
+	}
 	out->max_iova_end = pool->max_iova_end;
 	pthread_mutex_unlock(&pool->dma_lock);
 }

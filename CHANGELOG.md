@@ -5,8 +5,11 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
-- **Gaming DART budget:** `macnvd --gaming` (or `MACNV_GAMING=1`; `macnv service install --gaming`) uses `4` initial and `12` maximum `128` MiB slabs (`1,536` MiB client ceiling, below the `1,792` MiB safe DART ceiling). The slab ceiling rises from `16` to `24`. Wire v3 `VK_INFO` now reports the live DART-backed GTT budget (`gart_total_bytes`, `gart_free_bytes`), and NVK clamps its system-memory heap to it and reports usage via `VK_EXT_memory_budget`.
+- **Gaming DART budget:** `macnvd --gaming`, `MACNV_GAMING=1`, or `macnv service install --gaming` selects `4` initial and `12` maximum `128` MiB slabs. The `1,536` MiB client cap leaves room for active daemon-private slabs in Apple Silicon's shared DART IOVA window (about `2,047` MiB per TinyGPU session). `macnvd` warns above the recommended `1,792` MiB client budget, which caps reported GTT but does not limit mappings. The slab limit rises from `16` to `24`.
 - **Zero-copy Mac-screen Vulkan WSI (`libmacnv_wsi_metal`):** Mesa 26.2.4 NVK presents NVIDIA-rendered frames on macOS via `MTLBuffer` → `MTLTexture` → `CAMetalLayer` (`VK_KHR_surface`, `VK_EXT_metal_surface`, `VK_MVK_macos_surface`, `VK_KHR_swapchain`, `VK_KHR_swapchain_mutable_format`, `VK_KHR_present_id`, `VK_KHR_present_wait`). The driver loads `libmacnv_wsi_metal.dylib` on the first surface support or capabilities query, or when creating a swapchain. Headless compute and surface creation do not load the presenter, and the driver no longer links AppKit directly.
+
+### Changed
+- **Vulkan host-visible memory:** Even without `--gaming`, `macnvd` now reports the per-client DART slab quota and free whole slabs through Wire v3 `VK_INFO`. NVK caps its system-memory heap at that quota instead of host RAM size (`256` MiB by default, `1,536` MiB with `--gaming`) and reports the live budget through `VK_EXT_memory_budget`.
 
 ## [0.2.0] - 2026-12-12
 

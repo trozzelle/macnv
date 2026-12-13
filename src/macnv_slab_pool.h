@@ -84,8 +84,8 @@ struct macnv_slab_pool_config {
 	/*
 	 * Slabs one non-zero owner may hold at once: bound to it (ACTIVE, or being scrubbed for it)
 	 * or, when its process is known, bound to any owner of that process or RETAINED for it. No
-	 * single owner or process can take every slab. 0 => max(1, max_slabs / 2); clamped to
-	 * [1, max_slabs].
+	 * single owner or process can take every slab by default. 0 => max(1, max_slabs / 2);
+	 * clamped to [1, max_slabs].
 	 */
 	size_t max_slabs_per_owner;
 	bool verbose; /* stderr diagnostics on slab add / OOM */
@@ -100,6 +100,7 @@ struct macnv_slab_pool_stats {
 	size_t slab_count;
 	size_t max_slab_count;
 	size_t max_slabs_per_owner;
+	size_t bound_slab_count;    /* ACTIVE, RETAINED or SCRUBBING */
 	size_t retained_slab_count; /* RETAINED slabs */
 	uint64_t max_iova_end;
 };

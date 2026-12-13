@@ -1387,6 +1387,20 @@ void test_service_plist_and_flags()
 		              !contains(gout2, "<string>--slabs</string>"),
 		      "gaming explicit overrides: %s", gout2.c_str());
 
+		ServiceInstallConfig small_max, large_initial, expanded;
+		CHECK(parse_service_install_args({"--gaming", "--max-slabs", "2"}, small_max,
+		                                 gerr) == -EINVAL &&
+		              contains(gerr, "--max-slabs"),
+		      "gaming max below preset initial count: %s", gerr.c_str());
+		CHECK(parse_service_install_args({"--gaming", "--slabs", "16"}, large_initial,
+		                                 gerr) == -EINVAL &&
+		              contains(gerr, "--slabs"),
+		      "gaming initial count above preset max: %s", gerr.c_str());
+		CHECK(parse_service_install_args({"--gaming", "--slabs", "16", "--max-slabs", "16"},
+		                                 expanded, gerr) == 0 &&
+		              expanded.slabs == 16 && expanded.max_slabs == 16,
+		      "matching explicit gaming slab counts: %s", gerr.c_str());
+
 		ServiceInstallConfig m;
 		CHECK(parse_service_install_args({"--max-slabs", "24"}, m, gerr) == 0 &&
 		              m.max_slabs == 24u,

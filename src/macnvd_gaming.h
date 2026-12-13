@@ -19,7 +19,9 @@
 extern "C" {
 #endif
 
-/* Safe ceiling below Apple Silicon's ~2,047 MiB per-client DART IOVA window. */
+/* Reported GTT cap and recommended client budget (1,792 MiB), not a mapping limit.
+ * Client and private slabs share Apple Silicon's ~2,047 MiB DART IOVA window per
+ * TinyGPU session. The 1,536 MiB gaming preset leaves room for active private slabs. */
 #define MACNV_DART_SAFE_CEILING_BYTES (1792ULL << 20)
 
 /* Default non-gaming client slab pool settings. */
@@ -60,7 +62,8 @@ void macnvd_gaming_resolve_slab_opts(struct macnv_gaming_slab_opts *opts);
  * from client slab pool statistics.
  *
  * Total is bounded by min(per-client slab capacity, dart_ceiling_bytes).
- * Free subtracts active used bytes and retained slabs, saturating at zero.
+ * Free counts whole slabs available to a new client, including pool growth,
+ * capped by the per-client quota and the reported total.
  * If stats is NULL or yields zero capacity, both outputs are set to zero.
  */
 void macnvd_gaming_compute_gart_budget(const struct macnv_slab_pool_stats *stats,

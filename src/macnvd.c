@@ -172,6 +172,15 @@ int main(int argc, char **argv)
 	dcfg.firmware_dir = fw_dir;
 	dcfg.exe_path = NULL;
 	macnvd_gaming_resolve_slab_opts(&slab_opts);
+	if ((uint64_t)slab_opts.max_slabs * ((uint64_t)slab_opts.slab_mib << 20) >
+	    MACNV_DART_SAFE_CEILING_BYTES) {
+		fprintf(stderr,
+		        "macnvd: warning: %u x %u MiB client slabs exceed the recommended "
+		        "1,792 MiB client DART budget. This caps reported GTT, not mappings. "
+		        "The daemon's private pool (2..8 x 64 MiB) shares the same TinyGPU "
+		        "DART session.\n",
+		        slab_opts.max_slabs, slab_opts.slab_mib);
+	}
 	dcfg.slab_initial_slabs = slab_opts.slabs;
 	dcfg.slab_max_slabs = slab_opts.max_slabs;
 	dcfg.slab_size_bytes = (size_t)slab_opts.slab_mib * 1024u * 1024u;

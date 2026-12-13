@@ -4,6 +4,7 @@
 
 #include "cli/macnv_service.h"
 #include "cli/macnv_daemon_check.h"
+#include "macnvd_gaming.h"
 
 #include "cli/json.h"
 
@@ -678,10 +679,13 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 	if (!server_explicit && !cfg.model_path.empty())
 		cfg.server_kind = ServiceServerKind::LlamaServer;
 
-	/* Under --gaming only explicitly passed slab flags are compared; macnvd checks the rest. */
-	if ((!cfg.gaming || (cfg.slabs_explicit && cfg.max_slabs_explicit)) &&
-	    cfg.max_slabs < cfg.slabs) {
-		err = "--max-slabs must be >= --slabs";
+	const uint32_t eff_slabs =
+		(cfg.gaming && !cfg.slabs_explicit) ? MACNV_GAMING_SLAB_COUNT : cfg.slabs;
+	const uint32_t eff_max = (cfg.gaming && !cfg.max_slabs_explicit)
+	                                 ? MACNV_GAMING_MAX_SLAB_COUNT
+	                                 : cfg.max_slabs;
+	if (eff_max < eff_slabs) {
+		err = "--max-slabs must be >= --slabs (the --gaming preset is 4..12)";
 		return -EINVAL;
 	}
 	if (cfg.allow_over_default && cfg.power_limit_w == 0u) {
@@ -756,8 +760,8 @@ int render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfi
 		"--socket",
 		cfg.socket_path,
 	};
-	/* --gaming first: macnvd applies flags in order, so explicit slab flags that follow
-	 * override the gaming preset. Without --gaming the 2/8/64 defaults apply. */
+	/* macnvd records explicit slab flags and resolves them against --gaming after
+	 * parsing, regardless of argument order. */
 	if (cfg.gaming)
 		spec.program_args.push_back("--gaming");
 	if (!cfg.gaming || cfg.slabs_explicit) {

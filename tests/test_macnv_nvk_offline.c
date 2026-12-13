@@ -223,11 +223,13 @@ static int silent_peer(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPh
 }
 
 static int entered[2];
+static atomic_uint info_calls;
 static atomic_uint free_gib = 18;
 static atomic_uint gart_free_mib = 1024;
 
 static int gpu_info(void *ctx, struct macnv_vk_info_resp *info)
 {
+	atomic_fetch_add(&info_calls, 1);
 	mvk_get_info(ctx, info);
 	info->chipset = 0x172;
 	info->max_warps_per_sm = 48;
@@ -295,10 +297,15 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	assert(create(&ci, NULL, &newcomer) == VK_SUCCESS);
 	/* Idle daemon: the budget follows 1024 MiB free of the 1536 MiB GART. */
 	uint64_t gart_size = 0;
+	unsigned before = atomic_load(&info_calls);
 	uint64_t gart_budget = heap_budget(gipa, instance, device, 0, &gart_size);
+	/* One Vulkan query samples both heaps in a single VK_INFO exchange. */
+	assert(atomic_load(&info_calls) == before + 1);
 	/* The busy daemon snapshots both before stalling in the CUDA sync. */
 	atomic_store(&free_gib, 10);
 	atomic_store(&gart_free_mib, 512);
+	/* poll() signals the start of the sync, not its end. Expire the 1 ms sample first. */
+	usleep(2000);
 	int fd;
 	assert(macnv_wire_connect(path, &fd) == 0);
 	struct macnv_cuda_handle_req req = {0};
@@ -353,6 +360,7 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 		          vram_budget(gipa, newcomer, discovered) != budget;
 	}
 	destroy(newcomer, NULL);
+	/* Draining the 500 ms sync takes us past the 1 ms cache window. */
 	failed |= silent_peer(gipa, instance, device, budget);
 	destroy(instance, NULL);
 	return failed;
