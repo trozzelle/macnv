@@ -11,6 +11,7 @@
  * failed creates leaving the layer and its presenter alone.
  */
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -360,14 +361,19 @@ static int test_layer_extent(void)
 	CHECK(scale > 0.0f);
 	CHECK(macnv_wsi_metal_query_layer_extent(layer, &w, &h, nullptr) == 0);
 
-	/* Unset drawableSize falls back to bounds * contentsScale. */
-	CAMetalLayer *bare = [CAMetalLayer layer];
-	bare.contentsScale = 2.0;
-	bare.bounds = CGRectMake(0, 0, 100, 50);
-	bare.drawableSize = CGSizeMake(0, 0);
-	CHECK(macnv_wsi_metal_query_layer_extent(bare, &w, &h, &scale) == 0);
+	/* Resizing or changing displays must override a fixed drawable size. */
+	layer.bounds = CGRectMake(0, 0, 100, 50);
+	layer.contentsScale = 2.0;
+	layer.drawableSize = CGSizeMake(320, 200);
+	CHECK(macnv_wsi_metal_query_layer_extent(layer, &w, &h, &scale) == 0);
 	CHECK(w == 200u && h == 100u);
 	CHECK(scale == 2.0f);
+	layer.bounds = CGRectMake(0, 0, 150, 80);
+	CHECK(macnv_wsi_metal_query_layer_extent(layer, &w, &h, nullptr) == 0);
+	CHECK(w == 300u && h == 160u);
+	layer.contentsScale = 1.0;
+	CHECK(macnv_wsi_metal_query_layer_extent(layer, &w, &h, nullptr) == 0);
+	CHECK(w == 150u && h == 80u);
 
 	CHECK(macnv_wsi_metal_query_layer_extent(nullptr, &w, &h, &scale) == -EINVAL);
 	CHECK(macnv_wsi_metal_query_layer_extent(layer, nullptr, &h, &scale) == -EINVAL);
@@ -383,6 +389,7 @@ static int test_fifo_zero_copy(void)
 	CAMetalLayer *layer = make_layer(256, 256);
 	/* The worker must never wait forever for a drawable, whatever the layer was set to before. */
 	layer.allowsNextDrawableTimeout = NO;
+	layer.opaque = NO;
 	slabs s;
 	CHECK(slabs_alloc(&s, 3, 256, 256, 1024));
 	macnv_wsi_image_desc d[3];
@@ -400,6 +407,9 @@ static int test_fifo_zero_copy(void)
 	CHECK(layer.pixelFormat == MTLPixelFormatBGRA8Unorm);
 	CHECK(layer.framebufferOnly == NO);
 	CHECK(layer.allowsNextDrawableTimeout == YES);
+	CHECK(layer.opaque == YES);
+	CHECK(layer.colorspace &&
+	      CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceSRGB));
 	CHECK(layer.displaySyncEnabled == YES);
 
 	/* Swapchain discipline: reuse an image only after its release callback. */
@@ -450,7 +460,7 @@ static int test_mailbox_supersede(void)
 	macnv_wsi_metal *w = nullptr;
 	CHECK(macnv_wsi_metal_create(layer, d, 3, MACNV_WSI_PRESENT_MAILBOX, mock_wait,
 	                             mock_release, &m, &w) == 0);
-	CHECK(layer.displaySyncEnabled == NO);
+	CHECK(layer.displaySyncEnabled == YES);
 
 	CHECK(macnv_wsi_metal_present(w, 0, 100u) == 0);
 	CHECK(wait_blocked(&m)); /* worker picked up frame 0 and is parked in the fence wait */
@@ -509,6 +519,9 @@ static int run_mismatch(uint32_t layer_w, uint32_t layer_h, uint32_t img_w, uint
 	                             mock_release, &m, &w) == 0);
 	CHECK(layer.pixelFormat == expect_layer_fmt);
 	CHECK(layer.displaySyncEnabled == NO);
+	CHECK(layer.drawableSize.width == img_w && layer.drawableSize.height == img_h);
+	/* Simulate a client changing drawable size after swapchain creation. */
+	layer.drawableSize = CGSizeMake(layer_w, layer_h);
 
 	for (uint32_t i = 0; i < 4; i++) {
 		if (i >= 2u)

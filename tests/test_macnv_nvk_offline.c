@@ -3,6 +3,7 @@
 #include "macnvd_server.h"
 #include "macnvd_vk_mock.h"
 #include <assert.h>
+#include <mach-o/dyld.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -19,6 +20,51 @@
 #include <stdio.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+
+static int presenter_mapped(const char *stage)
+{
+	uint32_t count = _dyld_image_count();
+	for (uint32_t i = 0; i < count; i++) {
+		const char *path = _dyld_get_image_name(i);
+		if (!path)
+			continue;
+		const char *base = strrchr(path, '/');
+		if (strcmp(base ? base + 1 : path, "libmacnv_wsi_metal.dylib") == 0) {
+			fprintf(stderr, "Metal presenter loaded during %s\n", stage);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int check_surface_extensions(PFN_vkGetInstanceProcAddr gipa)
+{
+	PFN_vkEnumerateInstanceExtensionProperties enumerate =
+		(PFN_vkEnumerateInstanceExtensionProperties)gipa(
+			NULL, "vkEnumerateInstanceExtensionProperties");
+	uint32_t count = 0;
+	if (!enumerate || enumerate(NULL, &count, NULL) != VK_SUCCESS || !count)
+		return 1;
+	VkExtensionProperties *props = calloc(count, sizeof(*props));
+	if (!props)
+		return 1;
+	int failed = enumerate(NULL, &count, props) != VK_SUCCESS;
+	if (!failed) {
+		const char *required[] = {"VK_KHR_surface", "VK_EXT_metal_surface",
+		                          "VK_MVK_macos_surface"};
+		for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+			uint32_t j = 0;
+			while (j < count && strcmp(props[j].extensionName, required[i]) != 0)
+				j++;
+			if (j == count) {
+				fprintf(stderr, "Missing instance extension %s\n", required[i]);
+				failed = 1;
+			}
+		}
+	}
+	free(props);
+	return failed || presenter_mapped("vkEnumerateInstanceExtensionProperties");
+}
 
 static int probe(PFN_vkGetInstanceProcAddr gipa, int loader, int stalled)
 {
@@ -41,11 +87,18 @@ static int probe(PFN_vkGetInstanceProcAddr gipa, int loader, int stalled)
 	PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
 	if (!enumerate || !destroy)
 		return 1;
+	if (presenter_mapped("vkCreateInstance")) {
+		destroy(instance, NULL);
+		return 1;
+	}
 	uint32_t count = UINT32_MAX;
 	uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	result = enumerate(instance, &count, NULL);
 	uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	int mapped = presenter_mapped("vkEnumeratePhysicalDevices");
 	destroy(instance, NULL);
+	if (mapped)
+		return 1;
 	printf("%s: %.3f ms total, %.3f ms enumeration: ", loader ? "loader" : "ICD",
 	       (double)(end - start) / 1e6, (double)(end - before) / 1e6);
 	/* Khronos loader 1.4.363 reports an initialization error if *all* ICDs
@@ -291,9 +344,9 @@ int main(int argc, char **argv)
 	}
 	PFN_vkGetInstanceProcAddr gipa =
 		(PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
-	int failed = !gipa || fork_mapping() || probe(gipa, 0, 0) ||
-	             probe(vkGetInstanceProcAddr, 1, 0) || silent_peer(gipa, NULL, NULL, 0) ||
-	             busy_cuda(gipa);
+	int failed = !gipa || fork_mapping() || check_surface_extensions(gipa) ||
+	             probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
+	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa);
 	dlclose(handle);
 	return failed;
 }

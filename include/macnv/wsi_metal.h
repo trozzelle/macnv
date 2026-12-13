@@ -33,7 +33,7 @@ extern "C" {
 enum macnv_wsi_present_mode {
 	/* Every frame is shown in order; vsync-locked. */
 	MACNV_WSI_PRESENT_FIFO = 0,
-	/* Only the newest not-yet-started frame is kept; older ones are dropped. */
+	/* Vsync-locked; only the newest not-yet-started frame is kept. */
 	MACNV_WSI_PRESENT_MAILBOX = 1,
 	/* Every frame is shown in order; not vsync-locked. */
 	MACNV_WSI_PRESENT_IMMEDIATE = 2,
@@ -95,9 +95,8 @@ struct macnv_wsi_metal;
 uint32_t macnv_wsi_metal_abi_version(void);
 
 /*
- * Report the layer's drawable extent in pixels (drawableSize, or bounds *
- * contentsScale when drawableSize is unset) and its contentsScale.
- * scale_out may be NULL.
+ * Report the surface extent in pixels (bounds * contentsScale) and its
+ * contentsScale. Empty bounds fall back to drawableSize. scale_out may be NULL.
  */
 int macnv_wsi_metal_query_layer_extent(const void *ca_metal_layer, uint32_t *width_out,
                                        uint32_t *height_out, float *scale_out);

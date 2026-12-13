@@ -173,8 +173,7 @@ NVK_ICD = $(abspath $(BUILD_DIR)/nvk/install/share/vulkan/icd.d/nouveau_icd.json
 NVK_ENV = VK_DRIVER_FILES="$(NVK_ICD)" VK_ICD_FILENAMES="$(NVK_ICD)"
 
 test-nvk-offline: $(BUILD_DIR)/test_macnv_nvk_offline
-	scripts/verify-nvk.sh $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
-	$(NVK_ENV) MACNV_SOCKET="/tmp/macnv-offline-$$$$.sock" $< $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
+	bash tests/test_nvk_wsi_metal_offline.sh $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
 
 test-nvk-live: $(BUILD_DIR)/test_macnv_nvk_live
 	$(NVK_ENV) vulkaninfo --summary
@@ -278,7 +277,7 @@ $(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 
 $(LIBWSI_METAL): $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL)
 	@mkdir -p $(@D)
-	$(CXX) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(BUILD_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework Foundation -lpthread -o $@
+	$(CXX) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(BUILD_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
 endif
 
 $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_vk.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
@@ -370,7 +369,7 @@ $(ASAN_DIR)/test_macnv_metal_adapters: tests/test_macnv_metal_adapters.c include
 
 $(ASAN_DIR)/test_macnv_wsi_metal: tests/test_macnv_wsi_metal.mm $(ASAN_DIR)/src/wsi_metal/macnv_wsi_metal.o $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS_STRICT) -fno-objc-arc $(ASAN_FLAGS) tests/test_macnv_wsi_metal.mm $(ASAN_DIR)/src/wsi_metal/macnv_wsi_metal.o $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o -framework Metal -framework QuartzCore -framework Foundation -lpthread -o $@
+	$(CXX) $(CXXFLAGS_STRICT) -fno-objc-arc $(ASAN_FLAGS) $(LDFLAGS_HEADERPAD) tests/test_macnv_wsi_metal.mm $(ASAN_DIR)/src/wsi_metal/macnv_wsi_metal.o $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
 endif
 
 $(ASAN_DIR)/test_macnv_power: tests/test_macnv_power.c $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnvd_power.o

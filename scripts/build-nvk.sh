@@ -80,14 +80,18 @@ fi
 export PATH="$build/venv/bin:$PATH"
 python3 -m pip install --disable-pip-version-check Mako==1.3.10 MarkupSafe==3.0.2 PyYAML==6.0.3 packaging==25.0
 if [[ -z $sdk ]]; then
-    make build/libmacnv_wire.dylib
+    make build/libmacnv_wire.dylib build/libmacnv_wsi_metal.dylib
     sdk=$root
-    wire=$root/build/libmacnv_wire.dylib
+    libdir=$root/build
 else
-    wire=$sdk/lib/libmacnv_wire.dylib
+    libdir=$sdk/lib
 fi
+runtime=("$libdir/libmacnv_wire.dylib" "$libdir/libmacnv_metal.dylib" "$libdir/libmacnv_wsi_metal.dylib")
+for dylib in "${runtime[@]}"; do
+    [[ -f $dylib ]] || fail "missing runtime library: $dylib"
+done
 {
-    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "${wire%/*}"
+    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "$libdir"
     cat <<'PC'
 includedir=${prefix}/include
 Name: macnv-wire
@@ -120,16 +124,7 @@ meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" -Dplatforms=m
 ninja -C "$out" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.aarch64.json
 meson install -C "$out" --no-rebuild --tags runtime
 lib=$prefix/lib/libvulkan_nouveau.dylib
-cp "$wire" "$prefix/lib/"
-# The Metal presenter is loaded lazily from beside the ICD; stage it when built.
-presenter_dirs=("$root/build")
-[[ -z $sdk || $sdk == "$root" ]] || presenter_dirs+=("$sdk/lib")
-for presenter_dir in "${presenter_dirs[@]}"; do
-    if [[ -f $presenter_dir/libmacnv_wsi_metal.dylib && -f $presenter_dir/libmacnv_metal.dylib ]]; then
-        cp "$presenter_dir/libmacnv_wsi_metal.dylib" "$presenter_dir/libmacnv_metal.dylib" "$prefix/lib/"
-        break
-    fi
-done
+cp "${runtime[@]}" "$prefix/lib/"
 install_name_tool -id @rpath/libvulkan_nouveau.dylib "$lib"
 codesign -f -s - "$lib"
 "$root/scripts/verify-nvk.sh" "$lib"

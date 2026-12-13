@@ -9,10 +9,10 @@
  * producer fence, then blits the image into the layer's next drawable (or
  * draws a fullscreen textured quad when size or format differ).
  *
- * Links -framework Metal -framework QuartzCore -framework Foundation and
- * libmacnv_metal.dylib.
+ * Links Metal, QuartzCore, CoreGraphics, Foundation and libmacnv_metal.dylib.
  */
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -510,11 +510,11 @@ int macnv_wsi_metal_query_layer_extent(const void *ca_metal_layer, uint32_t *wid
 		CAMetalLayer *layer =
 			static_cast<CAMetalLayer *>(const_cast<void *>(ca_metal_layer));
 		const CGFloat scale = [layer contentsScale];
-		CGSize size = [layer drawableSize];
-		if (size.width < 1.0 || size.height < 1.0) {
-			const CGRect b = [layer bounds];
-			size = CGSizeMake(b.size.width * scale, b.size.height * scale);
-		}
+		const CGSize bounds = layer.bounds.size;
+		const CGSize size =
+			(bounds.width <= 0 || bounds.height <= 0)
+				? layer.drawableSize
+				: CGSizeMake(bounds.width * scale, bounds.height * scale);
 		*width_out = size.width >= 1.0 ? static_cast<uint32_t>(size.width) : 0u;
 		*height_out = size.height >= 1.0 ? static_cast<uint32_t>(size.height) : 0u;
 		if (scale_out)
@@ -577,6 +577,7 @@ int macnv_wsi_metal_create(const void *ca_metal_layer, const struct macnv_wsi_im
 
 	id<MTLDevice> device = static_cast<id<MTLDevice>>(macnv_metal_ctx_mtl_device(wsi->ctx));
 	const NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:fmt.image_fmt];
+	CGColorSpaceRef srgb = nullptr;
 
 	/* image_count is only advanced as slots are populated so teardown stays exact. */
 	for (uint32_t i = 0; i < image_count; i++) {
@@ -654,6 +655,12 @@ int macnv_wsi_metal_create(const void *ca_metal_layer, const struct macnv_wsi_im
 	}
 	wsi->sync_inited = true;
 
+	srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	if (!srgb) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+
 	/* Only retain the layer here: its properties stay as the caller left them until nothing
 	 * below can fail. */
 	[layer retain];
@@ -673,16 +680,21 @@ int macnv_wsi_metal_create(const void *ca_metal_layer, const struct macnv_wsi_im
 		if (layer.device != device)
 			layer.device = device;
 		layer.pixelFormat = fmt.layer_fmt;
+		layer.drawableSize = CGSizeMake(wsi->width, wsi->height);
+		layer.opaque = YES;
+		layer.colorspace = srgb;
 		layer.framebufferOnly = NO;
-		layer.displaySyncEnabled = (present_mode == MACNV_WSI_PRESENT_FIFO) ? YES : NO;
+		layer.displaySyncEnabled = (present_mode == MACNV_WSI_PRESENT_IMMEDIATE) ? NO : YES;
 		layer.allowsNextDrawableTimeout = YES;
 	}
 
+	CGColorSpaceRelease(srgb);
 	registry_add(wsi);
 	*out_wsi = wsi;
 	return 0;
 
 fail:
+	CGColorSpaceRelease(srgb);
 	teardown(wsi);
 	return rc;
 }
