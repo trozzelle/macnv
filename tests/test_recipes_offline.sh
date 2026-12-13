@@ -932,13 +932,12 @@ EOF
   ICD="$FP/share/vulkan/icd.d/macnv_nouveau_icd.json"
   cx_call() { printf '%s' "$1"; shift; printf ' [%s]' "$@"; printf '\n'; }
   cx_run() { CX_LIBVULKAN="$CX_LIB_FAKE" MACNV_CROSSOVER_WINE="$CXB/wine" /bin/bash "$GAMING_RUN" --prefix "$FP" --crossover "$@"; }
-  CX_ENV_TAIL="'SDL_VULKAN_LIBRARY=$FLIB' 'VK_DRIVER_FILES=$ICD' 'VK_ICD_FILENAMES=$ICD'"
-  CX_BASE_ENV="'CX_GRAPHICS_BACKEND=wined3d' 'CX_LIBVULKAN=$CX_LIB_FAKE'"
+  CX_BASE_ENV="'CX_GRAPHICS_BACKEND=wined3d' 'CX_LIBVULKAN=$CX_LIB_FAKE' 'SDL_VULKAN_LIBRARY=$FLIB' 'VK_DRIVER_FILES=$ICD' 'VK_ICD_FILENAMES=$ICD'"
 
   CX_NEW="$TMP/Games/cx new bottle"
   : > "$STUB_CX_LOG"
   out="$(cx_run --bottle "$CX_NEW" game.exe -windowed 2>&1)"; rc=$?
-  expected="$(cx_call cxbottle --bottle "$CX_NEW" --create --template win10_64; cx_call wine --bottle "$CX_NEW" --dll "$OVERRIDES" --env "$CX_BASE_ENV $CX_ENV_TAIL" -- game.exe -windowed)"
+  expected="$(cx_call cxbottle --bottle "$CX_NEW" --create --template win10_64; cx_call wine --bottle "$CX_NEW" --dll "$OVERRIDES" --env "$CX_BASE_ENV" -- game.exe -windowed)"
   if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then
     ok "gaming run.sh --crossover creates a new bottle path with cxbottle and passes --bottle, --dll and --env to CrossOver"
   else
@@ -953,7 +952,7 @@ vkd3d-x86-d3d12core" ]]; then ok "macnv-wine stages the DLLs into a new CrossOve
   : > "$CXBOTTLES/Steam/system.reg"
   : > "$STUB_CX_LOG"
   out="$(CX_BOTTLE_PATH="$CXBOTTLES" cx_run --bottle Steam --dxvk-hud game.exe 2>&1)"; rc=$?
-  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'DXVK_HUD=fps' $CX_ENV_TAIL" -- game.exe)"
+  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'DXVK_HUD=fps'" -- game.exe)"
   if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" && -f "$CXBOTTLES/Steam/drive_c/windows/system32/d3d11.dll" ]]; then
     ok "gaming run.sh --crossover --bottle <name> selects the CrossOver bottle by name and forwards DXVK_HUD through --env"
   else
@@ -962,13 +961,29 @@ $(cat "$STUB_CX_LOG")"
   fi
   : > "$STUB_CX_LOG"
   out="$(CX_ENV="'MY_VAR=1'" CX_BOTTLE_PATH="$CXBOTTLES" cx_run --bottle Steam game.exe 2>&1)"; rc=$?
-  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'MY_VAR=1' $CX_ENV_TAIL" -- game.exe)"
+  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'MY_VAR=1'" -- game.exe)"
   if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then ok "gaming run.sh --crossover keeps a caller's CX_ENV"; else bad "gaming run.sh --crossover keeps a caller's CX_ENV (rc=$rc)" "$out
 $(cat "$STUB_CX_LOG")"; fi
   out="$(MACNV_CROSSOVER_WINE="$FX/no-crossover" "$GAMING_RUN" --prefix "$FP" --crossover game.exe 2>&1)"; rc=$?
   if [[ $rc -eq 1 && "$out" == *"CrossOver's wine not found"* ]]; then ok "gaming run.sh --crossover fails cleanly without CrossOver"; else bad "gaming run.sh --crossover fails cleanly without CrossOver (rc=$rc)" "$out"; fi
   out="$(cx_run --dry-run --bottle Steam game.exe 2>&1)"; rc=$?
-  if [[ $rc -eq 0 && "$out" == *"CX_BOTTLE=Steam"* && "$out" == *"MACNV_WINE_BIN=$CXB/wine"* && "$out" == *CX_ENV=* ]]; then ok "gaming run.sh --crossover --dry-run shows CX_BOTTLE, the CrossOver wine and CX_ENV"; else bad "gaming run.sh --crossover --dry-run shows CX_BOTTLE, the CrossOver wine and CX_ENV (rc=$rc)" "$out"; fi
+  if [[ $rc -eq 0 && "$out" == *"CX_BOTTLE=Steam"* && "$out" == *"MACNV_WINE_BIN=$CXB/wine"* && "$out" == *"SDL_VULKAN_LIBRARY=$FLIB"* ]]; then ok "gaming run.sh --crossover --dry-run shows CX_BOTTLE and the CrossOver wine"; else bad "gaming run.sh --crossover --dry-run shows CX_BOTTLE and the CrossOver wine (rc=$rc)" "$out"; fi
+
+  # CrossOver selected only through --wine (no --crossover) still gets the full --env payload,
+  # with the caller's CX_ENV last so its same-key settings override ours.
+  : > "$STUB_CX_LOG"
+  out="$(CX_LIBVULKAN="$CX_LIB_FAKE" MACNV_SOCKET=/tmp/parity.sock DXVK_HUD=fps CX_ENV="'CX_GRAPHICS_BACKEND=dxvk' 'MY_VAR=1'" CX_BOTTLE=Steam CX_BOTTLE_PATH="$CXBOTTLES" /bin/bash "$GAMING_RUN" --prefix "$FP" --wine "$CXB/wine" game.exe 2>&1)"; rc=$?
+  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'MACNV_SOCKET=/tmp/parity.sock' 'DXVK_HUD=fps' 'CX_GRAPHICS_BACKEND=dxvk' 'MY_VAR=1'" -- game.exe)"
+  if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then ok "gaming run.sh --wine <CrossOver> gets the full --env payload with the caller's CX_ENV last"; else bad "gaming run.sh --wine <CrossOver> gets the full --env payload with the caller's CX_ENV last (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"; fi
+  # `macnv app run gaming -- --dry-run game.exe` hands run.sh `run --dry-run game.exe` (the CLI
+  # consumes one leading --): the flag is run.sh's own. After a second -- it reaches Wine.
+  rm -f "$STUB_WINE_ARGS"
+  out="$(wine_run run --dry-run game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && ! -e "$STUB_WINE_ARGS" && "$out" == *"macnv-wine game.exe"* ]]; then ok "gaming run.sh run --dry-run (macnv app run gaming -- --dry-run) prints the command"; else bad "gaming run.sh run --dry-run (macnv app run gaming -- --dry-run) prints the command (rc=$rc)" "$out"; fi
+  out="$(wine_run run -- --dry-run game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(head -n 2 "$STUB_WINE_ARGS")" == "--dry-run
+game.exe" ]]; then ok "gaming run.sh passes arguments after -- to Wine unchanged"; else bad "gaming run.sh passes arguments after -- to Wine unchanged (rc=$rc)" "$out"; fi
 else
   skip "gaming installer, launcher and run.sh fixtures (zstd, shasum or curl missing)"
 fi

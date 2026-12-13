@@ -14,13 +14,18 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define PAGE_BYTES 4096u
@@ -154,6 +159,93 @@ static void *mock_tgpu_thread(void *arg)
 	}
 	close(m->fd);
 	return NULL;
+}
+
+/* Re-exec this binary as the private server. Record the actual child and socket
+ * before listen so even failed opens can be checked for leaked resources. */
+static int mock_server(const char *path)
+{
+	alarm(10);
+	const char *mode = getenv("MOCK_TGPU_MODE");
+	FILE *fp = fopen(getenv("MOCK_TGPU_RECORD"), "w");
+	assert(fp);
+	fprintf(fp, "%d %s\n", (int)getpid(), path);
+	assert(fclose(fp) == 0);
+	if (!strcmp(mode, "exit"))
+		return 17;
+
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	assert(strlen(path) < sizeof(addr.sun_path));
+	strcpy(addr.sun_path, path);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	assert(listen(fd, 1) == 0);
+	struct mock_tgpu mock = {.fd = accept(fd, NULL, NULL), .fail_map = !strcmp(mode, "fail")};
+	assert(mock.fd >= 0);
+	close(fd);
+	mock_tgpu_thread(&mock);
+	/* Disconnect alone must not leave a server running. */
+	for (;;)
+		pause();
+}
+
+static void test_private_server(const char *exe)
+{
+	char tmp[] = "/tmp/macnv-pci.XXXXXX";
+	char record[128], bin[PATH_MAX];
+	assert(mkdtemp(tmp));
+	snprintf(record, sizeof(record), "%s/child", tmp);
+	assert(setenv("TMPDIR", tmp, 1) == 0);
+	assert(setenv("MOCK_TGPU_RECORD", record, 1) == 0);
+	assert(setenv("MACNV_TINYGPU_APP", record, 1) == 0);
+	tinynv_pci_t pci = {0};
+	assert(macnv_pci_open_tinygpu_with_slabs(NULL, NULL, NULL, NULL, NULL, &pci) == -ENOENT);
+	assert(strstr(tinynv_last_error(), "executable"));
+
+	assert(realpath(exe, bin));
+	assert(setenv("MACNV_TINYGPU_APP", bin, 1) == 0);
+	/* A missing explicit socket must never cause a spawn. */
+	assert(setenv("MOCK_TGPU_MODE", "exit", 1) == 0);
+	assert(macnv_pci_open_tinygpu(record, NULL, NULL, &pci) == -ENOENT);
+	assert(access(record, F_OK) == -1 && errno == ENOENT);
+
+	const char *modes[] = {"exit", "fail", "serve"};
+	const int expected[] = {-ECHILD, -EIO, 0};
+	struct macnv_slab_pool_config cfg = {.initial_slabs = 1, .slab_size_bytes = 256u * 1024u};
+	for (int i = 0; i < 3; i++) {
+		assert(setenv("MOCK_TGPU_MODE", modes[i], 1) == 0);
+		struct macnv_tinygpu_selected sel;
+		int rc = macnv_pci_open_tinygpu_with_slabs(NULL, "auto", NULL, &cfg, &sel, &pci);
+		assert(rc == expected[i]);
+		if (rc == -ECHILD)
+			assert(strstr(tinynv_last_error(), "17"));
+
+		FILE *fp = fopen(record, "r");
+		int pid;
+		char path[128];
+		assert(fp && fscanf(fp, "%d %127s", &pid, path) == 2 && pid > 0);
+		fclose(fp);
+		assert(unlink(record) == 0);
+		assert(!strncmp(path, tmp, strlen(tmp)) && path[strlen(tmp)] == '/');
+		char *slash = strrchr(path, '/');
+		assert(slash && !strcmp(slash, "/s"));
+		if (!rc) {
+			struct stat st;
+			assert(sel.vendor_id == 0x10de && macnv_pci_get_client_slab_pool(&pci));
+			assert(lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
+			*slash = '\0';
+			assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+			assert((st.st_mode & 0777) == 0700 && st.st_uid == geteuid());
+			*slash = '/';
+			assert(waitpid(pid, NULL, WNOHANG) == 0);
+			pci.close(&pci);
+		}
+		assert(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+		assert(access(path, F_OK) == -1 && errno == ENOENT);
+		*slash = '\0';
+		assert(access(path, F_OK) == -1 && errno == ENOENT);
+	}
+	assert(rmdir(tmp) == 0);
 }
 
 static void test_pci_slab_pooling(void)
@@ -302,11 +394,16 @@ static void test_tinynv_host_dma_and_power_validation(void)
 	tinynv_shutdown();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "server"))
+		return mock_server(argv[2]);
+	unsetenv("TINYNV_SOCKET");
+	unsetenv("TINYNV_PCI");
 	test_pci_slab_pooling();
 	test_pci_slab_pool_error();
 	test_tinynv_host_dma_and_power_validation();
+	test_private_server(argv[0]);
 	printf("test_macnv_pci_slab: PASS\n");
 	return 0;
 }

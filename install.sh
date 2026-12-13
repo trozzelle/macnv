@@ -21,6 +21,8 @@ NO_DEPS=0
 WITH_FIRMWARE=1
 DRY_RUN=0
 STAGE_EXISTING=0
+WITH_NVK=1
+UNIVERSAL=0
 REGISTER=1
 
 TINYGPU_PINNED_COMMIT="c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
@@ -48,7 +50,8 @@ Usage: $0 [options]
 Builds macnv from source and stages a relocatable SDK prefix. The default
 install is the core daemon (macnvd), the CUDA Driver API (libcuda), CUDA
 Runtime (libcudart), cuBLAS (libcublas), the Metal fabric (libmacnv_metal),
-macnv-nvcc, and the macnv CLI.
+macnv-nvcc, and the macnv CLI. The NVK Vulkan driver is built too (needs Rust,
+Meson, Ninja; see scripts/build-nvk.sh) unless --no-nvk or --stage-existing is given.
 
 Options:
   --prefix PATH     Installation prefix (default: \$MACNV_HOME or ~/.local/macnv)
@@ -56,6 +59,9 @@ Options:
   --no-symlink      Do not create <bin-dir>/macnv
   --no-firmware     Skip fetching NVIDIA GSP firmware (run scripts/fetch-firmware.sh later)
   --no-deps         Skip automatic prerequisite installation (CLT, TinyGPU.app, GSP firmware)
+  --no-nvk          Do not build the NVK Vulkan driver (default: built unless --stage-existing)
+  --universal       Build and require arm64 + x86_64 NVK and client libraries (Rosetta 2 clients);
+                    needs: rustup target add x86_64-apple-darwin
   --stage-existing  Stage already-built artifacts from build/ without rebuilding
   --no-register     Skip post-install 'macnv sdk register' (~/.config/macnv/sdk.json)
   --dry-run         Print planned installation actions without modifying the system
@@ -82,6 +88,8 @@ while [[ $# -gt 0 ]]; do
     --no-symlink)     NO_SYMLINK=1; shift ;;
     --no-firmware)    WITH_FIRMWARE=0; shift ;;
     --no-deps)        NO_DEPS=1; shift ;;
+    --no-nvk)         WITH_NVK=0; shift ;;
+    --universal)      UNIVERSAL=1; shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
     --no-register)    REGISTER=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
@@ -90,6 +98,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+(( UNIVERSAL && ! WITH_NVK )) && die "--universal conflicts with --no-nvk"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 if [[ "$HOST_OS" != "Darwin" || "$HOST_ARCH" != "arm64" ]]; then
@@ -103,6 +112,13 @@ INSTALL_PREFIX_ARGS=(--prefix "$PREFIX" --bin-dir "$BIN_DIR")
 (( NO_SYMLINK ))     && INSTALL_PREFIX_ARGS+=(--no-symlink)
 (( NO_DEPS ))        && INSTALL_PREFIX_ARGS+=(--no-deps)
 (( STAGE_EXISTING )) && INSTALL_PREFIX_ARGS+=(--stage-existing)
+if (( UNIVERSAL )); then
+  INSTALL_PREFIX_ARGS+=(--universal)
+elif (( ! WITH_NVK )); then
+  INSTALL_PREFIX_ARGS+=(--no-nvk)
+elif (( ! STAGE_EXISTING )); then
+  INSTALL_PREFIX_ARGS+=(--with-nvk)
+fi
 
 # ---------------------------------------------------------------------------
 # Dry-run summary
@@ -121,6 +137,15 @@ if (( DRY_RUN )); then
     echo "  Discovery:  ~/.config/macnv/sdk.json (macnv sdk register)"
   else
     echo "  Discovery:  skipped (--no-register)"
+  fi
+  if (( ! WITH_NVK )); then
+    echo "  NVK:        skipped (--no-nvk)"
+  elif (( UNIVERSAL )); then
+    echo "  NVK:        Vulkan driver, universal arm64 + x86_64 (scripts/build-nvk.sh --universal)"
+  elif (( STAGE_EXISTING )); then
+    echo "  NVK:        staged from build/nvk if present (--stage-existing never builds)"
+  else
+    echo "  NVK:        Vulkan driver (scripts/build-nvk.sh)"
   fi
   echo "  Core stack: macnv CLI, macnvd, macnv-probe, macnv-stat, macnv-nvcc, libmacnv_wire, libcuda, libcudart, libcublas, libmacnv_metal"
   if (( NO_DEPS )); then
@@ -218,6 +243,14 @@ install_tinygpu_app() {
   fi
   cleanup_tinygpu_tmp
 }
+
+# Fail before installing prerequisites when the NVK build toolchain is missing.
+if (( WITH_NVK && ! STAGE_EXISTING )); then
+  for _tool in rustc cargo bindgen cbindgen meson ninja pkg-config glslangValidator; do
+    command -v "$_tool" >/dev/null 2>&1 ||
+      die "missing '$_tool' required to build NVK (install it, or pass --no-nvk to skip the Vulkan driver)"
+  done
+fi
 
 if (( NO_DEPS == 0 )); then
   # 1. Xcode Command Line Tools.

@@ -660,8 +660,20 @@ void test_app_list_and_lifecycle()
 	write_file(p.root + "/apps/gaming/bin/macnv-wine", "#!/bin/sh\n", 0755);
 	CHECK(is_app_installed(p, "gaming"), "macnv-wine is the gaming sentinel");
 	CHECK(run_child({"run", "gaming", "--", "game.exe"}) == 4, "gaming run.sh runs");
-	CHECK(read_file(args_file) == gaming_args("run.sh", {"run", "--", "game.exe"}),
-	      "gaming run args: %s", read_file(args_file).c_str());
+	CHECK(read_file(args_file) == gaming_args("run.sh", {"run", "game.exe"}),
+	      "gaming run consumes one leading --: %s", read_file(args_file).c_str());
+	CHECK(run_child({"run", "gaming", "--", "--bottle", "foo", "game.exe"}) == 4 &&
+	              read_file(args_file) ==
+	                      gaming_args("run.sh", {"run", "--bottle", "foo", "game.exe"}),
+	      "gaming run forwards options after the separator: %s", read_file(args_file).c_str());
+	CHECK(run_child({"run", "gaming", "--", "--", "--literal-game-arg"}) == 4 &&
+	              read_file(args_file) ==
+	                      gaming_args("run.sh", {"run", "--", "--literal-game-arg"}),
+	      "gaming run keeps a second --: %s", read_file(args_file).c_str());
+	CHECK(run_child({"run", "gaming", "game.exe", "--", "-x"}) == 4 &&
+	              read_file(args_file) ==
+	                      gaming_args("run.sh", {"run", "game.exe", "--", "-x"}),
+	      "only a leading -- is consumed: %s", read_file(args_file).c_str());
 
 	/* `macnv gaming <install|bottle|run>` is the same recipe through a shortcut. */
 	CHECK(cmd_gaming(p, {}) == 2, "gaming without a command");
@@ -1565,6 +1577,10 @@ void test_service_plist_and_flags()
 	}
 	CHECK(is_plist_safe_text("caf\xc3\xa9\ttab") && !is_plist_safe_text("nul\x01"),
 	      "is_plist_safe_text");
+	/* XML 1.0 noncharacters U+FFFE and U+FFFF are valid UTF-8 but not valid XML. */
+	CHECK(!is_plist_safe_text("a\xef\xbf\xbe") && !is_plist_safe_text("\xef\xbf\xbf") &&
+	              is_plist_safe_text("\xef\xbf\xbd"),
+	      "is_plist_safe_text rejects U+FFFE and U+FFFF only");
 
 	/*
 	 * The renderers validate every value they embed (inherited environment, install and log
@@ -1575,6 +1591,58 @@ void test_service_plist_and_flags()
 		return rc == -EINVAL && out.empty() && contains(err, source) &&
 		       contains(err, "plist");
 	};
+	{
+		std::string out;
+		ServiceInstallConfig fffe = cfg;
+		fffe.device_spec = "pci:\xef\xbf\xbe";
+		CHECK(rejects(render_macnvd_plist(p, fffe, "/logs", out, err), out, "--device"),
+		      "U+FFFE in macnvd plist: %s", err.c_str());
+		ServiceInstallConfig ffff = cfg;
+		ffff.model_path = "/m\xef\xbf\xbf.gguf";
+		CHECK(rejects(render_llama_server_plist(p, ffff, "/logs", out, err), out,
+		              "--model"),
+		      "U+FFFF in llama-server plist: %s", err.c_str());
+		ServiceInstallConfig extra = cfg;
+		extra.extra_server_args = {"\xef\xbf\xbe"};
+		CHECK(rejects(render_llama_server_plist(p, extra, "/logs", out, err), out,
+		              "llama-server argument"),
+		      "U+FFFE in a server argument: %s", err.c_str());
+		ServiceInstallConfig parsed;
+		CHECK(parse_service_install_args({"--device", "pci:\xef\xbf\xbf"}, parsed, err) ==
+		                      -EINVAL &&
+		              contains(err, "plist"),
+		      "U+FFFF rejected at parse time: %s", err.c_str());
+	}
+	{
+		/* An overlong socket path cannot fit sockaddr_un and never reaches launchd. */
+		const std::string longsock = "/tmp/" + std::string(200u, 's') + ".sock";
+		ServiceInstallConfig long_cfg;
+		CHECK(parse_service_install_args({"--socket", longsock}, long_cfg, err) ==
+		                      -EINVAL &&
+		              contains(err, "too long"),
+		      "overlong --socket rejected by the parser: %s", err.c_str());
+		ServiceInstallConfig direct = cfg;
+		direct.socket_path = longsock;
+		std::string out;
+		CHECK(render_macnvd_plist(p, direct, "/logs", out, err) == -EINVAL &&
+		              contains(err, "too long") && out.empty(),
+		      "overlong socket rejected by render_macnvd_plist: %s", err.c_str());
+	}
+	{
+		/* MACNV_TINYGPU_APP reaches the LaunchAgent environment (and is checked like the rest). */
+		ScopedEnv app("MACNV_TINYGPU_APP", "/Applications/Tiny GPU.app");
+		std::string out;
+		CHECK(render_macnvd_plist(p, cfg, "/logs", out, err) == 0 &&
+		              contains(out, "<key>MACNV_TINYGPU_APP</key>") &&
+		              contains(out, "<string>/Applications/Tiny GPU.app</string>"),
+		      "MACNV_TINYGPU_APP forwarded: %s", err.c_str());
+		out.clear();
+		ScopedEnv bad_app("MACNV_TINYGPU_APP", "/Applications/\xef\xbf\xbe.app");
+		CHECK(rejects(render_macnvd_plist(p, cfg, "/logs", out, err), out,
+		              "MACNV_TINYGPU_APP"),
+		      "unsafe MACNV_TINYGPU_APP rejected: %s", err.c_str());
+	}
+
 	{
 		ScopedEnv fw("MACNV_FW_DIR", "/fw\x01"
 		                             "dir");

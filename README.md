@@ -81,7 +81,7 @@ It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`
 ./install.sh --dry-run  # preview prerequisites and steps
 ```
 
-Options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--stage-existing`, `--no-register`. The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, stages a prefix whose Mach-O load paths are checked with `otool -L`, and registers `~/.config/macnv/sdk.json`.
+Options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--stage-existing`, `--no-register`, `--with-nvk`, `--no-nvk`, `--universal`. The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, stages a prefix whose Mach-O load paths are checked with `otool -L`, and registers `~/.config/macnv/sdk.json`.
 
 ### Uninstall
 

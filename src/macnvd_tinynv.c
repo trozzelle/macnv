@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,25 +96,6 @@ static int host_errno_to_lx(int rc)
 /* Lifecycle                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static void default_tinygpu_sock(char *buf, size_t sz)
-{
-	const char *env = getenv("TINYNV_SOCKET");
-	const char *tmp;
-
-	if (env && env[0]) {
-		snprintf(buf, sz, "%s", env);
-		return;
-	}
-	tmp = getenv("TMPDIR");
-	if (tmp && tmp[0]) {
-		size_t n = strlen(tmp);
-
-		snprintf(buf, sz, tmp[n - 1u] == '/' ? "%stinygpu.sock" : "%s/tinygpu.sock", tmp);
-		return;
-	}
-	snprintf(buf, sz, "/tmp/tinygpu.sock");
-}
-
 static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
                     struct macnv_cuda_info_resp *info_out, char *chip_name_out, size_t chip_sz)
 {
@@ -121,7 +103,6 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	tinynv_device_props_t props;
 	tinynv_status_t st;
 	tinynv_pci_t pci;
-	char sock[PATH_MAX];
 	const char *sock_path;
 	size_t n;
 	int rc;
@@ -145,10 +126,8 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 
 	if (cfg && cfg->tinygpu_sock && cfg->tinygpu_sock[0])
 		sock_path = cfg->tinygpu_sock;
-	else {
-		default_tinygpu_sock(sock, sizeof(sock));
-		sock_path = sock;
-	}
+	else
+		sock_path = getenv("TINYNV_SOCKET");
 	/* Daemon-private libtinynv DMA (GSP queues, boot memory, sensors, copy staging). */
 	struct macnv_slab_pool_config icfg;
 	memset(&icfg, 0, sizeof(icfg));
@@ -174,7 +153,8 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &icfg,
 	                                       &ccfg, &sel, &pci);
 	if (rc != 0) {
-		fprintf(stderr, "[macnvd] TinyGPU open failed on %s: %s\n", sock_path,
+		fprintf(stderr, "[macnvd] TinyGPU open failed on %s: %s\n",
+		        sock_path && sock_path[0] ? sock_path : "private server",
 		        tinynv_last_error());
 		return host_errno_to_lx(rc);
 	}
@@ -194,8 +174,23 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	(void)setenv("TINYNV_GRAPH_RESIDENT", "1", 0);
 
 	st = tinynv_device_get(&g_tnv.dev, 0);
-	if (st == TINYNV_OK)
-		st = tinynv_device_props(g_tnv.dev, &props); /* boots the GPU */
+	if (st == TINYNV_OK) {
+		/* The first props call boots the GPU and libtinynv installs its own
+		 * teardown handlers. Queue stops until the daemon's self-pipe handlers
+		 * are restored; never tear down the GPU from inside a boot operation. */
+		sigset_t stops, previous;
+		struct sigaction on_int, on_term;
+		sigemptyset(&stops);
+		sigaddset(&stops, SIGINT);
+		sigaddset(&stops, SIGTERM);
+		sigaction(SIGINT, NULL, &on_int);
+		sigaction(SIGTERM, NULL, &on_term);
+		sigprocmask(SIG_BLOCK, &stops, &previous);
+		st = tinynv_device_props(g_tnv.dev, &props);
+		sigaction(SIGINT, &on_int, NULL);
+		sigaction(SIGTERM, &on_term, NULL);
+		sigprocmask(SIG_SETMASK, &previous, NULL);
+	}
 	if (st != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] GPU bring-up failed: %s\n", tinynv_last_error());
 		tinynv_shutdown();

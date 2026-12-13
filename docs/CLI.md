@@ -105,7 +105,7 @@ When `macnvd` is unreachable, `macnv status` reports the LaunchAgent state, whet
 | `--socket PATH` | Unix socket path (default `$MACNV_SOCKET`, else `/tmp/macnvd.sock`) |
 | `--device SEL` | `auto`, `index:N`, or `pci:10de:XXXX` (default `$MACNV_DEVICE`, else `auto`) |
 | `--firmware-dir DIR` | External GSP firmware root (default `$MACNV_FW_DIR`, else the user data directory, else relative to the executable) |
-| `--tinygpu-socket PATH` | `TinyGPU.app` server socket (default `$TINYNV_SOCKET`, else `$TMPDIR/tinygpu.sock`, else `/tmp/tinygpu.sock`) |
+| `--tinygpu-socket PATH` | Attach to an existing `TinyGPU.app` server socket instead of spawning a private server (also `TINYNV_SOCKET`) |
 | `--lock-path PATH` | Single-GPU lockfile (default `$MACNV_LOCK_PATH`, else `~/.cache/macnv/macnvd.lock`) |
 | `--gaming` | Gaming DART preset (also `MACNV_GAMING=1`): `4` initial and `12` maximum slabs of `128` MiB each. Explicit slab flags override the preset in any order |
 | `--slabs N` | Pinned-memory slabs mapped at startup (default `2`, max `24`) |
@@ -265,9 +265,9 @@ When NVK is installed, `macnv setup` and `macnv sdk register` publish `libraries
 | `MACNV_FW_DIR` | user firmware dir, else prefix firmware dir | GSP firmware root |
 | `MACNV_POWER_CONFIG` | `~/.config/macnv/power.json` | Persisted power settings |
 | `MACNV_GPU_STATE_DIR` | `$XDG_STATE_HOME/macnv/gpu`, else `~/.local/state/macnv/gpu` | `macnv gpu` lease state |
-| `MACNV_TINYGPU_APP` | `/Applications/TinyGPU.app` | `TinyGPU.app` location |
+| `MACNV_TINYGPU_APP` | `/Applications/TinyGPU.app` | `TinyGPU.app` bundle or executable used by `setup`, `doctor`, `macnvd`, and LaunchAgent services |
 | `MACNV_FW_CACHE_DIR` | unset | Local directory of already-downloaded GSP firmware files for `runtime install firmware-all` |
-| `TINYNV_SOCKET` | `$TMPDIR/tinygpu.sock` | `TinyGPU.app` server socket used by `macnvd` |
+| `TINYNV_SOCKET` | unset (auto-spawn) | Attach-only `TinyGPU.app` server socket for `macnvd` and `macnv-probe` |
 | `MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB` | `<prefix>/lib/...` | Library overrides for SDK discovery |
 | `MACNV_KERNEL_DIR` | `<prefix>/share/macnv/kernels` | Prebuilt `copy2d`/`gemm` device kernels |
 | `MACNV_CUDA_ARCH` | live target | Default `macnv-nvcc` SM architecture |

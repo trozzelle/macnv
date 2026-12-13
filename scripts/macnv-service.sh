@@ -27,6 +27,10 @@ SLABS="2"
 MAX_SLABS="8"
 MAX_SLABS_PER_CLIENT=""
 SLAB_MIB="64"
+SLABS_SET=0
+MAX_SLABS_SET=0
+SLAB_MIB_SET=0
+GAMING=0
 DEVICE="${MACNV_DEVICE:-}"
 FIRMWARE_DIR=""
 POWER_LIMIT=""
@@ -50,6 +54,7 @@ Commands:
 Install/render options:
   --macnvd PATH                 macnvd binary (default: installed prefix, then build/macnvd)
   --socket PATH                 macnvd Unix socket (default: $SOCK)
+  --gaming                      Use the macnvd gaming DART preset (4..12 x 128 MiB; explicit slab flags override it)
   --slabs N                     Pinned-memory DART slabs mapped at startup (default: $SLABS)
   --max-slabs M                 Slab growth ceiling (default: $MAX_SLABS)
   --max-slabs-per-client N      Slabs one client process may hold (default: macnvd's max(1, M / 2))
@@ -62,6 +67,7 @@ Install/render options:
 Environment:
   MACNV_HOME                Installed prefix (default: ~/.local/macnv)
   MACNV_LAUNCH_AGENTS_DIR   LaunchAgents directory (default: ~/Library/LaunchAgents)
+  MACNV_TINYGPU_APP         Forwarded to macnvd when set
   MACNV_FW_DIR              Forwarded to macnvd when set
   MACNV_POWER_CONFIG        Forwarded to macnvd when set
   MACNV_LOCK_PATH           Forwarded to macnvd when set
@@ -83,13 +89,20 @@ xml_escape() {
   printf '%s' "$s"
 }
 
-# require_xml_text <what> <value>: XML 1.0 cannot carry C0 controls other than TAB, LF, CR (nor
-# DEL), so refuse such values instead of writing a plist launchd cannot parse.
+# require_xml_text <what> <value>: XML 1.0 cannot carry C0 controls other than TAB, LF, CR,
+# U+FFFE, or U+FFFF (and macnv also rejects DEL), so refuse such values before writing a plist.
 require_xml_text() {
   local stripped
   stripped="$(printf '%sx' "$2" | LC_ALL=C tr -d '\001-\010\013\014\016-\037\177')"
   stripped="${stripped%x}"
   [[ "$stripped" == "$2" ]] || die "$1 contains control characters that a LaunchAgent plist cannot hold"
+  local nonchar_fffe=$'\357\277\276'
+  local nonchar_ffff=$'\357\277\277'
+  case "$2" in
+    *"$nonchar_fffe"*|*"$nonchar_ffff"*)
+      die "$1 contains XML 1.0 forbidden non-characters (U+FFFE/U+FFFF)"
+      ;;
+  esac
 }
 
 resolve_macnvd() {
@@ -108,7 +121,22 @@ resolve_macnvd() {
 # Render the plist template to stdout.
 render_plist() {
   [[ -f "$TEMPLATE" ]] || die "missing template: $TEMPLATE"
-  local args=("$MACNVD" --socket "$SOCK" --slabs "$SLABS" --max-slabs "$MAX_SLABS" --slab-mib "$SLAB_MIB")
+  local sock_len
+  sock_len="$(LC_ALL=C printf '%s' "$SOCK" | wc -c)"
+  (( sock_len > 0 && sock_len < 104 )) || die "--socket path must be 1..103 bytes (got $sock_len)"
+  local eff_slabs="$SLABS" eff_max="$MAX_SLABS"
+  if (( GAMING != 0 )); then
+    (( SLABS_SET != 0 )) || eff_slabs=4
+    (( MAX_SLABS_SET != 0 )) || eff_max=12
+  fi
+  [[ "$eff_slabs" =~ ^[0-9]+$ && "$eff_max" =~ ^[0-9]+$ ]] || die "--slabs and --max-slabs must be integers"
+  (( 10#$eff_max >= 10#$eff_slabs )) || die "--max-slabs must be >= --slabs (the --gaming preset is 4..12)"
+  local args=("$MACNVD" --socket "$SOCK")
+  # --gaming comes first so explicit slab flags override the gaming preset.
+  (( GAMING == 0 )) || args+=(--gaming)
+  (( GAMING != 0 && SLABS_SET == 0 )) || args+=(--slabs "$SLABS")
+  (( GAMING != 0 && MAX_SLABS_SET == 0 )) || args+=(--max-slabs "$MAX_SLABS")
+  (( GAMING != 0 && SLAB_MIB_SET == 0 )) || args+=(--slab-mib "$SLAB_MIB")
   [[ -z "$MAX_SLABS_PER_CLIENT" ]] || args+=(--max-slabs-per-client "$MAX_SLABS_PER_CLIENT")
   [[ -z "$DEVICE" ]] || args+=(--device "$DEVICE")
   [[ -z "$FIRMWARE_DIR" ]] || args+=(--firmware-dir "$FIRMWARE_DIR")
@@ -128,7 +156,7 @@ render_plist() {
   environment+="$(printf '\t\t<key>MACNV_HOME</key>\n\t\t<string>%s</string>' "$(xml_escape "$PREFIX")")"$'\n'
   environment+="$(printf '\t\t<key>MACNV_SOCKET</key>\n\t\t<string>%s</string>' "$(xml_escape "$SOCK")")"$'\n'
   local var
-  for var in MACNV_FW_DIR MACNV_POWER_CONFIG MACNV_LOCK_PATH TINYNV_SOCKET; do
+  for var in MACNV_TINYGPU_APP MACNV_FW_DIR MACNV_POWER_CONFIG MACNV_LOCK_PATH TINYNV_SOCKET; do
     if [[ -n "${!var:-}" ]]; then
       require_xml_text "$var" "${!var}"
       environment+="$(printf '\t\t<key>%s</key>\n\t\t<string>%s</string>' "$var" "$(xml_escape "${!var}")")"$'\n'
@@ -184,13 +212,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --macnvd)               require_arg "$1" $#; MACNVD="$2"; shift 2 ;;
     --socket)               require_arg "$1" $#; SOCK="$2"; shift 2 ;;
-    --slabs)                require_arg "$1" $#; SLABS="$2"; shift 2 ;;
-    --max-slabs)            require_arg "$1" $#; MAX_SLABS="$2"; shift 2 ;;
+    --slabs)                require_arg "$1" $#; SLABS="$2"; SLABS_SET=1; shift 2 ;;
+    --max-slabs)            require_arg "$1" $#; MAX_SLABS="$2"; MAX_SLABS_SET=1; shift 2 ;;
     --max-slabs-per-client) require_arg "$1" $#; MAX_SLABS_PER_CLIENT="$2"; shift 2 ;;
-    --slab-mib)             require_arg "$1" $#; SLAB_MIB="$2"; shift 2 ;;
+    --slab-mib)             require_arg "$1" $#; SLAB_MIB="$2"; SLAB_MIB_SET=1; shift 2 ;;
     --device)               require_arg "$1" $#; DEVICE="$2"; shift 2 ;;
     --firmware-dir)         require_arg "$1" $#; FIRMWARE_DIR="$2"; shift 2 ;;
     --power-limit)          require_arg "$1" $#; POWER_LIMIT="$2"; shift 2 ;;
+    --gaming)               GAMING=1; shift ;;
     --no-power-control)     NO_POWER_CONTROL=1; shift ;;
     -h|--help)              usage; exit 0 ;;
     *)                      die "unknown option: $1" ;;

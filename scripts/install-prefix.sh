@@ -24,6 +24,9 @@ BIN_DIR="$HOME/.local/bin"
 CREATE_SYMLINK=1
 STAGE_EXISTING=0
 REQUIRE_NVK=0
+BUILD_NVK=0
+NO_NVK=0
+UNIVERSAL=0
 REQUIRE_UNIVERSAL=0
 REGISTER=0
 DIST_DIR=""
@@ -45,6 +48,11 @@ Options:
   --no-symlink        Do not create <bin-dir>/macnv
   --no-deps           Accepted for installer compatibility (this script installs no dependencies)
   --stage-existing    Stage already-built artifacts from build/ without rebuilding
+  --with-nvk          Also build the Vulkan driver (scripts/build-nvk.sh) before staging; ignored with
+                      --stage-existing, which never builds
+  --no-nvk            Do not build the Vulkan driver (a previously built one is still staged)
+  --universal         Build the Vulkan driver and client dylibs as arm64 + x86_64 (build-nvk.sh --universal);
+                      implies --with-nvk and --require-universal
   --require-nvk       Require the Vulkan driver and ICD produced by make nvk
   --require-universal Require arm64 + x86_64 slices in libvulkan_nouveau and the macnv_wire/metal/wsi_metal
                       client dylibs (implies --require-nvk; build with make nvk-universal)
@@ -80,6 +88,9 @@ while [[ $# -gt 0 ]]; do
     --no-symlink) CREATE_SYMLINK=0; shift ;;
     --no-deps) shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
+    --with-nvk) BUILD_NVK=1; shift ;;
+    --no-nvk) NO_NVK=1; shift ;;
+    --universal) UNIVERSAL=1; BUILD_NVK=1; REQUIRE_UNIVERSAL=1; REQUIRE_NVK=1; shift ;;
     --require-nvk) REQUIRE_NVK=1; shift ;;
     --require-universal) REQUIRE_UNIVERSAL=1; REQUIRE_NVK=1; shift ;;
     --version)
@@ -108,6 +119,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ((NO_NVK && (BUILD_NVK || REQUIRE_NVK))); then
+  die "--no-nvk conflicts with --with-nvk, --universal, --require-nvk, and --require-universal"
+fi
 VERSION="${VERSION#v}"
 [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || die "invalid version '$VERSION' (allowed characters: 0-9A-Za-z._+-)"
 [[ -n "$PREFIX" ]] || die "empty prefix"
@@ -154,6 +168,14 @@ if ((STAGE_EXISTING == 0)); then
   step "Building macnv ${VERSION}"
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
   make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" all macnv
+  if ((BUILD_NVK)); then
+    step "Building the NVK Vulkan driver"
+    if ((UNIVERSAL)); then
+      bash "$ROOT/scripts/build-nvk.sh" --universal
+    else
+      bash "$ROOT/scripts/build-nvk.sh"
+    fi
+  fi
   if ((REQUIRE_UNIVERSAL)) || { [[ -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
     make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" \
       libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64

@@ -498,8 +498,32 @@ if (( is_crossover )); then
   cx_graphics_backend="${CX_GRAPHICS_BACKEND:-wined3d}"
   export CX_GRAPHICS_BACKEND="$cx_graphics_backend"
   [[ -z "$cx_libvulkan" ]] || export CX_LIBVULKAN="$cx_libvulkan"
-  cx_env_str="$(cx_env_quote "CX_GRAPHICS_BACKEND=$cx_graphics_backend")"
-  [[ -z "$cx_libvulkan" ]] || cx_env_str="$cx_env_str $(cx_env_quote "CX_LIBVULKAN=$cx_libvulkan")"
+  # CrossOver's wine does not pass its environment on to the game, so the settings the
+  # Vulkan driver needs travel through --env as well.
+  cx_sdl_library="${SDL_VULKAN_LIBRARY:-}"
+  if [[ -z "$cx_sdl_library" && -f "$LIB_ROOT/libvulkan.1.dylib" ]]; then
+    cx_sdl_library="$LIB_ROOT/libvulkan.1.dylib"
+  fi
+  cx_icd="${MACNV_VULKAN_ICD:-${VK_DRIVER_FILES:-}}"
+  if [[ -z "$cx_icd" ]]; then
+    for cx_icd_name in macnv_nouveau_icd.json nouveau_icd.json; do
+      if [[ -f "$APP_ROOT/../../share/vulkan/icd.d/$cx_icd_name" ]]; then
+        cx_icd="$(cd "$APP_ROOT/../../share/vulkan/icd.d" && pwd)/$cx_icd_name"
+        break
+      fi
+    done
+  fi
+  cx_settings=("CX_GRAPHICS_BACKEND=$cx_graphics_backend")
+  [[ -z "$cx_libvulkan" ]] || cx_settings+=("CX_LIBVULKAN=$cx_libvulkan")
+  [[ -z "$cx_sdl_library" ]] || cx_settings+=("SDL_VULKAN_LIBRARY=$cx_sdl_library")
+  [[ -z "$cx_icd" ]] || cx_settings+=("VK_DRIVER_FILES=$cx_icd" "VK_ICD_FILENAMES=$cx_icd")
+  [[ -z "${MACNV_SOCKET:-}" ]] || cx_settings+=("MACNV_SOCKET=$MACNV_SOCKET")
+  [[ -z "${DXVK_HUD:-}" ]] || cx_settings+=("DXVK_HUD=$DXVK_HUD")
+  cx_env_str=""
+  for cx_setting in "${cx_settings[@]}"; do
+    cx_env_str="${cx_env_str:+$cx_env_str }$(cx_env_quote "$cx_setting")"
+  done
+  # The caller's CX_ENV goes last so its same-key settings win.
   cx_env_str="$cx_env_str${CX_ENV:+ $CX_ENV}"
   cx_args=()
   [[ -z "$cx_bottle" ]] || cx_args+=(--bottle "$cx_bottle")

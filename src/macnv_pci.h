@@ -11,6 +11,8 @@
 #include "tinygpu_select.h"
 #include "tinynv_pci.h"
 
+#include <stdbool.h>
+
 struct macnv_slab_pool;
 struct macnv_slab_pool_config;
 
@@ -19,9 +21,10 @@ extern "C" {
 #endif
 
 /*
- * Connect to the TinyGPU server at sock_path, select an NVIDIA GPU per
- * device_spec (see macnv_parse_device_selector; NULL means auto), and fill
- * *pci_out. selected_out may be NULL.
+ * Attach to the TinyGPU server at sock_path. NULL or empty starts a private
+ * server (MACNV_TINYGPU_APP names a bundle or executable) owned by the PCI
+ * backend until close. Select an NVIDIA GPU per device_spec (NULL means auto)
+ * and fill *pci_out. selected_out may be NULL.
  *
  * Returns 0 or a negative errno (-EINVAL for a bad device_spec, -ENODEV when no
  * matching GPU is attached, -EIO on transport failure). Failures also record a
@@ -63,6 +66,12 @@ int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
                                          const struct macnv_slab_pool_config *client_cfg,
                                          struct macnv_tinygpu_selected *selected_out,
                                          tinynv_pci_t *pci_out);
+
+/* Install before opening the GPU. Only one-shot tools also use this for SIGINT/SIGTERM. */
+void macnv_pci_install_crash_handlers(bool include_stop);
+
+/* Fatal signal handlers only: stop the private server without waiting or freeing memory. */
+void macnv_pci_crash_cleanup_async_safe(void);
 
 /* Pools owned by an open TinyGPU backend (NULL when not created or not a TinyGPU backend). */
 struct macnv_slab_pool *macnv_pci_get_internal_slab_pool(const tinynv_pci_t *pci);

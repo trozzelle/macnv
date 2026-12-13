@@ -287,7 +287,9 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 1;
 	}
 	pass.push_back(sub);
-	pass.insert(pass.end(), args.begin() + 2, args.end());
+	/* Consume one leading "--" separator; a second one belongs to the recipe. */
+	const auto first = args.begin() + 2 + (args.size() > 2u && args[2] == "--" ? 1 : 0);
+	pass.insert(pass.end(), first, args.end());
 	return exec_recipe_script(recipe_dir + "/run.sh", pass);
 }
 

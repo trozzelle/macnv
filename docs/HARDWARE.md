@@ -88,7 +88,7 @@ macnv uses the unmodified, Apple-signed, notarized `TinyGPU.app` PCIDriverKit ex
 
 Install it with `macnv setup` (guided) or `macnv runtime install tinygpu` (pinned download, SHA-256 check, `codesign --verify --deep --strict`, `TeamIdentifier` check, install to `/Applications/TinyGPU.app` or `$MACNV_TINYGPU_APP`). Approve it under System Settings > General > Login Items & Extensions > Driver Extensions > TinyGPU if macOS asks, then run `macnv doctor`.
 
-Other processes cannot open the IOService directly, because the entitlement belongs to `TinyGPU.app`'s own bundle. `macnvd` connects instead to the `TinyGPU.app` server socket (`--tinygpu-socket`, else `$TINYNV_SOCKET`, else `$TMPDIR/tinygpu.sock`, else `/tmp/tinygpu.sock`) and speaks its protocol: probe, BAR mapping, system-memory mapping by file descriptor, config read and write, reset, and MMIO. Every request after selection is addressed to the selected device, so multi-device servers are driven correctly.
+Other processes cannot open the IOService directly, because the entitlement belongs to `TinyGPU.app`'s own bundle. By default `macnvd` and `macnv-probe` spawn a private `TinyGPU server` child (from `$MACNV_TINYGPU_APP`, else `/Applications/TinyGPU.app`) in a `0700` temporary directory, connect to its Unix socket, and terminate that child cleanly on shutdown; setting `--tinygpu-socket` or `TINYNV_SOCKET` attaches to an externally managed server instead. Over that socket `macnvd` speaks the TinyGPU protocol: probe, BAR mapping, system-memory mapping by file descriptor, config read and write, reset, and MMIO. Every request after selection is addressed to the selected device, so multi-device servers are driven correctly.
 
 ## 5. Operational safety
 
