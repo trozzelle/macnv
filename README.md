@@ -134,11 +134,13 @@ Recipes build third-party applications against the installed SDK only. They are 
 | --- | --- | --- |
 | `llama` | `llama.cpp` (pinned) | CUDA on the NVIDIA GPU, or NVIDIA + Apple GPU layer split in one process |
 | `sd` | `stable-diffusion.cpp` (pinned) | CUDA on the NVIDIA GPU |
+| `gaming` | DXVK, `vkd3d-proton`, universal Khronos Vulkan-Loader (pinned) | Vulkan 1.4 + Metal WSI on the NVIDIA GPU (Wine / CrossOver / Rosetta 2) |
 
 ```sh
 macnv app install llama
 macnv app bench llama -m model.gguf
 macnv app serve llama -m model.gguf
+macnv gaming install
 macnv app list
 macnv app remove llama
 ```
@@ -153,7 +155,7 @@ Details: [docs/RECIPES.md](docs/RECIPES.md).
 | [docs/CLI.md](docs/CLI.md) | `macnv`, `macnvd`, `macnv-stat`, `macnv-nvcc` reference |
 | [docs/SDK.md](docs/SDK.md) | Prefix layout, `pkg-config`, CMake, CUDA APIs, Metal fabric, discovery |
 | [docs/HARDWARE.md](docs/HARDWARE.md) | Supported GPUs, firmware, Thunderbolt notes, `TinyGPU.app`, power and safety |
-| [docs/RECIPES.md](docs/RECIPES.md) | `llama` and `sd` recipe contracts |
+| [docs/RECIPES.md](docs/RECIPES.md) | `llama`, `sd`, and `gaming` recipe contracts |
 | [docs/adr/](docs/adr/) | Architectural Decision Records (Wire v3 slab bundles, device selection, recipe isolation) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) | Project policies, governance, and history |
 
@@ -185,13 +187,14 @@ Use `macnv sdk register --no-vulkan` for SDK paths only. `macnv sdk unregister` 
 On Apple Silicon, install Rust and Cargo, `bindgen-cli`, `cbindgen`, Meson, Ninja, Python 3.10+, pkg-config, glslang, LLVM, spirv-llvm-translator, spirv-tools, vulkan-headers, vulkan-loader and vulkan-tools. LLVM and the translator must have matching versions. The build downloads Mesa 26.2.4, its Rust dependencies and a private Python environment. To use an existing pinned checkout, run `scripts/build-nvk.sh --source PATH` instead of `make nvk`.
 
 ```sh
-make nvk
+make nvk                 # arm64-only local build (fast)
+make nvk-universal       # universal arm64 + x86_64 client libraries (requires: rustup target add x86_64-apple-darwin)
 make test-nvk-offline
 build/macnv exec vulkan -- vulkaninfo --summary  # with macnvd running
 make test-nvk-live       # RTX 3090: compute, offscreen rendering, timelines and CUDA
 ```
 
-Set `MACNV_SOCKET` when using a non-default daemon socket. The driver supports compute and offscreen rendering, not window presentation. Move the entire `build/nvk/install` tree together so the ICD can find its libraries.
+Release archives, `.pkg`, and Homebrew ship universal (`arm64` + `x86_64`) Vulkan client libraries (`libvulkan_nouveau.dylib`, `libmacnv_wire.dylib`, `libmacnv_metal.dylib`, `libmacnv_wsi_metal.dylib`) so Rosetta 2 processes such as Wine and CrossOver can connect to native `arm64` `macnvd`. Windowed Vulkan applications present onto the Mac screen zero-copy through `libmacnv_wsi_metal.dylib` (`CAMetalLayer`). Set `MACNV_SOCKET` when using a non-default daemon socket. Move the entire `build/nvk/install` tree together so the ICD can find its libraries.
 
 Without `macnvd`, the ICD reports success and zero devices. The Khronos Vulkan loader can return `VK_ERROR_INITIALIZATION_FAILED` when none of its drivers finds a GPU. `make test-nvk-offline` checks the ICD count directly and times both paths. The macOS backend has not been certified for Vulkan conformance.
 

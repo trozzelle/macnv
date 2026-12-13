@@ -60,7 +60,12 @@ void print_usage(FILE *out)
 	             "                                    SDK paths and sdk.json discovery\n"
 	             "\n"
 	             "Apps:\n"
-	             "  app       <list|install|run|serve|bench|remove> [llama|sd]\n"
+	             "  app       <list|install|run|serve|bench|bottle|remove> [llama|sd|gaming]\n"
+	             "  gaming    <install|bottle|run> [args...]\n"
+	             "                                    Shortcut for the gaming recipe "
+	             "(Wine/CrossOver\n"
+	             "                                    with DXVK and vkd3d-proton on the NVIDIA "
+	             "GPU)\n"
 	             "\n"
 	             "Info:\n"
 	             "  version   [--json]                Version, build ID, and prefix\n"
@@ -165,6 +170,8 @@ int run_cli(int argc, char **argv)
 		return cmd_sdk(paths, args);
 	if (cmd == "app")
 		return cmd_app(paths, args);
+	if (cmd == "gaming")
+		return cmd_gaming(paths, args);
 
 	std::fprintf(stderr, "macnv: unknown command '%s' (run 'macnv --help')\n", cmd.c_str());
 	return 2;

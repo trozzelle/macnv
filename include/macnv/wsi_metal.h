@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Zero-copy CAMetalLayer presenter for Vulkan swapchain staging images backed
- * by 16 KiB-aligned macnv DART slabs. Each swapchain image is wrapped as a
+ * by page-aligned macnv DART slabs. Each swapchain image is wrapped as a
  * linear MTLTexture over the slab (no CPU copy), and a dedicated worker thread
  * waits on the producer's fence, then blits (or, when size/format differ,
  * draws) the image into the layer's next drawable.
@@ -50,8 +50,9 @@ enum macnv_wsi_format {
 };
 
 /*
- * One swapchain image backed by a slab. cpu_ptr and map_size must be 16 KiB
- * aligned, bytes_per_row must be 256-byte aligned and >= width * bpp, and
+ * One swapchain image backed by a slab. Align cpu_ptr and map_size to the host page
+ * size (sysconf(_SC_PAGESIZE): 16 KiB on native arm64, 4 KiB on x86_64 under Rosetta 2).
+ * bytes_per_row must be 256-byte aligned and >= width * bpp, and
  * map_size >= (size_t)bytes_per_row * height. All images of one presenter must
  * share width, height, and vk_format; width and height are in [1, 16384].
  */

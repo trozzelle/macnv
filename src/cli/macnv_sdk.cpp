@@ -706,6 +706,22 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		out.emplace_back("VK_DRIVER_FILES", icd);
 		out.emplace_back("VK_ICD_FILENAMES", icd);
 		out.emplace_back("MACNV_SOCKET", default_socket_path());
+		/*
+		 * The gaming recipe stages a universal arm64 + x86_64 Khronos loader; prefer it so
+		 * native and Rosetta 2 processes (SDL, Wine) load the same library. apps_dir is the
+		 * installed prefix's, or the target prefix's for a source checkout.
+		 */
+		const std::string gaming_lib = paths.apps_dir + "/gaming/lib";
+		const std::string loader = gaming_lib + "/libvulkan.1.dylib";
+		if (!paths.apps_dir.empty() && is_regular_file(loader) &&
+		    ::access(loader.c_str(), R_OK) == 0) {
+			if (!env_nonempty("SDL_VULKAN_LIBRARY"))
+				out.emplace_back("SDL_VULKAN_LIBRARY", loader);
+			const char *prev = env_nonempty("DYLD_FALLBACK_LIBRARY_PATH");
+			out.emplace_back("DYLD_FALLBACK_LIBRARY_PATH",
+			                 gaming_lib + ":" +
+			                         (prev ? prev : "/usr/local/lib:/usr/lib"));
+		}
 		return 0;
 	}
 	const bool cuda = runtime == "cuda" || runtime == "nv";

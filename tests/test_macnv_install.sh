@@ -748,7 +748,7 @@ else
   for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
     [[ -f "$STAGE_PREFIX/lib/${lib}.dylib" ]] || fail "missing staged lib/${lib}.dylib"
   done
-  for helper in scripts/build-nvk.sh scripts/verify-nvk.sh patches/mesa/manifest.json; do
+  for helper in scripts/build-nvk.sh scripts/verify-nvk.sh scripts/nvk-clients.sh patches/mesa/manifest.json; do
     test -s "$STAGE_PREFIX/libexec/macnv/nvk/$helper" || fail "missing NVK build input: $helper"
   done
   if [[ -f "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" ]]; then
@@ -794,6 +794,110 @@ else
   # Product-only hygiene: no build-tree paths in public SDK metadata.
   path_leaks="$(grep -rIl -e "$ROOT" "$STAGE_PREFIX/include" "$STAGE_PREFIX/lib/pkgconfig" "$STAGE_PREFIX/lib/cmake" || true)"
   [[ -z "$path_leaks" ]] || fail "source-tree paths in staged public files: $path_leaks"
+fi
+
+# 9b. Universal (arm64 + x86_64) verification: verify-nvk.sh --require-universal, install-prefix.sh --require-universal
+echo "  [9b/11] testing --require-universal (verify-nvk.sh fixtures, install-prefix.sh)"
+UNI_DIR="$TMP_ROOT/universal"
+mkdir -p "$UNI_DIR/src"
+printf 'int macnv_wire_stub(void) { return 0; }\n' >"$UNI_DIR/src/wire.c"
+printf 'int macnv_wire_stub(void);\nint nvk_stub(void) { return macnv_wire_stub(); }\n' >"$UNI_DIR/src/nvk.c"
+build_nvk_fixture() { # build_nvk_fixture OUTDIR ARCH...
+  local out="$1" arch_flags=() a
+  shift
+  for a in "$@"; do arch_flags+=(-arch "$a"); done
+  mkdir -p "$out"
+  clang "${arch_flags[@]}" -mmacosx-version-min=14.0 -dynamiclib -install_name @rpath/libmacnv_wire.dylib \
+    "$UNI_DIR/src/wire.c" -o "$out/libmacnv_wire.dylib"
+  clang "${arch_flags[@]}" -mmacosx-version-min=14.0 -dynamiclib -install_name @rpath/libvulkan_nouveau.dylib \
+    -Wl,-rpath,@loader_path "$UNI_DIR/src/nvk.c" -L"$out" -lmacnv_wire -o "$out/libvulkan_nouveau.dylib"
+  codesign --force --sign - "$out/libmacnv_wire.dylib" "$out/libvulkan_nouveau.dylib" 2>/dev/null
+}
+build_nvk_fixture "$UNI_DIR/thin" arm64
+build_nvk_fixture "$UNI_DIR/fat" arm64 x86_64
+"$ROOT/scripts/verify-nvk.sh" "$UNI_DIR/thin/libvulkan_nouveau.dylib" >/dev/null ||
+  fail "verify-nvk.sh rejected a valid arm64-only dylib"
+if "$ROOT/scripts/verify-nvk.sh" --require-universal "$UNI_DIR/thin/libvulkan_nouveau.dylib" >"$UNI_DIR/thin.out" 2>&1; then
+  fail "verify-nvk.sh --require-universal accepted an arm64-only dylib"
+fi
+grep -q 'universal arm64 + x86_64' "$UNI_DIR/thin.out" || fail "verify-nvk.sh gave no universal guidance for an arm64-only dylib"
+"$ROOT/scripts/verify-nvk.sh" --require-universal "$UNI_DIR/fat/libvulkan_nouveau.dylib" >/dev/null ||
+  fail "verify-nvk.sh --require-universal rejected a universal dylib"
+# Use a non-Mesa source directory so a missed SDK preflight cannot start a clone.
+clients=(libmacnv_wire libmacnv_metal libmacnv_wsi_metal)
+sdk="$UNI_DIR/sdk"
+mkdir -p "$sdk/lib" "$UNI_DIR/copied"
+for lib in "${clients[@]}"; do
+  cp "$UNI_DIR/thin/libmacnv_wire.dylib" "$sdk/lib/$lib.dylib"
+done
+for lib in "${clients[@]}"; do
+  if "$ROOT/scripts/build-nvk.sh" --sdk-prefix "$sdk" --universal --source "$UNI_DIR" \
+    --build-dir "$UNI_DIR/mesa-build" >"$UNI_DIR/preflight.out" 2>&1; then
+    fail "build-nvk accepted a thin $lib"
+  fi
+  if ! grep -q "$lib.dylib.*arm64 + x86_64" "$UNI_DIR/preflight.out" || [[ -e "$UNI_DIR/mesa-build" ]]; then
+    fail "SDK preflight did not reject $lib before Mesa: $(cat "$UNI_DIR/preflight.out")"
+  fi
+  cp "$UNI_DIR/fat/libmacnv_wire.dylib" "$sdk/lib/$lib.dylib"
+done
+# shellcheck source=scripts/nvk-clients.sh
+source "$ROOT/scripts/nvk-clients.sh"
+for lib in "${clients[@]}"; do
+  stage_universal_client "$sdk/lib/$lib.dylib" "$sdk/lib/$lib.dylib" "$UNI_DIR/copied/$lib.dylib"
+  cmp "$sdk/lib/$lib.dylib" "$UNI_DIR/copied/$lib.dylib" || fail "SDK client changed during staging"
+done
+
+grep -q -- '--require-universal' <(bash "$ROOT/scripts/install-prefix.sh" --help) ||
+  fail "install-prefix.sh --help does not document --require-universal"
+if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
+  # --stage-existing must reject stale slices even if cached universal clients exist.
+  fixture="$UNI_DIR/source"
+  mkdir -p "$fixture/build/x86_64" "$fixture/build/nvk/install/share/vulkan/icd.d"
+  for input in scripts patches recipes packaging include share LICENSE LICENSES; do
+    ln -s "$ROOT/$input" "$fixture/$input"
+  done
+  for file in macnv macnvd macnv-probe macnv-stat libcuda.dylib libcudart.dylib libcublas.dylib; do
+    ln -s "$ROOT/build/$file" "$fixture/build/$file"
+  done
+  cp -R "$sdk/lib" "$fixture/build/nvk/install/lib"
+  cp "$UNI_DIR/fat/libvulkan_nouveau.dylib" "$fixture/build/nvk/install/lib/"
+  echo '{}' >"$fixture/build/nvk/install/share/vulkan/icd.d/nouveau_icd.json"
+  for lib in "${clients[@]}"; do
+    cp "$UNI_DIR/thin/libmacnv_wire.dylib" "$fixture/build/$lib.dylib"
+    lipo "$sdk/lib/$lib.dylib" -thin x86_64 -output "$fixture/build/x86_64/$lib.dylib"
+  done
+  touch -t 200001010000 "$fixture/build/x86_64/libmacnv_wire.dylib"
+  if bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink --require-universal \
+    --prefix "$UNI_DIR/stale" >"$UNI_DIR/stale.out" 2>&1; then
+    fail "accepted a stale x86_64 slice with --require-universal"
+  fi
+  grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale.out" || fail "no stale slice repair guidance: $(cat "$UNI_DIR/stale.out")"
+  if bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink \
+    --prefix "$UNI_DIR/stale-auto" >"$UNI_DIR/stale-auto.out" 2>&1; then
+    fail "accepted a stale x86_64 slice alongside universal libvulkan_nouveau"
+  fi
+  grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale-auto.out" || fail "no stale slice repair guidance (auto): $(cat "$UNI_DIR/stale-auto.out")"
+
+  expect_universal=1
+  archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" 2>/dev/null || true) "
+  [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || expect_universal=0
+  for lib in "${clients[@]}"; do
+    x86="$ROOT/build/x86_64/$lib.dylib"
+    [[ -f "$x86" && ! "$x86" -ot "$ROOT/build/$lib.dylib" ]] || expect_universal=0
+  done
+  if bash "$ROOT/scripts/install-prefix.sh" --stage-existing --no-deps --no-symlink --require-universal \
+    --prefix "$UNI_DIR/prefix" >"$UNI_DIR/prefix.out" 2>&1; then
+    ((expect_universal)) || fail "install-prefix.sh --require-universal succeeded without fresh universal inputs"
+    for lib in libmacnv_wire libmacnv_metal libmacnv_wsi_metal libvulkan_nouveau; do
+      lipo -archs "$UNI_DIR/prefix/lib/$lib.dylib" | grep -qw x86_64 || fail "staged $lib.dylib lacks x86_64"
+      lipo -archs "$UNI_DIR/prefix/lib/$lib.dylib" | grep -qw arm64 || fail "staged $lib.dylib lacks arm64"
+    done
+  else
+    ((! expect_universal)) || fail "install-prefix.sh --require-universal failed on a universal build: $(tail -3 "$UNI_DIR/prefix.out")"
+    grep -q 'universal\|nvk' "$UNI_DIR/prefix.out" || fail "install-prefix.sh --require-universal gave no guidance"
+  fi
+else
+  echo "    SKIP: build/macnvd or build/macnv not built (install-prefix.sh --require-universal)"
 fi
 
 # 10. scripts/build-pkg.sh (real unsigned .pkg payload + mocked signing/notarization/stapling)

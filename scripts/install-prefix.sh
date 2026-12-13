@@ -9,6 +9,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$ROOT/build"
+# shellcheck source=scripts/nvk-clients.sh
+source "$SCRIPT_DIR/nvk-clients.sh"
+NVK_DIR="$BUILD_DIR/nvk/install"
+NVK_LIB=lib/libvulkan_nouveau.dylib
+NVK_ICD=share/vulkan/icd.d/nouveau_icd.json
+UNIVERSAL_CLIENTS="libmacnv_wire libmacnv_metal libmacnv_wsi_metal"
 
 MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-15.0}"
 
@@ -18,6 +24,7 @@ BIN_DIR="$HOME/.local/bin"
 CREATE_SYMLINK=1
 STAGE_EXISTING=0
 REQUIRE_NVK=0
+REQUIRE_UNIVERSAL=0
 REGISTER=0
 DIST_DIR=""
 VERSION="${VERSION:-0.1.0-dev}"
@@ -39,6 +46,8 @@ Options:
   --no-deps           Accepted for installer compatibility (this script installs no dependencies)
   --stage-existing    Stage already-built artifacts from build/ without rebuilding
   --require-nvk       Require the Vulkan driver and ICD produced by make nvk
+  --require-universal Require arm64 + x86_64 slices in libvulkan_nouveau and the macnv_wire/metal/wsi_metal
+                      client dylibs (implies --require-nvk; build with make nvk-universal)
   --version VER       Version string (default: \$VERSION or 0.1.0-dev)
   --dist-dir DIR      Stage into a clean macnv-<VER>-macos-arm64 tree and write
                       DIR/macnv-<VER>-macos-arm64.tar.gz, its .sha256, and SHA256SUMS
@@ -72,6 +81,7 @@ while [[ $# -gt 0 ]]; do
     --no-deps) shift ;;
     --stage-existing) STAGE_EXISTING=1; shift ;;
     --require-nvk) REQUIRE_NVK=1; shift ;;
+    --require-universal) REQUIRE_UNIVERSAL=1; REQUIRE_NVK=1; shift ;;
     --version)
       require_arg "$1" $#
       VERSION="$2"
@@ -144,17 +154,31 @@ if ((STAGE_EXISTING == 0)); then
   step "Building macnv ${VERSION}"
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
   make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" all macnv
+  if ((REQUIRE_UNIVERSAL)) || { [[ -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
+    make -C "$ROOT" -j "$NCPU" MACOS_MIN_VERSION="$MACOS_MIN_VERSION" VERSION="$VERSION" \
+      libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
+  fi
 fi
 
 for required in macnv macnvd macnv-probe macnv-stat "libmacnv_wire.$DYLIB_EXT" "libcuda.$DYLIB_EXT" \
   "libcudart.$DYLIB_EXT" "libcublas.$DYLIB_EXT"; do
   [[ -f "$BUILD_DIR/$required" ]] || die "missing build/$required (run: make all macnv)"
 done
-NVK_DIR="$BUILD_DIR/nvk/install"
-NVK_LIB=lib/libvulkan_nouveau.dylib
-NVK_ICD=share/vulkan/icd.d/nouveau_icd.json
 if ((REQUIRE_NVK)) || [[ -e "$NVK_DIR/$NVK_LIB" || -e "$NVK_DIR/$NVK_ICD" ]]; then
   [[ -s "$NVK_DIR/$NVK_LIB" && -s "$NVK_DIR/$NVK_ICD" ]] || die "missing NVK driver or ICD (run: make nvk)"
+fi
+NEED_UNIVERSAL_CLIENTS=0
+if ((REQUIRE_UNIVERSAL)) || { [[ "$DYLIB_EXT" == "dylib" && -f "$NVK_DIR/$NVK_LIB" ]] && is_universal "$NVK_DIR/$NVK_LIB"; }; then
+  NEED_UNIVERSAL_CLIENTS=1
+fi
+if ((NEED_UNIVERSAL_CLIENTS)); then
+  for lib in $UNIVERSAL_CLIENTS; do
+    arm="$BUILD_DIR/$lib.dylib"
+    x86="$BUILD_DIR/x86_64/$lib.dylib"
+    [[ -f "$arm" ]] || die "missing $lib.dylib (run: make nvk-universal)"
+    [[ -f "$x86" && ! "$x86" -ot "$arm" ]] ||
+      die "missing or stale x86_64 slice for $lib.dylib (run: make $lib-x86_64 or make nvk-universal)"
+  done
 fi
 
 # ---------------------------------------------------------------------------
@@ -186,7 +210,7 @@ stage_exec "$ROOT/scripts/fetch-firmware.sh" "libexec/macnv/macnv-fetch-firmware
 NVK_TOOLS=libexec/macnv/nvk
 rm -rf "${PREFIX:?}/${NVK_TOOLS:?}"
 mkdir -p "$PREFIX/$NVK_TOOLS/scripts" "$PREFIX/$NVK_TOOLS/patches/mesa"
-for tool in scripts/build-nvk.sh scripts/verify-nvk.sh; do
+for tool in scripts/build-nvk.sh scripts/verify-nvk.sh scripts/nvk-clients.sh; do
   stage_exec "$ROOT/$tool" "$NVK_TOOLS/$tool"
 done
 for patch in "$ROOT"/patches/mesa/{manifest.json,*.patch}; do
@@ -204,21 +228,34 @@ for recipe_dir in "$ROOT/recipes"/*/; do
   [[ -d "$recipe_dir" ]] || continue
   name="$(basename "$recipe_dir")"
   mkdir -p "$PREFIX/libexec/macnv/recipes/$name"
-  for f in "$recipe_dir"*; do
-    [[ -f "$f" ]] || continue
+  while IFS= read -r -d '' f; do
+    rel="${f#"$recipe_dir"}"
+    mkdir -p "$PREFIX/libexec/macnv/recipes/$name/$(dirname "$rel")"
     if [[ "$f" == *.sh ]]; then
-      stage_exec "$f" "libexec/macnv/recipes/$name/$(basename "$f")"
+      stage_exec "$f" "libexec/macnv/recipes/$name/$rel"
     else
-      stage_file "$f" "libexec/macnv/recipes/$name/$(basename "$f")"
+      stage_file "$f" "libexec/macnv/recipes/$name/$rel"
     fi
-  done
+  done < <(find "$recipe_dir" -type f -print0)
 done
 
-# Libraries
+# Prefer current build products to the copies cached with NVK.
 for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
-  if [[ -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
-    stage_exec "$BUILD_DIR/${lib}.${DYLIB_EXT}" "lib/${lib}.${DYLIB_EXT}"
+  dest="lib/${lib}.${DYLIB_EXT}"
+  native="$BUILD_DIR/${lib}.${DYLIB_EXT}"
+  [[ -f "$native" ]] || continue
+  if [[ " $UNIVERSAL_CLIENTS " == *" $lib "* && "$DYLIB_EXT" == dylib ]]; then
+    x86="$BUILD_DIR/x86_64/$lib.dylib"
+    nvk_copy="$NVK_DIR/$dest"
+    if [[ -f "$x86" && ! "$x86" -ot "$native" ]]; then
+      stage_universal_client "$native" "$x86" "$PREFIX/$dest"
+      continue
+    elif [[ ! -f "$x86" && -f "$nvk_copy" && ! "$nvk_copy" -ot "$native" ]] && is_universal "$nvk_copy"; then
+      stage_exec "$nvk_copy" "$dest"
+      continue
+    fi
   fi
+  stage_exec "$native" "$dest"
 done
 if [[ -f "$PREFIX/lib/libcublas.${DYLIB_EXT}" ]]; then
   ln -sfn "libcublas.${DYLIB_EXT}" "$PREFIX/lib/libcublasLt.${DYLIB_EXT}"
@@ -301,18 +338,25 @@ version_le() {
 }
 
 verify_macho() {
-  local f="$1" bad dep_lines rpaths dup_rpaths dylib_id minos fdir is_exec
-  dep_lines="$(otool -L "$f" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//')"
+  local f="$1" arch
+  for arch in $(lipo -archs "$f"); do
+    verify_macho_arch "$f" "$arch"
+  done
+}
+
+verify_macho_arch() {
+  local f="$1" arch="$2" bad dep_lines rpaths dup_rpaths dylib_id minos fdir is_exec
+  dep_lines="$(otool -arch "$arch" -L "$f" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//')"
   bad="$(grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' <<<"$dep_lines" || true)"
-  [[ -z "$bad" ]] || die "non-relocatable load path in ${f#"$PREFIX"/}: $bad"
+  [[ -z "$bad" ]] || die "non-relocatable load path in ${f#"$PREFIX"/} ($arch): $bad"
   if file -b "$f" | grep -q 'dynamically linked shared library'; then
-    dylib_id="$(otool -D "$f" | sed -n '2p')"
-    [[ "$dylib_id" == @rpath/* ]] || die "non-@rpath install name in ${f#"$PREFIX"/}: ${dylib_id:-unset}"
+    dylib_id="$(otool -arch "$arch" -D "$f" | sed -n '2p')"
+    [[ "$dylib_id" == @rpath/* ]] || die "non-@rpath install name in ${f#"$PREFIX"/} ($arch): ${dylib_id:-unset}"
   fi
-  rpaths="$(otool -l "$f" | awk '/cmd LC_RPATH/ {r = 1; next} r && $1 == "path" {print $2; r = 0}')"
+  rpaths="$(otool -arch "$arch" -l "$f" | awk '/cmd LC_RPATH/ {r = 1; next} r && $1 == "path" {print $2; r = 0}')"
   if [[ -n "$rpaths" ]]; then
     bad="$(grep -v -E '^(@loader_path|@executable_path)' <<<"$rpaths" || true)"
-    [[ -z "$bad" ]] || die "non-relocatable LC_RPATH in ${f#"$PREFIX"/}: $bad"
+    [[ -z "$bad" ]] || die "non-relocatable LC_RPATH in ${f#"$PREFIX"/} ($arch): $bad"
     fdir="$(dirname "$f")"
     is_exec=0
     if file -b "$f" | grep -q 'executable'; then
@@ -349,9 +393,9 @@ verify_macho() {
         if (seen[p]++) print p
       }
     ' <<<"$rpaths")"
-    [[ -z "$dup_rpaths" ]] || die "duplicate resolved LC_RPATH in ${f#"$PREFIX"/}: $dup_rpaths"
+    [[ -z "$dup_rpaths" ]] || die "duplicate resolved LC_RPATH in ${f#"$PREFIX"/} ($arch): $dup_rpaths"
   fi
-  minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/ {b = 1} b && $1 == "minos" {print $2; exit}')"
+  minos="$(otool -arch "$arch" -l "$f" | awk '/LC_BUILD_VERSION/ {b = 1} b && $1 == "minos" {print $2; exit}')"
   if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then
     die "${f#"$PREFIX"/} minos is '${minos:-unset}', above macOS $MACOS_MIN_VERSION"
   fi
@@ -363,8 +407,22 @@ if [[ "$DYLIB_EXT" == "dylib" ]]; then
     file -b "$f" | grep -q 'Mach-O' || continue
     verify_macho "$f"
   done < <(find "$PREFIX/bin" "$PREFIX/libexec/macnv" "$PREFIX/lib" -maxdepth 1 -type f -print0)
+  if ((NEED_UNIVERSAL_CLIENTS)); then
+    for lib in $UNIVERSAL_CLIENTS libvulkan_nouveau; do
+      f="$PREFIX/lib/${lib}.dylib"
+      [[ -f "$f" ]] || die "missing lib/${lib}.dylib (run: make nvk-universal)"
+      if ! is_universal "$f"; then
+        die "lib/${lib}.dylib is not universal (arm64 + x86_64): $(lipo -archs "$f") (run: make nvk-universal)"
+      fi
+      codesign --verify --strict "$f" || die "invalid signature: lib/${lib}.dylib"
+    done
+  fi
   if [[ -f "$PREFIX/$NVK_LIB" ]]; then
-    "$ROOT/scripts/verify-nvk.sh" "$PREFIX/$NVK_LIB"
+    if ((REQUIRE_UNIVERSAL)); then
+      "$ROOT/scripts/verify-nvk.sh" --require-universal "$PREFIX/$NVK_LIB"
+    else
+      "$ROOT/scripts/verify-nvk.sh" "$PREFIX/$NVK_LIB"
+    fi
   fi
 fi
 
