@@ -4,6 +4,8 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
 ### Fixed
 - **Automatic `TinyGPU server` lifecycle:** `macnvd` and `macnv-probe` now automatically spawn and manage a private `TinyGPU server` child (from `$MACNV_TINYGPU_APP`, else `/Applications/TinyGPU.app`) on a `0700` temporary socket directory and tear it down cleanly on shutdown or fatal signals. `--tinygpu-socket` and `TINYNV_SOCKET` remain supported as attach-only overrides. `macnv service install` and `scripts/macnv-service.sh` forward `MACNV_TINYGPU_APP` into the LaunchAgent plist.
 - **Daemon lock, signal, and socket hardening:** `macnvd` logs its version and build ID before GPU boot, validates the listen socket path up front, and treats an empty `MACNV_SOCKET` as unset. It handles `SIGINT`, `SIGTERM`, and `SIGHUP` before GPU initialization, validates default lock directories and `0600` lockfile mode, records the holder PID, checks stale socket ownership, and holds the GPU lock through CUDA/Vulkan/GSP teardown. After a forced shutdown, the next private startup checks for and stops an orphaned TinyGPU server under the same lock.
@@ -13,6 +15,10 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ### Added
 - **Source installer NVK flags:** `./install.sh` still installs the core, CUDA SDK, and Metal fabric without requiring Vulkan build tools. Use `--with-nvk` to build NVK or `--universal` for arm64 + x86_64 NVK and client libraries. Both normal installs and `--stage-existing` include NVK from `build/nvk/install` if present unless `--no-nvk` is set. `scripts/install-prefix.sh` accepts the same options.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: zero-config `macnv-probe` and `macnvd --gaming` automatic private `TinyGPU server` lifecycle in an isolated process group, `0600` lockfile with holder PID and busy-lock diagnostics, `.tinygpu` server record creation and cleanup, live `macnv status` / `macnv-stat --json` / zero-env-var `vulkaninfo --summary` (GA102 + MoltenVK), and `0.25 s` clean GSP-RM unloads on `SIGTERM`, `SIGHUP`, and process-group `SIGINT`.
+- **Unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs.
 
 ## [0.3.0] - 2026-12-13
 
@@ -74,7 +80,8 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/trozzelle/macnv/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/trozzelle/macnv/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/trozzelle/macnv/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/trozzelle/macnv/compare/v0.1.0...v0.1.1
