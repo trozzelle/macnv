@@ -4,10 +4,16 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 - **Headless Vulkan 1.4:** `make nvk` builds a relocatable Mesa 26.2.4 NVK driver for compute and offscreen graphics. Vulkan and CUDA applications can share one running `macnvd`.
 - **Vulkan discovery:** Release archives, the macOS package and Homebrew include NVK. `macnv setup` and `macnv sdk register` enable discovery alongside other Vulkan drivers. Use `macnv exec vulkan` to select NVK for one command, `macnv doctor` to check registration, and `macnv runtime install nvk` or `remove nvk` to manage the driver.
 - **Wire v3 Vulkan operations (`0x001`–`0x00F`):** `macnvd` serves isolated GPU address spaces with a shared semaphore page in the client's own slab, video-memory and client-mappable host buffer objects, map/unmap/sparse binds (queued behind semaphore waits when asked), multi-engine channels with raw pushbuffer submission, and sync objects. No Vulkan client ever stalls the daemon for another: waits, binds queued behind semaphores, execs waiting for ring room, and channels destroyed with work in flight are all finished asynchronously, with their replies sent when they complete (so replies on one connection can arrive out of order and are matched by `req_id`). `MACNV_WIRE_VERSION` stays `3`; CUDA clients are unaffected.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: headless Vulkan 1.4 (`1.4.354`) automatic discovery alongside MoltenVK via `vulkaninfo --summary`, compute shader readback, 128×128 tiled 3D color/depth/stencil draw and readback, threaded timeline semaphores, sparse bind idle and alias reclaim, concurrent CUDA + Vulkan coexistence on one `macnvd`, `macnv exec vulkan`, `macnv doctor` Vulkan checks, and clean GSP-RM unloads.
+- **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 
 ## [0.1.1] - 2026-12-12
 
@@ -44,6 +50,7 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/trozzelle/macnv/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/trozzelle/macnv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/trozzelle/macnv/releases/tag/v0.1.0
