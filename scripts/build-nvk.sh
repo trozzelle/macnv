@@ -20,7 +20,7 @@ while (($#)); do
         --build-dir) (($# >= 2)) || fail 'missing build directory'; build=$2; shift ;;
         --help|-h)
             echo 'Usage: scripts/build-nvk.sh [--source MESA_CHECKOUT] [--debug] [--reconfigure]'
-            echo 'Build the headless Vulkan ICD under build/nvk/install. Source checkouts are never modified.'
+            echo 'Build the Vulkan ICD (macOS Metal WSI) under build/nvk/install. Source checkouts are never modified.'
             exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
@@ -40,7 +40,7 @@ import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 manifest = json.loads((root / 'manifest.json').read_text())
 files = sorted(root.glob('*.patch'))
-if (len(files) != 3 or manifest['commit'] != sys.argv[2] or manifest['tag'] != sys.argv[3]
+if (len(files) < 1 or manifest['commit'] != sys.argv[2] or manifest['tag'] != sys.argv[3]
         or manifest['patches'] != [{'file': p.name, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]):
     sys.exit('Mesa patch manifest mismatch')
 print('Verified Mesa pin and patch SHA-256 checksums')
@@ -80,14 +80,18 @@ fi
 export PATH="$build/venv/bin:$PATH"
 python3 -m pip install --disable-pip-version-check Mako==1.3.10 MarkupSafe==3.0.2 PyYAML==6.0.3 packaging==25.0
 if [[ -z $sdk ]]; then
-    make build/libmacnv_wire.dylib
+    make build/libmacnv_wire.dylib build/libmacnv_wsi_metal.dylib
     sdk=$root
-    wire=$root/build/libmacnv_wire.dylib
+    libdir=$root/build
 else
-    wire=$sdk/lib/libmacnv_wire.dylib
+    libdir=$sdk/lib
 fi
+runtime=("$libdir/libmacnv_wire.dylib" "$libdir/libmacnv_metal.dylib" "$libdir/libmacnv_wsi_metal.dylib")
+for dylib in "${runtime[@]}"; do
+    [[ -f $dylib ]] || fail "missing runtime library: $dylib"
+done
 {
-    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "${wire%/*}"
+    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "$libdir"
     cat <<'PC'
 includedir=${prefix}/include
 Name: macnv-wire
@@ -97,7 +101,7 @@ Libs: -L"${libdir}" -lmacnv_wire
 Cflags: -I"${includedir}"
 PC
 } >"$build/pkgconfig/macnv-wire.pc"
-common=(-Dplatforms= -Dgallium-drivers= -Dglx=disabled -Degl=disabled -Dgles1=disabled
+common=(-Dgallium-drivers= -Dglx=disabled -Degl=disabled -Dgles1=disabled
         -Dgles2=disabled -Dopengl=false -Dlibunwind=disabled -Dzstd=disabled)
 # NVK generates internal kernels with Mesa CLC. Keep LLVM, Clang and the
 # SPIR-V translator in the native compiler build, never in the ICD.
@@ -106,21 +110,21 @@ host_path=$PATH
 if ! command -v llvm-config >/dev/null; then
     host_path="$(brew --prefix llvm)/bin:$host_path"
 fi
-PATH="$host_path" CC=/usr/bin/clang CXX=/usr/bin/clang++ meson setup ${setup[@]+"${setup[@]}"} "$host" "$src" "${common[@]}" -Dbuildtype=release \
+PATH="$host_path" CC=/usr/bin/clang CXX=/usr/bin/clang++ meson setup ${setup[@]+"${setup[@]}"} "$host" "$src" "${common[@]}" -Dplatforms= -Dbuildtype=release \
         -Dvulkan-drivers= -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dllvm=enabled -Dshared-llvm=enabled
 PATH="$host_path" ninja -C "$host" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
 export PATH="$host/src/compiler/clc:$host/src/compiler/spirv:$PATH"
 export PKG_CONFIG_PATH="$build/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 out=$work/$mode
-meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" --prefix="$prefix" --libdir=lib \
+meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" -Dplatforms=macos --prefix="$prefix" --libdir=lib \
     -Dbuildtype="$mode" -Dmesa-clc=system -Dvulkan-drivers=nouveau -Dllvm=disabled \
     -Dshared-llvm=disabled -Dspirv-tools=disabled -Dc_args=-mmacosx-version-min=15.0 \
     -Dcpp_args=-mmacosx-version-min=15.0
 ninja -C "$out" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.aarch64.json
 meson install -C "$out" --no-rebuild --tags runtime
 lib=$prefix/lib/libvulkan_nouveau.dylib
-cp "$wire" "$prefix/lib/"
+cp "${runtime[@]}" "$prefix/lib/"
 install_name_tool -id @rpath/libvulkan_nouveau.dylib "$lib"
 codesign -f -s - "$lib"
 "$root/scripts/verify-nvk.sh" "$lib"

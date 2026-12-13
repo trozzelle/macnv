@@ -745,7 +745,7 @@ else
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnvd" ]] || fail "missing staged libexec/macnv/macnvd"
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnv-probe" ]] || fail "missing staged libexec/macnv/macnv-probe"
   [[ -f "$STAGE_PREFIX/share/macnv/VERSION" ]] || fail "missing staged share/macnv/VERSION"
-  for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
+  for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
     [[ -f "$STAGE_PREFIX/lib/${lib}.dylib" ]] || fail "missing staged lib/${lib}.dylib"
   done
   for helper in scripts/build-nvk.sh scripts/verify-nvk.sh patches/mesa/manifest.json; do
@@ -758,7 +758,7 @@ else
   for lic in LICENSE THIRD_PARTY_LICENSES.md; do
     [[ -s "$STAGE_PREFIX/share/macnv/licenses/$lic" ]] || fail "missing staged license: $lic"
   done
-  for hdr in wire.h cuda_driver.h cuda_runtime.h cublas_v2.h discover.h metal.h metal_ring.h metal_cuda.h; do
+  for hdr in wire.h cuda_driver.h cuda_runtime.h cublas_v2.h discover.h metal.h metal_ring.h metal_cuda.h wsi_metal.h; do
     [[ -s "$STAGE_PREFIX/include/macnv/$hdr" ]] || fail "missing staged include/macnv/$hdr"
   done
   for pc in macnv-wire.pc macnv-cuda.pc macnv-cudart.pc macnv-cublas.pc macnv-metal.pc; do
@@ -808,7 +808,7 @@ printf '#!/bin/sh\necho "macnv 0.1.0"\n' > "$PKG_SRC/bin/macnv"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/bin/macnv-stat"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/bin/macnv-nvcc"
 printf '#!/bin/sh\nexit 0\n' > "$PKG_SRC/libexec/macnv/macnvd"
-for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libvulkan_nouveau; do
+for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal libvulkan_nouveau; do
   printf 'fake-%s\n' "$lib" > "$PKG_SRC/lib/${lib}.dylib"
 done
 mkdir -p "$PKG_SRC/share/vulkan/icd.d"

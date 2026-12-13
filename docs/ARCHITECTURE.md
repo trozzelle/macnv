@@ -17,12 +17,13 @@ Terminology follows [CONTEXT.md](../CONTEXT.md).
 | `libcudart` | CUDA Runtime API (`cuda*`) over `libcuda`: fat-binary/ELF64 extraction and kernel registration, streams, events, graphs, `cudaHostAlloc`, and `cudaMemcpy2D*` through a staged `copy2d.sm_<XY>.cubin`. |
 | `libcublas` | cuBLAS v2 over `libcuda`: FP32/FP16/BF16 GEMM, strided and batched GEMM, batched TRSM, and capture-safe split-K, using a staged `gemm.sm_<XY>.cubin`. |
 | `libmacnv_metal` | Zero-copy bridge between Apple Silicon Metal buffers and NVIDIA-visible pinned host memory, with an N-slot single-producer/single-consumer cross-GPU handoff ring. |
-| `libvulkan_nouveau` | Mesa 26.2.4 NVK for headless Vulkan 1.4 compute and offscreen graphics. The macOS backend shares `libmacnv_wire` and `macnvd` with CUDA. |
+| `libmacnv_wsi_metal` | Zero-copy `CAMetalLayer` presenter over `libmacnv_metal`. The Vulkan driver loads it on the first surface support or capabilities query, or when creating a swapchain. |
+| `libvulkan_nouveau` | Mesa 26.2.4 NVK for Vulkan 1.4 compute, offscreen graphics, and windowed presentation (`VK_EXT_metal_surface`, `VK_MVK_macos_surface`, `VK_KHR_swapchain`, `VK_KHR_present_wait`). The macOS backend shares `libmacnv_wire` and `macnvd` with CUDA. |
 | `macnv`, `macnv-stat`, `macnv-nvcc` | Unified CLI, telemetry client, and CUDA compiler driver (`.cu` to `.cubin` or split host+device `.o`). |
 
 ## Vulkan driver discovery
 
-The release archive and macOS package pair `lib/libvulkan_nouveau.dylib` with `share/vulkan/icd.d/nouveau_icd.json`. Its relative library path lets the prefix move as a unit. The driver resolves `libmacnv_wire` beside itself via `@loader_path`; LLVM and the SPIR-V translator are build tools, not runtime dependencies.
+The release archive and macOS package pair `lib/libvulkan_nouveau.dylib` with `lib/libmacnv_wsi_metal.dylib` and `share/vulkan/icd.d/nouveau_icd.json`. Its relative library path lets the prefix move as a unit. The driver resolves `libmacnv_wire` beside itself via `@loader_path`. It has no direct link to AppKit, Metal, CoreGraphics or the presenter. Headless enumeration, compute and surface creation leave the presenter unloaded. LLVM and the SPIR-V translator are build tools, not runtime dependencies.
 
 `macnv sdk register` preserves the staged API version and publishes an absolute library path in a per-user `macnv_nouveau_icd.json`. Homebrew publishes the same filename under its shared Vulkan directory using the stable `opt` path. Neither registration replaces other drivers. Without a running daemon NVK reports zero devices, leaving other ICDs available. `macnv exec vulkan` instead selects the staged manifest for one process.
 

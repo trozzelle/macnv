@@ -4,6 +4,9 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+- **Zero-copy Mac-screen Vulkan WSI (`libmacnv_wsi_metal`):** Mesa 26.2.4 NVK presents NVIDIA-rendered frames on macOS via `MTLBuffer` → `MTLTexture` → `CAMetalLayer` (`VK_KHR_surface`, `VK_EXT_metal_surface`, `VK_MVK_macos_surface`, `VK_KHR_swapchain`, `VK_KHR_swapchain_mutable_format`, `VK_KHR_present_id`, `VK_KHR_present_wait`). The driver loads `libmacnv_wsi_metal.dylib` on the first surface support or capabilities query, or when creating a swapchain. Headless compute and surface creation do not load the presenter, and the driver no longer links AppKit directly.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

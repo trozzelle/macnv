@@ -60,6 +60,7 @@ class Macnv < Formula
     assert_match "Usage: macnv-stat", shell_output("#{bin}/macnv-stat --help")
     assert_match "Usage: macnvd", shell_output("#{libexec}/libexec/macnv/macnvd --help")
     assert_predicate libexec/"lib/pkgconfig/macnv-cuda.pc", :exist?
+    assert_predicate libexec/"lib/libmacnv_wsi_metal.dylib", :file?
     assert_predicate libexec/"lib/libvulkan_nouveau.dylib", :file?
     staged = libexec/"share/vulkan/icd.d/nouveau_icd.json"
     registered = share/"vulkan/icd.d/macnv_nouveau_icd.json"

@@ -215,7 +215,7 @@ for recipe_dir in "$ROOT/recipes"/*/; do
 done
 
 # Libraries
-for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal; do
+for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
   if [[ -f "$BUILD_DIR/${lib}.${DYLIB_EXT}" ]]; then
     stage_exec "$BUILD_DIR/${lib}.${DYLIB_EXT}" "lib/${lib}.${DYLIB_EXT}"
   fi

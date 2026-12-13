@@ -120,8 +120,10 @@ LIBCUDART := $(BUILD_DIR)/libcudart.$(DYLIB_EXT)
 LIBCUBLAS := $(BUILD_DIR)/libcublas.$(DYLIB_EXT)
 ifeq ($(UNAME_S),Darwin)
 LIBMETAL := $(BUILD_DIR)/libmacnv_metal.$(DYLIB_EXT)
+LIBWSI_METAL := $(BUILD_DIR)/libmacnv_wsi_metal.$(DYLIB_EXT)
 else
 LIBMETAL :=
+LIBWSI_METAL :=
 endif
 BIN_MACNVD := $(BUILD_DIR)/macnvd
 BIN_PROBE := $(BUILD_DIR)/macnv-probe
@@ -151,13 +153,13 @@ ASAN_TESTS := \
 	$(ASAN_DIR)/test_macnv_gpu_cli \
 	$(ASAN_DIR)/test_macnv_cli
 ifeq ($(UNAME_S),Darwin)
-ASAN_TESTS += $(ASAN_DIR)/test_macnv_metal_offline $(ASAN_DIR)/test_macnv_metal_adapters
+ASAN_TESTS += $(ASAN_DIR)/test_macnv_metal_offline $(ASAN_DIR)/test_macnv_metal_adapters $(ASAN_DIR)/test_macnv_wsi_metal
 endif
 
 .PHONY: FORCE all macnv macnvd macnv-probe macnv-stat install install-prefix dist test test-asan test-asan-bins \
 	test-macnv-install coverage fuzz lint lint-sh lint-py lint-ci lint-docs format format-check clean
 
-all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(LIBCUDART) $(LIBCUBLAS) $(LIBMETAL) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
+all: $(BUILD_DIR)/libtinynv.a $(LIBWIRE) $(LIBCUDA) $(LIBCUDART) $(LIBCUBLAS) $(LIBMETAL) $(LIBWSI_METAL) $(BIN_MACNVD) $(BIN_PROBE) $(BIN_STAT)
 macnv: $(BIN_MACNV)
 macnvd: $(BIN_MACNVD)
 macnv-probe: $(BIN_PROBE)
@@ -171,8 +173,7 @@ NVK_ICD = $(abspath $(BUILD_DIR)/nvk/install/share/vulkan/icd.d/nouveau_icd.json
 NVK_ENV = VK_DRIVER_FILES="$(NVK_ICD)" VK_ICD_FILENAMES="$(NVK_ICD)"
 
 test-nvk-offline: $(BUILD_DIR)/test_macnv_nvk_offline
-	scripts/verify-nvk.sh $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
-	$(NVK_ENV) MACNV_SOCKET="/tmp/macnv-offline-$$$$.sock" $< $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
+	bash tests/test_nvk_wsi_metal_offline.sh $(BUILD_DIR)/nvk/install/lib/libvulkan_nouveau.dylib
 
 test-nvk-live: $(BUILD_DIR)/test_macnv_nvk_live
 	$(NVK_ENV) vulkaninfo --summary
@@ -273,6 +274,10 @@ ifeq ($(UNAME_S),Darwin)
 $(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
 	$(CXX) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
+
+$(LIBWSI_METAL): $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL)
+	@mkdir -p $(@D)
+	$(CXX) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(BUILD_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
 endif
 
 $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_vk.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
@@ -361,6 +366,10 @@ $(ASAN_DIR)/test_macnv_metal_offline: tests/test_macnv_metal_offline.c $(ASAN_DI
 $(ASAN_DIR)/test_macnv_metal_adapters: tests/test_macnv_metal_adapters.c include/macnv/metal_cuda.h $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(ASAN_FLAGS) $(filter %.c %.o,$^) -framework Metal -framework Foundation -lpthread $(CXX_STDLIB) -o $@
+
+$(ASAN_DIR)/test_macnv_wsi_metal: tests/test_macnv_wsi_metal.mm $(ASAN_DIR)/src/wsi_metal/macnv_wsi_metal.o $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS_STRICT) -fno-objc-arc $(ASAN_FLAGS) $(LDFLAGS_HEADERPAD) tests/test_macnv_wsi_metal.mm $(ASAN_DIR)/src/wsi_metal/macnv_wsi_metal.o $(ASAN_DIR)/src/macnv_metal.o $(ASAN_DIR)/src/macnv_metal_ring.o -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
 endif
 
 $(ASAN_DIR)/test_macnv_power: tests/test_macnv_power.c $(ASAN_DIR)/src/macnv_power_config.o $(ASAN_DIR)/src/macnvd_power.o

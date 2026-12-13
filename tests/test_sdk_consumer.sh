@@ -157,7 +157,7 @@ fi
 
 # 4. macOS Homebrew-style install_name_tool headerpad & zero-Homebrew-dylib check
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  for lib in libcuda libcudart libcublas libmacnv_wire libmacnv_metal; do
+  for lib in libcuda libcudart libcublas libmacnv_wire libmacnv_metal libmacnv_wsi_metal; do
     LONG_ID="/opt/homebrew/Cellar/macnv/0.1.0-relocation-check-long-path-padding/libexec/lib/${lib}.dylib"
     cp "$PREFIX_B/lib/${lib}.dylib" "$TMP/${lib}_pad.dylib"
     install_name_tool -id "$LONG_ID" "$TMP/${lib}_pad.dylib"

@@ -152,6 +152,7 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libmacnv_wsi_metal.dylib"
             "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           test -x "$EXTRACTED/bin/macnv-nvcc"
@@ -653,8 +654,8 @@ jobs:
           brew install pkg-config vulkan-headers vulkan-loader
           make -j"$(sysctl -n hw.ncpu)" build/test_macnv_nvk_offline
           EXTRACTED="$PWD/verify/macnv-${VERSION}-macos-arm64"
-          MACNV_SOCKET="/tmp/macnv-offline-$$.sock" "$EXTRACTED/bin/macnv" exec vulkan -- \
-            build/test_macnv_nvk_offline "$EXTRACTED/lib/libvulkan_nouveau.dylib"
+          "$EXTRACTED/bin/macnv" exec vulkan -- \
+            bash tests/test_nvk_wsi_metal_offline.sh "$EXTRACTED/lib/libvulkan_nouveau.dylib"
 
       - name: Smoke test installer, CLI, and dylibs on macOS 15
         run: |
@@ -681,6 +682,7 @@ jobs:
             "$EXTRACTED/lib/libcudart.dylib"
             "$EXTRACTED/lib/libcublas.dylib"
             "$EXTRACTED/lib/libmacnv_metal.dylib"
+            "$EXTRACTED/lib/libmacnv_wsi_metal.dylib"
             "$EXTRACTED/lib/libvulkan_nouveau.dylib"
           )
           for lib in "${LIBS[@]}"; do
@@ -712,6 +714,7 @@ jobs:
           test "$(cat "$PAYLOAD/etc/paths.d/macnv")" = "/opt/macnv/bin"
           test -s "$PAYLOAD/Library/Application Support/macnv/sdk.json"
           codesign --verify --strict "$PAYLOAD/opt/macnv/bin/macnv"
+          codesign --verify --strict "$PAYLOAD/opt/macnv/lib/libmacnv_wsi_metal.dylib"
           scripts/verify-nvk.sh "$PAYLOAD/opt/macnv/lib/libvulkan_nouveau.dylib"
           test -s "$PAYLOAD/opt/macnv/share/vulkan/icd.d/nouveau_icd.json"
           if [[ "${SIGNED:-false}" == "true" ]]; then
