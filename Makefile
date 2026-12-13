@@ -205,7 +205,8 @@ $(VERSION_STAMP): FORCE
 	fi
 FORCE:
 
-$(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/tinynv/build_id.o $(ASAN_DIR)/src/tinynv/build_id.o: $(VERSION_STAMP)
+$(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_vk.o $(BUILD_DIR)/src/macnv_wire.o $(BUILD_DIR)/src/libcuda.o $(BUILD_DIR)/src/tinynv/build_id.o: $(VERSION_STAMP)
+$(ASAN_DIR)/src/macnvd_cuda.o $(ASAN_DIR)/src/macnvd_vk.o $(ASAN_DIR)/src/macnv_wire.o $(ASAN_DIR)/src/libcuda.o $(ASAN_DIR)/src/tinynv/build_id.o: $(VERSION_STAMP)
 $(BUILD_DIR)/src/cli/macnv_paths.o $(BUILD_DIR)/src/cli/macnv_sdk.o: $(VERSION_STAMP)
 $(ASAN_DIR)/src/cli/macnv_paths.o $(ASAN_DIR)/src/cli/macnv_sdk.o: $(VERSION_STAMP)
 $(BUILD_DIR)/src/tinynv/build_id.o: CFLAGS_TINYNV += -DTINYNV_BUILD_ID='"$(BUILD_ID)"'
@@ -289,6 +290,8 @@ X86_ARCH := -arch x86_64
 LIBWIRE_X86 := $(X86_DIR)/libmacnv_wire.$(DYLIB_EXT)
 LIBMETAL_X86 := $(X86_DIR)/libmacnv_metal.$(DYLIB_EXT)
 LIBWSI_METAL_X86 := $(X86_DIR)/libmacnv_wsi_metal.$(DYLIB_EXT)
+
+$(X86_DIR)/src/macnv_wire.o: $(VERSION_STAMP)
 
 $(X86_DIR)/src/%.o: src/%.c
 	@mkdir -p $(@D)

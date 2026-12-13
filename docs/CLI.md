@@ -89,7 +89,7 @@ macnv logs [macnvd|llama-server|all] [-n N] [-f]
 | `firmware` | GSP firmware is present and matches its SHA-256 pins |
 | `cuda_sysroot` | CUDA Toolkit headers for host compilation (a warning when absent) |
 | `prefix` | `macnvd`, `macnv-stat`, `libmacnv_wire`, `libcuda`, `libcudart`, and `libcublas` are present; also reports the Metal fabric, `macnv-nvcc`, and the prebuilt device kernels (a warning when kernels are missing) |
-| `macnvd` | The daemon answers on its socket |
+| `macnvd` | The daemon answers on its socket and its running version matches the installed `macnv` version (warns with `macnv service restart` on mismatch) |
 | `sdk_discovery` | `sdk.json` points at this prefix |
 | `vulkan_icd` | The optional NVK library is readable and the staged ICD points to it |
 | `vulkan_discovery` | One user or Homebrew loader registration points to this prefix; warns about missing, stale, broken or duplicate files |
@@ -158,6 +158,8 @@ macnv service logs [-f]                                   # alias: macnv logs
 macnv service uninstall
 macnv logs [macnvd|llama-server|all] [-n N] [-f]          # ~/Library/Logs/macnv/
 ```
+
+After upgrading `macnv` (via Homebrew or the release installer), run `macnv service restart` so the running `macnvd` daemon matches the installed CLI and Vulkan/CUDA client libraries; `macnv doctor`, `macnv service status`, and connecting CUDA/Vulkan clients warn when a version mismatch is detected.
 
 `macnv service install` writes and bootstraps `com.macnv.macnvd` (`RunAtLoad`, `KeepAlive`) pointing at the prefix's `libexec/macnv/macnvd`. It records `--socket`, `--device`, `--slabs`, `--max-slabs`, `--slab-mib`, `--max-slabs-per-client`, `--power-limit`, `--allow-over-default`, and `--no-power-control`.
 

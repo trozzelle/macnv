@@ -24,9 +24,14 @@
 
 #include "macnvd_cuda.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifndef MACNV_VERSION
+#define MACNV_VERSION "0.1.0-dev"
+#endif
 
 /* Ranges one VM may record as mapping BOs; a client splitting ranges past it gets ENOSPC. */
 #define VK_MAX_RANGES_PER_VM (1u << 18)
@@ -1230,11 +1235,20 @@ static int take_latch(struct vk_req *r)
 	return err;
 }
 
+static void stamp_vk_daemon_version(struct macnv_vk_info_resp *info)
+{
+	if (info->daemon_version[0] == '\0')
+		snprintf(info->daemon_version, sizeof(info->daemon_version), "%s", MACNV_VERSION);
+	info->daemon_version[sizeof(info->daemon_version) - 1] = '\0';
+}
+
 const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
 {
 	struct macnv_vk_info_resp info = {0};
-	if (vk->ops->get_info(vk->ops->ctx, 0, &info) == 0)
+	if (vk->ops->get_info(vk->ops->ctx, 0, &info) == 0) {
+		stamp_vk_daemon_version(&info);
 		vk->snapshot = info;
+	}
 	return &vk->snapshot;
 }
 
@@ -1244,8 +1258,10 @@ static int op_info(struct vk_req *r)
 		return -MACNV_LX_EINVAL;
 	int32_t peer_pid = r->c ? macnvd_cuda_client_peer_pid(r->c->cc) : 0;
 	int rc = r->ops->get_info(r->ops->ctx, peer_pid, &r->out.info);
-	if (rc == 0)
+	if (rc == 0) {
+		stamp_vk_daemon_version(&r->out.info);
 		r->out_len = sizeof(r->out.info);
+	}
 	return rc;
 }
 
@@ -1761,6 +1777,7 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 		return rc;
 	if (info.va_start >= info.va_end)
 		return -MACNV_LX_EIO;
+	stamp_vk_daemon_version(&info);
 	vk = calloc(1, sizeof(*vk));
 	if (!vk)
 		return -MACNV_LX_ENOMEM;

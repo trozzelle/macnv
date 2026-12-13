@@ -33,6 +33,12 @@ static void print_json(const struct macnv_telemetry_resp *t)
 {
 	printf("{\n");
 	printf("  \"version\": %u,\n", t->version);
+	printf("  \"daemon_version\": ");
+	if (t->daemon_version[0])
+		print_json_escaped(t->daemon_version);
+	else
+		printf("null");
+	printf(",\n");
 	printf("  \"pci_vendor_id\": \"0x%04x\",\n", t->pci_vendor_id);
 	printf("  \"pci_device_id\": \"0x%04x\",\n", t->pci_device_id);
 	printf("  \"pci_revision_id\": \"0x%02x\",\n", t->pci_revision_id);
@@ -136,7 +142,20 @@ static void print_human(const struct macnv_telemetry_resp *t)
 		printf(" (P%u)", t->pstate);
 	printf("\n");
 
-	printf("Daemon:   %u active client(s), uptime %.1f s\n", t->active_clients,
+	printf("Daemon:   ");
+	if (t->daemon_version[0]) {
+		char ver[sizeof(t->daemon_version)];
+		size_t n = 0;
+		for (size_t i = 0; i + 1 < sizeof(ver) && t->daemon_version[i] != '\0'; ++i) {
+			unsigned char c = (unsigned char)t->daemon_version[i];
+			if (c >= 0x21u && c <= 0x7eu)
+				ver[n++] = (char)c;
+		}
+		ver[n] = '\0';
+		if (n > 0)
+			printf("v%s, ", ver);
+	}
+	printf("%u active client(s), uptime %.1f s\n", t->active_clients,
 	       (double)t->uptime_ms / 1000.0);
 }
 

@@ -1150,8 +1150,16 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 		struct macnv_telemetry_resp resp = {};
 		int rc = probe_macnvd(sock, &resp);
 		if (rc == 0) {
+			const std::string installed_ver = read_macnv_version(paths);
+			std::string daemon_ver;
+			std::string mismatch_detail;
+			std::string mismatch_fix;
+			const bool version_ok = daemon_version_matches(
+				resp, installed_ver, daemon_ver, mismatch_detail, mismatch_fix);
 			std::printf("  online  %s (%s, %u SMs)", resp.gpu_name, resp.sm_arch,
 			            resp.sm_count);
+			if (!daemon_ver.empty())
+				std::printf("  v%s", daemon_ver.c_str());
 			if (resp.sensor_valid_mask & MACNV_SENSOR_VRAM_VALID) {
 				const double gib = 1024.0 * 1024.0 * 1024.0;
 				const uint64_t used =
@@ -1162,6 +1170,9 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 				            static_cast<double>(resp.vram_total_bytes) / gib);
 			}
 			std::printf("  clients=%u\n", resp.active_clients);
+			if (!version_ok)
+				std::printf("  warning: %s; run 'macnv service restart'\n",
+				            mismatch_detail.c_str());
 		} else {
 			const std::string log_hint = extract_last_daemon_log_hint(
 				read_log_tail(logs_dir + "/macnvd.log", 8192u));

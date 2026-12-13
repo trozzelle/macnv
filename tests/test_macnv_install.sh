@@ -174,6 +174,7 @@ done
 grep -q 'lib/"pkgconfig"' "$RENDERED" || fail "rendered formula missing pkg-config registration"
 grep -q 'lib/"cmake/macnv"' "$RENDERED" || fail "rendered formula missing CMake registration"
 grep -q 'macnv setup' "$RENDERED" || fail "rendered formula caveats missing macnv setup"
+grep -q 'macnv service restart' "$RENDERED" || fail "rendered formula caveats missing macnv service restart"
 grep -q 'macnv-stat --help' "$RENDERED" || fail "rendered formula test missing macnv-stat smoke check"
 grep -q 'macnvd --help' "$RENDERED" || fail "rendered formula test missing macnvd smoke check"
 if command -v ruby >/dev/null 2>&1; then
@@ -354,8 +355,10 @@ printf '#!/bin/sh\necho llama-server\n' > "$REL_PREFIX/apps/llama/bin/llama-serv
 chmod +x "$REL_PREFIX/apps/llama/bin/llama-server"
 printf '/* cuda_runtime.h */\n' > "$REL_PREFIX/share/macnv/cuda-sysroot/include/cuda_runtime.h"
 user_state_before="$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+upgrade_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN")"
+grep -q 'macnv service restart' <<<"$upgrade_out" ||
+  fail "in-place upgrade output must remind user to run macnv service restart"
 [[ -x "$REL_PREFIX/bin/macnv" ]] || fail "in-place upgrade lost bin/macnv"
 [[ ! -e "$REL_PREFIX/share/macnv/stale-file" ]] || fail "upgrade must replace the old macnv SDK files"
 [[ "$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)" == "$user_state_before" ]] ||

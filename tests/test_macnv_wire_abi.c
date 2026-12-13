@@ -91,6 +91,8 @@
 	F(struct macnv_slab_alloc_resp, slab_offset, 16)                                           \
 	F(struct macnv_slab_alloc_resp, alloc_size, 24)                                            \
 	F(struct macnv_slab_alloc_resp, devptr, 32)                                                \
+	F(struct macnv_telemetry_resp, daemon_version, 328)                                        \
+	F(struct macnv_cuda_info_resp, daemon_version, 48)                                         \
 	F(struct macnv_vk_info_resp, pci_vendor_id, 0)                                             \
 	F(struct macnv_vk_info_resp, pci_device_id, 2)                                             \
 	F(struct macnv_vk_info_resp, pci_revision_id, 4)                                           \
@@ -105,6 +107,7 @@
 	F(struct macnv_vk_info_resp, sem_va, 112)                                                  \
 	F(struct macnv_vk_info_resp, gart_total_bytes, 120)                                        \
 	F(struct macnv_vk_info_resp, gart_free_bytes, 128)                                         \
+	F(struct macnv_vk_info_resp, daemon_version, 136)                                          \
 	F(struct macnv_vk_info_resp, chip_name, 152)                                               \
 	F(struct macnv_vk_info_resp, device_name, 168)                                             \
 	F(struct macnv_vk_dev_create_resp, vm_id, 0)                                               \

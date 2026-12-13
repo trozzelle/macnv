@@ -205,9 +205,49 @@ int probe_macnvd(const std::string &sock_path, struct macnv_telemetry_resp *out_
 		out_resp->sm_arch[sizeof(out_resp->sm_arch) - 1u] = '\0';
 		out_resp->chip_name[sizeof(out_resp->chip_name) - 1u] = '\0';
 		out_resp->gpu_name[sizeof(out_resp->gpu_name) - 1u] = '\0';
+		out_resp->daemon_version[sizeof(out_resp->daemon_version) - 1u] = '\0';
 	}
 	std::free(resp);
 	return 0;
+}
+
+bool daemon_version_matches(const struct macnv_telemetry_resp &resp,
+                            const std::string &installed_ver, std::string &daemon_ver_out,
+                            std::string &mismatch_detail_out, std::string &fix_out)
+{
+	daemon_ver_out.clear();
+	mismatch_detail_out.clear();
+	fix_out.clear();
+
+	bool has_raw_bytes = false;
+	for (size_t i = 0u; i < sizeof(resp.daemon_version) && resp.daemon_version[i] != '\0';
+	     ++i) {
+		has_raw_bytes = true;
+		const unsigned char c = static_cast<unsigned char>(resp.daemon_version[i]);
+		if (c >= 0x21u && c <= 0x7eu)
+			daemon_ver_out.push_back(static_cast<char>(c));
+	}
+
+	if (!daemon_ver_out.empty() && daemon_ver_out == installed_ver)
+		return true;
+
+	if (daemon_ver_out.empty()) {
+		if (has_raw_bytes)
+			mismatch_detail_out = "running macnvd reported an invalid version, "
+			                      "installed macnv is " +
+			                      installed_ver;
+		else
+			mismatch_detail_out = "running macnvd did not report its version "
+			                      "(<= 0.3.2), installed macnv is " +
+			                      installed_ver;
+	} else {
+		mismatch_detail_out = "running macnvd " + daemon_ver_out +
+		                      " does not match installed macnv " + installed_ver;
+	}
+	fix_out = "Run 'macnv service restart' (or restart your manually started macnvd) so "
+	          "the daemon matches installed macnv " +
+	          installed_ver;
+	return false;
 }
 
 int wire_errno_to_host(int wire_rc)

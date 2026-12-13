@@ -14,6 +14,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -35,6 +37,82 @@
 
 /* The receiver tolerates more fds than the protocol allows so that it can close all of them. */
 #define MACNV_RECV_CMSG_MAX_FDS 64u
+
+#ifndef MACNV_VERSION
+#define MACNV_VERSION "0.1.0-dev"
+#endif
+
+static void sanitize_version_str(const char *raw, char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return;
+	size_t n = 0;
+	if (raw) {
+		for (size_t i = 0; raw[i] != '\0' && n + 1u < out_sz; ++i) {
+			unsigned char c = (unsigned char)raw[i];
+			if (c >= 0x21u && c <= 0x7eu)
+				out[n++] = (char)c;
+		}
+	}
+	out[n] = '\0';
+}
+
+int macnv_wire_check_version_match(const char *client_version, const char *daemon_version,
+                                   char *msg, size_t msg_sz)
+{
+	char client_clean[32];
+	char daemon_clean[16];
+	const char *cv = (client_version && client_version[0]) ? client_version : MACNV_VERSION;
+	sanitize_version_str(cv, client_clean, sizeof(client_clean));
+	sanitize_version_str(daemon_version, daemon_clean, sizeof(daemon_clean));
+
+	if (msg && msg_sz > 0)
+		msg[0] = '\0';
+
+	if (daemon_clean[0] != '\0') {
+		if (strcmp(daemon_clean, client_clean) == 0)
+			return 0;
+		if (msg && msg_sz > 0)
+			snprintf(msg, msg_sz,
+			         "running macnvd is version %s, client is version %s; "
+			         "run 'macnv service restart'",
+			         daemon_clean, client_clean);
+		return 1;
+	}
+
+	if (daemon_version && daemon_version[0] != '\0') {
+		if (msg && msg_sz > 0)
+			snprintf(
+				msg, msg_sz,
+				"running macnvd reported an invalid version, client is version %s; "
+				"run 'macnv service restart'",
+				client_clean);
+		return 1;
+	}
+
+	if (strcmp(client_clean, "0.1.0-dev") == 0)
+		return 0;
+
+	if (msg && msg_sz > 0)
+		snprintf(msg, msg_sz,
+		         "running macnvd did not report its version (<= 0.3.2), client is version "
+		         "%s; "
+		         "run 'macnv service restart'",
+		         client_clean);
+	return 1;
+}
+
+void macnv_wire_warn_daemon_version(const char *client_label, const char *daemon_version)
+{
+	static atomic_flag warned = ATOMIC_FLAG_INIT;
+	char msg[192];
+	if (macnv_wire_check_version_match(MACNV_VERSION, daemon_version, msg, sizeof(msg)) == 0)
+		return;
+	if (!atomic_flag_test_and_set(&warned)) {
+		const char *label = (client_label && client_label[0]) ? client_label : "client";
+		fprintf(stderr, "[macnv] warning (%s): %s\n", label, msg);
+	}
+}
 
 /* ------------------------------------------------------------------------- */
 /* Host errno -> Linux asm-generic errno                                      */
@@ -673,6 +751,12 @@ int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info)
 		}
 	}
 	close(fd);
+	if (rc == 0) {
+		info->daemon_version[sizeof(info->daemon_version) - 1] = '\0';
+		info->chip_name[sizeof(info->chip_name) - 1] = '\0';
+		info->device_name[sizeof(info->device_name) - 1] = '\0';
+		macnv_wire_warn_daemon_version("Vulkan client", info->daemon_version);
+	}
 	return rc;
 }
 
@@ -767,6 +851,7 @@ int macnv_wire_query_telemetry(const char *sock_path, struct macnv_telemetry_res
 	out->sm_arch[sizeof(out->sm_arch) - 1] = '\0';
 	out->chip_name[sizeof(out->chip_name) - 1] = '\0';
 	out->gpu_name[sizeof(out->gpu_name) - 1] = '\0';
+	out->daemon_version[sizeof(out->daemon_version) - 1] = '\0';
 	return 0;
 }
 
