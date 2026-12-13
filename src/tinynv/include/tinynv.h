@@ -358,6 +358,9 @@ tinynv_status_t tinynv_vk_submit_nowait(tinynv_vk_chan_handle_t chan, const tiny
                                        uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
                                        const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
 tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms);
+/* Returns 1 if any open channel in vm with unretired work, or one already reported faulted, has
+ * its GSP-RM error notifier set (0xffff), else 0. */
+int tinynv_vk_vm_faulted(tinynv_vk_vm_handle_t vm);
 
 #ifdef __cplusplus
 }

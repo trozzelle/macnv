@@ -1191,6 +1191,12 @@ static bool tnv_vk_chan_idle(void *ctx, void *chan)
 	return tinynv_vk_chan_is_idle((tinynv_vk_chan_handle_t)chan) == TINYNV_OK;
 }
 
+static bool tnv_vk_vm_faulted(void *ctx, void *vm)
+{
+	(void)ctx;
+	return tinynv_vk_vm_faulted(((struct tnv_vk_vm *)vm)->vm) != 0;
+}
+
 static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
                          uint32_t nwaits, const struct macnv_vk_push *pushes, uint32_t npushes,
                          const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
@@ -1243,6 +1249,7 @@ static const struct macnvd_vk_ops g_tinynv_vk_ops = {
 	.chan_destroy = tnv_vk_chan_destroy,
 	.chan_idle = tnv_vk_chan_idle,
 	.submit = tnv_vk_submit,
+	.vm_faulted = tnv_vk_vm_faulted,
 };
 
 const struct macnvd_vk_ops *macnvd_tinynv_vk_ops(void)

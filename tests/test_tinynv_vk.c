@@ -630,6 +630,7 @@ static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t s
 	ch->fence_slot = slot;
 	ch->token = 0x40001234u;
 	vm->chan_slots |= 1ull << slot;
+	vm->chans[slot] = ch;
 
 	const uint64_t slot_va = TINYNV_VK_CHAN_VA_BASE + (uint64_t)slot * TINYNV_VK_CHAN_VA_STRIDE;
 	ch->fifo_paddr = tinynv_mm_palloc(mm, 0x4000ull, 0x1000ull, 1, TINYNV_REGION_PTABLE);
@@ -1636,6 +1637,82 @@ static void test_nowait_submit_idle_and_close(void)
 	mock_gpu_fini(&m);
 }
 
+/* The fault poll reads only channels with unretired work: a channel whose fence caught up is
+ * not read (its notifier is video memory, a device round trip), a faulted one with work in
+ * flight is detected, and a reported fault keeps counting. */
+static void test_check_fault_skips_idle_channels(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+
+	/* nothing submitted and a stale fault word in the notifier: idle, so not read */
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0003u);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
+	CHECK(ch->fault_reported == 0);
+
+	/* work in flight: the same word is read and reported */
+	ch->fence_seq = 1;
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+	CHECK(ch->fault_reported == 1);
+
+	/* retired work does not hide a reported fault */
+	gpu_retire(&m, ch, 1);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
+/* Fill gsp.grctx the way tinynv_gsp_init_gr_context's WANT table does (nine buffers) and map them
+ * into a VM: the seven global buffers land in the VM's reserved region, in promotion order, on
+ * the physical memory they were allocated, and a VM destroys cleanly with them mapped. */
+static void test_vm_maps_global_ctx(void)
+{
+	static const uint16_t vm_ids[7] = {3, 4, 5, 6, 9, 10, 11};
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_paddr_range_t ranges[9];
+
+	/* no graphics context: nothing mapped */
+	tinynv_vk_vm_t *none = fake_vm(&m);
+	CHECK(tinynv_vk_vm_map_global_ctx(none) == TINYNV_OK);
+	CHECK(none->ngctx == 0);
+	CHECK(tinynv_vk_vm_destroy(none) == TINYNV_OK);
+
+	for (int i = 0; i < 9; i++) {
+		ranges[i].paddr = 0x10000000ull + (uint64_t)i * 0x400000ull;
+		ranges[i].size = 0x10000ull + (uint64_t)i * 0x1000ull;
+		m.g->gsp.grctx[i].size = ranges[i].size;
+		m.g->gsp.grctx[i].nranges = 1;
+		m.g->gsp.grctx[i].ranges = &ranges[i];
+	}
+	m.g->gsp.ngrctx = 9;
+
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	CHECK(tinynv_vk_vm_map_global_ctx(vm) == TINYNV_OK);
+	CHECK(vm->ngctx == 7);
+	uint64_t prev_va = 0;
+	for (uint32_t i = 0; i < 7; i++) {
+		CHECK(vm->gctx_id[i] == vm_ids[i]);
+		CHECK(vm->gctx_va[i] >= TINYNV_VK_GLOBAL_CTX_VA);
+		CHECK(vm->gctx_va[i] < TINYNV_VK_GLOBAL_CTX_VA + TINYNV_VK_GLOBAL_CTX_BYTES);
+		CHECK(vm->gctx_va[i] > prev_va);
+		prev_va = vm->gctx_va[i];
+		expect_page(&m.g->mm, vm->root_page_table, vm->gctx_va[i], ranges[2 + i].paddr, -1);
+	}
+	/* the restricted priv access map (bufferId 10) is the sixth, backed by grctx[7] */
+	CHECK(vm->gctx_id[5] == 10);
+	expect_page(&m.g->mm, vm->root_page_table, vm->gctx_va[5],
+	            m.g->gsp.grctx[7].ranges[0].paddr, -1);
+
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
 /* An RC error on a full channel is terminal even though its fence has not advanced.
  * Other notifier slots and the engine ID in the low half of the final word are not errors. */
 static void test_nowait_faulted_channel(void)
@@ -1647,15 +1724,19 @@ static void test_nowait_faulted_channel(void)
 	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4};
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 28, 0xffff0000u);
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 3);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
 	ch->scratch_pos = TINYNV_VK_SCRATCH_BYTES / 4;
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_NOT_READY);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0003u);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
 	gpu_retire(&m, ch, 1);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_ERR_DRIVER);
 	CHECK(m.hw.doorbells == 1);
 	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
 }
@@ -1794,6 +1875,8 @@ int main(void)
 	test_bo_clear_failure(0);
 	test_nowait_submit_idle_and_close();
 	test_nowait_faulted_channel();
+	test_check_fault_skips_idle_channels();
+	test_vm_maps_global_ctx();
 	test_leaked_vm_after_failed_invalidate();
 	test_vm_create_failure_quarantine();
 	test_binds_record_matches_model();

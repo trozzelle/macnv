@@ -69,9 +69,9 @@ struct macnvd_vk_sem_op {
 
 /*
  * Driver operations. Every callback returns 0 or a negated Linux errno (-MACNV_LX_*); every one
- * is required. Driver handles (void *) never leave the daemon. -MACNV_LX_EINVAL from a map,
- * unmap or sparse call means nothing was changed; any other failure may have changed part of
- * the range.
+ * except the optional vm_faulted check is required. Driver handles (void *) never leave the
+ * daemon. -MACNV_LX_EINVAL from a map, unmap or sparse call means nothing was changed; any other
+ * failure may have changed part of the range.
  */
 struct macnvd_vk_ops {
 	void *ctx;
@@ -124,6 +124,12 @@ struct macnvd_vk_ops {
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
 	              const struct macnv_vk_push *pushes, uint32_t npushes,
 	              const struct macnvd_vk_sem_op *signals, uint32_t nsignals);
+	/* Optional: returns true if any channel in vm with unretired work, or one already reported
+	 * faulted, has entered a hardware fault state so unsatisfied waits on that VM fail
+	 * immediately with -MACNV_LX_EIO instead of hanging. Idle channels without a previously
+	 * reported fault may be skipped. The daemon asks at most once per VM per 10 ms, as the
+	 * check may cost a device round trip. */
+	bool (*vm_faulted)(void *ctx, void *vm);
 };
 
 /*
@@ -157,8 +163,10 @@ void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_cli
  * Finish deferred work that is due: run queued VK_VM_BINDs whose waits are reached (in order,
  * per VM), submit queued VK_EXECs the rings have room for (in order, per channel), retire
  * destroyed channels that went idle or ran out of drain time, answer every pending
- * VK_SYNC_WAIT that is satisfied (0) or past its deadline (-MACNV_LX_ETIME), and release
- * disconnected clients whose last channel is gone. now_ns is macnvd_vk_now_ns() time. A client
+ * VK_SYNC_WAIT that is satisfied (0), cannot complete because a channel on the VM of an unmet
+ * entry faulted (-MACNV_LX_EIO; an ANY wait only when every unmet entry's VM faulted) or is
+ * past its deadline (-MACNV_LX_ETIME), and release disconnected clients whose last channel is
+ * gone. now_ns is macnvd_vk_now_ns() time. A client
  * whose deferred reply could not be sent is marked broken.
  */
 void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns);

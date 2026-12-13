@@ -32,10 +32,13 @@ struct mvk_slab {
 	uint64_t next; /* bump allocator */
 };
 
+struct mvk_chan;
+
 struct mvk_vm {
 	uint64_t *sem;
 	uint8_t used[MVK_SEM_SLOTS];
 	int nsems, nchans;
+	struct mvk_chan *chans;
 };
 
 struct mvk_gart {
@@ -47,8 +50,6 @@ struct mvk_call {
 	char op[16];
 	uint64_t va;
 };
-
-struct mvk_chan;
 
 /* One submit, not yet retired. */
 struct mvk_sub {
@@ -79,6 +80,10 @@ struct mvk {
 	int gpu_auto; /* the GPU runs on every submit and idle check, as a real one runs alone */
 	struct mvk_call log[MVK_LOG];
 	int nlog;
+	/* vm_faulted calls so far, and a hook run once (then cleared) inside the next one, before it
+	 * answers: the GPU making progress while the driver is asked */
+	int vm_faulted_calls;
+	void (*vm_faulted_hook)(struct mvk_vm *vm);
 };
 
 static struct mvk g_mvk;
@@ -421,6 +426,7 @@ static int mvk_unmap(void *ctx, void *vm, uint64_t va, uint64_t size)
 
 struct mvk_chan {
 	struct mvk_vm *vm;
+	struct mvk_chan *next;
 	int inflight; /* its submits not yet retired */
 	bool faulted;
 };
@@ -434,6 +440,8 @@ static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
 	if (!ch)
 		return -MACNV_LX_ENOMEM;
 	ch->vm = vm;
+	ch->next = ch->vm->chans;
+	ch->vm->chans = ch;
 	ch->inflight = 0;
 	ch->faulted = false;
 	ch->vm->nchans++;
@@ -490,6 +498,12 @@ static int mvk_chan_destroy(void *ctx, void *p)
 	/* one GSP-RM would not free keeps its VM, as libtinynv does */
 	if (!rc)
 		ch->vm->nchans--;
+	for (struct mvk_chan **pp = &ch->vm->chans; *pp; pp = &(*pp)->next) {
+		if (*pp == ch) {
+			*pp = ch->next;
+			break;
+		}
+	}
 	/* work it never retired goes with it */
 	for (int i = 0; i < g_mvk.nsubs; i++) {
 		if (g_mvk.subs[i].ch != ch)
@@ -510,6 +524,25 @@ static bool mvk_chan_idle(void *ctx, void *p)
 	if (g_mvk.gpu_auto)
 		mvk_gpu_retire();
 	return ch->inflight == 0;
+}
+
+static bool mvk_vm_faulted(void *ctx, void *p)
+{
+	const struct mvk_vm *vm = p;
+
+	(void)ctx;
+	g_mvk.vm_faulted_calls++;
+	if (g_mvk.vm_faulted_hook) {
+		void (*hook)(struct mvk_vm *) = g_mvk.vm_faulted_hook;
+
+		g_mvk.vm_faulted_hook = NULL;
+		hook((struct mvk_vm *)vm);
+	}
+	for (const struct mvk_chan *ch = vm->chans; ch; ch = ch->next) {
+		if (ch->faulted)
+			return true;
+	}
+	return false;
 }
 
 static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
@@ -575,6 +608,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.chan_destroy = mvk_chan_destroy,
 	.chan_idle = mvk_chan_idle,
 	.submit = mvk_submit,
+	.vm_faulted = mvk_vm_faulted,
 };
 
 /* ------------------------------------------------------------------------- */

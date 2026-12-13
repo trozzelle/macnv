@@ -1860,3 +1860,11 @@ tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
+
+int tinynv_vk_vm_faulted(tinynv_vk_vm_handle_t vm) {
+  if (!vm) return 0;
+  pthread_mutex_lock(&g_lock);
+  int faulted = tinynv_vk_vm_check_fault(vm);
+  pthread_mutex_unlock(&g_lock);
+  return faulted;
+}

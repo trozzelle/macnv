@@ -183,45 +183,6 @@ diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
    gnu_symbol_visibility : 'hidden',
    install : true,
  )
-diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
---- a/src/nouveau/vulkan/nvk_cmd_draw.c
-+++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -47,6 +47,7 @@
-    return pdev->info.cls_eng3d;
- }
-
-+#ifndef __APPLE__
- static uint32_t
- get_sm_disp_ctrl_reg(const struct nv_device_info *devinfo)
- {
-@@ -66,6 +67,7 @@
-       return 0x419ea8;
-    return 0x419e44;
- }
-+#endif
-
- static uint32_t
- get_conservative_raster_reg(const struct nv_device_info *devinfo)
-@@ -178,6 +180,11 @@
-    if (pdev->info.cls_eng3d >= TURING_A && pdev->info.cls_eng3d < BLACKWELL_A)
-       P_IMMD(p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
-
-+   /* macnv channels fault on SET_FALCON04. Keep the firmware's defaults
-+    * for helper loads and warp exceptions instead of issuing privileged
-+    * register writes through the MME.
-+    */
-+#ifndef __APPLE__
-    /* Enable FP helper invocation memory loads
-     *
-     * For generations with firmware support for our `SET_PRIV_REG` mme method
-@@ -251,6 +258,7 @@
-       P_INLINE_DATA(p, BITFIELD_BIT(14));
-       P_INLINE_DATA(p, reg);
-    }
-+#endif
-
-    /* Set CONSERVATIVE_RASTER_STATE to an invalid value, to ensure the
-     * hardware reg is always set the first time conservative rasterization
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
