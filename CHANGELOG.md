@@ -4,6 +4,16 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Fixed
+- **Automatic `TinyGPU server` lifecycle:** `macnvd` and `macnv-probe` now automatically spawn and manage a private `TinyGPU server` child (from `$MACNV_TINYGPU_APP`, else `/Applications/TinyGPU.app`) on a `0700` temporary socket directory and tear it down cleanly on shutdown or fatal signals. `--tinygpu-socket` and `TINYNV_SOCKET` remain supported as attach-only overrides. `macnv service install` and `scripts/macnv-service.sh` forward `MACNV_TINYGPU_APP` into the LaunchAgent plist.
+- **Daemon lock, signal, and socket hardening:** `macnvd` logs its version and build ID before GPU boot, validates the listen socket path up front, and treats an empty `MACNV_SOCKET` as unset. It handles `SIGINT`, `SIGTERM`, and `SIGHUP` before GPU initialization, validates default lock directories and `0600` lockfile mode, records the holder PID, checks stale socket ownership, and holds the GPU lock through CUDA/Vulkan/GSP teardown. After a forced shutdown, the next private startup checks for and stops an orphaned TinyGPU server under the same lock.
+- **LaunchAgent validation and service helper parity:** `macnv service install` and `scripts/macnv-service.sh` reject overlong `--socket` paths and XML 1.0 forbidden non-characters (`U+FFFE`/`U+FFFF`), and `scripts/macnv-service.sh` now supports `--gaming`.
+- **Release installer safety:** `scripts/install-release.sh` now resolves physical parent paths, enforces case-insensitive and file-identity protected-prefix checks immediately before staging, and emulates POSIX word splitting when invoked under `zsh`.
+- **Gaming launcher:** The generated `macnv-wine` launcher forwards CrossOver Vulkan environment variables whenever CrossOver is selected (auto-detected, `--crossover`, or `--wine`) with caller `CX_ENV` applied last.
+
+### Added
+- **Source installer NVK flags:** `./install.sh` still installs the core, CUDA SDK, and Metal fabric without requiring Vulkan build tools. Use `--with-nvk` to build NVK or `--universal` for arm64 + x86_64 NVK and client libraries. Both normal installs and `--stage-existing` include NVK from `build/nvk/install` if present unless `--no-nvk` is set. `scripts/install-prefix.sh` accepts the same options.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

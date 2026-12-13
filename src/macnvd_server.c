@@ -33,7 +33,7 @@ struct macnvd_peer_slot {
 struct macnvd_server {
 	struct macnvd_cuda_device *dev;
 	struct macnvd_vk_device *vk;
-	char sock_path[PATH_MAX];
+	char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	int listen_fd;
 	int lock_fd;
 	int stop_pipe_rd;
@@ -55,6 +55,42 @@ static void macnvd_sig_handler(int sig)
 		(void)ignored;
 	}
 	errno = saved_errno;
+}
+
+void macnvd_close_stop_pipe(int fds[2])
+{
+	g_sig_write_fd = -1;
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+	close(fds[0]);
+	close(fds[1]);
+	fds[0] = fds[1] = -1;
+}
+
+int macnvd_open_stop_pipe(int fds[2])
+{
+	int err;
+	if (pipe(fds) != 0)
+		return -errno;
+	for (int i = 0; i < 2; i++) {
+		int fl = fcntl(fds[i], F_GETFL);
+		if (fl < 0 || fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0 ||
+		    fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0)
+			goto fail;
+	}
+	g_sig_write_fd = fds[1];
+	struct sigaction sa = {.sa_handler = macnvd_sig_handler, .sa_flags = SA_RESTART};
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL) ||
+	    sigaction(SIGHUP, &sa, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+		goto fail;
+	return 0;
+
+fail:
+	err = errno;
+	macnvd_close_stop_pipe(fds);
+	return -err;
 }
 
 static uint64_t now_mono_ms(void)
@@ -90,6 +126,43 @@ static int mkdir_p_parent(const char *path)
 	return 0;
 }
 
+#define DEFAULT_LOCK_SUFFIX "/.cache/macnv/macnvd.lock"
+
+static int ensure_cache_dir(const char *path)
+{
+	if (mkdir(path, 0700) && errno != EEXIST)
+		return -errno;
+	struct stat st;
+	if (lstat(path, &st))
+		return -errno;
+	if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		errno = EACCES;
+		return -EACCES;
+	}
+	return 0;
+}
+
+/* Validate each cache ancestor before traversing it. Explicit lock paths may
+ * have different parent policies (including a shared temporary directory). */
+static int prepare_lock_dir(const char *path)
+{
+	const char *home = getenv("HOME");
+	size_t n = home ? strlen(home) : 0;
+	if (!n || strncmp(path, home, n) || strcmp(path + n, DEFAULT_LOCK_SUFFIX))
+		return mkdir_p_parent(path);
+
+	char dir[PATH_MAX];
+	if (strlen(path) >= sizeof(dir))
+		return -ENAMETOOLONG;
+	memcpy(dir, path, n);
+	memcpy(dir + n, "/.cache", sizeof("/.cache"));
+	int rc = ensure_cache_dir(dir);
+	if (rc != 0)
+		return rc;
+	memcpy(dir + n, "/.cache/macnv", sizeof("/.cache/macnv"));
+	return ensure_cache_dir(dir);
+}
+
 int macnvd_default_lock_path(char *out, size_t out_sz)
 {
 	if (!out || out_sz == 0)
@@ -101,7 +174,7 @@ int macnvd_default_lock_path(char *out, size_t out_sz)
 	}
 	const char *home = getenv("HOME");
 	if (home && home[0]) {
-		int n = snprintf(out, out_sz, "%s/.cache/macnv/macnvd.lock", home);
+		int n = snprintf(out, out_sz, "%s" DEFAULT_LOCK_SUFFIX, home);
 		return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
 	}
 	int n = snprintf(out, out_sz, MACNV_LOCK_FALLBACK_FMT, (unsigned)geteuid());
@@ -114,33 +187,63 @@ int macnvd_lock_acquire(const char *path, int *fd_out)
 		return -EINVAL;
 	*fd_out = -1;
 
-	int rc = mkdir_p_parent(path);
-	if (rc != 0)
+	int rc = prepare_lock_dir(path);
+	if (rc != 0) {
+		fprintf(stderr, "[macnvd] unsafe or inaccessible lock directory for %s: %s\n", path,
+		        strerror(-rc));
 		return rc;
+	}
 
 	int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-	if (fd < 0)
-		return -errno;
+	if (fd < 0) {
+		rc = -errno;
+		fprintf(stderr, "[macnvd] cannot open lockfile %s: %s\n", path, strerror(-rc));
+		return rc;
+	}
 
 	struct stat st;
-	if (fstat(fd, &st) != 0) {
-		int err = -errno;
-		close(fd);
-		return err;
-	}
+	if (fstat(fd, &st) != 0)
+		goto fail;
 	if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()) {
+		fprintf(stderr,
+		        "[macnvd] unsafe lockfile %s: expected a regular file with "
+		        "one link owned by uid %u\n",
+		        path, (unsigned)geteuid());
 		close(fd);
 		return -EPERM;
 	}
 
+	char pid[32] = {0};
 	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-		int err = (errno == EWOULDBLOCK || errno == EAGAIN) ? -EBUSY : -errno;
+		if (errno != EWOULDBLOCK && errno != EAGAIN)
+			goto fail;
+		ssize_t size = pread(fd, pid, sizeof(pid) - 1, 0);
+		size_t digits = strspn(pid, "0123456789");
+		if (size > 1 && digits == (size_t)size - 1 && pid[digits] == '\n')
+			fprintf(stderr, "[macnvd] GPU lock busy: %s (holder PID %.*s)\n", path,
+			        (int)digits, pid);
+		else
+			fprintf(stderr, "[macnvd] GPU lock busy: %s\n", path);
 		close(fd);
-		return err;
+		return -EBUSY;
 	}
-
+	int len = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+	if (fchmod(fd, 0600) || ftruncate(fd, 0))
+		goto fail;
+	ssize_t written = write(fd, pid, (size_t)len);
+	if (written != len) {
+		if (written >= 0)
+			errno = EIO;
+		goto fail;
+	}
 	*fd_out = fd;
 	return 0;
+
+fail:
+	rc = -errno;
+	fprintf(stderr, "[macnvd] cannot lock or update %s: %s\n", path, strerror(-rc));
+	close(fd);
+	return rc;
 }
 
 void macnvd_lock_release(int fd)
@@ -206,20 +309,22 @@ static int bind_listen_socket(const char *path)
 	addr.sun_family = AF_UNIX;
 	memcpy(addr.sun_path, path, strlen(path) + 1u);
 
+	struct stat st;
+	if (lstat(path, &st) == 0) {
+		if (!S_ISSOCK(st.st_mode))
+			return -EEXIST;
+		if (st.st_uid != geteuid())
+			return -EACCES;
+		if (unlink(path) != 0 && errno != ENOENT)
+			return -errno;
+	} else if (errno != ENOENT) {
+		return -errno;
+	}
+
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return -errno;
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-
-	/* Only unlink a pre-existing socket file, never arbitrary regular files. */
-	struct stat st;
-	if (lstat(path, &st) == 0) {
-		if (!S_ISSOCK(st.st_mode)) {
-			close(fd);
-			return -EEXIST;
-		}
-		(void)unlink(path);
-	}
 
 	mode_t prev = umask(0177);
 	int rc = bind(fd, (const struct sockaddr *)&addr, sizeof(addr));
@@ -251,9 +356,10 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 		return -EINVAL;
 	*out = NULL;
 
-	const char *sock_path = (cfg->socket_path && cfg->socket_path[0]) ? cfg->socket_path
-	                                                                  : MACNV_DEFAULT_SOCK_PATH;
-	if (strlen(sock_path) >= PATH_MAX)
+	const char *sock_path = cfg->socket_path ? cfg->socket_path : MACNV_DEFAULT_SOCK_PATH;
+	if (!sock_path[0])
+		return -EINVAL;
+	if (strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
 		return -ENAMETOOLONG;
 
 	struct macnvd_server *srv = calloc(1, sizeof(*srv));
@@ -270,10 +376,8 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 	snprintf(srv->sock_path, sizeof(srv->sock_path), "%s", sock_path);
 	for (uint32_t i = 0; i < MACNVD_MAX_CLIENTS; ++i)
 		srv->peers[i].fd = -1;
-	/* Lockfile: preacquired_lock_fd >= 0 takes ownership; NULL uses default; "" skips (tests). */
-	if (cfg->preacquired_lock_fd >= 0) {
-		srv->lock_fd = cfg->preacquired_lock_fd;
-	} else if (cfg->lock_path == NULL || cfg->lock_path[0] != '\0') {
+	/* Only store locks we own. A preacquired lock must outlive this server. */
+	if (cfg->preacquired_lock_fd < 0 && (!cfg->lock_path || cfg->lock_path[0])) {
 		char lock_buf[PATH_MAX];
 		const char *lp = cfg->lock_path;
 		if (!lp) {
@@ -299,25 +403,11 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 	srv->listen_fd = lfd;
 
 	if (cfg->install_signal_handlers) {
-		if (pipe(srv->own_sig_pipe) != 0) {
-			int err = -errno;
+		int rc = macnvd_open_stop_pipe(srv->own_sig_pipe);
+		if (rc != 0) {
 			macnvd_server_destroy(srv);
-			return err;
+			return rc;
 		}
-		for (int i = 0; i < 2; ++i) {
-			(void)fcntl(srv->own_sig_pipe[i], F_SETFD, FD_CLOEXEC);
-			int fl = fcntl(srv->own_sig_pipe[i], F_GETFL, 0);
-			if (fl >= 0)
-				(void)fcntl(srv->own_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
-		}
-		g_sig_write_fd = srv->own_sig_pipe[1];
-		struct sigaction sa;
-		memset(&sa, 0, sizeof(sa));
-		sa.sa_handler = macnvd_sig_handler;
-		sigemptyset(&sa.sa_mask);
-		(void)sigaction(SIGINT, &sa, NULL);
-		(void)sigaction(SIGTERM, &sa, NULL);
-		signal(SIGPIPE, SIG_IGN);
 	}
 
 	*out = srv;
@@ -670,11 +760,8 @@ void macnvd_server_destroy(struct macnvd_server *srv)
 	}
 	if (srv->sock_path[0])
 		(void)unlink(srv->sock_path);
-	if (srv->own_sig_pipe[0] >= 0) {
-		g_sig_write_fd = -1;
-		close(srv->own_sig_pipe[0]);
-		close(srv->own_sig_pipe[1]);
-	}
+	if (srv->own_sig_pipe[0] >= 0)
+		macnvd_close_stop_pipe(srv->own_sig_pipe);
 	macnvd_lock_release(srv->lock_fd);
 	free(srv);
 }

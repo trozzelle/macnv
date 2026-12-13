@@ -20,13 +20,17 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -371,8 +375,71 @@ static void *srv_thread_fn(void *arg)
 	return NULL;
 }
 
+static void test_lock_dirs(const char *home)
+{
+	char cache[512], dir[512], path[512];
+	assert(setenv("HOME", home, 1) == 0);
+	assert(unsetenv(MACNV_LOCK_PATH_ENV) == 0);
+	snprintf(cache, sizeof(cache), "%s/.cache", home);
+	snprintf(dir, sizeof(dir), "%s/.cache/macnv", home);
+	assert(mkdir(cache, 0700) == 0);
+	assert(mkdir(dir, 0700) == 0);
+	assert(macnvd_default_lock_path(path, sizeof(path)) == 0);
+	int fd;
+	assert(chmod(cache, 0770) == 0);
+	assert(macnvd_lock_acquire(path, &fd) == -EACCES);
+	assert(chmod(cache, 0700) == 0 && chmod(dir, 0702) == 0);
+	assert(macnvd_lock_acquire(path, &fd) == -EACCES);
+	assert(access(path, F_OK) == -1 && errno == ENOENT);
+	assert(rmdir(dir) == 0 && symlink(home, dir) == 0);
+	assert(macnvd_lock_acquire(path, &fd) == -EACCES);
+	assert(unlink(dir) == 0);
+	assert(macnvd_lock_acquire(path, &fd) == 0);
+	macnvd_lock_release(fd);
+	assert(unlink(path) == 0 && rmdir(dir) == 0 && rmdir(cache) == 0);
+}
+
+static void test_listener(struct macnvd_cuda_device *dev, const char *sockp, const char *lockp)
+{
+	int fd, other;
+	assert(macnvd_lock_acquire(lockp, &fd) == 0);
+	char long_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
+	memset(long_path, 'a', sizeof(long_path) - 1);
+	long_path[sizeof(long_path) - 1] = '\0';
+	struct macnvd_server_config cfg = {
+		.socket_path = long_path, .preacquired_lock_fd = fd, .stop_pipe_rd_fd = -1};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(dev, &cfg, &srv) == -ENAMETOOLONG);
+	cfg.socket_path = lockp;
+	assert(macnvd_server_create(dev, &cfg, &srv) == -EEXIST);
+	assert(macnvd_lock_acquire(lockp, &other) == -EBUSY);
+
+	/* A dead listener owned by this user can be replaced. */
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	assert(strlen(sockp) < sizeof(addr.sun_path));
+	strcpy(addr.sun_path, sockp);
+	int stale = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(stale >= 0 && bind(stale, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	close(stale);
+	cfg.socket_path = sockp;
+	assert(macnvd_server_create(dev, &cfg, &srv) == 0);
+	macnvd_server_destroy(srv);
+	assert(fcntl(fd, F_GETFD) >= 0);
+	assert(macnvd_lock_acquire(lockp, &other) == -EBUSY);
+	macnvd_lock_release(fd);
+}
+
 int main(void)
 {
+	int wake_pipe[2];
+	assert(macnvd_open_stop_pipe(wake_pipe) == 0);
+	assert(raise(SIGHUP) == 0);
+	uint8_t byte;
+	assert(read(wake_pipe[0], &byte, 1) == 1);
+	macnvd_close_stop_pipe(wake_pipe);
+	struct sigaction action;
+	assert(sigaction(SIGHUP, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+
 	char dir[] = "/tmp/macnvd_srv_XXXXXX";
 	assert(mkdtemp(dir) != NULL);
 
@@ -382,9 +449,17 @@ int main(void)
 	snprintf(symp, sizeof(symp), "%s/sym.lock", dir);
 	snprintf(sockp, sizeof(sockp), "%s/macnvd.sock", dir);
 
-	int lfd1 = -1, lfd2 = -1;
+	int lfd1 = open(lockp, O_CREAT | O_RDWR, 0600), lfd2 = -1;
+	assert(lfd1 >= 0 && fchmod(lfd1, 0644) == 0);
+	assert(write(lfd1, "1234567890\n", 11) == 11);
+	close(lfd1);
 	assert(macnvd_lock_acquire(lockp, &lfd1) == 0 && lfd1 >= 0);
 	assert(macnvd_lock_acquire(lockp, &lfd2) == -EBUSY);
+	struct stat st;
+	assert(fstat(lfd1, &st) == 0 && (st.st_mode & 0777) == 0600);
+	char pid[32], got[32] = {0};
+	int len = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+	assert(pread(lfd1, got, sizeof(got), 0) == len && !strcmp(pid, got));
 	assert(symlink(lockp, symp) == 0);
 	assert(macnvd_lock_acquire(symp, &lfd2) < 0);
 	macnvd_lock_release(lfd1);
@@ -422,6 +497,7 @@ int main(void)
 	memset(&dcfg, 0, sizeof(dcfg));
 	struct macnvd_cuda_device *dev = NULL;
 	assert(macnvd_cuda_create(&ops, &dcfg, &dev) == 0);
+	test_listener(dev, sockp, lockp);
 	mvk_init();
 	struct macnvd_vk_device *vk = NULL;
 	assert(macnvd_vk_create(&g_mvk_ops, dev, &vk) == 0);
@@ -439,7 +515,6 @@ int main(void)
 	struct macnvd_server *srv = NULL;
 	assert(macnvd_server_create(dev, &scfg, &srv) == 0);
 
-	struct stat st;
 	assert(stat(sockp, &st) == 0);
 	assert((st.st_mode & 0777) == 0600);
 
@@ -644,6 +719,8 @@ int main(void)
 	mvk_fini();
 	assert(gpu.live_allocs == 0 && gpu.live_streams == 0);
 	assert(access(sockp, F_OK) != 0);
+	test_lock_dirs(dir);
+	assert(unlink(symp) == 0 && unlink(lockp) == 0 && rmdir(dir) == 0);
 
 	puts("test_macnvd_server: PASS");
 	return 0;

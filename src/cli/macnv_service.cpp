@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -557,7 +558,15 @@ bool is_plist_safe_text(std::string_view s)
 		if (is_xml_forbidden_byte(static_cast<unsigned char>(c)))
 			return false;
 	}
-	return is_valid_utf8(s);
+	/* XML 1.0 excludes U+FFFE and U+FFFF; in valid UTF-8 a byte search is exact. */
+	return is_valid_utf8(s) && s.find("\xef\xbf\xbe") == std::string_view::npos &&
+	       s.find("\xef\xbf\xbf") == std::string_view::npos;
+}
+
+/* A Unix socket path must fit sockaddr_un::sun_path including its terminator. */
+bool socket_path_fits(std::string_view path)
+{
+	return path.size() < sizeof(sockaddr_un::sun_path);
 }
 
 bool path_is_external_volume(std::string_view path)
@@ -601,6 +610,12 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 				return -EINVAL;
 			if (cfg.socket_path.empty() || cfg.socket_path[0] != '/') {
 				err = "--socket requires an absolute path";
+				return -EINVAL;
+			}
+			if (!socket_path_fits(cfg.socket_path)) {
+				err = "--socket path is too long for a Unix socket (limit " +
+				      std::to_string(sizeof(sockaddr_un::sun_path) - 1u) +
+				      " bytes)";
 				return -EINVAL;
 			}
 		} else if (a == "--device") {
@@ -755,6 +770,11 @@ int render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfi
 	             {"--device", cfg.device_spec}},
 		    err))
 		return -EINVAL;
+	if (!socket_path_fits(cfg.socket_path)) {
+		err = "--socket path is too long for a Unix socket (limit " +
+		      std::to_string(sizeof(sockaddr_un::sun_path) - 1u) + " bytes)";
+		return -EINVAL;
+	}
 	spec.program_args = {
 		macnvd_bin,
 		"--socket",
@@ -792,9 +812,9 @@ int render_macnvd_plist(const InstallPaths &raw_paths, const ServiceInstallConfi
 	}
 	if (cfg.no_power_control)
 		spec.program_args.push_back("--no-power-control");
-	for (const char *name :
-	     {"MACNV_FW_DIR", "MACNV_DEVICE", "MACNV_POWER_CONFIG", "MACNV_LOCK_PATH",
-	      "MACNV_KERNEL_DIR", "TINYNV_SOCKET", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}) {
+	for (const char *name : {"MACNV_TINYGPU_APP", "MACNV_FW_DIR", "MACNV_DEVICE",
+	                         "MACNV_POWER_CONFIG", "MACNV_LOCK_PATH", "MACNV_KERNEL_DIR",
+	                         "TINYNV_SOCKET", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}) {
 		const char *val = std::getenv(name);
 		if (val == nullptr || val[0] == '\0')
 			continue;

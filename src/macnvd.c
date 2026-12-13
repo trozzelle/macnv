@@ -7,18 +7,35 @@
 #include "macnvd_tinynv.h"
 #include "macnvd_vk.h"
 #include "macnv/wire.h"
+#include "macnv_pci.h"
 #include "macnv_power_config.h"
 #include "macnvd_power.h"
 #include "macnv_slab_pool.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/un.h>
 
 #ifndef MACNV_VERSION
 #define MACNV_VERSION "0.1.0-dev"
 #endif
+#ifndef MACNV_BUILD_ID
+#define MACNV_BUILD_ID "unknown"
+#endif
+
+static bool stop_pending(int fd)
+{
+	struct pollfd p = {.fd = fd, .events = POLLIN};
+	int rc;
+	do {
+		rc = poll(&p, 1, 0);
+	} while (rc < 0 && errno == EINTR);
+	return rc > 0;
+}
 
 static void usage(FILE *out)
 {
@@ -29,6 +46,9 @@ static void usage(FILE *out)
 	        "              [--slab-mib N] [--gaming] [--power-limit WATTS] "
 	        "[--allow-over-default]\n"
 	        "              [--power-config PATH] [--no-power-control] [--version]\n"
+	        "\n"
+	        "Starts a private TinyGPU server (MACNV_TINYGPU_APP overrides its location).\n"
+	        "Use --tinygpu-socket PATH or TINYNV_SOCKET to attach to an existing server.\n"
 	        "\n"
 	        "Pinned host memory (cuMemHostAlloc / cudaHostAlloc) comes from shared slabs:\n"
 	        "  --slabs N                 slabs mapped at startup (default 2, max %u)\n"
@@ -63,9 +83,11 @@ static bool parse_u32_arg(const char *s, uint32_t *out)
 int main(int argc, char **argv)
 {
 	const char *sock_path = getenv("MACNV_SOCKET");
+	if (!sock_path || !sock_path[0])
+		sock_path = MACNV_DEFAULT_SOCK_PATH;
 	const char *dev_spec = getenv("MACNV_DEVICE");
 	const char *fw_dir = NULL;
-	const char *tg_sock = getenv("TINYNV_SOCKET");
+	const char *tg_sock = NULL;
 	const char *lock_path = NULL;
 	const char *power_cfg_path = NULL;
 	struct macnv_gaming_slab_opts slab_opts;
@@ -147,23 +169,55 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (!sock_path[0] || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+		fprintf(stderr, "[macnvd] invalid socket path: %s\n", sock_path);
+		return 2;
+	}
+	fprintf(stderr, "[macnvd] version %s (%s)\n", MACNV_VERSION, MACNV_BUILD_ID);
+
+	int stop_pipe[2];
+	int rc = macnvd_open_stop_pipe(stop_pipe);
+	if (rc != 0) {
+		fprintf(stderr, "[macnvd] cannot install stop handlers: %s\n", strerror(-rc));
+		return 1;
+	}
+	macnv_pci_install_crash_handlers(false);
+
+	int exit_code = 1;
+	int lock_fd = -1;
+	struct macnvd_cuda_device *dev = NULL;
+	struct macnvd_power *pwr = NULL;
+	struct macnvd_vk_device *vk = NULL;
+	struct macnvd_server *srv = NULL;
+
 	/* Acquire the single-GPU lock BEFORE touching TinyGPU.app or booting/resetting the GPU. */
 	char lock_buf[1024];
 	const char *effective_lock = lock_path;
 	if (!effective_lock || !effective_lock[0]) {
 		if (macnvd_default_lock_path(lock_buf, sizeof(lock_buf)) != 0) {
 			fprintf(stderr, "macnvd: failed to resolve lockfile path\n");
-			return 1;
+			goto out;
 		}
 		effective_lock = lock_buf;
 	}
-	int lock_fd = -1;
-	int rc = macnvd_lock_acquire(effective_lock, &lock_fd);
-	if (rc != 0) {
-		fprintf(stderr, "macnvd: failed to acquire GPU lock %s (%s)\n", effective_lock,
-		        strerror(-rc));
-		return 1;
+	if (macnvd_lock_acquire(effective_lock, &lock_fd) != 0)
+		goto out;
+	/* Match the backend's fallback for an empty --tinygpu-socket. External
+	 * transports never own or consume a private server record. */
+	if (!tg_sock || !tg_sock[0])
+		tg_sock = getenv("TINYNV_SOCKET");
+	if (!tg_sock || !tg_sock[0]) {
+		char record[PATH_MAX];
+		int n = snprintf(record, sizeof(record), "%s.tinygpu", effective_lock);
+		if (n < 0 || (size_t)n >= sizeof(record) ||
+		    macnv_pci_set_server_record_path(record)) {
+			fprintf(stderr, "macnvd: invalid private TinyGPU server record path\n");
+			goto out;
+		}
+		macnv_pci_reap_stale_server(record);
 	}
+	if (stop_pending(stop_pipe[0]))
+		goto stopped;
 
 	struct macnvd_cuda_config dcfg;
 	memset(&dcfg, 0, sizeof(dcfg));
@@ -186,12 +240,12 @@ int main(int argc, char **argv)
 	dcfg.slab_size_bytes = (size_t)slab_opts.slab_mib * 1024u * 1024u;
 	dcfg.slab_max_per_client = slab_opts.max_per_client;
 
-	struct macnvd_cuda_device *dev = NULL;
 	rc = macnvd_cuda_create(macnvd_tinynv_ops(), &dcfg, &dev);
+	if (stop_pending(stop_pipe[0]))
+		goto stopped;
 	if (rc != 0) {
 		fprintf(stderr, "macnvd: GPU initialization failed (status %d)\n", rc);
-		macnvd_lock_release(lock_fd);
-		return 1;
+		goto out;
 	}
 
 	char pwr_path_buf[1024];
@@ -200,39 +254,34 @@ int main(int argc, char **argv)
 		if (macnv_power_config_default_path(pwr_path_buf, sizeof(pwr_path_buf)) == 0)
 			effective_pwr_cfg = pwr_path_buf;
 	}
-	struct macnvd_power *pwr = macnvd_power_create(macnvd_tinynv_power_hw_ops(), NULL,
-	                                               effective_pwr_cfg, true, !no_power_control);
+	pwr = macnvd_power_create(macnvd_tinynv_power_hw_ops(), NULL, effective_pwr_cfg, true,
+	                          !no_power_control);
 	if (pwr) {
 		macnvd_power_apply_startup(pwr, has_power_limit, power_limit_w * 1000u,
 		                           allow_over_default);
 		macnvd_cuda_set_power(dev, pwr);
 	}
 
-	struct macnvd_vk_device *vk = NULL;
+	if (stop_pending(stop_pipe[0]))
+		goto stopped;
 	rc = macnvd_vk_create(macnvd_tinynv_vk_ops(), dev, &vk);
+	if (stop_pending(stop_pipe[0]))
+		goto stopped;
 	if (rc != 0)
 		fprintf(stderr, "macnvd: Vulkan unavailable (status %d); serving CUDA only\n", rc);
 
 	struct macnvd_server_config scfg;
 	memset(&scfg, 0, sizeof(scfg));
-	scfg.socket_path = (sock_path && sock_path[0]) ? sock_path : MACNV_DEFAULT_SOCK_PATH;
-	scfg.lock_path = "";
+	scfg.socket_path = sock_path;
 	scfg.preacquired_lock_fd = lock_fd;
-	scfg.install_signal_handlers = true;
-	scfg.stop_pipe_rd_fd = -1;
+	scfg.stop_pipe_rd_fd = stop_pipe[0];
 	scfg.vk = vk;
 
-	struct macnvd_server *srv = NULL;
 	rc = macnvd_server_create(dev, &scfg, &srv);
 	if (rc != 0) {
 		fprintf(stderr, "macnvd: server setup failed on %s (%s)\n", scfg.socket_path,
 		        strerror(-rc));
-		macnvd_lock_release(lock_fd);
-		macnvd_vk_destroy(vk);
-		macnvd_cuda_set_power(dev, NULL);
-		macnvd_power_destroy(pwr);
-		macnvd_cuda_destroy(dev);
-		return 1;
+		goto out;
 	}
 	struct macnv_cuda_info_resp info;
 	if (macnvd_cuda_get_info(dev, &info) == 0) {
@@ -241,12 +290,21 @@ int main(int argc, char **argv)
 		        scfg.socket_path);
 	}
 
-	int run_rc = macnvd_server_run(srv);
+	rc = macnvd_server_run(srv);
+	if (rc != 0) {
+		fprintf(stderr, "[macnvd] server failed: %s\n", strerror(-rc));
+		goto out;
+	}
+stopped:
+	exit_code = 0;
 	fprintf(stderr, "macnvd: shutting down cleanly...\n");
+out:
 	macnvd_server_destroy(srv);
 	macnvd_vk_destroy(vk);
 	macnvd_cuda_set_power(dev, NULL);
 	macnvd_power_destroy(pwr);
 	macnvd_cuda_destroy(dev);
-	return (run_rc == 0) ? 0 : 1;
+	macnvd_lock_release(lock_fd);
+	macnvd_close_stop_pipe(stop_pipe);
+	return exit_code;
 }

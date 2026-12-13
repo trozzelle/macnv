@@ -19,7 +19,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/macnv_install_test.XXXXXX")"
+TMP_ROOT="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/macnv_install_test.XXXXXX")" && pwd -P)"
 # Restore permissions first so refusal tests that lock directories never block the cleanup.
 cleanup() { chmod -R u+rwx "$TMP_ROOT" 2>/dev/null || true; rm -rf "$TMP_ROOT"; }
 trap cleanup EXIT
@@ -87,6 +87,31 @@ grep -q -- "--prefix $TMP_ROOT/pfx" <<<"$dry_min" || fail "--prefix not forwarde
 grep -q -- "--no-symlink" <<<"$dry_min" || fail "--no-symlink not forwarded to install-prefix.sh"
 grep -q -- "--stage-existing" <<<"$dry_min" || fail "--stage-existing not forwarded to install-prefix.sh"
 grep -q "GSP firmware: skipped (--no-firmware)" <<<"$dry_min" || fail "--no-firmware not honored"
+if grep -Eq -- 'Stage cmd:.*(--with-nvk|--universal)|--no-nvk|build-nvk\.sh' <<<"$dry_default"; then
+  fail "default install must neither build NVK nor opt out of staging it"
+fi
+grep -q 'NVK:.*build/nvk/install.*if present' <<<"$dry_default" || fail "default plan must describe cached NVK staging"
+dry_nvk="$("$ROOT/install.sh" --dry-run --with-nvk)"
+grep -q "Vulkan driver (scripts/build-nvk.sh)" <<<"$dry_nvk" || fail "--with-nvk must plan the NVK build"
+grep -q -- "Stage cmd:.*--with-nvk" <<<"$dry_nvk" || fail "--with-nvk not forwarded to install-prefix.sh"
+dry_nonvk="$(bash "$ROOT/install.sh" --dry-run --no-nvk)"
+grep -q "skipped (--no-nvk)" <<<"$dry_nonvk" || fail "--no-nvk not honored in dry-run"
+grep -q -- "Stage cmd:.*--no-nvk" <<<"$dry_nonvk" || fail "--no-nvk not forwarded to install-prefix.sh"
+if grep -q -- "--with-nvk" <<<"$dry_nonvk"; then fail "--no-nvk must not forward --with-nvk"; fi
+dry_uni="$(bash "$ROOT/install.sh" --dry-run --universal)"
+grep -q -- "Stage cmd:.*--universal" <<<"$dry_uni" || fail "--universal not forwarded to install-prefix.sh"
+grep -q "universal arm64 + x86_64" <<<"$dry_uni" || fail "--universal dry-run missing universal NVK plan"
+dry_stage_nvk="$(bash "$ROOT/install.sh" --dry-run --stage-existing)"
+if grep -Eq -- '--with-nvk|--no-nvk' <<<"$dry_stage_nvk"; then fail "--stage-existing must stage any existing NVK build"; fi
+if bash "$ROOT/install.sh" --dry-run --with-nvk --no-nvk >/dev/null 2>&1; then
+  fail "install.sh should reject --with-nvk with --no-nvk"
+fi
+if bash "$ROOT/install.sh" --dry-run --no-nvk --universal >/dev/null 2>&1; then
+  fail "install.sh should reject --no-nvk with --universal"
+fi
+if bash "$ROOT/scripts/install-prefix.sh" --no-nvk --with-nvk --stage-existing --prefix "$TMP_ROOT/x" >/dev/null 2>&1; then
+  fail "install-prefix.sh should reject --no-nvk with --with-nvk"
+fi
 dry_bin="$(bash "$ROOT/install.sh" --dry-run --bin-dir "$TMP_ROOT/custom-bin")"
 grep -q "Symlink:    $TMP_ROOT/custom-bin/macnv -> " <<<"$dry_bin" || fail "--bin-dir not honored"
 dry_nodeps="$(bash "$ROOT/install.sh" --dry-run --no-deps)"
@@ -94,7 +119,7 @@ grep -q "skipped (--no-deps)" <<<"$dry_nodeps" || fail "--no-deps not honored"
 grep -q -- "--no-deps" <<<"$dry_nodeps" || fail "--no-deps not forwarded to install-prefix.sh"
 if grep -q "TeamIdentifier" <<<"$dry_nodeps"; then fail "--no-deps must skip TinyGPU.app installation"; fi
 install_help="$(bash "$ROOT/install.sh" --help)"
-for flag in --prefix --bin-dir --no-symlink --no-firmware --no-deps --stage-existing --no-register --dry-run; do
+for flag in --prefix --bin-dir --no-symlink --no-firmware --no-deps --with-nvk --no-nvk --universal --stage-existing --no-register --dry-run; do
   grep -q -- "$flag" <<<"$install_help" || fail "install.sh --help missing $flag"
 done
 dry_noreg="$(bash "$ROOT/install.sh" --dry-run --no-register)"
@@ -112,7 +137,7 @@ TINYGPU_TMP_SANDBOX="$TMP_ROOT/tinygpu-tmp"
 mkdir -p "$TINYGPU_TMP_SANDBOX"
 TAMPER_TINYGPU_APP="$TMP_ROOT/TamperTinyGPU.app"
 TAMPER_FW_DIR="$TMP_ROOT/tamper-fw"
-if tiny_out="$(TMPDIR="$TINYGPU_TMP_SANDBOX" \
+if tiny_out="$(PATH=/usr/bin:/bin TMPDIR="$TINYGPU_TMP_SANDBOX" \
     MACNV_TINYGPU_APP="$TAMPER_TINYGPU_APP" \
     MACNV_TINYGPU_ZIP_URL="file://$FAKE_TINYGPU_ZIP" \
     MACNV_FW_DIR="$TAMPER_FW_DIR" \
@@ -224,6 +249,31 @@ if MACNV_FW_DIR="$TMP_ROOT/fw"$'\x01'"dir" bash "$ROOT/scripts/macnv-service.sh"
 fi
 if bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" --device $'pci:10de:\x1b' >/dev/null 2>&1; then
   fail "macnv-service.sh must refuse control characters in macnvd arguments"
+fi
+if MACNV_FW_DIR="$TMP_ROOT/fw"$'\357\277\276'"dir" bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" >/dev/null 2>&1; then
+  fail "macnv-service.sh must refuse U+FFFE in environment values"
+fi
+if MACNV_FW_DIR="$TMP_ROOT/fw"$'\357\277\277'"dir" bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" >/dev/null 2>&1; then
+  fail "macnv-service.sh must refuse U+FFFF in environment values"
+fi
+LONG_SOCK="/tmp/$(printf 'a%.0s' {1..105}).sock"
+if bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" --socket "$LONG_SOCK" >/dev/null 2>&1; then
+  fail "macnv-service.sh must reject socket paths >= 104 bytes"
+fi
+GAMING_PLIST="$TMP_ROOT/gaming.plist"
+env -u MACNV_SOCKET -u MACNV_DEVICE MACNV_TINYGPU_APP="$TMP_ROOT/Custom TinyGPU.app" \
+  bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" --gaming > "$GAMING_PLIST"
+plutil -lint "$GAMING_PLIST" >/dev/null || fail "gaming rendered plist failed plutil -lint"
+python3 - "$GAMING_PLIST" "$FAKE_DAEMON" "$TMP_ROOT" <<'PYEOF'
+import plistlib, sys
+path, daemon, tmp = sys.argv[1:4]
+with open(path, "rb") as fh:
+    p = plistlib.load(fh)
+assert p["ProgramArguments"] == [daemon, "--socket", "/tmp/macnvd.sock", "--gaming"], p["ProgramArguments"]
+assert p["EnvironmentVariables"]["MACNV_TINYGPU_APP"] == tmp + "/Custom TinyGPU.app", p["EnvironmentVariables"]
+PYEOF
+if bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" --gaming --max-slabs 3 >/dev/null 2>&1; then
+  fail "macnv-service.sh must reject --gaming with --max-slabs < 4"
 fi
 DEFAULT_PLIST="$TMP_ROOT/default.plist"
 env -u MACNV_SOCKET -u MACNV_DEVICE bash "$ROOT/scripts/macnv-service.sh" render --macnvd "$FAKE_DAEMON" > "$DEFAULT_PLIST"
@@ -395,12 +445,94 @@ printf '#!/bin/sh\n' > "$GIT_TREE/libexec/macnv/macnvd"
 assert_refused_untouched "a git work tree" "$GIT_TREE" \
   env MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$GIT_TREE" --no-symlink --no-register
 FAKE_HOME="$TMP_ROOT/fake-home"
-mkdir -p "$FAKE_HOME"
+# Protected HOME directories are refused even when they look installable: ~/.local carries
+# macnv markers and ~/Documents is empty, so only the protected-path check stops them.
+mkdir -p "$FAKE_HOME/.local/share/macnv" "$FAKE_HOME/Documents"
 printf 'dotfile\n' > "$FAKE_HOME/.profile"
+printf '0.1.0\n' > "$FAKE_HOME/.local/share/macnv/VERSION"
 assert_refused_untouched "the home directory" "$FAKE_HOME" \
   env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/" --no-symlink --no-register
-if sh "$RENDERED_INSTALL" --prefix /usr/local --dry-run >/dev/null 2>&1; then
-  fail "install-release.sh must refuse a shared system prefix"
+assert_refused_untouched "the HOME/.local directory" "$FAKE_HOME/.local" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/.local" --no-symlink --no-register
+assert_refused_untouched "the HOME/Documents directory" "$FAKE_HOME/Documents" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/Documents" --no-symlink --no-register
+# '.' and '..' segments, relative prefixes, and symlinked parents or HOME never slip past the
+# protected-path check: the prefix is compared in its physical form.
+in_dir() { local dir="$1"; shift; (cd "$dir" && "$@"); }
+mkdir -p "$FAKE_HOME/Downloads"
+HOME_LINK="$TMP_ROOT/home-link"
+ln -s "$FAKE_HOME" "$HOME_LINK"
+assert_refused_untouched "HOME/Documents via ./Documents from HOME" "$FAKE_HOME/Documents" \
+  in_dir "$FAKE_HOME" env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix ./Documents --no-symlink --no-register
+assert_refused_untouched "HOME/.local via ./.local from HOME" "$FAKE_HOME/.local" \
+  in_dir "$FAKE_HOME" env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix ./.local --no-symlink --no-register
+assert_refused_untouched "HOME/Documents via ../Documents from HOME/Downloads" "$FAKE_HOME/Documents" \
+  in_dir "$FAKE_HOME/Downloads" env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix ../Documents --no-symlink --no-register
+assert_refused_untouched "HOME/.local via HOME/./.local" "$FAKE_HOME/.local" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/./.local" --no-symlink --no-register
+assert_refused_untouched "HOME/.local via a symlinked parent" "$FAKE_HOME/.local" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$HOME_LINK/.local" --no-symlink --no-register
+assert_refused_untouched "HOME/Documents when HOME is a symlink" "$FAKE_HOME/Documents" \
+  env HOME="$HOME_LINK" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/Documents" --no-symlink --no-register
+# Case variants (the default APFS volume is case-insensitive), Unicode normalization variants, a
+# symlink to '/' among the parents, and a symlink prefix naming a protected directory are refused
+# by spelling or by file identity.
+mkdir -p "$FAKE_HOME/Desktop"
+assert_refused_untouched "HOME/Documents via HOME/documents" "$FAKE_HOME/Documents" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/documents" --no-symlink --no-register
+assert_refused_untouched "HOME/.local via HOME/.LOCAL" "$FAKE_HOME/.local" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/.LOCAL" --no-symlink --no-register
+ROOT_LINK="$TMP_ROOT/root-link"
+ln -s / "$ROOT_LINK"
+assert_refused_untouched "HOME/Desktop through a symlink to /" "$FAKE_HOME/Desktop" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$ROOT_LINK$FAKE_HOME/Desktop" --no-symlink --no-register
+DOCS_LINK="$TMP_ROOT/documents-link"
+ln -s "$FAKE_HOME/Documents" "$DOCS_LINK"
+assert_refused_untouched "a symlink prefix naming HOME/Documents" "$FAKE_HOME/Documents" \
+  env HOME="$FAKE_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$DOCS_LINK" --no-symlink --no-register
+[[ -L "$DOCS_LINK" ]] || fail "install-release.sh replaced a symlink prefix naming HOME/Documents"
+NFC_HOME="$TMP_ROOT/caf$(printf '\303\251')-home"
+NFD_HOME="$TMP_ROOT/cafe$(printf '\314\201')-home"
+mkdir -p "$NFC_HOME/Documents"
+if [[ -d "$NFD_HOME/Documents" ]]; then
+  # Only on a normalization-insensitive volume (APFS) do both spellings name one directory.
+  assert_refused_untouched "HOME/Documents via a Unicode normalization variant" "$NFC_HOME/Documents" \
+    env HOME="$NFC_HOME" MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+    sh "$RENDERED_INSTALL" --prefix "$NFD_HOME/Documents" --no-symlink --no-register
+fi
+SYS_LINK="$TMP_ROOT/usr-link"
+ln -s /usr "$SYS_LINK"
+for sys_prefix in /usr/local /opt /Applications /Library /System/Library /usr/bin/macnv \
+  /opt/./homebrew /usr/./local /usr/local/../bin/macnv "$SYS_LINK/local" /USR/LOCAL \
+  /system/library /Opt/Homebrew "$ROOT_LINK/usr/local" "$ROOT_LINK/usr/bin/macnv"; do
+  if sys_out="$(sh "$RENDERED_INSTALL" --prefix "$sys_prefix" --dry-run 2>&1)"; then
+    fail "install-release.sh must refuse system prefix $sys_prefix"
+  fi
+  grep -q "refusing to install into system directory" <<<"$sys_out" ||
+    fail "expected a system-directory refusal for $sys_prefix, got: $sys_out"
+done
+if command -v zsh >/dev/null 2>&1; then
+  # Native zsh (e.g. 'curl ... | zsh') must emulate sh word splitting for protected-prefix checks.
+  for zsh_prefix in "$FAKE_HOME/Documents" "$FAKE_HOME/.local" /usr/local /opt/homebrew; do
+    if zsh_out="$(HOME="$FAKE_HOME" zsh "$RENDERED_INSTALL" --prefix "$zsh_prefix" --dry-run 2>&1)"; then
+      fail "install-release.sh under native zsh must refuse protected prefix $zsh_prefix"
+    fi
+    grep -q "refusing to install into" <<<"$zsh_out" ||
+      fail "expected protected-prefix refusal under native zsh for $zsh_prefix, got: $zsh_out"
+  done
+  zsh_ok="$(HOME="$FAKE_HOME" zsh "$RENDERED_INSTALL" --prefix "$FAKE_HOME/.local/macnv" --dry-run)"
+  grep -qF "Prefix:     $(cd "$FAKE_HOME" && pwd -P)/.local/macnv" <<<"$zsh_ok" ||
+    fail "install-release.sh under native zsh should still accept ~/.local/macnv, got: $zsh_ok"
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
   # A directory the installer cannot list is never mistaken for an empty one.
@@ -743,6 +875,17 @@ else
   [[ -x "$STAGE_PREFIX/bin/macnv-stat" ]] || fail "missing staged bin/macnv-stat"
   [[ -x "$STAGE_PREFIX/bin/macnv-nvcc" ]] || fail "missing staged bin/macnv-nvcc"
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnvd" ]] || fail "missing staged libexec/macnv/macnvd"
+  # A missing external transport keeps both socket checks offline, even with firmware installed.
+  daemon="$STAGE_PREFIX/libexec/macnv/macnvd"
+  lock="$TMP_ROOT/daemon.lock"
+  printf 'untouched\n' >"$lock.tinygpu"
+  rc=0
+  MACNV_SOCKET='' TINYNV_SOCKET="$TMP_ROOT/missing" "$daemon" --lock-path "$lock" >"$TMP_ROOT/daemon.log" 2>&1 || rc=$?
+  [[ $rc == 1 && -s "$lock" ]] || fail "empty MACNV_SOCKET should allow startup with the default socket"
+  [[ "$(cat "$lock.tinygpu")" == untouched ]] || fail "external transport touched the private server record"
+  rc=0
+  "$daemon" --socket '' --tinygpu-socket "$TMP_ROOT/missing" --lock-path "$lock" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 2 ]] || fail "explicitly empty --socket must be rejected"
   [[ -x "$STAGE_PREFIX/libexec/macnv/macnv-probe" ]] || fail "missing staged libexec/macnv/macnv-probe"
   [[ -f "$STAGE_PREFIX/share/macnv/VERSION" ]] || fail "missing staged share/macnv/VERSION"
   for lib in libmacnv_wire libcuda libcudart libcublas libmacnv_metal libmacnv_wsi_metal; do
@@ -847,6 +990,10 @@ for lib in "${clients[@]}"; do
   cmp "$sdk/lib/$lib.dylib" "$UNI_DIR/copied/$lib.dylib" || fail "SDK client changed during staging"
 done
 
+for flag in --with-nvk --no-nvk --universal; do
+  grep -q -- "$flag" <(bash "$ROOT/scripts/install-prefix.sh" --help) ||
+    fail "install-prefix.sh --help does not document $flag"
+done
 grep -q -- '--require-universal' <(bash "$ROOT/scripts/install-prefix.sh" --help) ||
   fail "install-prefix.sh --help does not document --require-universal"
 if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
@@ -877,6 +1024,36 @@ if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
     fail "accepted a stale x86_64 slice alongside universal libvulkan_nouveau"
   fi
   grep -q 'libmacnv_wire-x86_64' "$UNI_DIR/stale-auto.out" || fail "no stale slice repair guidance (auto): $(cat "$UNI_DIR/stale-auto.out")"
+  bash "$fixture/scripts/install-prefix.sh" --stage-existing --no-symlink --no-nvk \
+    --prefix "$UNI_DIR/core" >/dev/null || fail "--no-nvk must ignore cached NVK and its slice requirements"
+  [[ ! -e "$UNI_DIR/core/lib/libvulkan_nouveau.dylib" && ! -e "$UNI_DIR/core/share/vulkan/icd.d/nouveau_icd.json" ]] ||
+    fail "--no-nvk staged a cached driver or ICD"
+
+  # Exercise the normal build path with prebuilt core targets and a stale client slice.
+  cat >"$fixture/Makefile" <<'MAKEEOF'
+all: build/macnvd
+macnv: build/macnv
+%-x86_64: build/nvk/install/lib/%.dylib
+	lipo "$<" -thin x86_64 -output "build/x86_64/$*.dylib"
+MAKEEOF
+  bash "$fixture/scripts/install-prefix.sh" --no-symlink --no-nvk --prefix "$UNI_DIR/core" >/dev/null ||
+    fail "--no-nvk must allow a core build without staging cached NVK"
+  [[ ! -e "$UNI_DIR/core/lib/libvulkan_nouveau.dylib" && ! -e "$UNI_DIR/core/share/vulkan/icd.d/nouveau_icd.json" ]] ||
+    fail "--no-nvk staged a cached driver or ICD during a source install"
+
+  upgrade="$UNI_DIR/upgrade"
+  mkdir -p "$upgrade/lib" "$upgrade/share/vulkan/icd.d"
+  cp "$UNI_DIR/fat/libvulkan_nouveau.dylib" "$upgrade/lib/"
+  codesign --force --sign - --identifier old.driver "$upgrade/lib/libvulkan_nouveau.dylib" 2>/dev/null
+  echo '{"old":true}' >"$upgrade/share/vulkan/icd.d/nouveau_icd.json"
+  bash "$fixture/scripts/install-prefix.sh" --no-symlink --prefix "$upgrade" >/dev/null ||
+    fail "default install failed with an existing universal NVK build"
+  for file in lib/libvulkan_nouveau.dylib share/vulkan/icd.d/nouveau_icd.json; do
+    cmp "$fixture/build/nvk/install/$file" "$upgrade/$file" || fail "default install did not refresh $file"
+  done
+  for lib in "${clients[@]}"; do
+    is_universal "$upgrade/lib/$lib.dylib" || fail "default install lost the x86_64 slice of $lib"
+  done
 
   expect_universal=1
   archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" 2>/dev/null || true) "

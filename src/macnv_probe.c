@@ -19,26 +19,9 @@
 static void usage(FILE *out)
 {
 	fprintf(out, "Usage: macnv-probe [--tinygpu-socket PATH] [--device SEL] "
-	             "[--firmware-dir DIR]\n");
-}
-
-static void default_tinygpu_sock(char *buf, size_t sz)
-{
-	const char *env = getenv("TINYNV_SOCKET");
-	if (env && env[0]) {
-		snprintf(buf, sz, "%s", env);
-		return;
-	}
-	const char *tmp = getenv("TMPDIR");
-	if (tmp && tmp[0]) {
-		size_t n = strlen(tmp);
-		if (tmp[n - 1u] == '/')
-			snprintf(buf, sz, "%stinygpu.sock", tmp);
-		else
-			snprintf(buf, sz, "%s/tinygpu.sock", tmp);
-		return;
-	}
-	snprintf(buf, sz, "/tmp/tinygpu.sock");
+	             "[--firmware-dir DIR]\n"
+	             "Starts a private TinyGPU server unless --tinygpu-socket or TINYNV_SOCKET "
+	             "specifies a server to attach to.\n");
 }
 
 int main(int argc, char **argv)
@@ -64,11 +47,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	char sock_buf[PATH_MAX];
-	if (!tg_sock || !tg_sock[0]) {
-		default_tinygpu_sock(sock_buf, sizeof(sock_buf));
-		tg_sock = sock_buf;
-	}
+	if (!tg_sock || !tg_sock[0])
+		tg_sock = getenv("TINYNV_SOCKET");
 
 	char fw_root[PATH_MAX];
 	int rc = macnv_firmware_resolve(fw_dir, NULL, fw_root, sizeof(fw_root));
@@ -83,10 +63,12 @@ int main(int argc, char **argv)
 
 	struct macnv_tinygpu_selected sel;
 	tinynv_pci_t pci;
+	macnv_pci_install_crash_handlers(true);
 	rc = macnv_pci_open_tinygpu(tg_sock, dev_spec, &sel, &pci);
 	if (rc != 0) {
 		fprintf(stderr, "macnv-probe: failed to open NVIDIA device on %s (%s): %s\n",
-		        tg_sock, strerror(-rc), tinynv_last_error());
+		        tg_sock && tg_sock[0] ? tg_sock : "private TinyGPU server", strerror(-rc),
+		        tinynv_last_error());
 		return 1;
 	}
 

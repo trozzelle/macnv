@@ -64,20 +64,6 @@ default_prefix() {
   printf '%s\n' "$HOME/.local/macnv"
 }
 
-# cx_env_quote <string>: the string quoted for Perl's shellwords (CrossOver parses --env
-# with it). Inside single quotes a backslash is literal, but outside them it escapes the
-# next character, so each backslash and single quote is emitted outside the quotes.
-cx_env_quote() {
-  local s="$1" out="" pre ch
-  while [[ "$s" == *[\\\']* ]]; do
-    pre="${s%%[\\\']*}"
-    ch="${s:${#pre}:1}"
-    s="${s:$((${#pre} + 1))}"
-    if [[ "$ch" == "'" ]]; then out="${out}${pre}'\\''"; else out="${out}${pre}'\\\\'"; fi
-  done
-  printf "'%s%s'" "$out" "$s"
-}
-
 PREFIX=""
 dry_run=0
 mode_seen=0
@@ -141,7 +127,6 @@ if (( crossover )) && [[ -z "$wine_bin" ]]; then wine_bin="$CROSSOVER_WINE"; fi
 
 # Settings this script adds to the launch environment (printed by --dry-run too).
 env_args=()
-cx_env=()   # the same settings, for CrossOver's --env (its wine does not pass the environment on)
 if [[ -n "$bottle" ]]; then
   case "$bottle" in
     */*)
@@ -153,32 +138,14 @@ if [[ -n "$bottle" ]]; then
 fi
 [[ -z "$wine_bin" ]] || env_args+=("MACNV_WINE_BIN=$wine_bin")
 env_args+=("WINEDLLOVERRIDES=${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}$DXVK_OVERRIDES")
-if [[ -n "$hud" ]]; then env_args+=("DXVK_HUD=$hud"); cx_env+=("DXVK_HUD=$hud"); fi
+[[ -z "$hud" ]] || env_args+=("DXVK_HUD=$hud")
 # The universal (arm64 + x86_64) Khronos loader staged by the installer, ahead of an
 # arm64-only copy in /opt/homebrew/lib, for native and Rosetta 2 processes alike.
 if [[ -f "$LOADER" ]]; then
-  if [[ -z "${SDL_VULKAN_LIBRARY:-}" ]]; then
-    env_args+=("SDL_VULKAN_LIBRARY=$LOADER")
-    cx_env+=("SDL_VULKAN_LIBRARY=$LOADER")
-  fi
+  [[ -n "${SDL_VULKAN_LIBRARY:-}" ]] || env_args+=("SDL_VULKAN_LIBRARY=$LOADER")
   env_args+=("DYLD_FALLBACK_LIBRARY_PATH=$APP_ROOT/lib:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/local/lib:/usr/lib}")
 fi
-if (( crossover )); then
-  icd="${MACNV_VULKAN_ICD:-}"
-  if [[ -z "$icd" ]]; then
-    for icd_name in macnv_nouveau_icd.json nouveau_icd.json; do
-      if [[ -f "$PREFIX/share/vulkan/icd.d/$icd_name" ]]; then icd="$PREFIX/share/vulkan/icd.d/$icd_name"; break; fi
-    done
-  fi
-  if [[ -n "$icd" ]]; then cx_env+=("VK_DRIVER_FILES=$icd" "VK_ICD_FILENAMES=$icd"); fi
-  cx_env_str=""
-  for setting in ${cx_env[@]+"${cx_env[@]}"}; do
-    cx_env_str="${cx_env_str:+$cx_env_str }$(cx_env_quote "$setting")"
-  done
-  if [[ -n "$cx_env_str" ]]; then
-    env_args+=("CX_ENV=${CX_ENV:+$CX_ENV }$cx_env_str")
-  fi
-fi
+# macnv-wine builds the CrossOver --env payload and keeps the caller's CX_ENV last.
 
 cmd=("$MACNV_BIN" exec vulkan -- "$LAUNCHER" "$@")
 if (( dry_run )); then

@@ -77,11 +77,15 @@ It verifies the release archive against `SHA256SUMS`, links `~/.local/bin/macnv`
 **From source:**
 
 ```sh
-./install.sh            # prerequisites, build, relocatable prefix in ~/.local/macnv, ~/.local/bin/macnv
-./install.sh --dry-run  # preview prerequisites and steps
+./install.sh              # core daemon, CLI, CUDA SDK and Metal fabric
+./install.sh --with-nvk   # also build and stage the NVK Vulkan driver
+./install.sh --universal  # include arm64 + x86_64 NVK and client libraries for Rosetta 2
+./install.sh --dry-run    # preview prerequisites and steps
 ```
 
-Options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--stage-existing`, `--no-register`. The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, stages a prefix whose Mach-O load paths are checked with `otool -L`, and registers `~/.config/macnv/sdk.json`.
+Only `--with-nvk` and `--universal` need the [Vulkan build dependencies](#headless-vulkan-14). For `--universal`, also run `rustup target add x86_64-apple-darwin`. Both `./install.sh` and `make install` stage an existing NVK build from `build/nvk/install` by default. Use `./install.sh --no-nvk` to skip NVK or `./install.sh --stage-existing` to skip all builds.
+
+The installer checks the Xcode Command Line Tools, downloads the pinned `TinyGPU.app` and verifies its SHA-256 and Apple signature (`TeamIdentifier=9YG3G8543N`), fetches the SHA-256-pinned NVIDIA GSP firmware into `~/.local/share/macnv/firmware` (never embedded in `macnvd`), builds, checks Mach-O load paths with `otool -L`, and registers `~/.config/macnv/sdk.json`. The default prefix is `~/.local/macnv` with a symlink at `~/.local/bin/macnv`. Other options: `--prefix <dir>`, `--bin-dir <dir>`, `--no-symlink`, `--no-firmware`, `--no-deps`, `--no-register`.
 
 ### Uninstall
 
