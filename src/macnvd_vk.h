@@ -124,9 +124,11 @@ struct macnvd_vk_ops {
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
 	              const struct macnv_vk_push *pushes, uint32_t npushes,
 	              const struct macnvd_vk_sem_op *signals, uint32_t nsignals);
-	/* Optional: returns true if any channel in vm has entered a hardware fault state so
-	 * unsatisfied waits on that VM fail immediately with -MACNV_LX_EIO instead of hanging. The
-	 * daemon asks at most once per VM per 10 ms, as the check may cost a device round trip. */
+	/* Optional: returns true if any channel in vm with unretired work, or one already reported
+	 * faulted, has entered a hardware fault state so unsatisfied waits on that VM fail
+	 * immediately with -MACNV_LX_EIO instead of hanging. Idle channels without a previously
+	 * reported fault may be skipped. The daemon asks at most once per VM per 10 ms, as the
+	 * check may cost a device round trip. */
 	bool (*vm_faulted)(void *ctx, void *vm);
 };
 

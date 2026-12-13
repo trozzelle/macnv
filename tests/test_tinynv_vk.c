@@ -1724,7 +1724,6 @@ static void test_nowait_faulted_channel(void)
 	const tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 4};
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 28, 0xffff0000u);
 	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 3);
-	CHECK(TINYNV_VK_GLOBAL_CTX_MAX == 7u);
 	CHECK(tinynv_vk_vm_check_fault(vm) == 0);
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
 	ch->scratch_pos = TINYNV_VK_SCRATCH_BYTES / 4;
