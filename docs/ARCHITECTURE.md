@@ -106,6 +106,10 @@ Firmware is never linked into any binary or committed to the repository. `macnvd
 
 `macnvd_power` owns the power limit and fan PWM behind an injectable hardware-ops table. Settings persist atomically to `power.json` (`$MACNV_POWER_CONFIG`, else `$XDG_CONFIG_HOME/macnv/power.json`, else `~/.config/macnv/power.json`) and are replayed at startup with the precedence `--power-limit`, then `power.json`, then the boot default. When GSP-RM exposes no writable power-limit RPC, as on the RTX 3090 with GSP-RM `570.144`, the manager degrades to read-only telemetry: `POWER_GET` reports the enforced limit and leaves the default, minimum, and maximum bounds at `0` (unknown), and `POWER_SET` answers `EOPNOTSUPP`. `--no-power-control` makes the manager telemetry-only on any GPU.
 
+## Universal `arm64 + x86_64` Vulkan client stack
+
+`macnvd`, `macnv`, `macnv-probe`, `macnv-stat`, and the CUDA/cuBLAS libraries remain native `arm64`. To let Rosetta 2 (`x86_64`) applications such as Wine and CrossOver connect to native `arm64` `macnvd` over the same Wire v3 Unix socket, the four Vulkan client libraries — `libmacnv_wire.dylib`, `libmacnv_metal.dylib`, `libmacnv_wsi_metal.dylib`, and `libvulkan_nouveau.dylib` — can be built as universal `arm64 + x86_64` Mach-O binaries (`make nvk-universal` / `scripts/build-nvk.sh --universal`; enabled by default in release archives, `.pkg`, and Homebrew). `tests/test_macnv_wire_abi.c` pins Wire v3 struct sizes, alignments, and field offsets identically on both `arm64` and `x86_64`, and `scripts/verify-nvk.sh --require-universal` verifies Mach-O install names, `@loader_path` `LC_RPATH`, deployment target (`<= 15.0`), system-only dependencies, and signatures on every architecture slice.
+
 ## Licensing boundary
 
 All macnv source, including vendored `src/tinynv/` and the device kernels under `src/kernels/`, is MIT-licensed. NVIDIA GSP firmware is fetched externally under its own redistribution terms and verified by SHA-256; NVIDIA CUDA Toolkit headers are staged locally by `macnv-fetch-cuda-headers` and never committed. See [LICENSE](../LICENSE) and [LICENSES/THIRD_PARTY_LICENSES.md](../LICENSES/THIRD_PARTY_LICENSES.md).

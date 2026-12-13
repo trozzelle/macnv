@@ -17,11 +17,14 @@ Each recipe provides `install.sh`, `run.sh`, and a `README.md`. `install.sh` acc
 ## CLI
 
 ```sh
-macnv app list                      # llama, sd with installed / not installed
+macnv app list                      # llama, sd, gaming with installed / not installed
 macnv app install <app> [options]
 macnv app run|serve <app> [args...]
 macnv app bench llama [args...]
+macnv app bottle gaming [args...]
 macnv app remove <app>
+
+macnv gaming <install|bottle|run> [args...]   # shortcut for the gaming recipe
 ```
 
 Running an app that is not installed fails with `macnv app install <app>`.
@@ -62,6 +65,21 @@ macnv app serve sd -- -m model.safetensors --listen-port 1234
 ```
 
 Details: [recipes/sd/README.md](../recipes/sd/README.md).
+
+## `gaming` (DXVK, vkd3d-proton & universal Vulkan loader)
+
+- **Pins:** DXVK `2.6.1`, `vkd3d-proton` `2.14.1`, and Khronos `Vulkan-Headers` / `Vulkan-Loader` `v1.4.363.0` (built universal `arm64;x86_64`).
+- **Prerequisites:** an installed prefix with Mesa NVK (`libvulkan_nouveau.dylib` + ICD manifest; universal `arm64 + x86_64` client libraries recommended for Rosetta 2 Wine/CrossOver), plus `cmake` and `zstd` (pass `--no-vulkan-loader` to skip building the universal loader). Does not require CUDA headers or `macnv-nvcc`.
+- **Installs:** `<prefix>/apps/gaming/bin/macnv-wine`, `<prefix>/apps/gaming/lib/libvulkan.1.dylib` (universal), `<prefix>/apps/gaming/dxvk/{x64,x32}`, and `<prefix>/apps/gaming/vkd3d-proton/{x64,x86}`.
+
+```sh
+macnv service install --gaming               # recommended 1,536 MiB DART preset
+macnv gaming install
+macnv gaming bottle enable "My Bottle"       # configure a CrossOver bottle for NVIDIA NVK
+macnv gaming run -- --version                # or launch a Windows .exe via Wine / CrossOver
+```
+
+Details: [recipes/gaming/README.md](../recipes/gaming/README.md).
 
 ## Tips
 

@@ -467,6 +467,11 @@ int validate_images(const struct macnv_wsi_image_desc *images, uint32_t image_co
 	if (!lookup_format(images[0].vk_format, fmt_out))
 		return -EINVAL;
 
+	const long host_ps = sysconf(_SC_PAGESIZE);
+	const uintptr_t page_mask = host_ps > 0
+	                                    ? static_cast<uintptr_t>(host_ps) - 1u
+	                                    : static_cast<uintptr_t>(MACNV_METAL_PAGE_SIZE - 1u);
+
 	for (uint32_t i = 0; i < image_count; i++) {
 		const struct macnv_wsi_image_desc &img = images[i];
 
@@ -477,10 +482,9 @@ int validate_images(const struct macnv_wsi_image_desc *images, uint32_t image_co
 		if (img.vk_format != images[0].vk_format || img.width != images[0].width ||
 		    img.height != images[0].height)
 			return -EINVAL;
-		if (!img.cpu_ptr ||
-		    (reinterpret_cast<uintptr_t>(img.cpu_ptr) & (MACNV_METAL_PAGE_SIZE - 1u)) != 0u)
+		if (!img.cpu_ptr || (reinterpret_cast<uintptr_t>(img.cpu_ptr) & page_mask) != 0u)
 			return -EINVAL;
-		if (img.map_size == 0u || (img.map_size & (MACNV_METAL_PAGE_SIZE - 1u)) != 0u)
+		if (img.map_size == 0u || (static_cast<uintptr_t>(img.map_size) & page_mask) != 0u)
 			return -EINVAL;
 		if (static_cast<uint64_t>(img.bytes_per_row) <
 		    static_cast<uint64_t>(img.width) * fmt_out->bpp)

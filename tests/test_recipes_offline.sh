@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 #
 # tests/test_recipes_offline.sh — offline contract tests for the isolated app
-# recipes (recipes/{llama,sd}). No network, no GPU, no compilation: the recipes
-# run in --dry-run mode against a mock SDK prefix, and run.sh runs against a
-# stub `macnv` that records its arguments.
+# recipes (recipes/{llama,sd,gaming}). No network, no GPU, no macnv build: the
+# recipes run in --dry-run mode against a mock SDK prefix, run.sh runs against a
+# stub `macnv` that records its arguments, the gaming installer runs against
+# local fixture archives and stub Wine and CrossOver tools, and bottle.sh runs
+# against throwaway CrossOver bottles.
 
 set -uo pipefail
 
@@ -34,6 +36,12 @@ check() {
 export HOME="$TMP/home"
 mkdir -p "$HOME"
 unset MACNV_HOME MACNV_APP_SRC_DIR MACNV_CUDA_ARCH MACNV_NVCC_SSH MACNV_CONTAINER_BIN
+unset MACNV_GAMING_DXVK_URL MACNV_GAMING_DXVK_SHA256 MACNV_GAMING_VKD3D_URL MACNV_GAMING_VKD3D_SHA256
+unset MACNV_GAMING_VULKAN_HEADERS_URL MACNV_GAMING_VULKAN_HEADERS_SHA256
+unset MACNV_GAMING_VULKAN_LOADER_URL MACNV_GAMING_VULKAN_LOADER_SHA256
+unset WINEPREFIX WINEDLLOVERRIDES MACNV_WINE_BIN MACNV_CROSSOVER_WINE MACNV_VULKAN_ICD MACNV_SOCKET
+unset CX_BOTTLE CX_BOTTLE_PATH CX_LIBVULKAN CX_GRAPHICS_BACKEND CX_ENV VULKAN_SDK
+unset SDL_VULKAN_LIBRARY DYLD_FALLBACK_LIBRARY_PATH DXVK_HUD MACOS_MIN_VERSION MACOSX_DEPLOYMENT_TARGET
 
 # --- 1. Syntax, executability, --help -----------------------------------------
 for app in "${APPS[@]}"; do
@@ -73,8 +81,13 @@ for app in "${APPS[@]}"; do
   fi
 done
 
-foreign_hits="$(grep -rniIE 'macrdna|vulkan|radv' "$RECIPES" || true)"
-if [[ -z "$foreign_hits" ]]; then ok "recipes/ never reference another driver stack"; else bad "recipes/ never reference another driver stack" "$foreign_hits"; fi
+foreign_hits="$(grep -rniIE 'macrdna|vulkan|radv' "$RECIPES/llama" "$RECIPES/sd" || true)"
+if [[ -z "$foreign_hits" ]]; then ok "CUDA recipes never reference another driver stack"; else bad "CUDA recipes never reference another driver stack" "$foreign_hits"; fi
+foreign_hits="$(grep -rniIE 'macrdna|radv|radeon|mlg_|r9700|amdgpu' "$RECIPES/gaming" || true)"
+if [[ -z "$foreign_hits" ]]; then ok "gaming recipe never references another driver stack"; else bad "gaming recipe never references another driver stack" "$foreign_hits"; fi
+gaming_isolation_re='\.\./\.\./build/|/build/nvk|/build/macnv|build-nvk|src/macnv'
+hits="$(grep -nE "$gaming_isolation_re" "$RECIPES"/gaming/*.sh || true)"
+if [[ -z "$hits" ]]; then ok "gaming recipe never reads the macnv build or source tree"; else bad "gaming recipe never reads the macnv build or source tree" "$hits"; fi
 
 path_hits="$(grep -rnIE '/Users/|/home/[a-z]' "$RECIPES" || true)"
 if [[ -z "$path_hits" ]]; then ok "no local machine paths in recipes/"; else bad "no local machine paths in recipes/" "$path_hits"; fi
@@ -397,6 +410,771 @@ out="$("$MOCK/libexec/macnv/recipes/sd/run.sh" --dry-run run 2>&1)"
 if [[ "$out" == *"$MOCK/bin/macnv"* && "$out" == *"$MOCK/apps/sd/bin/sd-cli"* ]]; then ok "installed sd run.sh resolves its prefix from its own location"; else bad "installed sd run.sh resolves its prefix from its own location" "$out"; fi
 out="$(MACNV_HOME="$TMP/no-app" "$MOCK/libexec/macnv/recipes/sd/run.sh" --dry-run run 2>&1)"
 if [[ "$out" == *"$TMP/no-app/bin/macnv"* ]]; then ok "MACNV_HOME takes precedence over the installed location"; else bad "MACNV_HOME takes precedence over the installed location" "$out"; fi
+
+# --- 6. gaming recipe: static contract ---------------------------------------------
+GAMING="$RECIPES/gaming"
+GAMING_DXVK_SHA256="7ee0bef415910c943d3bda47d9d6821b9c8ca7a74f1e9f6151707d268cf3ce7f"
+GAMING_VKD3D_SHA256="ac70ccfe01d610b51ca67a0a44e4f24f5da29c665facc0c2faf47e0818d23168"
+GAMING_VULKAN_VERSION="1.4.363.0"
+GAMING_VULKAN_HEADERS_SHA256="4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e"
+GAMING_VULKAN_LOADER_SHA256="941eff558fc74f248745fb7df367640cf89a8457f216dae498a74ae14b6ba6f7"
+OVERRIDES="d3d8,d3d9,d3d10core,d3d11,d3d12,d3d12core,dxgi=n,b"
+
+# expect_exit <description> <exit code> <command...>
+expect_exit() {
+  local desc="$1" want="$2" rc; shift 2
+  "$@" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq $want ]]; then ok "$desc"; else bad "$desc (rc=$rc, want $want)"; fi
+}
+
+for script in install.sh run.sh bottle.sh; do
+  f="$GAMING/$script"
+  check "gaming/$script exists and is executable" test -x "$f"
+  check "gaming/$script passes bash -n under /bin/bash" /bin/bash -n "$f"
+  out="$("$f" --help 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *Usage:* ]]; then ok "gaming/$script --help prints usage"; else bad "gaming/$script --help prints usage (rc=$rc)" "$out"; fi
+  expect_exit "gaming/$script rejects unknown options with exit 2" 2 "$f" --definitely-not-an-option
+done
+check "gaming/README.md exists" test -f "$GAMING/README.md"
+out="$("$GAMING/install.sh" --help)"
+for word in --prefix --dry-run --reconfigure --no-vulkan-loader cmake MACNV_GAMING_DXVK_URL MACNV_GAMING_DXVK_SHA256 \
+  MACNV_GAMING_VKD3D_URL MACNV_GAMING_VKD3D_SHA256 MACNV_GAMING_VULKAN_HEADERS_URL MACNV_GAMING_VULKAN_HEADERS_SHA256 \
+  MACNV_GAMING_VULKAN_LOADER_URL MACNV_GAMING_VULKAN_LOADER_SHA256; do
+  if [[ "$out" == *"$word"* ]]; then ok "gaming/install.sh --help documents $word"; else bad "gaming/install.sh --help documents $word"; fi
+done
+out="$("$GAMING/run.sh" --help)"
+for word in --prefix --dry-run --crossover --bottle --wine --dxvk-hud bottle; do
+  if [[ "$out" == *"$word"* ]]; then ok "gaming/run.sh --help documents $word"; else bad "gaming/run.sh --help documents $word"; fi
+done
+out="$("$GAMING/bottle.sh" --help)"
+for word in list status enable disable --dry-run --force --hud --socket CX_BOTTLE_PATH; do
+  if [[ "$out" == *"$word"* ]]; then ok "gaming/bottle.sh --help documents $word"; else bad "gaming/bottle.sh --help documents $word"; fi
+done
+
+# Pins and the universal loader build flags.
+# shellcheck disable=SC2016
+for pin in 'DXVK_VERSION="2.6.1"' 'VKD3D_VERSION="2.14.1"' "VULKAN_LOADER_VERSION=\"$GAMING_VULKAN_VERSION\"" \
+  "$GAMING_DXVK_SHA256" "$GAMING_VKD3D_SHA256" "$GAMING_VULKAN_HEADERS_SHA256" "$GAMING_VULKAN_LOADER_SHA256" \
+  'CMAKE_OSX_ARCHITECTURES="arm64;x86_64"' 'CMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"' ':-15.0}}'; do
+  if grep -qF -- "$pin" "$GAMING/install.sh"; then ok "gaming/install.sh pins $pin"; else bad "gaming/install.sh pins $pin"; fi
+done
+
+# --- 6a. gaming install.sh --dry-run and prefix validation -------------------------------
+new_sdk() {
+  mkdir -p "$1/lib" "$1/share/vulkan/icd.d" "$1/bin"
+  : > "$1/lib/libvulkan_nouveau.dylib"
+  : > "$1/share/vulkan/icd.d/macnv_nouveau_icd.json"
+}
+GP="$TMP/gaming-dry"
+new_sdk "$GP"
+out="$("$GAMING/install.sh" --prefix "$GP" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"v2.6.1"* && "$out" == *"v2.14.1"* && "$out" == *"sha256 $GAMING_DXVK_SHA256"* &&
+      "$out" == *"sha256 $GAMING_VKD3D_SHA256"* && "$out" == *"Vulkan-Loader/archive/refs/tags/vulkan-sdk-$GAMING_VULKAN_VERSION.tar.gz"* &&
+      "$out" == *"sha256 $GAMING_VULKAN_LOADER_SHA256"* && "$out" == *"install bin:  $GP/apps/gaming/bin/macnv-wine"* &&
+      "$out" == *"install lib:  $GP/apps/gaming/lib/libvulkan.1.dylib"* ]]; then
+  ok "gaming install.sh --dry-run prints the pinned plan under <prefix>/apps/gaming"
+else
+  bad "gaming install.sh --dry-run prints the pinned plan under <prefix>/apps/gaming (rc=$rc)" "$out"
+fi
+if [[ ! -e "$GP/apps" ]]; then ok "gaming install.sh --dry-run changes nothing"; else bad "gaming install.sh --dry-run changes nothing"; fi
+if [[ "$out" == *"no x86_64 slice for: libvulkan_nouveau"* ]]; then ok "gaming install.sh warns when libvulkan_nouveau.dylib has no x86_64 slice"; else bad "gaming install.sh warns when libvulkan_nouveau.dylib has no x86_64 slice" "$out"; fi
+out="$("$GAMING/install.sh" --prefix "$GP" --no-vulkan-loader --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" != *"vulkan-loader"* && "$out" != *"install lib"* ]]; then ok "gaming install.sh --dry-run --no-vulkan-loader leaves the loader out of the plan"; else bad "gaming install.sh --dry-run --no-vulkan-loader leaves the loader out of the plan (rc=$rc)" "$out"; fi
+
+if command -v cc >/dev/null 2>&1 && command -v lipo >/dev/null 2>&1 &&
+   echo 'int nvk_stub(void){return 0;}' | cc -arch arm64 -arch x86_64 -dynamiclib -x c - -o "$GP/lib/libvulkan_nouveau.dylib" 2>/dev/null; then
+  out="$("$GAMING/install.sh" --prefix "$GP" --dry-run 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"nvk arches:"*"x86_64"* && "$out" != *"no x86_64 slice for: libvulkan_nouveau"* ]]; then
+    ok "gaming install.sh recognizes a universal libvulkan_nouveau.dylib"
+  else
+    bad "gaming install.sh recognizes a universal libvulkan_nouveau.dylib (rc=$rc)" "$out"
+  fi
+else
+  skip "gaming install.sh universal driver detection (no universal toolchain)"
+fi
+
+GP_NODRV="$TMP/gaming-no-driver"
+new_sdk "$GP_NODRV"; rm -f "$GP_NODRV/lib/libvulkan_nouveau.dylib"
+out="$("$GAMING/install.sh" --prefix "$GP_NODRV" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *libvulkan_nouveau.dylib* && ! -e "$GP_NODRV/apps" ]]; then ok "gaming install.sh requires lib/libvulkan_nouveau.dylib"; else bad "gaming install.sh requires lib/libvulkan_nouveau.dylib (rc=$rc)" "$out"; fi
+GP_NOICD="$TMP/gaming-no-icd"
+new_sdk "$GP_NOICD"; rm -f "$GP_NOICD/share/vulkan/icd.d/macnv_nouveau_icd.json"
+out="$("$GAMING/install.sh" --prefix "$GP_NOICD" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *macnv_nouveau_icd.json* && ! -e "$GP_NOICD/apps" ]]; then ok "gaming install.sh requires share/vulkan/icd.d/macnv_nouveau_icd.json"; else bad "gaming install.sh requires share/vulkan/icd.d/macnv_nouveau_icd.json (rc=$rc)" "$out"; fi
+: > "$GP_NOICD/share/vulkan/icd.d/nouveau_icd.json"
+out="$("$GAMING/install.sh" --prefix "$GP_NOICD" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"$GP_NOICD/share/vulkan/icd.d/nouveau_icd.json"* ]]; then ok "gaming install.sh accepts the staged nouveau_icd.json"; else bad "gaming install.sh accepts the staged nouveau_icd.json (rc=$rc)" "$out"; fi
+
+for var in MACNV_GAMING_DXVK_SHA256 MACNV_GAMING_VKD3D_SHA256 MACNV_GAMING_VULKAN_HEADERS_SHA256 MACNV_GAMING_VULKAN_LOADER_SHA256; do
+  expect_exit "gaming install.sh rejects a malformed $var with exit 2" 2 \
+    env "$var=not-a-digest" "$GAMING/install.sh" --prefix "$GP" --no-vulkan-loader --dry-run
+done
+out="$(cd "$TMP" && "$GAMING/install.sh" --prefix gaming-dry --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"$GP/apps/gaming/bin/macnv-wine"* ]]; then ok "gaming install.sh makes a relative --prefix absolute"; else bad "gaming install.sh makes a relative --prefix absolute (rc=$rc)" "$out"; fi
+out="$(MACNV_HOME="$GP" "$GAMING/install.sh" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"$GP/apps/gaming/bin/macnv-wine"* ]]; then ok "gaming install.sh defaults the prefix to MACNV_HOME"; else bad "gaming install.sh defaults the prefix to MACNV_HOME (rc=$rc)" "$out"; fi
+
+# --- 6b. gaming install.sh against fixture archives ------------------------------------------
+# Archives with the layout of the pinned releases, served through file:// URLs and checked
+# against their own SHA-256: no network.
+if command -v zstd >/dev/null 2>&1 && command -v shasum >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+  FX="$TMP/gaming-fixture"
+  mkdir -p "$FX/src/dxvk-2.6.1/x64" "$FX/src/dxvk-2.6.1/x32" "$FX/src/vkd3d-proton-2.14.1/x64" "$FX/src/vkd3d-proton-2.14.1/x86" "$FX/tmp"
+  for dll in d3d8 d3d9 d3d10core d3d11 dxgi; do
+    printf 'dxvk-x64-%s\n' "$dll" > "$FX/src/dxvk-2.6.1/x64/$dll.dll"
+    printf 'dxvk-x32-%s\n' "$dll" > "$FX/src/dxvk-2.6.1/x32/$dll.dll"
+  done
+  for dll in d3d12 d3d12core; do
+    printf 'vkd3d-x64-%s\n' "$dll" > "$FX/src/vkd3d-proton-2.14.1/x64/$dll.dll"
+    printf 'vkd3d-x86-%s\n' "$dll" > "$FX/src/vkd3d-proton-2.14.1/x86/$dll.dll"
+  done
+  COPYFILE_DISABLE=1 tar -czf "$FX/dxvk.tar.gz" -C "$FX/src" dxvk-2.6.1
+  COPYFILE_DISABLE=1 tar -cf - -C "$FX/src" vkd3d-proton-2.14.1 | zstd -q -o "$FX/vkd3d.tar.zst"
+  # An archive with the right SHA-256 but without d3d11.dll, and one that is not an archive.
+  mkdir -p "$FX/src-bad/dxvk-2.6.1/x64"
+  printf 'x\n' > "$FX/src-bad/dxvk-2.6.1/x64/dxgi.dll"
+  COPYFILE_DISABLE=1 tar -czf "$FX/dxvk-nolayout.tar.gz" -C "$FX/src-bad" dxvk-2.6.1
+  printf 'this is not a tarball\n' > "$FX/dxvk-garbage.tar.gz"
+  sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+  fx_dxvk_url="file://$FX/dxvk.tar.gz"
+  fx_dxvk_sha="$(sha_of "$FX/dxvk.tar.gz")"
+  fx_vkd3d_url="file://$FX/vkd3d.tar.zst"
+  fx_vkd3d_sha="$(sha_of "$FX/vkd3d.tar.zst")"
+  # Vulkan-Headers and Vulkan-Loader stand-ins: one header, and a loader that builds
+  # loader/libvulkan.1.dylib, both with the top-level directory of a GitHub tag archive.
+  fx_vk_headers_url="" fx_vk_loader_url="" fx_vk_headers_sha="" fx_vk_loader_sha=""
+  have_vk_tools=1
+  for vk_tool in cmake lipo install_name_tool codesign cc; do command -v "$vk_tool" >/dev/null 2>&1 || have_vk_tools=0; done
+  if (( have_vk_tools )); then
+    mkdir -p "$FX/src/Vulkan-Headers-stub/include/vulkan" "$FX/src/Vulkan-Loader-stub/loader"
+    printf '#define VK_HEADER_VERSION 1\n' > "$FX/src/Vulkan-Headers-stub/include/vulkan/vulkan.h"
+    cat > "$FX/src/Vulkan-Headers-stub/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.10)
+project(VulkanHeadersStub NONE)
+option(VULKAN_HEADERS_ENABLE_TESTS "unused" OFF)
+option(VULKAN_HEADERS_ENABLE_MODULE "unused" OFF)
+install(FILES include/vulkan/vulkan.h DESTINATION include/vulkan)
+EOF
+    cat > "$FX/src/Vulkan-Loader-stub/loader/stub.c" <<'EOF'
+#include <stddef.h>
+void *vkGetInstanceProcAddr(void *instance, const char *name) { (void)instance; (void)name; return NULL; }
+void *vkGetDeviceProcAddr(void *device, const char *name) { (void)device; (void)name; return NULL; }
+EOF
+    cat > "$FX/src/Vulkan-Loader-stub/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.10)
+project(VulkanLoaderStub C)
+option(BUILD_TESTS "unused" OFF)
+option(LOADER_USE_UNSAFE_FILE_SEARCH "unused" OFF)
+add_library(vulkan SHARED loader/stub.c)
+set_target_properties(vulkan PROPERTIES VERSION 1 SOVERSION 1
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/loader")
+EOF
+    COPYFILE_DISABLE=1 tar -czf "$FX/vulkan-headers.tar.gz" -C "$FX/src" Vulkan-Headers-stub
+    COPYFILE_DISABLE=1 tar -czf "$FX/vulkan-loader.tar.gz" -C "$FX/src" Vulkan-Loader-stub
+    fx_vk_headers_url="file://$FX/vulkan-headers.tar.gz"; fx_vk_headers_sha="$(sha_of "$FX/vulkan-headers.tar.gz")"
+    fx_vk_loader_url="file://$FX/vulkan-loader.tar.gz"; fx_vk_loader_sha="$(sha_of "$FX/vulkan-loader.tar.gz")"
+  fi
+  fx_cache="$FX/cache"
+
+  # gaming_install <prefix> [install.sh args...]: the installer under the stock /bin/bash
+  # against the fixtures; scratch builds go to $FX/tmp.
+  gaming_install() {
+    local prefix="$1"; shift
+    local headers_url="${fx_vk_headers_url:-file://$FX/missing-headers.tar.gz}" loader_url="${fx_vk_loader_url:-file://$FX/missing-loader.tar.gz}"
+    TMPDIR="$FX/tmp" MACNV_GAMING_DXVK_URL="$fx_dxvk_url" MACNV_GAMING_DXVK_SHA256="$fx_dxvk_sha" \
+      MACNV_GAMING_VKD3D_URL="$fx_vkd3d_url" MACNV_GAMING_VKD3D_SHA256="$fx_vkd3d_sha" \
+      MACNV_GAMING_VULKAN_HEADERS_URL="$headers_url" MACNV_GAMING_VULKAN_HEADERS_SHA256="${fx_vk_headers_sha:-$(printf '0%.0s' $(seq 1 64))}" \
+      MACNV_GAMING_VULKAN_LOADER_URL="$loader_url" MACNV_GAMING_VULKAN_LOADER_SHA256="${fx_vk_loader_sha:-$(printf '0%.0s' $(seq 1 64))}" \
+      MACNV_APP_SRC_DIR="$fx_cache" /bin/bash "${GAMING_INSTALL_SCRIPT:-$GAMING/install.sh}" --prefix "$prefix" "$@"
+  }
+  # scratch_dirs: the installer's own scratch directories left in $FX/tmp (the compiler
+  # leaves temporary directories of its own there).
+  scratch_dirs() { find "$FX/tmp" -maxdepth 1 -name 'macnv-vkloader.*'; }
+  # tree_state <prefix>: every file and link under <prefix>/apps with its digest or target.
+  tree_state() { (cd "$1/apps" && find . \( -type f -o -type l \) | sort | while read -r f; do if [[ -L "$f" ]]; then echo "$f -> $(readlink "$f")"; else echo "$f $(sha_of "$f")"; fi; done); }
+
+  FP="$TMP/gaming-sdk"
+  new_sdk "$FP"
+  out="$(gaming_install "$FP" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && -x "$FP/apps/gaming/bin/macnv-wine" && "$out" == *"dxvk-2.6.1.tar.gz (SHA-256 verified)"* &&
+        "$out" == *"vkd3d-proton-2.14.1.tar.zst (SHA-256 verified)"* ]]; then
+    ok "gaming install.sh --no-vulkan-loader installs the launcher from SHA-256 verified archives"
+  else
+    bad "gaming install.sh --no-vulkan-loader installs the launcher from SHA-256 verified archives (rc=$rc)" "$out"
+  fi
+  dll_ok=1
+  for entry in dxvk/x64/d3d11:dxvk-x64-d3d11 dxvk/x32/dxgi:dxvk-x32-dxgi vkd3d-proton/x64/d3d12:vkd3d-x64-d3d12 vkd3d-proton/x86/d3d12core:vkd3d-x86-d3d12core; do
+    [[ "$(cat "$FP/apps/gaming/${entry%%:*}.dll" 2>/dev/null)" == "${entry#*:}" ]] || dll_ok=0
+  done
+  if (( dll_ok )); then ok "gaming install.sh stages dxvk/{x64,x32} and vkd3d-proton/{x64,x86} directly under apps/gaming"; else bad "gaming install.sh stages dxvk/{x64,x32} and vkd3d-proton/{x64,x86} directly under apps/gaming"; fi
+  if [[ ! -e "$FP/apps/gaming/lib/libvulkan.1.dylib" && "$out" != *"Vulkan"* ]]; then ok "gaming install.sh --no-vulkan-loader builds no loader"; else bad "gaming install.sh --no-vulkan-loader builds no loader" "$out"; fi
+  if [[ "$(ls -A "$FP/apps")" == gaming && -z "$(find "$fx_cache" "$FP/apps" -name '*.tmp' 2>/dev/null)" && -z "$(scratch_dirs)" ]]; then
+    ok "gaming install.sh leaves no stage, .tmp or scratch files behind"
+  else
+    bad "gaming install.sh leaves no stage, .tmp or scratch files behind" "$(ls -A "$FP/apps" "$FX/tmp")"
+  fi
+
+  fx_dxvk_url_good="$fx_dxvk_url"
+  fx_dxvk_url="file://$FX/missing.tar.gz"
+  out="$(gaming_install "$FP" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"using cached dxvk-2.6.1.tar.gz"* ]]; then ok "gaming install.sh reuses a cached archive that still matches its SHA-256"; else bad "gaming install.sh reuses a cached archive that still matches its SHA-256 (rc=$rc)" "$out"; fi
+  fx_dxvk_url="$fx_dxvk_url_good"
+  printf 'junk' >> "$fx_cache/dxvk-2.6.1.tar.gz"
+  out="$(gaming_install "$FP" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"downloading it again"* && "$(sha_of "$fx_cache/dxvk-2.6.1.tar.gz")" == "$fx_dxvk_sha" ]]; then ok "gaming install.sh replaces a cached archive that fails its SHA-256"; else bad "gaming install.sh replaces a cached archive that fails its SHA-256 (rc=$rc)" "$out"; fi
+
+  # A wrong SHA-256 is rejected before anything is installed.
+  FP_BAD="$TMP/gaming-sdk-mismatch"
+  new_sdk "$FP_BAD"
+  fx_cache="$FX/cache-mismatch"
+  good_vkd3d_sha="$fx_vkd3d_sha"; fx_vkd3d_sha="$(printf '0%.0s' $(seq 1 64))"
+  out="$(gaming_install "$FP_BAD" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"SHA-256 mismatch"* && ! -e "$FP_BAD/apps" && ! -e "$fx_cache/vkd3d-proton-2.14.1.tar.zst" &&
+        -z "$(find "$fx_cache" -name '*.tmp')" ]]; then
+    ok "gaming install.sh rejects an archive with the wrong SHA-256 before installing anything"
+  else
+    bad "gaming install.sh rejects an archive with the wrong SHA-256 before installing anything (rc=$rc)" "$out"
+  fi
+  fx_vkd3d_sha="$good_vkd3d_sha"
+  fx_dxvk_sha_good="$fx_dxvk_sha"; fx_dxvk_sha="${fx_dxvk_sha_good^^}"
+  rm -rf "$fx_cache"
+  out="$(gaming_install "$FP_BAD" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && -x "$FP_BAD/apps/gaming/bin/macnv-wine" ]]; then ok "gaming install.sh accepts an upper-case SHA-256"; else bad "gaming install.sh accepts an upper-case SHA-256 (rc=$rc)" "$out"; fi
+  fx_dxvk_sha="$fx_dxvk_sha_good"; fx_cache="$FX/cache"
+
+  # Atomic rollback: a bad archive layout or an unreadable archive leaves a fresh prefix without
+  # apps/ and an existing installation byte for byte as it was.
+  FP_KEEP="$TMP/gaming-sdk-keep"
+  new_sdk "$FP_KEEP"
+  out="$(gaming_install "$FP_KEEP" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 ]]; then
+    printf 'marker\n' > "$FP_KEEP/apps/gaming/dxvk/x64/d3d11.dll"
+    mkdir -p "$FP_KEEP/apps/gaming/lib"
+    : > "$FP_KEEP/apps/gaming/lib/libvulkan.1.dylib"
+    ln -s libvulkan.1.dylib "$FP_KEEP/apps/gaming/lib/libvulkan.dylib"
+    keep_before="$(tree_state "$FP_KEEP")"
+    fx_cache="$FX/cache-layout"
+    fx_dxvk_url="file://$FX/dxvk-nolayout.tar.gz"; fx_dxvk_sha="$(sha_of "$FX/dxvk-nolayout.tar.gz")"
+    out="$(gaming_install "$FP_KEEP" --no-vulkan-loader 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *"unexpected archive layout"* && "$(tree_state "$FP_KEEP")" == "$keep_before" &&
+          "$(ls -A "$FP_KEEP/apps")" == gaming && -z "$(scratch_dirs)" ]]; then
+      ok "gaming install.sh keeps an existing installation intact when an archive has the wrong layout"
+    else
+      bad "gaming install.sh keeps an existing installation intact when an archive has the wrong layout (rc=$rc)" "$out"
+    fi
+    fx_cache="$FX/cache-garbage"
+    fx_dxvk_url="file://$FX/dxvk-garbage.tar.gz"; fx_dxvk_sha="$(sha_of "$FX/dxvk-garbage.tar.gz")"
+    out="$(gaming_install "$FP_KEEP" --no-vulkan-loader 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *"could not extract"* && "$(tree_state "$FP_KEEP")" == "$keep_before" && -z "$(scratch_dirs)" ]]; then
+      ok "gaming install.sh keeps an existing installation intact when an archive cannot be extracted"
+    else
+      bad "gaming install.sh keeps an existing installation intact when an archive cannot be extracted (rc=$rc)" "$out"
+    fi
+    fx_dxvk_url="$fx_dxvk_url_good"; fx_dxvk_sha="$fx_dxvk_sha_good"; fx_cache="$FX/cache"
+    # --no-vulkan-loader drops a loader staged by an earlier run.
+    out="$(gaming_install "$FP_KEEP" --no-vulkan-loader 2>&1)"; rc=$?
+    if [[ $rc -eq 0 && ! -e "$FP_KEEP/apps/gaming/lib/libvulkan.1.dylib" && ! -L "$FP_KEEP/apps/gaming/lib/libvulkan.dylib" &&
+          "$(cat "$FP_KEEP/apps/gaming/dxvk/x64/d3d11.dll")" == dxvk-x64-d3d11 ]]; then
+      ok "gaming install.sh --no-vulkan-loader removes a loader staged by an earlier install"
+    else
+      bad "gaming install.sh --no-vulkan-loader removes a loader staged by an earlier install (rc=$rc)" "$out"
+    fi
+  else
+    bad "gaming install.sh rollback tests (setup install rc=$rc)" "$out"
+  fi
+  FP_ROLL="$TMP/gaming-sdk-rollback"
+  new_sdk "$FP_ROLL"
+  fx_cache="$FX/cache-layout2"
+  fx_dxvk_url="file://$FX/dxvk-nolayout.tar.gz"; fx_dxvk_sha="$(sha_of "$FX/dxvk-nolayout.tar.gz")"
+  out="$(gaming_install "$FP_ROLL" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && ! -e "$FP_ROLL/apps" && -z "$(scratch_dirs)" ]]; then ok "gaming install.sh leaves a fresh prefix without apps/ when an archive has the wrong layout"; else bad "gaming install.sh leaves a fresh prefix without apps/ when an archive has the wrong layout (rc=$rc)" "$out"; fi
+  fx_dxvk_url="$fx_dxvk_url_good"; fx_dxvk_sha="$fx_dxvk_sha_good"; fx_cache="$FX/cache"
+
+  # Missing zstd (Homebrew's directories are appended to PATH by the script: use a copy that
+  # leaves PATH alone and a PATH without zstd).
+  NO_BREW_PATH="$TMP/gaming-install-no-brew-path.sh"
+  sed '/^export PATH=/d' "$GAMING/install.sh" > "$NO_BREW_PATH"
+  if ! PATH=/usr/bin:/bin command -v zstd >/dev/null 2>&1; then
+    FP_NOZSTD="$TMP/gaming-sdk-no-zstd"
+    new_sdk "$FP_NOZSTD"
+    out="$(PATH=/usr/bin:/bin /bin/bash "$NO_BREW_PATH" --prefix "$FP_NOZSTD" --no-vulkan-loader 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *zstd* && ! -e "$FP_NOZSTD/apps" ]]; then ok "gaming install.sh without zstd fails before touching <prefix>/apps"; else bad "gaming install.sh without zstd fails before touching <prefix>/apps (rc=$rc)" "$out"; fi
+    out="$(PATH=/usr/bin:/bin /bin/bash "$NO_BREW_PATH" --prefix "$FP_NOZSTD" --dry-run 2>&1)"; rc=$?
+    if [[ $rc -eq 0 && "$out" == *warning*zstd* ]]; then ok "gaming install.sh --dry-run only warns about a missing zstd"; else bad "gaming install.sh --dry-run only warns about a missing zstd (rc=$rc)" "$out"; fi
+  else
+    skip "gaming install.sh without zstd (zstd is on the system PATH)"
+  fi
+
+  # The universal Khronos loader.
+  if (( have_vk_tools )); then
+    FP_VK="$TMP/gaming-sdk-loader"
+    new_sdk "$FP_VK"
+    out="$(gaming_install "$FP_VK" 2>&1)"; rc=$?
+    fx_lib="$FP_VK/apps/gaming/lib/libvulkan.1.dylib"
+    fx_lib_archs="$(lipo -archs "$fx_lib" 2>/dev/null)"
+    if [[ $rc -eq 0 && " $fx_lib_archs " == *" arm64 "* && " $fx_lib_archs " == *" x86_64 "* ]]; then
+      ok "gaming install.sh builds libvulkan.1.dylib as a universal arm64 + x86_64 library"
+    else
+      bad "gaming install.sh builds libvulkan.1.dylib as a universal arm64 + x86_64 library (rc=$rc, archs: $fx_lib_archs)" "$out"
+    fi
+    vk_ids_ok=1
+    for vk_arch in arm64 x86_64; do
+      [[ "$(otool -arch "$vk_arch" -D "$fx_lib" 2>/dev/null | tail -n 1)" == "@rpath/libvulkan.1.dylib" ]] || vk_ids_ok=0
+    done
+    if (( vk_ids_ok )); then ok "gaming install.sh gives libvulkan.1.dylib the install name @rpath/libvulkan.1.dylib in both slices"; else bad "gaming install.sh gives libvulkan.1.dylib the install name @rpath/libvulkan.1.dylib in both slices"; fi
+    if [[ -L "$FP_VK/apps/gaming/lib/libvulkan.dylib" && "$(readlink "$FP_VK/apps/gaming/lib/libvulkan.dylib")" == libvulkan.1.dylib ]]; then ok "gaming install.sh links libvulkan.dylib to libvulkan.1.dylib"; else bad "gaming install.sh links libvulkan.dylib to libvulkan.1.dylib"; fi
+    if codesign --verify --strict "$fx_lib" >/dev/null 2>&1 && nm -gU "$fx_lib" 2>/dev/null | grep -q 'vkGetInstanceProcAddr'; then ok "gaming install.sh signs libvulkan.1.dylib and keeps its exports"; else bad "gaming install.sh signs libvulkan.1.dylib and keeps its exports"; fi
+    if otool -l -arch arm64 "$fx_lib" 2>/dev/null | grep -q 'minos 15.0' && otool -l -arch x86_64 "$fx_lib" 2>/dev/null | grep -q 'minos 15.0'; then ok "gaming install.sh builds the loader for macOS 15.0 by default"; else bad "gaming install.sh builds the loader for macOS 15.0 by default"; fi
+    if [[ "$(ls -A "$FP_VK/apps")" == gaming && -z "$(scratch_dirs)" ]]; then ok "gaming install.sh removes its loader build directory"; else bad "gaming install.sh removes its loader build directory" "$(scratch_dirs)"; fi
+
+    # A loader that fails to build leaves a fresh prefix untouched and an existing install intact.
+    mkdir -p "$FX/src-broken"; rm -rf "$FX/src-broken/Vulkan-Loader-stub"
+    cp -R "$FX/src/Vulkan-Loader-stub" "$FX/src-broken/Vulkan-Loader-stub"
+    printf 'cmake_minimum_required(VERSION 3.10)\nproject(BrokenLoader C)\nmessage(FATAL_ERROR "stub Vulkan-Loader is broken")\n' > "$FX/src-broken/Vulkan-Loader-stub/CMakeLists.txt"
+    COPYFILE_DISABLE=1 tar -czf "$FX/vulkan-loader-broken.tar.gz" -C "$FX/src-broken" Vulkan-Loader-stub
+    good_loader_url="$fx_vk_loader_url"; good_loader_sha="$fx_vk_loader_sha"
+    fx_vk_loader_url="file://$FX/vulkan-loader-broken.tar.gz"; fx_vk_loader_sha="$(sha_of "$FX/vulkan-loader-broken.tar.gz")"
+    FP_BROKEN="$TMP/gaming-sdk-broken-loader"
+    new_sdk "$FP_BROKEN"
+    fx_cache="$FX/cache-broken"
+    out="$(gaming_install "$FP_BROKEN" 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *"could not configure Vulkan-Loader"* && ! -e "$FP_BROKEN/apps" && -z "$(scratch_dirs)" ]]; then
+      ok "gaming install.sh leaves <prefix>/apps untouched when the loader build fails"
+    else
+      bad "gaming install.sh leaves <prefix>/apps untouched when the loader build fails (rc=$rc)" "$out"
+    fi
+    keep_vk_before="$(tree_state "$FP_VK")"
+    out="$(gaming_install "$FP_VK" --reconfigure 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$(tree_state "$FP_VK")" == "$keep_vk_before" && "$(ls -A "$FP_VK/apps")" == gaming && -z "$(scratch_dirs)" ]]; then
+      ok "gaming install.sh keeps an existing installation intact when the loader build fails on reconfigure"
+    else
+      bad "gaming install.sh keeps an existing installation intact when the loader build fails on reconfigure (rc=$rc)" "$out"
+    fi
+    fx_vk_loader_url="$good_loader_url"; fx_vk_loader_sha="$good_loader_sha"; fx_cache="$FX/cache"
+  else
+    skip "gaming install.sh universal loader build (cmake, lipo, install_name_tool, codesign or cc missing)"
+  fi
+
+  # --- 6c. run.sh and macnv-wine against the installed fixture -------------------------------
+  # Stand-ins: `macnv exec vulkan -- <command...>` runs the command, and Wine records how it
+  # was started (wineboot -u creates the prefix skeleton).
+  cat > "$FP/bin/macnv" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == exec && "${2:-}" == vulkan ]] || exit 64
+shift 2
+[[ "${1:-}" != -- ]] || shift
+exec "$@"
+EOF
+  cat > "$FX/wine" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == wineboot ]]; then
+  echo "$*" >> "${STUB_WINE_LOG:?}"
+  mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/windows/syswow64"
+  exit 0
+fi
+printf '%s\n' "$@" > "${STUB_WINE_ARGS:?}"
+printf 'WINEPREFIX=%s\nWINEDLLOVERRIDES=%s\nDXVK_HUD=%s\nSDL_VULKAN_LIBRARY=%s\nDYLD_FALLBACK_LIBRARY_PATH=%s\n' \
+  "${WINEPREFIX-}" "${WINEDLLOVERRIDES-}" "${DXVK_HUD-}" "${SDL_VULKAN_LIBRARY-}" "${DYLD_FALLBACK_LIBRARY_PATH-}" >> "$STUB_WINE_ARGS"
+EOF
+  chmod +x "$FP/bin/macnv" "$FX/wine"
+  export STUB_WINE_LOG="$FX/wine.log" STUB_WINE_ARGS="$FX/wine.args"
+  GAMING_RUN="$GAMING/run.sh"
+  wine_run() { /bin/bash "$GAMING_RUN" --prefix "$FP" --wine "$FX/wine" "$@"; }
+  wine_args_line() { sed -n "s/^$1=//p" "$STUB_WINE_ARGS"; }
+  rm -f "$FP/apps/gaming/lib/libvulkan.1.dylib" "$FP/apps/gaming/lib/libvulkan.dylib"
+
+  BOTTLE="$TMP/Games/new bottle"
+  rm -f "$STUB_WINE_LOG" "$STUB_WINE_ARGS"
+  out="$(wine_run --bottle "$BOTTLE" game.exe -windowed 2>&1)"; rc=$?
+  expected="game.exe
+-windowed
+WINEPREFIX=$BOTTLE
+WINEDLLOVERRIDES=$OVERRIDES
+DXVK_HUD=
+SDL_VULKAN_LIBRARY=
+DYLD_FALLBACK_LIBRARY_PATH="
+  if [[ $rc -eq 0 && "$(cat "$STUB_WINE_ARGS" 2>/dev/null)" == "$expected" ]]; then
+    ok "gaming run.sh starts Wine through macnv exec vulkan with the bottle and the DXVK/vkd3d-proton overrides"
+  else
+    bad "gaming run.sh starts Wine through macnv exec vulkan with the bottle and the DXVK/vkd3d-proton overrides (rc=$rc)" "$out
+$(cat "$STUB_WINE_ARGS" 2>/dev/null)"
+  fi
+  if [[ "$(cat "$STUB_WINE_LOG" 2>/dev/null)" == "wineboot -u" ]]; then ok "macnv-wine initializes a new --bottle prefix with wineboot -u"; else bad "macnv-wine initializes a new --bottle prefix with wineboot -u" "$(cat "$STUB_WINE_LOG" 2>/dev/null)"; fi
+  sys32="$BOTTLE/drive_c/windows/system32"; syswow64="$BOTTLE/drive_c/windows/syswow64"
+  if [[ "$(cat "$sys32/d3d11.dll" "$sys32/dxgi.dll" "$sys32/d3d12.dll" "$sys32/d3d12core.dll" 2>/dev/null)" == "dxvk-x64-d3d11
+dxvk-x64-dxgi
+vkd3d-x64-d3d12
+vkd3d-x64-d3d12core" ]]; then ok "macnv-wine stages the 64-bit DLLs into system32"; else bad "macnv-wine stages the 64-bit DLLs into system32"; fi
+  if [[ "$(cat "$syswow64/d3d11.dll" "$syswow64/dxgi.dll" "$syswow64/d3d12.dll" "$syswow64/d3d12core.dll" 2>/dev/null)" == "dxvk-x32-d3d11
+dxvk-x32-dxgi
+vkd3d-x86-d3d12
+vkd3d-x86-d3d12core" ]]; then ok "macnv-wine stages the 32-bit DLLs into syswow64"; else bad "macnv-wine stages the 32-bit DLLs into syswow64"; fi
+
+  out="$(wine_run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(grep -c . "$STUB_WINE_LOG")" -eq 1 ]]; then ok "macnv-wine leaves an existing prefix alone"; else bad "macnv-wine leaves an existing prefix alone (rc=$rc)" "$out"; fi
+  out="$(WINEDLLOVERRIDES=mscoree=d wine_run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(wine_args_line WINEDLLOVERRIDES)" == "mscoree=d;$OVERRIDES" ]]; then
+    ok "gaming run.sh keeps the caller's WINEDLLOVERRIDES"
+  else
+    bad "gaming run.sh keeps the caller's WINEDLLOVERRIDES (rc=$rc)" "$out
+$(cat "$STUB_WINE_ARGS")"
+  fi
+  out="$(wine_run --dxvk-hud --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(wine_args_line DXVK_HUD)" == fps ]]; then ok "gaming run.sh --dxvk-hud sets DXVK_HUD=fps"; else bad "gaming run.sh --dxvk-hud sets DXVK_HUD=fps (rc=$rc)" "$out"; fi
+  out="$(wine_run --dxvk-hud=full --bottle "$BOTTLE" run -- game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(wine_args_line DXVK_HUD)" == full && "$(head -n 1 "$STUB_WINE_ARGS")" == game.exe ]]; then ok "gaming run.sh --dxvk-hud=<spec> and the run mode word"; else bad "gaming run.sh --dxvk-hud=<spec> and the run mode word (rc=$rc)" "$out"; fi
+
+  rm -f "$STUB_WINE_LOG" "$STUB_WINE_ARGS"
+  out="$(wine_run game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && ! -e "$HOME/.wine" && ! -e "$STUB_WINE_LOG" && -f "$STUB_WINE_ARGS" ]]; then ok "macnv-wine does not create the default ~/.wine prefix"; else bad "macnv-wine does not create the default ~/.wine prefix (rc=$rc)" "$out"; fi
+  out="$(/bin/bash "$GAMING_RUN" --prefix "$FP" --wine "$FX/no-such-wine" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"not found or not executable"* ]]; then ok "macnv-wine fails cleanly when Wine is not executable"; else bad "macnv-wine fails cleanly when Wine is not executable (rc=$rc)" "$out"; fi
+
+  # The staged universal loader: SDL and standard Wine find it first.
+  : > "$FP/apps/gaming/lib/libvulkan.1.dylib"
+  FLIB="$FP/apps/gaming/lib/libvulkan.1.dylib"
+  out="$(wine_run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(wine_args_line SDL_VULKAN_LIBRARY)" == "$FLIB" ]]; then
+    ok "gaming run.sh points SDL_VULKAN_LIBRARY at the staged universal loader"
+  else
+    bad "gaming run.sh points SDL_VULKAN_LIBRARY at the staged universal loader (rc=$rc)" "$out
+$(cat "$STUB_WINE_ARGS")"
+  fi
+  out="$(SDL_VULKAN_LIBRARY=/mine/libvulkan.dylib DYLD_FALLBACK_LIBRARY_PATH=/usr/lib wine_run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(wine_args_line SDL_VULKAN_LIBRARY)" == /mine/libvulkan.dylib ]]; then
+    ok "gaming run.sh keeps a caller's SDL_VULKAN_LIBRARY"
+  else
+    bad "gaming run.sh keeps a caller's SDL_VULKAN_LIBRARY (rc=$rc)" "$out
+$(cat "$STUB_WINE_ARGS")"
+  fi
+  # System Integrity Protection strips DYLD_* from the stand-in scripts, so the fallback path is
+  # checked in the printed environment.
+  out="$(wine_run --dry-run --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"DYLD_FALLBACK_LIBRARY_PATH=$FP/apps/gaming/lib "* ]]; then
+    ok "gaming run.sh puts the loader directory in DYLD_FALLBACK_LIBRARY_PATH"
+  else
+    bad "gaming run.sh puts the loader directory in DYLD_FALLBACK_LIBRARY_PATH (rc=$rc)" "$out"
+  fi
+
+  # --dry-run prints the command and runs nothing.
+  rm -f "$STUB_WINE_ARGS"
+  out="$(wine_run --dry-run --dxvk-hud --bottle "$BOTTLE" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && ! -e "$STUB_WINE_ARGS" && "$out" == *"WINEPREFIX="* && "$out" == *"MACNV_WINE_BIN=$FX/wine"* && "$out" == *"DXVK_HUD=fps"* &&
+        "$out" == *"WINEDLLOVERRIDES="* && "$out" == *"SDL_VULKAN_LIBRARY=$FLIB"* && "$out" == *"DYLD_FALLBACK_LIBRARY_PATH=$FP/apps/gaming/lib"* &&
+        "$out" == *"$FP/bin/macnv exec vulkan -- $FP/apps/gaming/bin/macnv-wine game.exe"* ]]; then
+    ok "gaming run.sh --dry-run prints the macnv exec vulkan command and its environment without running it"
+  else
+    bad "gaming run.sh --dry-run prints the macnv exec vulkan command and its environment without running it (rc=$rc)" "$out"
+  fi
+  expect_exit "gaming run.sh without arguments exits with 2" 2 "$GAMING_RUN" --prefix "$FP"
+  expect_exit "gaming run.sh rejects the serve mode with exit 2" 2 "$GAMING_RUN" --prefix "$FP" serve
+  expect_exit "gaming run.sh rejects --bottle before 'bottle' with exit 2" 2 "$GAMING_RUN" --prefix "$FP" --bottle x bottle list
+  out="$("$GAMING_RUN" --prefix "$TMP/no-sdk" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"macnv CLI not found"* ]]; then ok "gaming run.sh fails cleanly without an installed SDK"; else bad "gaming run.sh fails cleanly without an installed SDK (rc=$rc)" "$out"; fi
+  mkdir -p "$TMP/no-app/bin"; cp "$FP/bin/macnv" "$TMP/no-app/bin/macnv"
+  out="$("$GAMING_RUN" --prefix "$TMP/no-app" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"app install gaming"* ]]; then ok "gaming run.sh points at 'macnv app install gaming' when the recipe is missing"; else bad "gaming run.sh points at 'macnv app install gaming' when the recipe is missing (rc=$rc)" "$out"; fi
+
+  # Installed at <prefix>/libexec/macnv/recipes/gaming, run.sh finds its own prefix.
+  mkdir -p "$FP/libexec/macnv/recipes"
+  cp -R "$GAMING" "$FP/libexec/macnv/recipes/gaming"
+  out="$("$FP/libexec/macnv/recipes/gaming/run.sh" --dry-run game.exe 2>&1)"
+  if [[ "$out" == *"$FP/bin/macnv exec vulkan"* ]]; then ok "installed gaming run.sh resolves its prefix from its own location"; else bad "installed gaming run.sh resolves its prefix from its own location" "$out"; fi
+  out="$(MACNV_HOME="$TMP/no-app" "$FP/libexec/macnv/recipes/gaming/run.sh" --dry-run game.exe 2>&1)"
+  if [[ "$out" == *"$TMP/no-app/bin/macnv exec vulkan"* ]]; then ok "MACNV_HOME takes precedence over the installed location"; else bad "MACNV_HOME takes precedence over the installed location" "$out"; fi
+  out="$("$GAMING_RUN" --prefix "$FP" bottle list 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *NVIDIA* ]]; then ok "gaming run.sh bottle hands over to bottle.sh"; else bad "gaming run.sh bottle hands over to bottle.sh (rc=$rc)" "$out"; fi
+
+  # --- CrossOver. Its `wine` ignores WINEPREFIX and discards WINEDLLOVERRIDES, takes the bottle
+  # from --bottle (else $CX_BOTTLE), the overrides from --dll and the environment from --env;
+  # only the `cxbottle` beside it creates bottles. The stand-ins log every call with each
+  # argument in brackets.
+  CXB="$FX/CrossOver/bin"
+  mkdir -p "$CXB"
+  cat > "$CXB/wine" <<'EOF'
+#!/usr/bin/env bash
+{ printf 'wine'; printf ' [%s]' "$@"; printf '\n'; } >> "${STUB_CX_LOG:?}"
+EOF
+  cat > "$CXB/cxbottle" <<'EOF'
+#!/usr/bin/env bash
+{ printf 'cxbottle'; printf ' [%s]' "$@"; printf '\n'; } >> "${STUB_CX_LOG:?}"
+bottle=""
+while (( $# )); do
+  [[ "$1" != --bottle ]] || { bottle="$2"; shift; }
+  shift
+done
+[[ ! -d "$bottle" ]] || { echo "the '$bottle' bottle already exists" >&2; exit 1; }
+mkdir -p "$bottle/drive_c/windows/system32" "$bottle/drive_c/windows/syswow64"
+: > "$bottle/system.reg"
+EOF
+  chmod +x "$CXB/wine" "$CXB/cxbottle"
+  export STUB_CX_LOG="$FX/crossover.log"
+  CX_LIB_FAKE="$FX/fake-libvulkan.1.dylib"; : > "$CX_LIB_FAKE"
+  ICD="$FP/share/vulkan/icd.d/macnv_nouveau_icd.json"
+  cx_call() { printf '%s' "$1"; shift; printf ' [%s]' "$@"; printf '\n'; }
+  cx_run() { CX_LIBVULKAN="$CX_LIB_FAKE" MACNV_CROSSOVER_WINE="$CXB/wine" /bin/bash "$GAMING_RUN" --prefix "$FP" --crossover "$@"; }
+  CX_ENV_TAIL="'SDL_VULKAN_LIBRARY=$FLIB' 'VK_DRIVER_FILES=$ICD' 'VK_ICD_FILENAMES=$ICD'"
+  CX_BASE_ENV="'CX_GRAPHICS_BACKEND=wined3d' 'CX_LIBVULKAN=$CX_LIB_FAKE'"
+
+  CX_NEW="$TMP/Games/cx new bottle"
+  : > "$STUB_CX_LOG"
+  out="$(cx_run --bottle "$CX_NEW" game.exe -windowed 2>&1)"; rc=$?
+  expected="$(cx_call cxbottle --bottle "$CX_NEW" --create --template win10_64; cx_call wine --bottle "$CX_NEW" --dll "$OVERRIDES" --env "$CX_BASE_ENV $CX_ENV_TAIL" -- game.exe -windowed)"
+  if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then
+    ok "gaming run.sh --crossover creates a new bottle path with cxbottle and passes --bottle, --dll and --env to CrossOver"
+  else
+    bad "gaming run.sh --crossover creates a new bottle path with cxbottle and passes --bottle, --dll and --env to CrossOver (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"
+  fi
+  if [[ "$(cat "$CX_NEW/drive_c/windows/system32/d3d11.dll" "$CX_NEW/drive_c/windows/syswow64/d3d12core.dll" 2>/dev/null)" == "dxvk-x64-d3d11
+vkd3d-x86-d3d12core" ]]; then ok "macnv-wine stages the DLLs into a new CrossOver bottle"; else bad "macnv-wine stages the DLLs into a new CrossOver bottle"; fi
+
+  CXBOTTLES="$TMP/cx-bottles"
+  mkdir -p "$CXBOTTLES/Steam/drive_c/windows/system32" "$CXBOTTLES/Steam/drive_c/windows/syswow64"
+  : > "$CXBOTTLES/Steam/system.reg"
+  : > "$STUB_CX_LOG"
+  out="$(CX_BOTTLE_PATH="$CXBOTTLES" cx_run --bottle Steam --dxvk-hud game.exe 2>&1)"; rc=$?
+  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'DXVK_HUD=fps' $CX_ENV_TAIL" -- game.exe)"
+  if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" && -f "$CXBOTTLES/Steam/drive_c/windows/system32/d3d11.dll" ]]; then
+    ok "gaming run.sh --crossover --bottle <name> selects the CrossOver bottle by name and forwards DXVK_HUD through --env"
+  else
+    bad "gaming run.sh --crossover --bottle <name> selects the CrossOver bottle by name and forwards DXVK_HUD through --env (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"
+  fi
+  : > "$STUB_CX_LOG"
+  out="$(CX_ENV="'MY_VAR=1'" CX_BOTTLE_PATH="$CXBOTTLES" cx_run --bottle Steam game.exe 2>&1)"; rc=$?
+  expected="$(cx_call wine --bottle Steam --dll "$OVERRIDES" --env "$CX_BASE_ENV 'MY_VAR=1' $CX_ENV_TAIL" -- game.exe)"
+  if [[ $rc -eq 0 && "$(cat "$STUB_CX_LOG")" == "$expected" ]]; then ok "gaming run.sh --crossover keeps a caller's CX_ENV"; else bad "gaming run.sh --crossover keeps a caller's CX_ENV (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"; fi
+  out="$(MACNV_CROSSOVER_WINE="$FX/no-crossover" "$GAMING_RUN" --prefix "$FP" --crossover game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"CrossOver's wine not found"* ]]; then ok "gaming run.sh --crossover fails cleanly without CrossOver"; else bad "gaming run.sh --crossover fails cleanly without CrossOver (rc=$rc)" "$out"; fi
+  out="$(cx_run --dry-run --bottle Steam game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"CX_BOTTLE=Steam"* && "$out" == *"MACNV_WINE_BIN=$CXB/wine"* && "$out" == *CX_ENV=* ]]; then ok "gaming run.sh --crossover --dry-run shows CX_BOTTLE, the CrossOver wine and CX_ENV"; else bad "gaming run.sh --crossover --dry-run shows CX_BOTTLE, the CrossOver wine and CX_ENV (rc=$rc)" "$out"; fi
+else
+  skip "gaming installer, launcher and run.sh fixtures (zstd, shasum or curl missing)"
+fi
+
+# --- 6d. gaming bottle.sh: CrossOver bottle enable/disable/status --------------------------
+# Throwaway CrossOver-style bottles and a throwaway SDK prefix; no CrossOver and no Wine.
+BS="$GAMING/bottle.sh"
+BT="$TMP/bottle-test"
+BP="$BT/prefix"
+mkdir -p "$BP/share/vulkan/icd.d" "$BP/apps/gaming/lib" "$BT/stubbin"
+for dll_dir in dxvk/x64 dxvk/x32 vkd3d-proton/x64 vkd3d-proton/x86; do mkdir -p "$BP/apps/gaming/$dll_dir"; done
+: > "$BP/share/vulkan/icd.d/macnv_nouveau_icd.json"
+for dll in d3d8 d3d9 d3d10core d3d11 dxgi; do
+  echo "dxvk-x64-$dll" > "$BP/apps/gaming/dxvk/x64/$dll.dll"
+  echo "dxvk-x32-$dll" > "$BP/apps/gaming/dxvk/x32/$dll.dll"
+done
+for dll in d3d12 d3d12core; do
+  echo "vkd3d-x64-$dll" > "$BP/apps/gaming/vkd3d-proton/x64/$dll.dll"
+  echo "vkd3d-x86-$dll" > "$BP/apps/gaming/vkd3d-proton/x86/$dll.dll"
+done
+# A stub lsof that reports whatever LSOF_STUB_OUT holds, as `lsof -F pcn` would.
+cat > "$BT/stubbin/lsof" <<'EOF'
+#!/usr/bin/env bash
+[[ -z "${LSOF_STUB_OUT:-}" ]] || cat "$LSOF_STUB_OUT"
+exit 1
+EOF
+chmod +x "$BT/stubbin/lsof"
+# The loader: a real x86_64 dylib when the toolchain can build one, else a path in CX_LIBVULKAN.
+if command -v cc >/dev/null 2>&1 && command -v lipo >/dev/null 2>&1 &&
+   echo 'int nvk_stub(void){return 0;}' | cc -arch arm64 -arch x86_64 -dynamiclib -x c - -o "$BP/apps/gaming/lib/libvulkan.1.dylib" 2>/dev/null; then
+  LOADER_WANT="$BP/apps/gaming/lib/libvulkan.1.dylib"
+else
+  : > "$BT/libvulkan.1.dylib"
+  export CX_LIBVULKAN="$BT/libvulkan.1.dylib"
+  LOADER_WANT="$CX_LIBVULKAN"
+fi
+
+# mk_bottle <dir> [full|bare]: a minimal CrossOver bottle. `full` carries the sections and
+# values enable has to replace in place; `bare` carries neither managed section.
+mk_bottle() {
+  local b="$1" kind="${2:-full}"
+  mkdir -p "$b/drive_c/windows/system32" "$b/drive_c/windows/syswow64"
+  : > "$b/system.reg"
+  echo "original-d3d11" > "$b/drive_c/windows/system32/d3d11.dll"
+  if [[ "$kind" == full ]]; then
+    echo "original-dxgi-wow" > "$b/drive_c/windows/syswow64/dxgi.dll"
+    printf '%s\n' '[General]' '; keep this comment' '"Template" = "win10_64"' '' \
+      '[EnvironmentVariables]' '"CX_GRAPHICS_BACKEND" = "d3dmetal"' '"DXVK_HUD" = "memory"' '"USER_KEY" = "keep me"' '' \
+      '[Tail]' 'z=1' > "$b/cxbottle.conf"
+    printf '%s\n' 'WINE REGISTRY Version 2' ';; All keys relative to \\User\\S-1-5-21' '' '#arch=win64' '' \
+      '[Software\\Wine\\DllOverrides] 1700000000' '#time=1d9a3c0e1f2b3c4' '"d3d11"="builtin"' '"winemenubuilder.exe"=""' '' \
+      '[Software\\Wine\\X11 Driver] 1700000001' '"Decorated"="Y"' '' > "$b/user.reg"
+  else
+    printf '%s\n' '[General]' '"Template" = "win10_64"' > "$b/cxbottle.conf"
+    printf '%s\n' 'WINE REGISTRY Version 2' '' '[Software\\Wine\\X11 Driver] 1700000001' '"Decorated"="Y"' '' > "$b/user.reg"
+  fi
+}
+same_tree() { diff -r "$1" "$2" >/dev/null 2>&1; }
+
+BOTTLES="$BT/Crossover Bottles"
+EXTRA="$BT/Extra Bottles"
+STEAM="$BOTTLES/Steam Test"
+mkdir -p "$BOTTLES" "$EXTRA" "$BOTTLES/NotABottle"
+mk_bottle "$STEAM" full
+mk_bottle "$EXTRA/Plain" bare
+cp -Rp "$STEAM" "$BT/steam.orig"
+cp -Rp "$EXTRA/Plain" "$BT/plain.orig"
+export CX_BOTTLE_PATH=":$BOTTLES::$EXTRA:"
+bottle() { "$BS" --prefix "$BP" "$@"; }
+
+out="$(bottle list 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"Steam Test"*disabled*"$STEAM"* && "$out" == *"Plain"*disabled* && "$out" != *NotABottle* ]]; then
+  ok "bottle list finds the bottles across CX_BOTTLE_PATH, skipping empty segments and non-bottles"
+else
+  bad "bottle list finds the bottles across CX_BOTTLE_PATH, skipping empty segments and non-bottles (rc=$rc)" "$out"
+fi
+out="$(bottle status "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"NVIDIA:  disabled"* && "$out" == *"CX_GRAPHICS_BACKEND  d3dmetal"* && "$out" == *"CX_LIBVULKAN         <unset>"* &&
+      "$out" == *"0/7"* && "$out" == *"system32 0/5"* ]]; then
+  ok "bottle status shows a disabled bottle's own settings"
+else
+  bad "bottle status shows a disabled bottle's own settings (rc=$rc)" "$out"
+fi
+out="$(bottle status 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"Bottle:  Steam Test"* && "$out" == *"Bottle:  Plain"* ]]; then ok "bottle status without a bottle covers every bottle"; else bad "bottle status without a bottle covers every bottle (rc=$rc)" "$out"; fi
+
+out="$(bottle enable Missing 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"no CrossOver bottle named 'Missing'"* && "$out" == *"$BOTTLES"* ]]; then ok "bottle enable names the searched directories for an unknown bottle"; else bad "bottle enable names the searched directories for an unknown bottle (rc=$rc)" "$out"; fi
+out="$(bottle enable "$BOTTLES/NotABottle" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"cxbottle.conf or system.reg is missing"* ]]; then ok "bottle enable rejects a directory without cxbottle.conf and system.reg"; else bad "bottle enable rejects a directory without cxbottle.conf and system.reg (rc=$rc)" "$out"; fi
+mkdir -p "$BT/empty-sdk"
+out="$("$BS" --prefix "$BT/empty-sdk" enable "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *macnv_nouveau_icd.json* ]]; then ok "bottle enable needs the NVK ICD in the prefix"; else bad "bottle enable needs the NVK ICD in the prefix (rc=$rc)" "$out"; fi
+mkdir -p "$BT/icd-only/share/vulkan/icd.d"; : > "$BT/icd-only/share/vulkan/icd.d/nouveau_icd.json"
+out="$("$BS" --prefix "$BT/icd-only" enable "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"app install gaming"* ]]; then ok "bottle enable points at 'macnv app install gaming' when the DLLs are missing"; else bad "bottle enable points at 'macnv app install gaming' when the DLLs are missing (rc=$rc)" "$out"; fi
+if same_tree "$STEAM" "$BT/steam.orig"; then ok "failed bottle enable changes nothing"; else bad "failed bottle enable changes nothing"; fi
+expect_exit "bottle.sh rejects an unknown command with exit 2" 2 "$BS" frobnicate
+expect_exit "bottle.sh without a command exits with 2" 2 "$BS"
+expect_exit "bottle enable without a bottle exits with 2" 2 "$BS" --prefix "$BP" enable
+expect_exit "bottle enable rejects --output (no direct scanout) with exit 2" 2 "$BS" --prefix "$BP" enable "Steam Test" --output auto
+expect_exit "bottle list rejects --hud with exit 2" 2 "$BS" --prefix "$BP" list --hud fps
+expect_exit "bottle status rejects an extra argument with exit 2" 2 "$BS" --prefix "$BP" status a b
+
+out="$(bottle enable "Steam Test" --hud fps --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"Would enable"* && "$out" == *'"CX_GRAPHICS_BACKEND" = "wined3d"'* && "$out" == *"\"CX_LIBVULKAN\" = \"$LOADER_WANT\""* &&
+      "$out" == *"\"VK_ICD_FILENAMES\" = \"$BP/share/vulkan/icd.d/macnv_nouveau_icd.json\""* && "$out" == *'"DXVK_HUD" = "fps"'* &&
+      "$out" == *'"d3d12core" = "native,builtin"'* && "$out" == *"replace d3d11.dll in system32"* && "$out" == *"add d3d12.dll to system32"* ]]; then
+  ok "bottle enable --dry-run prints the planned changes"
+else
+  bad "bottle enable --dry-run prints the planned changes (rc=$rc)" "$out"
+fi
+if same_tree "$STEAM" "$BT/steam.orig"; then ok "bottle enable --dry-run modifies nothing"; else bad "bottle enable --dry-run modifies nothing"; fi
+
+# enable
+out="$(bottle enable "Steam Test" --hud fps 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"Enabled the NVIDIA GPU"* ]]; then ok "bottle enable succeeds"; else bad "bottle enable succeeds (rc=$rc)" "$out"; fi
+conf="$STEAM/cxbottle.conf"
+if grep -qF '"CX_GRAPHICS_BACKEND" = "wined3d"' "$conf" && grep -qF "\"CX_LIBVULKAN\" = \"$LOADER_WANT\"" "$conf" &&
+   grep -qF "\"VK_ICD_FILENAMES\" = \"$BP/share/vulkan/icd.d/macnv_nouveau_icd.json\"" "$conf" &&
+   grep -qF "\"VK_DRIVER_FILES\" = \"$BP/share/vulkan/icd.d/macnv_nouveau_icd.json\"" "$conf" &&
+   grep -qF '"MACNV_SOCKET" = "/tmp/macnvd.sock"' "$conf" && grep -qF '"DXVK_HUD" = "fps"' "$conf" &&
+   grep -qF '"USER_KEY" = "keep me"' "$conf" && grep -qF '; keep this comment' "$conf" && ! grep -q 'd3dmetal\|memory' "$conf"; then
+  ok "bottle enable writes the NVK settings into cxbottle.conf and keeps everything else"
+else
+  bad "bottle enable writes the NVK settings into cxbottle.conf and keeps everything else" "$(cat "$conf")"
+fi
+if [[ "$(grep -c 'native,builtin' "$STEAM/user.reg")" -eq 7 ]] && grep -qF '"Decorated"="Y"' "$STEAM/user.reg" && grep -qF '"winemenubuilder.exe"=""' "$STEAM/user.reg"; then
+  ok "bottle enable sets the seven DLL overrides in user.reg and keeps its other values"
+else
+  bad "bottle enable sets the seven DLL overrides in user.reg and keeps its other values" "$(cat "$STEAM/user.reg")"
+fi
+if [[ "$(cat "$STEAM/drive_c/windows/system32/d3d11.dll")" == dxvk-x64-d3d11 && "$(cat "$STEAM/drive_c/windows/syswow64/dxgi.dll")" == dxvk-x32-dxgi &&
+      "$(cat "$STEAM/drive_c/windows/system32/d3d12.dll")" == vkd3d-x64-d3d12 && "$(cat "$STEAM/drive_c/windows/syswow64/d3d12core.dll")" == vkd3d-x86-d3d12core ]]; then
+  ok "bottle enable stages the DXVK and vkd3d-proton DLLs into system32 and syswow64"
+else
+  bad "bottle enable stages the DXVK and vkd3d-proton DLLs into system32 and syswow64"
+fi
+if [[ -f "$STEAM/.macnv-gaming.state" && "$(cat "$STEAM/.macnv-gaming.backup/system32/d3d11.dll")" == original-d3d11 ]]; then ok "bottle enable records a state file and backs up the DLLs it replaces"; else bad "bottle enable records a state file and backs up the DLLs it replaces"; fi
+out="$(bottle status "Steam Test" 2>&1)"
+if [[ "$out" == *"NVIDIA:  enabled"* && "$out" == *"DllOverrides"*"7/7 native,builtin"* && "$out" == *"system32 5/5"* ]] && ! grep -rq 'macrdna\|radeon\|MLG_' "$STEAM/cxbottle.conf"; then ok "bottle status shows an enabled bottle"; else bad "bottle status shows an enabled bottle" "$out"; fi
+out="$(bottle list 2>&1)"
+if [[ "$out" == *"Steam Test"*enabled* ]]; then ok "bottle list marks the bottle enabled"; else bad "bottle list marks the bottle enabled" "$out"; fi
+
+# enable is idempotent: settings follow the flags, the original backups survive
+cp -Rp "$STEAM" "$BT/steam.enabled"
+out="$(bottle enable "Steam Test" --hud fps 2>&1)"; rc=$?
+if [[ $rc -eq 0 ]] && same_tree "$STEAM" "$BT/steam.enabled"; then ok "bottle enable twice with the same flags changes nothing"; else bad "bottle enable twice with the same flags changes nothing (rc=$rc)" "$out"; fi
+out="$(bottle enable "Steam Test" --socket /tmp/other.sock 2>&1)"; rc=$?
+if [[ $rc -eq 0 ]] && grep -qF '"MACNV_SOCKET" = "/tmp/other.sock"' "$STEAM/cxbottle.conf" && ! grep -q DXVK_HUD "$STEAM/cxbottle.conf" &&
+   [[ "$(cat "$STEAM/.macnv-gaming.backup/system32/d3d11.dll")" == original-d3d11 ]]; then
+  ok "bottle enable again follows the new flags (dropping --hud) and keeps the original backups"
+else
+  bad "bottle enable again follows the new flags (dropping --hud) and keeps the original backups (rc=$rc)" "$out"
+fi
+
+# disable restores every byte
+out="$(bottle disable "Steam Test" --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"Would disable"* && -f "$STEAM/.macnv-gaming.state" ]]; then ok "bottle disable --dry-run modifies nothing"; else bad "bottle disable --dry-run modifies nothing (rc=$rc)" "$out"; fi
+out="$(bottle disable "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 0 ]] && same_tree "$STEAM" "$BT/steam.orig"; then ok "bottle disable restores cxbottle.conf, user.reg and every DLL byte for byte"; else bad "bottle disable restores cxbottle.conf, user.reg and every DLL byte for byte (rc=$rc)" "$out
+$(diff -r "$STEAM" "$BT/steam.orig" 2>&1 | head -20)"; fi
+out="$(bottle disable "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"not enabled"* ]]; then ok "bottle disable on a disabled bottle fails cleanly"; else bad "bottle disable on a disabled bottle fails cleanly (rc=$rc)" "$out"; fi
+
+# a bare bottle (no managed sections) round-trips too, by path
+out="$(bottle enable "$EXTRA/Plain" 2>&1)"; rc=$?
+if [[ $rc -eq 0 ]] && grep -q 'EnvironmentVariables' "$EXTRA/Plain/cxbottle.conf" && grep -q 'DllOverrides' "$EXTRA/Plain/user.reg"; then ok "bottle enable creates the managed sections of a bare bottle"; else bad "bottle enable creates the managed sections of a bare bottle (rc=$rc)" "$out"; fi
+out="$(bottle disable "$EXTRA/Plain" 2>&1)"; rc=$?
+if [[ $rc -eq 0 ]] && same_tree "$EXTRA/Plain" "$BT/plain.orig"; then ok "bottle disable removes the sections it created"; else bad "bottle disable removes the sections it created (rc=$rc)" "$out
+$(diff -r "$EXTRA/Plain" "$BT/plain.orig" 2>&1 | head)"; fi
+
+# running wineserver: refuse unless --force
+STEAM_REAL="$(cd "$STEAM" && pwd -P)"
+cat > "$BT/lsof.out" <<EOF
+p4242
+cwineserver
+n$STEAM_REAL/system.reg
+EOF
+out="$(PATH="$BT/stubbin:$PATH" LSOF_STUB_OUT="$BT/lsof.out" bottle enable "Steam Test" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"running wineserver (pid 4242)"* ]] && same_tree "$STEAM" "$BT/steam.orig"; then ok "bottle enable refuses a bottle held by a running wineserver"; else bad "bottle enable refuses a bottle held by a running wineserver (rc=$rc)" "$out"; fi
+out="$(PATH="$BT/stubbin:$PATH" LSOF_STUB_OUT="$BT/lsof.out" bottle enable "Steam Test" --force 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"continuing because of --force"* ]]; then ok "bottle enable --force proceeds despite a running wineserver"; else bad "bottle enable --force proceeds despite a running wineserver (rc=$rc)" "$out"; fi
+bottle disable "Steam Test" >/dev/null 2>&1
+
+# symlink hardening
+SC="$BT/symlinks"
+mkdir -p "$SC"
+echo "outside" > "$SC/outside.conf"
+mk_bottle "$SC/LinkConf" full
+mv "$SC/LinkConf/cxbottle.conf" "$SC/real.conf"; ln -s ../real.conf "$SC/LinkConf/cxbottle.conf"
+cp "$SC/real.conf" "$SC/real.conf.orig"
+out="$(bottle enable "$SC/LinkConf" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"cxbottle.conf is a symbolic link"* && -L "$SC/LinkConf/cxbottle.conf" && ! -e "$SC/LinkConf/.macnv-gaming.state" ]] && cmp -s "$SC/real.conf" "$SC/real.conf.orig"; then
+  ok "bottle enable refuses a symlinked cxbottle.conf and leaves its target alone"
+else
+  bad "bottle enable refuses a symlinked cxbottle.conf and leaves its target alone (rc=$rc)" "$out"
+fi
+mk_bottle "$SC/LinkReg" full
+rm "$SC/LinkReg/user.reg"; ln -s "$SC/missing.reg" "$SC/LinkReg/user.reg"
+out="$(bottle enable "$SC/LinkReg" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"user.reg is a symbolic link"* && ! -e "$SC/missing.reg" && ! -e "$SC/LinkReg/.macnv-gaming.state" ]]; then ok "bottle enable refuses a dangling user.reg symlink"; else bad "bottle enable refuses a dangling user.reg symlink (rc=$rc)" "$out"; fi
+mk_bottle "$SC/LinkDir" full
+mkdir -p "$SC/elsewhere"; rm -rf "$SC/LinkDir/drive_c/windows/system32"; ln -s "$SC/elsewhere" "$SC/LinkDir/drive_c/windows/system32"
+out="$(bottle enable "$SC/LinkDir" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"outside the bottle"* && -z "$(ls -A "$SC/elsewhere")" ]]; then ok "bottle enable refuses a system32 that resolves outside the bottle"; else bad "bottle enable refuses a system32 that resolves outside the bottle (rc=$rc)" "$out"; fi
+# a DLL symlink is replaced by a real file, never written through, and restored as the link
+mk_bottle "$SC/LinkDll" full
+echo "target-original" > "$SC/dll-target"
+rm "$SC/LinkDll/drive_c/windows/system32/d3d11.dll"; ln -s "$SC/dll-target" "$SC/LinkDll/drive_c/windows/system32/d3d11.dll"
+cp -Rp "$SC/LinkDll" "$SC/LinkDll.orig"
+out="$(bottle enable "$SC/LinkDll" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && ! -L "$SC/LinkDll/drive_c/windows/system32/d3d11.dll" && "$(cat "$SC/dll-target")" == target-original &&
+      "$(cat "$SC/LinkDll/drive_c/windows/system32/d3d11.dll")" == dxvk-x64-d3d11 ]]; then
+  ok "bottle enable replaces a DLL symlink with a real file and never writes through it"
+else
+  bad "bottle enable replaces a DLL symlink with a real file and never writes through it (rc=$rc)" "$out"
+fi
+out="$(bottle disable "$SC/LinkDll" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && -L "$SC/LinkDll/drive_c/windows/system32/d3d11.dll" && "$(readlink "$SC/LinkDll/drive_c/windows/system32/d3d11.dll")" == "$SC/dll-target" ]] && same_tree "$SC/LinkDll" "$SC/LinkDll.orig"; then
+  ok "bottle disable restores a DLL symlink as the link it was"
+else
+  bad "bottle disable restores a DLL symlink as the link it was (rc=$rc)" "$out"
+fi
+unset CX_BOTTLE_PATH CX_LIBVULKAN
 
 # --- Summary ----------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

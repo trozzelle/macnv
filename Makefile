@@ -166,9 +166,13 @@ macnvd: $(BIN_MACNVD)
 macnv-probe: $(BIN_PROBE)
 macnv-stat: $(BIN_STAT)
 
-.PHONY: nvk test-nvk-offline test-nvk-live
+.PHONY: nvk nvk-universal test-nvk-offline test-nvk-live test-wire-abi \
+	libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
 nvk:
 	scripts/build-nvk.sh
+
+nvk-universal:
+	scripts/build-nvk.sh --universal
 
 NVK_ICD = $(abspath $(BUILD_DIR)/nvk/install/share/vulkan/icd.d/nouveau_icd.json)
 NVK_ENV = VK_DRIVER_FILES="$(NVK_ICD)" VK_ICD_FILENAMES="$(NVK_ICD)"
@@ -279,6 +283,58 @@ $(LIBMETAL): $(BUILD_DIR)/src/macnv_metal.o $(BUILD_DIR)/src/macnv_metal_ring.o
 $(LIBWSI_METAL): $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL)
 	@mkdir -p $(@D)
 	$(CXX) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(BUILD_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(BUILD_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
+
+X86_DIR := $(BUILD_DIR)/x86_64
+X86_ARCH := -arch x86_64
+LIBWIRE_X86 := $(X86_DIR)/libmacnv_wire.$(DYLIB_EXT)
+LIBMETAL_X86 := $(X86_DIR)/libmacnv_metal.$(DYLIB_EXT)
+LIBWSI_METAL_X86 := $(X86_DIR)/libmacnv_wsi_metal.$(DYLIB_EXT)
+
+$(X86_DIR)/src/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(X86_ARCH) $(CFLAGS_STRICT) $(TINYNV_INC) $(VERSION_DEFS) -c $< -o $@
+
+$(X86_DIR)/src/%.o: src/%.mm
+	@mkdir -p $(@D)
+	$(CXX) $(X86_ARCH) $(CXXFLAGS_STRICT) -fno-objc-arc -x objective-c++ -c $< -o $@
+
+$(LIBWIRE_X86): $(X86_DIR)/src/macnv_wire.o
+	@mkdir -p $(@D)
+	$(CC) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_wire.$(DYLIB_EXT)) $(DYLIB_RPATH) $< -o $@
+
+$(LIBMETAL_X86): $(X86_DIR)/src/macnv_metal.o $(X86_DIR)/src/macnv_metal_ring.o
+	@mkdir -p $(@D)
+	$(CXX) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $^ -framework Metal -framework Foundation -lpthread -o $@
+
+$(LIBWSI_METAL_X86): $(X86_DIR)/src/wsi_metal/macnv_wsi_metal.o $(LIBMETAL_X86)
+	@mkdir -p $(@D)
+	$(CXX) $(X86_ARCH) $(call DYLIB_FLAG,libmacnv_wsi_metal.$(DYLIB_EXT)) $(DYLIB_RPATH) $(X86_DIR)/src/wsi_metal/macnv_wsi_metal.o -L$(X86_DIR) -lmacnv_metal -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation -lpthread -o $@
+
+libmacnv_wire-x86_64: $(LIBWIRE_X86)
+libmacnv_metal-x86_64: $(LIBMETAL_X86)
+libmacnv_wsi_metal-x86_64: $(LIBWSI_METAL_X86)
+
+$(BUILD_DIR)/test_macnv_wire_abi_arm64: tests/test_macnv_wire_abi.c include/macnv/wire.h
+	@mkdir -p $(@D)
+	$(CC) -arch arm64 $(CFLAGS_STRICT) $< -o $@
+
+$(BUILD_DIR)/test_macnv_wire_abi_x86_64: tests/test_macnv_wire_abi.c include/macnv/wire.h
+	@mkdir -p $(@D)
+	$(CC) -arch x86_64 $(CFLAGS_STRICT) $< -o $@
+
+test-wire-abi: $(BUILD_DIR)/test_macnv_wire_abi_arm64 $(BUILD_DIR)/test_macnv_wire_abi_x86_64
+	@echo "=== test-wire-abi (arm64 + x86_64) ==="
+	@./$(BUILD_DIR)/test_macnv_wire_abi_arm64 > $(BUILD_DIR)/wire_abi_arm64.txt
+	@if arch -x86_64 /usr/bin/true 2>/dev/null; then \
+		arch -x86_64 ./$(BUILD_DIR)/test_macnv_wire_abi_x86_64 > $(BUILD_DIR)/wire_abi_x86_64.txt && \
+		diff -u $(BUILD_DIR)/wire_abi_arm64.txt $(BUILD_DIR)/wire_abi_x86_64.txt && \
+		echo "test-wire-abi: arm64 and x86_64 tables match identically"; \
+	else \
+		echo "test-wire-abi: arm64 runtime + x86_64 compile-time asserts PASS (Rosetta 2 unavailable)"; \
+	fi
+else
+test-wire-abi:
+	@echo "test-wire-abi: skipped on $(UNAME_S)"
 endif
 
 $(BIN_MACNVD): $(BUILD_DIR)/src/macnvd.o $(BUILD_DIR)/src/macnvd_server.o $(BUILD_DIR)/src/macnvd_cuda.o $(BUILD_DIR)/src/macnvd_vk.o $(BUILD_DIR)/src/macnvd_tinynv.o $(BUILD_DIR)/src/macnvd_gaming.o $(BUILD_DIR)/src/macnv_power_config.o $(BUILD_DIR)/src/macnvd_power.o $(BUILD_DIR)/src/tinygpu_select.o $(BUILD_DIR)/src/macnv_pci.o $(BUILD_DIR)/src/macnv_slab_pool.o $(BUILD_DIR)/src/macnv_firmware.o $(BUILD_DIR)/libtinynv.a $(LIBWIRE)
@@ -439,7 +495,7 @@ $(ASAN_DIR)/test_macnv_cli: tests/test_macnv_cli.cpp $(CLI_ASAN_LIB_OBJS) \
 
 test-asan-bins: $(ASAN_TESTS)
 
-test-asan: $(BIN_STAT) $(ASAN_TESTS)
+test-asan: $(BIN_STAT) $(ASAN_TESTS) test-wire-abi
 	@for t in $(ASAN_TESTS); do echo "=== $$t ==="; ./"$$t" || exit 1; done
 	bash tests/test_macnv_nvcc.sh
 

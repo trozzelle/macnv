@@ -194,14 +194,14 @@ macnv runtime install cuda-headers   # stage CUDA Toolkit headers into share/mac
 macnv runtime install cuda-headers --force    # re-stage headers that are already present
 macnv runtime install cublas         # restage the prebuilt cuBLAS/cudart device kernels
 macnv runtime install cublas --source PATH    # from a macnv checkout or a kernels directory
-macnv runtime install nvk [--source MESA_CHECKOUT] [--debug] [--reconfigure]
+macnv runtime install nvk [--universal] [--source MESA_CHECKOUT] [--debug] [--reconfigure]
 macnv runtime remove nvk
 macnv runtime remove cuda-headers
 ```
 
 `tinygpu` installs to `/Applications/TinyGPU.app` (or `$MACNV_TINYGPU_APP`) and prints the DriverKit approval step if macOS asks for it. It is not removed by `runtime remove` because it is a system extension. `firmware-all` downloads every pinned file from upstream `linux-firmware`, verifies its SHA-256, and installs into `$MACNV_FW_DEST`, else `$MACNV_FW_DIR`, else `$XDG_DATA_HOME/macnv/firmware` (default `~/.local/share/macnv/firmware`), where `macnvd` finds it across package upgrades; `runtime list` and `runtime remove` use the same location (and `$MACNV_CUDA_SYSROOT` for `cuda-headers`). `cuda-headers` runs `macnv-fetch-cuda-headers`, which copies NVIDIA CUDA Toolkit headers from a local directory (`MACNV_CUDA_INCLUDE_SRC`), an SSH host (`MACNV_NVCC_SSH`), or a network-isolated CUDA container; the headers are never redistributed with macnv.
 
-`runtime list` reports Mesa 26.2.4 NVK. To rebuild in a writable prefix, install the [Vulkan build dependencies](../README.md#headless-vulkan-14) and run `macnv runtime install nvk`. `--source` uses an existing pinned Mesa checkout without modifying it. `--debug` selects a debug build and `--reconfigure` reruns Meson configuration. Installed builds cache sources and tools in `~/.cache/macnv/nvk`; source builds use `build/nvk`. Installation refreshes discovery for a registered prefix. Removal deletes the driver, staged ICD and matching user registration, not other Vulkan drivers.
+`runtime list` reports Mesa 26.2.4 NVK. To rebuild in a writable prefix, install the [Vulkan build dependencies](../README.md#headless-vulkan-14) and run `macnv runtime install nvk`. Pass `--universal` to build universal `arm64 + x86_64` client libraries for Rosetta 2 (requires `rustup target add x86_64-apple-darwin`; in an installed prefix, `libmacnv_wire.dylib` must already contain an `x86_64` slice). `--source` uses an existing pinned Mesa checkout without modifying it. `--debug` selects a debug build and `--reconfigure` reruns Meson configuration. Installed builds cache sources and tools in `~/.cache/macnv/nvk`; source builds use `build/nvk`. Installation refreshes discovery for a registered prefix. Removal deletes the driver, staged ICD and matching user registration, not other Vulkan drivers.
 
 Homebrew manages NVK as part of `macnv`. Use `brew reinstall macnv` to restore it or `brew uninstall macnv` to remove the whole package. `runtime install nvk` and `runtime remove nvk` refuse to modify a Homebrew installation.
 
@@ -220,7 +220,7 @@ macnv exec vulkan -- vulkaninfo --summary
 
 `macnv exec cuda` and `macnv exec metal` locate the runtime in the prefix and export `MACNV_HOME` (installed prefixes only), `MACNV_SOCKET`, the library paths (`MACNV_CUDA_LIB`, `MACNV_CUDART_LIB`, `MACNV_CUBLAS_LIB`, `MACNV_WIRE_LIB`, `MACNV_METAL_LIB`), and `DYLD_LIBRARY_PATH` (in installed prefixes) to the child without overwriting variables you already set.
 
-`macnv exec vulkan` sets `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to the staged ICD for just the child process and passes `MACNV_SOCKET`. It does not require registration.
+`macnv exec vulkan` sets `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to the staged ICD for just the child process and passes `MACNV_SOCKET`. When the opt-in gaming recipe's universal Vulkan loader (`<prefix>/apps/gaming/lib/libvulkan.1.dylib`) is installed, `macnv exec vulkan` also sets `SDL_VULKAN_LIBRARY` (when unset) and prepends `<prefix>/apps/gaming/lib` to `DYLD_FALLBACK_LIBRARY_PATH` so `x86_64` and universal apps find the universal loader. It does not require registration.
 
 ### SDK helpers and apps
 
@@ -232,10 +232,15 @@ macnv sdk register [--no-vulkan] [--force] [--system]  # write ~/.config/macnv/s
 macnv sdk unregister [--all] [--system]  # remove this prefix's sdk.json
 
 macnv app list [--json]
-macnv app install <llama|sd> [recipe options...]
+macnv app install <llama|sd|gaming> [recipe options...]
 macnv app run|serve <app> [args...]
 macnv app bench llama [args...]
+macnv app bottle gaming [args...]
 macnv app remove <app>
+
+macnv gaming install [options...]
+macnv gaming bottle <list|status|enable|disable> [args...]
+macnv gaming run [options...] [--] <program.exe> [args...]
 ```
 
 `--system` targets `/Library/Application Support/macnv/sdk.json` instead of the user file, `register --force` registers a source checkout, and `unregister --all` removes any macnv `sdk.json`. `sdk info --json` prints the `sdk.json` fields (`schema_version`, `version`, `prefix`, `socket`, `nvcc`, `pkgconfig_dir`, `cmake_dir`, `libs`) plus `layout`, `cuda_sysroot`, `firmware_dir`, `discovery`, and `daemon`.

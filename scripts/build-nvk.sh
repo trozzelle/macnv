@@ -9,18 +9,22 @@ tag=mesa-26.2.4
 pin=96cb43121031992b85767f9c1be8f3f48e22b1d2
 mode=release
 source_dir=
+universal=0
 setup=()
 fail() { echo "build-nvk: $*" >&2; exit 1; }
 while (($#)); do
     case "$1" in
         --debug) mode=debug ;;
+        --universal) universal=1 ;;
         --reconfigure) setup=(--reconfigure) ;;
         --source) (($# >= 2)) || fail 'missing Mesa checkout'; source_dir=$(cd "$2" && pwd); shift ;;
         --sdk-prefix) (($# >= 2)) || fail 'missing SDK prefix'; sdk=$(cd "$2" && pwd); shift ;;
         --build-dir) (($# >= 2)) || fail 'missing build directory'; build=$2; shift ;;
         --help|-h)
-            echo 'Usage: scripts/build-nvk.sh [--source MESA_CHECKOUT] [--debug] [--reconfigure]'
+            echo 'Usage: scripts/build-nvk.sh [--source MESA_CHECKOUT] [--debug] [--reconfigure] [--universal]'
             echo 'Build the Vulkan ICD (macOS Metal WSI) under build/nvk/install. Source checkouts are never modified.'
+            echo '  --universal  Also build an x86_64 slice (Rosetta 2 clients) and lipo arm64 + x86_64 into build/nvk/install/lib.'
+            echo '               Default is an arm64-only build. Needs: rustup target add x86_64-apple-darwin'
             exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
@@ -30,6 +34,11 @@ done
 for tool in git make python3 rustc cargo bindgen cbindgen meson ninja pkg-config glslangValidator otool codesign install_name_tool; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
+if ((universal)); then
+    command -v lipo >/dev/null || fail 'missing lipo'
+    [[ -d $(rustc --print sysroot)/lib/rustlib/x86_64-apple-darwin ]] || \
+        fail 'missing Rust x86_64 target; run: rustup target add x86_64-apple-darwin'
+fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || fail 'requires Python 3.10+'
 [[ $build == /* ]] || fail 'build directory must be absolute'
 prefix=$build/install
@@ -79,20 +88,33 @@ if [[ ! -x $build/venv/bin/python3 ]]; then
 fi
 export PATH="$build/venv/bin:$PATH"
 python3 -m pip install --disable-pip-version-check Mako==1.3.10 MarkupSafe==3.0.2 PyYAML==6.0.3 packaging==25.0
+x86_libdir=
 if [[ -z $sdk ]]; then
-    make build/libmacnv_wire.dylib build/libmacnv_wsi_metal.dylib
+    make build/libmacnv_wire.dylib build/libmacnv_metal.dylib build/libmacnv_wsi_metal.dylib
+    if ((universal)); then
+        make -C "$root" libmacnv_wire-x86_64 libmacnv_metal-x86_64 libmacnv_wsi_metal-x86_64
+        x86_libdir=$root/build/x86_64
+    fi
     sdk=$root
     libdir=$root/build
 else
     libdir=$sdk/lib
+    if ((universal)); then
+        [[ -f $libdir/libmacnv_wire.dylib ]] || fail "missing runtime library: $libdir/libmacnv_wire.dylib"
+        [[ " $(lipo -archs "$libdir/libmacnv_wire.dylib") " == *' x86_64 '* ]] || \
+            fail "SDK prefix $sdk is arm64-only; install a universal prefix (scripts/install-prefix.sh --require-universal) or omit --sdk-prefix"
+        x86_libdir=$libdir
+    fi
 fi
 runtime=("$libdir/libmacnv_wire.dylib" "$libdir/libmacnv_metal.dylib" "$libdir/libmacnv_wsi_metal.dylib")
 for dylib in "${runtime[@]}"; do
     [[ -f $dylib ]] || fail "missing runtime library: $dylib"
 done
-{
-    printf 'prefix=%s\nlibdir=%s\n' "$sdk" "$libdir"
-    cat <<'PC'
+write_pc() {
+    mkdir -p "$1"
+    {
+        printf 'prefix=%s\nlibdir=%s\n' "$sdk" "$2"
+        cat <<'PC'
 includedir=${prefix}/include
 Name: macnv-wire
 Description: macnv Wire v3
@@ -100,7 +122,12 @@ Version: 3
 Libs: -L"${libdir}" -lmacnv_wire
 Cflags: -I"${includedir}"
 PC
-} >"$build/pkgconfig/macnv-wire.pc"
+    } >"$1/macnv-wire.pc"
+}
+write_pc "$build/pkgconfig" "$libdir"
+if ((universal)); then
+    write_pc "$build/pkgconfig-x86_64" "$x86_libdir"
+fi
 common=(-Dgallium-drivers= -Dglx=disabled -Degl=disabled -Dgles1=disabled
         -Dgles2=disabled -Dopengl=false -Dlibunwind=disabled -Dzstd=disabled)
 # NVK generates internal kernels with Mesa CLC. Keep LLVM, Clang and the
@@ -116,18 +143,78 @@ PATH="$host_path" ninja -C "$host" src/compiler/clc/mesa_clc src/compiler/spirv/
 export PATH="$host/src/compiler/clc:$host/src/compiler/spirv:$PATH"
 export PKG_CONFIG_PATH="$build/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export MACOSX_DEPLOYMENT_TARGET=15.0
-out=$work/$mode
-meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" -Dplatforms=macos --prefix="$prefix" --libdir=lib \
-    -Dbuildtype="$mode" -Dmesa-clc=system -Dvulkan-drivers=nouveau -Dllvm=disabled \
-    -Dshared-llvm=disabled -Dspirv-tools=disabled -Dc_args=-mmacosx-version-min=15.0 \
-    -Dcpp_args=-mmacosx-version-min=15.0
+if ((universal)); then
+    slice_suffix=-arm64
+else
+    slice_suffix=
+fi
+out=$work/$mode$slice_suffix
+arm_prefix=$prefix
+((universal)) && arm_prefix=$build/install-arm64
+meson_opts=(-Dbuildtype="$mode" -Dmesa-clc=system -Dvulkan-drivers=nouveau -Dllvm=disabled
+            -Dshared-llvm=disabled -Dspirv-tools=disabled)
+meson setup ${setup[@]+"${setup[@]}"} "$out" "$src" "${common[@]}" -Dplatforms=macos --prefix="$arm_prefix" --libdir=lib \
+    "${meson_opts[@]}" -Dc_args=-mmacosx-version-min=15.0 -Dcpp_args=-mmacosx-version-min=15.0
 ninja -C "$out" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.aarch64.json
+rm -rf "$arm_prefix"
 meson install -C "$out" --no-rebuild --tags runtime
+install_name_tool -id @rpath/libvulkan_nouveau.dylib "$arm_prefix/lib/libvulkan_nouveau.dylib"
+codesign -f -s - "$arm_prefix/lib/libvulkan_nouveau.dylib"
+if ((universal)); then
+    x86_prefix=$build/install-x86_64
+    x86_out=$work/$mode-x86_64
+    cross=$build/meson-x86_64.ini
+    cat >"$cross" <<XEOF
+[binaries]
+c = ['clang', '-arch', 'x86_64']
+cpp = ['clang++', '-arch', 'x86_64']
+objc = ['clang', '-arch', 'x86_64']
+rust = ['rustc', '--target', 'x86_64-apple-darwin']
+ar = 'ar'
+strip = 'strip'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = ['-mmacosx-version-min=15.0']
+cpp_args = ['-mmacosx-version-min=15.0']
+objc_args = ['-mmacosx-version-min=15.0']
+c_link_args = ['-mmacosx-version-min=15.0', '-Wl,-headerpad_max_install_names']
+cpp_link_args = ['-mmacosx-version-min=15.0', '-Wl,-headerpad_max_install_names']
+objc_link_args = ['-mmacosx-version-min=15.0', '-Wl,-headerpad_max_install_names']
+pkg_config_path = '$build/pkgconfig-x86_64'
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+XEOF
+    meson setup ${setup[@]+"${setup[@]}"} "$x86_out" "$src" --cross-file "$cross" "${common[@]}" -Dplatforms=macos \
+        --prefix="$x86_prefix" --libdir=lib "${meson_opts[@]}"
+    ninja -C "$x86_out" src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nouveau_icd.x86_64.json
+    rm -rf "$x86_prefix"
+    meson install -C "$x86_out" --no-rebuild --tags runtime
+    install_name_tool -id @rpath/libvulkan_nouveau.dylib "$x86_prefix/lib/libvulkan_nouveau.dylib"
+    codesign -f -s - "$x86_prefix/lib/libvulkan_nouveau.dylib"
+    rm -rf "$prefix"
+    mkdir -p "$prefix/lib" "$prefix/share"
+    cp -R "$arm_prefix/share/vulkan" "$prefix/share/"
+    lipo -create "$arm_prefix/lib/libvulkan_nouveau.dylib" "$x86_prefix/lib/libvulkan_nouveau.dylib" \
+        -output "$prefix/lib/libvulkan_nouveau.dylib"
+    for name in libmacnv_wire libmacnv_metal libmacnv_wsi_metal; do
+        lipo -create "$libdir/$name.dylib" "$x86_libdir/$name.dylib" -output "$prefix/lib/$name.dylib"
+        codesign -f -s - "$prefix/lib/$name.dylib"
+    done
+else
+    cp "${runtime[@]}" "$prefix/lib/"
+fi
 lib=$prefix/lib/libvulkan_nouveau.dylib
-cp "${runtime[@]}" "$prefix/lib/"
-install_name_tool -id @rpath/libvulkan_nouveau.dylib "$lib"
 codesign -f -s - "$lib"
-"$root/scripts/verify-nvk.sh" "$lib"
+if ((universal)); then
+    "$root/scripts/verify-nvk.sh" --require-universal "$lib"
+else
+    "$root/scripts/verify-nvk.sh" "$lib"
+fi
 python3 - "$prefix/share/vulkan/icd.d" <<'PY'
 import json, pathlib, sys
 directory = pathlib.Path(sys.argv[1])

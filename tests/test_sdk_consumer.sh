@@ -35,13 +35,14 @@ assert info["cuda_sysroot"] is None, info
 apps = json.loads(apps_raw)
 assert apps["prefix"] == prefix, apps
 names = {a["name"]: a for a in apps["apps"]}
-assert set(names) == {"llama", "sd"}, apps
+assert set(names) == {"llama", "sd", "gaming"}, apps
 for name, app in names.items():
     assert app["installed"] is False, app
     assert app["recipe_dir"] == f"{prefix}/libexec/macnv/recipes/{name}", app
 PYEOF
 for exe in libexec/macnv/macnvd libexec/macnv/macnv-probe libexec/macnv/macnv-fetch-firmware \
-  libexec/macnv/recipes/llama/install.sh libexec/macnv/recipes/sd/run.sh; do
+  libexec/macnv/recipes/llama/install.sh libexec/macnv/recipes/sd/run.sh \
+  libexec/macnv/recipes/gaming/install.sh libexec/macnv/recipes/gaming/bottle.sh; do
   [[ -x "$PREFIX_B/$exe" ]] || { echo "FAIL: missing staged $exe" >&2; exit 1; }
 done
 if find "$PREFIX_B" \( -path '*/share/macnv/firmware*' -o -path '*/share/macnv/cuda-sysroot*' \) -print | grep -q .; then

@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <unistd.h>
 
 #if __has_feature(objc_arc)
 #error "macnv_metal.mm must be compiled with -fno-objc-arc"
@@ -31,8 +32,20 @@
 namespace
 {
 
-constexpr uint64_t kPageMask = MACNV_METAL_PAGE_SIZE - 1u;
 constexpr size_t kMaxConstBytes = 4096u;
+
+/*
+ * Native arm64 macOS uses 16 KiB pages, whereas x86_64 processes under
+ * Rosetta 2 have 4 KiB vm_page_size (mmap returns 4 KiB-aligned addresses,
+ * which Metal's newBufferWithBytesNoCopy: accepts zero-copy).
+ */
+uintptr_t host_page_mask()
+{
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ps <= 0)
+		return static_cast<uintptr_t>(MACNV_METAL_PAGE_SIZE - 1u);
+	return static_cast<uintptr_t>(ps) - 1u;
+}
 
 } // namespace
 
@@ -205,7 +218,9 @@ int macnv_metal_buf_wrap(macnv_metal_ctx_t *ctx, void *cpu_ptr, uint64_t nv_gpuv
 
 	if (!ctx || !ctx->device || !cpu_ptr || size == 0u)
 		return -EINVAL;
-	if ((reinterpret_cast<uintptr_t>(cpu_ptr) & kPageMask) != 0u || (size & kPageMask) != 0u)
+	const uintptr_t page_mask = host_page_mask();
+	if ((reinterpret_cast<uintptr_t>(cpu_ptr) & page_mask) != 0u ||
+	    (static_cast<uintptr_t>(size) & page_mask) != 0u)
 		return -EINVAL;
 
 	const uint32_t staged_flags = MACNV_METAL_FLAG_ALLOW_STAGED | MACNV_METAL_FLAG_FORCE_STAGED;

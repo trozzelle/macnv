@@ -8,14 +8,17 @@
 #include "cli/macnv_runtime.h"
 #include "cli/macnv_service.h"
 
+#include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cstdint>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -531,6 +534,66 @@ DoctorCheck check_sdk_discovery(const InstallPaths &paths, const DoctorProbes &p
 	return c;
 }
 
+/* Architecture names of a Mach-O file's slices ("arm64", "x86_64"), read from its header. */
+std::vector<std::string> macho_architectures(const std::string &path)
+{
+	std::vector<std::string> out;
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f)
+		return out;
+	auto name_of = [](uint32_t cputype) -> std::string {
+		switch (cputype) {
+		case 0x0100000cu:
+			return "arm64";
+		case 0x01000007u:
+			return "x86_64";
+		default:
+			return "cpu-" + std::to_string(cputype);
+		}
+	};
+	auto be32 = [](const unsigned char *b) {
+		return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) |
+		       uint32_t(b[3]);
+	};
+	auto le32 = [](const unsigned char *b) {
+		return (uint32_t(b[3]) << 24) | (uint32_t(b[2]) << 16) | (uint32_t(b[1]) << 8) |
+		       uint32_t(b[0]);
+	};
+	unsigned char hdr[8];
+	if (std::fread(hdr, 1u, sizeof hdr, f) == sizeof hdr) {
+		const uint32_t magic = be32(hdr);
+		if (magic == 0xcafebabeu || magic == 0xcafebabfu) {
+			const uint32_t n = be32(hdr + 4);
+			/* fat_arch: 20 bytes, fat_arch_64: 32 bytes; cputype leads each entry. */
+			const size_t entry = magic == 0xcafebabeu ? 20u : 32u;
+			for (uint32_t i = 0u; i < n && i < 16u; ++i) {
+				unsigned char e[4];
+				if (std::fseek(f, long(8u + i * entry), SEEK_SET) != 0 ||
+				    std::fread(e, 1u, sizeof e, f) != sizeof e)
+					break;
+				out.push_back(name_of(be32(e)));
+			}
+		} else if (le32(hdr) == 0xfeedfacfu || le32(hdr) == 0xfeedfaceu) {
+			out.push_back(name_of(le32(hdr + 4)));
+		}
+	}
+	std::fclose(f);
+	return out;
+}
+
+std::string join_archs(const std::vector<std::string> &archs)
+{
+	std::string s;
+	for (const auto &a : archs)
+		s += (s.empty() ? "" : " + ") + a;
+	return s.empty() ? "unknown architecture" : s;
+}
+
+bool has_arch(const std::vector<std::string> &archs, const char *arch)
+{
+	return std::find(archs.begin(), archs.end(), arch) != archs.end();
+}
+
 void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
                   std::vector<DoctorCheck> &checks)
 {
@@ -547,9 +610,24 @@ void check_vulkan(const InstallPaths &paths, const SdkRegistrationEnv &env,
 	const char *install = !staged && is_homebrew_install(paths)
 	                              ? "Run 'brew reinstall macnv'"
 	                              : "Run 'macnv runtime install nvk'";
-	if (staged)
-		checks.push_back({"vulkan_icd", CheckStatus::Pass, icd, {}});
-	else
+	if (staged) {
+		DoctorCheck c{"vulkan_icd", CheckStatus::Pass, icd, {}};
+		const auto drv = macho_architectures(lib);
+		const auto wsi_path =
+			lib.substr(0u, lib.rfind('/')) + "/libmacnv_wsi_metal" + kDylibExt;
+		const bool wsi_present = is_regular_file(wsi_path);
+		const auto wsi =
+			wsi_present ? macho_architectures(wsi_path) : std::vector<std::string>{};
+		c.detail += "; libvulkan_nouveau: " + join_archs(drv) + "; libmacnv_wsi_metal: " +
+		            (wsi_present ? join_archs(wsi) : "not installed");
+		if (has_arch(drv, "x86_64") && wsi_present && !has_arch(wsi, "x86_64")) {
+			c.status = CheckStatus::Warn;
+			c.fix = "Rosetta 2 and CrossOver cannot load the arm64-only "
+				"libmacnv_wsi_metal; "
+				"reinstall with 'macnv runtime install nvk --universal'";
+		}
+		checks.push_back(std::move(c));
+	} else
 		checks.push_back({"vulkan_icd", CheckStatus::Warn,
 		                  "Optional NVK driver or ICD missing or broken: " + icd, install});
 	std::string registered;

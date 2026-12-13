@@ -758,21 +758,27 @@ std::vector<RuntimeStatus> collect_runtime_status(const InstallPaths &paths)
 
 void print_runtime_usage(FILE *out)
 {
-	std::fprintf(out, "Usage: macnv runtime <command> [options]\n"
-	                  "\n"
-	                  "Commands:\n"
-	                  "  list [--json]                  Show optional runtime components\n"
-	                  "  install <name...> [--force] [--source PATH]\n"
-	                  "  install nvk [--source MESA_CHECKOUT] [--debug] [--reconfigure]\n"
-	                  "                                 Install or verify component(s)\n"
-	                  "  remove <name...>               Remove installed component(s)\n"
-	                  "\n"
-	                  "Components:\n");
+	std::fprintf(
+		out,
+		"Usage: macnv runtime <command> [options]\n"
+		"\n"
+		"Commands:\n"
+		"  list [--json]                  Show optional runtime components\n"
+		"  install <name...> [--force] [--source PATH]\n"
+		"  install nvk [--source MESA_CHECKOUT] [--debug] [--reconfigure] [--universal]\n"
+		"                                 Install or verify component(s)\n"
+		"  remove <name...>               Remove installed component(s)\n"
+		"\n"
+		"Components:\n");
 	for (const auto &e : known_optional_runtimes())
 		std::fprintf(out, "  %-14s %s\n", e.name, e.description);
-	std::fprintf(out, "\n"
-	                  "  --force        Re-stage cuda-headers even when already present\n"
-	                  "  --source PATH  macnv checkout (or kernels directory) for cublas\n");
+	std::fprintf(
+		out,
+		"\n"
+		"  --force        Re-stage cuda-headers even when already present\n"
+		"  --source PATH  macnv checkout (or kernels directory) for cublas\n"
+		"  --universal    Build nvk as universal arm64 + x86_64 libraries so Rosetta 2,\n"
+		"                 CrossOver, and Wine x86_64 processes can load it (nvk only)\n");
 }
 
 int check_removable_runtime(const std::string &name, std::string &err)
@@ -1230,6 +1236,7 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::string source;
 		std::vector<std::string> nvk_options;
 		bool force = false;
+		bool universal = false;
 		auto usage_error = [](const std::string &msg) {
 			std::fprintf(stderr, "macnv runtime install: %s\n", msg.c_str());
 			return 2;
@@ -1241,8 +1248,10 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 				return 0;
 			} else if (a == "--force") {
 				force = true;
-			} else if (a == "--debug" || a == "--reconfigure") {
+			} else if (a == "--debug" || a == "--reconfigure" || a == "--universal") {
 				nvk_options.push_back(a);
+				if (a == "--universal")
+					universal = true;
 			} else if (a == "--source") {
 				if (i + 1u >= args.size() || args[i + 1u].empty() ||
 				    args[i + 1u][0] == '-')
@@ -1260,7 +1269,9 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 			return usage_error("name a component (see 'macnv runtime list')");
 		if (!nvk_options.empty() &&
 		    std::find(names.begin(), names.end(), "nvk") == names.end())
-			return usage_error("--debug and --reconfigure require nvk");
+			return usage_error(
+				universal ? "--universal, --debug and --reconfigure require nvk"
+					  : "--debug and --reconfigure require nvk");
 		if (refuses_homebrew_nvk(names))
 			return 1;
 		if (!source.empty())

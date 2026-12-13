@@ -796,6 +796,56 @@ else
   [[ -z "$path_leaks" ]] || fail "source-tree paths in staged public files: $path_leaks"
 fi
 
+# 9b. Universal (arm64 + x86_64) verification: verify-nvk.sh --require-universal, install-prefix.sh --require-universal
+echo "  [9b/11] testing --require-universal (verify-nvk.sh fixtures, install-prefix.sh)"
+UNI_DIR="$TMP_ROOT/universal"
+mkdir -p "$UNI_DIR/src"
+printf 'int macnv_wire_stub(void) { return 0; }\n' >"$UNI_DIR/src/wire.c"
+printf 'int macnv_wire_stub(void);\nint nvk_stub(void) { return macnv_wire_stub(); }\n' >"$UNI_DIR/src/nvk.c"
+build_nvk_fixture() { # build_nvk_fixture OUTDIR ARCH...
+  local out="$1" arch_flags=() a
+  shift
+  for a in "$@"; do arch_flags+=(-arch "$a"); done
+  mkdir -p "$out"
+  clang "${arch_flags[@]}" -mmacosx-version-min=14.0 -dynamiclib -install_name @rpath/libmacnv_wire.dylib \
+    "$UNI_DIR/src/wire.c" -o "$out/libmacnv_wire.dylib"
+  clang "${arch_flags[@]}" -mmacosx-version-min=14.0 -dynamiclib -install_name @rpath/libvulkan_nouveau.dylib \
+    -Wl,-rpath,@loader_path "$UNI_DIR/src/nvk.c" -L"$out" -lmacnv_wire -o "$out/libvulkan_nouveau.dylib"
+  codesign --force --sign - "$out/libmacnv_wire.dylib" "$out/libvulkan_nouveau.dylib" 2>/dev/null
+}
+build_nvk_fixture "$UNI_DIR/thin" arm64
+build_nvk_fixture "$UNI_DIR/fat" arm64 x86_64
+"$ROOT/scripts/verify-nvk.sh" "$UNI_DIR/thin/libvulkan_nouveau.dylib" >/dev/null ||
+  fail "verify-nvk.sh rejected a valid arm64-only dylib"
+if "$ROOT/scripts/verify-nvk.sh" --require-universal "$UNI_DIR/thin/libvulkan_nouveau.dylib" >"$UNI_DIR/thin.out" 2>&1; then
+  fail "verify-nvk.sh --require-universal accepted an arm64-only dylib"
+fi
+grep -q 'universal arm64 + x86_64' "$UNI_DIR/thin.out" || fail "verify-nvk.sh gave no universal guidance for an arm64-only dylib"
+"$ROOT/scripts/verify-nvk.sh" --require-universal "$UNI_DIR/fat/libvulkan_nouveau.dylib" >/dev/null ||
+  fail "verify-nvk.sh --require-universal rejected a universal dylib"
+grep -q -- '--require-universal' <(bash "$ROOT/scripts/install-prefix.sh" --help) ||
+  fail "install-prefix.sh --help does not document --require-universal"
+if [[ -x "$ROOT/build/macnvd" && -x "$ROOT/build/macnv" ]]; then
+  expect_universal=1
+  for lib in libmacnv_wire libmacnv_metal libmacnv_wsi_metal libvulkan_nouveau; do
+    archs=" $(lipo -archs "$ROOT/build/nvk/install/lib/$lib.dylib" 2>/dev/null || true) "
+    [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || expect_universal=0
+  done
+  if bash "$ROOT/scripts/install-prefix.sh" --stage-existing --no-deps --no-symlink --require-universal \
+    --prefix "$UNI_DIR/prefix" >"$UNI_DIR/prefix.out" 2>&1; then
+    ((expect_universal)) || fail "install-prefix.sh --require-universal succeeded without universal build/nvk/install libraries"
+    for lib in libmacnv_wire libmacnv_metal libmacnv_wsi_metal libvulkan_nouveau; do
+      lipo -archs "$UNI_DIR/prefix/lib/$lib.dylib" | grep -qw x86_64 || fail "staged $lib.dylib lacks x86_64"
+      lipo -archs "$UNI_DIR/prefix/lib/$lib.dylib" | grep -qw arm64 || fail "staged $lib.dylib lacks arm64"
+    done
+  else
+    ((! expect_universal)) || fail "install-prefix.sh --require-universal failed on a universal build: $(tail -3 "$UNI_DIR/prefix.out")"
+    grep -q 'universal\|nvk' "$UNI_DIR/prefix.out" || fail "install-prefix.sh --require-universal gave no guidance"
+  fi
+else
+  echo "    SKIP: build/macnvd or build/macnv not built (install-prefix.sh --require-universal)"
+fi
+
 # 10. scripts/build-pkg.sh (real unsigned .pkg payload + mocked signing/notarization/stapling)
 echo "  [10/11] testing scripts/build-pkg.sh (payload layout, arm64/15.0 distribution, signing & stapling)"
 PKG_STUB_DIR="$TMP_ROOT/pkg_stubs"

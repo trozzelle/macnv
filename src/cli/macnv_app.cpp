@@ -29,19 +29,22 @@ const AppRecipeInfo *find_app(const std::string &name)
 
 void print_app_usage(FILE *out)
 {
-	std::fprintf(out,
-	             "Usage: macnv app <subcommand> [app] [args...]\n"
-	             "\n"
-	             "Subcommands:\n"
-	             "  list [--json]               List recipes and their install state\n"
-	             "  install <app> [options...]  Build the recipe into <prefix>/apps/<app>/\n"
-	             "  run     <app> [args...]     Run the app on the NVIDIA GPU\n"
-	             "  serve   <app> [args...]     Start the app's server\n"
-	             "  bench   llama [args...]     Run llama-bench\n"
-	             "  remove  <app>               Delete <prefix>/apps/<app>/ only\n"
-	             "\n"
-	             "Apps: llama (llama.cpp), sd (stable-diffusion.cpp).\n"
-	             "Pass --help after the app name for the recipe's own options.\n");
+	std::fprintf(
+		out,
+		"Usage: macnv app <subcommand> [app] [args...]\n"
+		"\n"
+		"Subcommands:\n"
+		"  list [--json]               List recipes and their install state\n"
+		"  install <app> [options...]  Build the recipe into <prefix>/apps/<app>/\n"
+		"  run     <app> [args...]     Run the app on the NVIDIA GPU\n"
+		"  serve   <app> [args...]     Start the app's server\n"
+		"  bench   llama [args...]     Run llama-bench\n"
+		"  bottle  gaming <cmd> [...]  Route CrossOver bottles through the NVIDIA GPU\n"
+		"  remove  <app>               Delete <prefix>/apps/<app>/ only\n"
+		"\n"
+		"Apps: llama (llama.cpp), sd (stable-diffusion.cpp), gaming (Wine/CrossOver +\n"
+		"      DXVK + vkd3d-proton).\n"
+		"Pass --help after the app name for the recipe's own options.\n");
 }
 
 /* Run a recipe script through bash (staged copies may lack the executable bit). */
@@ -84,6 +87,8 @@ const std::vector<AppRecipeInfo> &known_app_recipes()
 		{"llama", "llama.cpp on the NVIDIA GPU (CUDA backend, optional Apple GPU split)",
 	         "llama-server", true},
 		{"sd", "stable-diffusion.cpp on the NVIDIA GPU (CUDA backend)", "sd-cli", false},
+		{"gaming", "Windows games via Wine/CrossOver + DXVK/vkd3d-proton (Vulkan)",
+	         "macnv-wine", false},
 	};
 	return kApps;
 }
@@ -207,7 +212,7 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	if (sub != "install" && sub != "run" && sub != "serve" && sub != "bench" &&
-	    sub != "remove") {
+	    sub != "remove" && sub != "bottle") {
 		std::fprintf(stderr, "macnv app: unknown subcommand '%s'\n", sub.c_str());
 		print_app_usage(stderr);
 		return 2;
@@ -226,6 +231,10 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 	const std::string prefix = app_target_prefix(paths);
 
+	if (sub == "bottle" && app != "gaming") {
+		std::fprintf(stderr, "macnv app bottle: only the gaming recipe has bottles\n");
+		return 2;
+	}
 	if (sub == "remove") {
 		if (args.size() > 2u) {
 			std::fprintf(stderr, "macnv app remove: unexpected argument '%s'\n",
@@ -254,6 +263,10 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 1;
 	}
 	std::vector<std::string> pass = {"--prefix", prefix};
+	if (sub == "bottle") {
+		pass.insert(pass.end(), args.begin() + 2, args.end());
+		return exec_recipe_script(recipe_dir + "/bottle.sh", pass);
+	}
 	if (sub == "install") {
 		pass.insert(pass.end(), args.begin() + 2, args.end());
 		return exec_recipe_script(recipe_dir + "/install.sh", pass);
@@ -273,6 +286,43 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 	pass.push_back(sub);
 	pass.insert(pass.end(), args.begin() + 2, args.end());
 	return exec_recipe_script(recipe_dir + "/run.sh", pass);
+}
+
+static void print_gaming_usage(FILE *out)
+{
+	std::fprintf(
+		out,
+		"Usage: macnv gaming <command> [args...]\n"
+		"\n"
+		"Commands:\n"
+		"  install [args...]                        Same as: macnv app install gaming\n"
+		"  bottle  <list|status|enable|disable> ... Route CrossOver bottles through the\n"
+		"                                           NVIDIA GPU (same as: macnv app bottle "
+		"gaming)\n"
+		"  run     [args...]                        Same as: macnv app run gaming\n"
+		"\n"
+		"Run 'macnv gaming <command> --help' for command options.\n");
+}
+
+int cmd_gaming(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	if (args.empty()) {
+		print_gaming_usage(stderr);
+		return 2;
+	}
+	const std::string &sub = args[0];
+	if (sub == "-h" || sub == "--help" || sub == "help") {
+		print_gaming_usage(stdout);
+		return 0;
+	}
+	if (sub != "install" && sub != "bottle" && sub != "run") {
+		std::fprintf(stderr, "macnv gaming: unknown command '%s'\n", sub.c_str());
+		print_gaming_usage(stderr);
+		return 2;
+	}
+	std::vector<std::string> app_args = {sub, "gaming"};
+	app_args.insert(app_args.end(), args.begin() + 1, args.end());
+	return cmd_app(paths, app_args);
 }
 
 } /* namespace macnv::cli */

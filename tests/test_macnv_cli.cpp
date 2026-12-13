@@ -7,7 +7,9 @@
  * `version --json`, `app` lifecycle and recipe dispatch, `doctor` checks over
  * injected host probes, the `setup` wizard, `uninstall` planning and removal,
  * LaunchAgent plist rendering, `runtime` components (including GSP firmware pin
- * parity with macnvd's manifest), and `nvcc` architecture auto-detection.
+ * parity with macnvd's manifest, including NVK `--universal`), the gaming recipe
+ * shortcut, the universal Vulkan loader preference of `exec vulkan`, Mach-O slice
+ * reporting in `doctor`, and `nvcc` architecture auto-detection.
  */
 
 #include "cli/json.h"
@@ -571,8 +573,14 @@ void test_app_list_and_lifecycle()
 	write_file(recipes + "/llama/install.sh",
 	           "printf '%s\\n' \"$@\" > '" + args_file + "'\nexit 0\n");
 	fs::create_directories(recipes + "/sd");
+	for (const char *script : {"run.sh", "install.sh", "bottle.sh"})
+		write_file(recipes + "/gaming/" + script,
+		           std::string("printf '%s\\n' \"$0\" \"$@\" > '") + args_file +
+		                   "'\nexit 4\n");
 
-	CHECK(is_known_app_recipe("llama") && is_known_app_recipe("sd"), "known apps");
+	CHECK(is_known_app_recipe("llama") && is_known_app_recipe("sd") &&
+	              is_known_app_recipe("gaming"),
+	      "known apps");
 	CHECK(!is_known_app_recipe("loom"), "unknown app");
 	CHECK(app_target_prefix(p) == p.root, "installed prefix hosts apps");
 	CHECK(find_app_recipe_dir(p, "llama") == recipes + "/llama", "installed recipe dir");
@@ -590,8 +598,8 @@ void test_app_list_and_lifecycle()
 	const JsonValue list = parse_json(out);
 	CHECK(rc == 0 && field(list, "prefix").as_string() == p.root, "app list --json prefix");
 	const auto &apps = field(list, "apps").as_array();
-	CHECK(apps.size() == 2u, "two apps");
-	if (apps.size() == 2u) {
+	CHECK(apps.size() == 3u, "three apps");
+	if (apps.size() == 3u) {
 		CHECK(field(apps[0], "name").as_string() == "llama" &&
 		              field(apps[0], "installed").as_bool() &&
 		              field(apps[0], "recipe_dir").as_string() == recipes + "/llama",
@@ -599,7 +607,14 @@ void test_app_list_and_lifecycle()
 		CHECK(field(apps[1], "name").as_string() == "sd" &&
 		              !field(apps[1], "installed").as_bool(),
 		      "sd entry");
+		CHECK(field(apps[2], "name").as_string() == "gaming" &&
+		              !field(apps[2], "installed").as_bool() &&
+		              field(apps[2], "recipe_dir").as_string() == recipes + "/gaming",
+		      "gaming entry");
 	}
+	const std::string text = capture_stdout([&] { return cmd_app(p, {"list"}); }, rc);
+	CHECK(rc == 0 && contains(text, "gaming") && contains(text, "[not installed]"),
+	      "app list includes gaming: %s", text.c_str());
 
 	/* run/serve/bench go to run.sh with the prefix and mode; install to install.sh. */
 	auto run_child = [&](const std::vector<std::string> &argv) {
@@ -618,6 +633,66 @@ void test_app_list_and_lifecycle()
 	CHECK(run_child({"install", "llama", "--cuda-only"}) == 0, "install.sh runs");
 	CHECK(read_file(args_file) == "--prefix\n" + p.root + "\n--cuda-only\n",
 	      "install.sh args: %s", read_file(args_file).c_str());
+
+	/* gaming: sentinel is apps/gaming/bin/macnv-wine; bottle needs no installation. */
+	const std::string recipe_script = recipes + "/gaming/";
+	auto gaming_args = [&](const char *script, const std::vector<std::string> &rest) {
+		return recipe_script + script + "\n--prefix\n" + p.root + "\n" + [&] {
+			std::string s;
+			for (const auto &a : rest)
+				s += a + "\n";
+			return s;
+		}();
+	};
+	CHECK(cmd_app(p, {"bench", "gaming"}) == 2, "gaming has no bench");
+	CHECK(cmd_app(p, {"bottle", "llama"}) == 2, "only gaming has bottles");
+	CHECK(cmd_app(p, {"bottle"}) == 2, "bottle needs an app name");
+	CHECK(run_child({"run", "gaming", "--", "game.exe"}) == 1, "run needs gaming installed");
+	CHECK(run_child({"install", "gaming", "--no-vulkan-loader"}) == 4,
+	      "gaming install.sh runs");
+	CHECK(read_file(args_file) == gaming_args("install.sh", {"--no-vulkan-loader"}),
+	      "gaming install args: %s", read_file(args_file).c_str());
+	CHECK(run_child({"bottle", "gaming", "enable", "Steam", "--dry-run"}) == 4,
+	      "gaming bottle.sh runs");
+	CHECK(read_file(args_file) == gaming_args("bottle.sh", {"enable", "Steam", "--dry-run"}),
+	      "gaming bottle args: %s", read_file(args_file).c_str());
+	CHECK(!is_app_installed(p, "gaming"), "gaming not installed yet");
+	write_file(p.root + "/apps/gaming/bin/macnv-wine", "#!/bin/sh\n", 0755);
+	CHECK(is_app_installed(p, "gaming"), "macnv-wine is the gaming sentinel");
+	CHECK(run_child({"run", "gaming", "--", "game.exe"}) == 4, "gaming run.sh runs");
+	CHECK(read_file(args_file) == gaming_args("run.sh", {"run", "--", "game.exe"}),
+	      "gaming run args: %s", read_file(args_file).c_str());
+
+	/* `macnv gaming <install|bottle|run>` is the same recipe through a shortcut. */
+	CHECK(cmd_gaming(p, {}) == 2, "gaming without a command");
+	CHECK(cmd_gaming(p, {"frobnicate"}) == 2, "unknown gaming command");
+	const std::string gaming_help =
+		capture_stdout([&] { return cmd_gaming(p, {"--help"}); }, rc);
+	CHECK(rc == 0 && contains(gaming_help, "macnv gaming <command>") &&
+	              contains(gaming_help, "install") && contains(gaming_help, "bottle") &&
+	              contains(gaming_help, "run"),
+	      "gaming --help: %s", gaming_help.c_str());
+	auto gaming_child = [&](const std::vector<std::string> &argv) {
+		std::fflush(stdout);
+		const pid_t pid = ::fork();
+		if (pid == 0)
+			_exit(cmd_gaming(p, argv));
+		int ws = 0;
+		while (::waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+		return WIFEXITED(ws) ? WEXITSTATUS(ws) : -1;
+	};
+	CHECK(gaming_child({"install", "--reconfigure"}) == 4 &&
+	              read_file(args_file) == gaming_args("install.sh", {"--reconfigure"}),
+	      "gaming install shortcut: %s", read_file(args_file).c_str());
+	CHECK(gaming_child({"bottle", "list"}) == 4 &&
+	              read_file(args_file) == gaming_args("bottle.sh", {"list"}),
+	      "gaming bottle shortcut: %s", read_file(args_file).c_str());
+	CHECK(gaming_child({"run", "--crossover", "game.exe"}) == 4 &&
+	              read_file(args_file) ==
+	                      gaming_args("run.sh", {"run", "--crossover", "game.exe"}),
+	      "gaming run shortcut: %s", read_file(args_file).c_str());
+	(void)capture_stdout([&] { return cmd_app(p, {"remove", "gaming"}); }, rc);
+	CHECK(rc == 0 && !exists(p.root + "/apps/gaming"), "remove deletes apps/gaming");
 
 	(void)capture_stdout([&] { return cmd_app(p, {"remove", "llama"}); }, rc);
 	CHECK(rc == 0 && !exists(p.root + "/apps/llama") && exists(p.lib_dir + "/libcuda.dylib"),
@@ -1873,6 +1948,207 @@ void test_nvcc_plan()
 
 } /* namespace */
 
+void test_runtime_install_universal()
+{
+	TempDir t("universal");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv data("XDG_DATA_HOME", (t.path() + "/data").c_str());
+	const auto p = make_fake_prefix(t.path() + "/prefix");
+	const std::string args_file = t.path() + "/build.args";
+	write_file(p.libexec_dir + "/nvk/scripts/build-nvk.sh",
+	           "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > '" + args_file +
+	                   R"('
+mkdir -p "$4/install/lib" "$4/install/share/vulkan/icd.d"
+echo driver > "$4/install/lib/libvulkan_nouveau.dylib"
+echo '{"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}}' > "$4/install/share/vulkan/icd.d/nouveau_icd.json"
+)",
+	           0755);
+
+	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0, "plain NVK install");
+	CHECK(!contains(read_file(args_file), "--universal"), "no --universal by default: %s",
+	      read_file(args_file).c_str());
+	CHECK(cmd_runtime(p, {"install", "nvk", "--universal"}) == 0, "universal NVK install");
+	const std::string args = read_file(args_file);
+	CHECK(contains(args, "--sdk-prefix\n" + p.root + "\n") && contains(args, "\n--universal\n"),
+	      "build-nvk.sh gets --universal: %s", args.c_str());
+	CHECK(cmd_runtime(p, {"install", "nvk", "--universal", "--reconfigure"}) == 0 &&
+	              contains(read_file(args_file), "--universal\n--reconfigure\n"),
+	      "--universal combines with the other NVK options");
+	CHECK(exists(p.root + "/" + kVulkanLibrary), "universal install stages the driver");
+
+	/* --universal is an NVK option: other components and bare requests reject it cleanly. */
+	CHECK(cmd_runtime(p, {"install", "cublas", "--universal"}) == 2,
+	      "--universal is rejected for cublas");
+	CHECK(cmd_runtime(p, {"install", "cuda-headers", "--universal"}) == 2,
+	      "--universal is rejected for cuda-headers");
+	CHECK(cmd_runtime(p, {"install", "--universal"}) == 2, "--universal needs a component");
+	fs::remove(args_file);
+	CHECK(cmd_runtime(p, {"install", "cublas", "--universal"}) == 2 && !exists(args_file),
+	      "a rejected request builds nothing");
+	int rc = -1;
+	const std::string help =
+		capture_stdout([&] { return cmd_runtime(p, {"install", "--help"}); }, rc);
+	CHECK(rc == 0 && contains(help, "--universal"),
+	      "runtime install --help documents --universal");
+	report("runtime_install_universal");
+}
+
+void test_exec_vulkan_universal_loader()
+{
+	TempDir t("exec_loader");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv sdl("SDL_VULKAN_LIBRARY", nullptr);
+	ScopedEnv dyld("DYLD_FALLBACK_LIBRARY_PATH", nullptr);
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	write_file(p.lib_dir + "/libvulkan_nouveau.dylib", "driver");
+	write_file(
+		p.root + "/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	const std::string gaming_lib = p.root + "/apps/gaming/lib";
+	const std::string loader = gaming_lib + "/libvulkan.1.dylib";
+
+	std::vector<std::pair<std::string, std::string>> env;
+	std::string err;
+	auto value_of = [&](const char *name) -> std::string {
+		for (const auto &kv : env) {
+			if (kv.first == name)
+				return kv.second;
+		}
+		return "<unset>";
+	};
+	CHECK(build_exec_env(p, "vulkan", env, err) == 0, "vulkan env: %s", err.c_str());
+	CHECK(value_of("SDL_VULKAN_LIBRARY") == "<unset>" &&
+	              value_of("DYLD_FALLBACK_LIBRARY_PATH") == "<unset>",
+	      "no staged gaming loader, no loader environment");
+
+	write_file(loader, "universal loader");
+	CHECK(build_exec_env(p, "vulkan", env, err) == 0, "vulkan env with loader: %s",
+	      err.c_str());
+	CHECK(value_of("SDL_VULKAN_LIBRARY") == loader, "SDL_VULKAN_LIBRARY %s",
+	      value_of("SDL_VULKAN_LIBRARY").c_str());
+	CHECK(value_of("DYLD_FALLBACK_LIBRARY_PATH") == gaming_lib, "DYLD_FALLBACK_LIBRARY_PATH %s",
+	      value_of("DYLD_FALLBACK_LIBRARY_PATH").c_str());
+	{
+		ScopedEnv mine_sdl("SDL_VULKAN_LIBRARY", "/mine/libvulkan.dylib");
+		ScopedEnv mine_dyld("DYLD_FALLBACK_LIBRARY_PATH", "/prev/lib");
+		CHECK(build_exec_env(p, "vulkan", env, err) == 0, "caller overrides: %s",
+		      err.c_str());
+		CHECK(value_of("SDL_VULKAN_LIBRARY") == "<unset>",
+		      "a caller's SDL_VULKAN_LIBRARY wins");
+		CHECK(value_of("DYLD_FALLBACK_LIBRARY_PATH") == gaming_lib + ":/prev/lib",
+		      "loader directory goes first: %s",
+		      value_of("DYLD_FALLBACK_LIBRARY_PATH").c_str());
+	}
+	CHECK(build_exec_env(p, "cuda", env, err) == 0 &&
+	              value_of("SDL_VULKAN_LIBRARY") == "<unset>" &&
+	              value_of("DYLD_FALLBACK_LIBRARY_PATH") == "<unset>",
+	      "only the vulkan runtime prefers the gaming loader");
+
+	/* From a source checkout the loader comes from the target prefix ($MACNV_HOME). */
+	const std::string repo = t.path() + "/repo";
+	const std::string target = t.path() + "/target";
+	fs::create_directories(repo + "/build");
+	write_file(target + "/apps/gaming/lib/libvulkan.1.dylib", "universal loader");
+	write_file(t.path() + "/tree-icd.json", "{}");
+	ScopedEnv macnv_home("MACNV_HOME", target.c_str());
+	ScopedEnv icd_env("MACNV_VULKAN_ICD", (t.path() + "/tree-icd.json").c_str());
+	const InstallPaths tree = resolve_install_paths_from_exe(repo + "/build/macnv");
+	CHECK(tree.mode == LayoutMode::InTree, "source checkout layout");
+	CHECK(build_exec_env(tree, "vulkan", env, err) == 0, "in-tree vulkan env: %s", err.c_str());
+	CHECK(value_of("SDL_VULKAN_LIBRARY") == target + "/apps/gaming/lib/libvulkan.1.dylib" &&
+	              value_of("DYLD_FALLBACK_LIBRARY_PATH") == target + "/apps/gaming/lib",
+	      "in-tree uses the target prefix loader: %s", value_of("SDL_VULKAN_LIBRARY").c_str());
+	report("exec_vulkan_universal_loader");
+}
+
+/* Big-endian fat header with one entry per cputype (fat_arch: cputype, subtype, offset, size, align). */
+std::string fake_fat_macho(const std::vector<uint32_t> &cputypes)
+{
+	auto be32 = [](uint32_t v) {
+		std::string s(4u, '\0');
+		for (int i = 0; i < 4; ++i)
+			s[size_t(i)] = char((v >> (24 - 8 * i)) & 0xffu);
+		return s;
+	};
+	std::string s = be32(0xcafebabeu) + be32(uint32_t(cputypes.size()));
+	for (uint32_t cpu : cputypes)
+		s += be32(cpu) + be32(0u) + be32(0x4000u) + be32(0x100u) + be32(14u);
+	return s + std::string(64u, '\0');
+}
+
+/* Thin 64-bit little-endian Mach-O header: MH_MAGIC_64 then cputype. */
+std::string fake_thin_macho(uint32_t cputype)
+{
+	std::string s = "\xcf\xfa\xed\xfe";
+	for (int i = 0; i < 4; ++i)
+		s += char((cputype >> (8 * i)) & 0xffu);
+	return s + std::string(64u, '\0');
+}
+
+void test_doctor_vulkan_arch_slices()
+{
+	constexpr uint32_t kArm64 = 0x0100000cu;
+	constexpr uint32_t kX86_64 = 0x01000007u;
+	TempDir t("doctor_arch");
+	ScopedEnv home("HOME", t.path().c_str());
+	ScopedEnv data("XDG_DATA_HOME", (t.path() + "/data").c_str());
+	const InstallPaths p = make_fake_prefix(t.path() + "/prefix");
+	const std::string lib = p.lib_dir + "/libvulkan_nouveau.dylib";
+	const std::string wsi = p.lib_dir + "/libmacnv_wsi_metal.dylib";
+	write_file(
+		p.root + "/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	FakeHost host;
+	auto probes = host.probes();
+	auto env = make_default_sdk_registration_env();
+	env.homebrew_icds.clear();
+	probes.sdk_env = env;
+	auto icd_check = [&]() {
+		auto checks = run_doctor_checks(p, "/tmp/none.sock", probes);
+		const DoctorCheck *c = find_doctor_check(checks, "vulkan_icd");
+		CHECK(c != nullptr, "vulkan_icd check present");
+		return c ? *c : DoctorCheck{};
+	};
+
+	write_file(lib, fake_thin_macho(kArm64));
+	DoctorCheck c = icd_check();
+	CHECK(c.status == CheckStatus::Pass && contains(c.detail, "libvulkan_nouveau: arm64;") &&
+	              !contains(c.detail, "x86_64") &&
+	              contains(c.detail, "libmacnv_wsi_metal: not installed"),
+	      "single-arch driver, no WSI: %s", c.detail.c_str());
+	write_file(wsi, fake_thin_macho(kArm64));
+	c = icd_check();
+	CHECK(c.status == CheckStatus::Pass && contains(c.detail, "libvulkan_nouveau: arm64;") &&
+	              contains(c.detail, "libmacnv_wsi_metal: arm64") &&
+	              !contains(c.detail, "x86_64"),
+	      "arm64 driver and WSI: %s", c.detail.c_str());
+
+	write_file(lib, fake_fat_macho({kArm64, kX86_64}));
+	c = icd_check();
+	CHECK(c.status == CheckStatus::Warn &&
+	              contains(c.detail, "libvulkan_nouveau: arm64 + x86_64") &&
+	              contains(c.detail, "libmacnv_wsi_metal: arm64") &&
+	              contains(c.fix, "--universal"),
+	      "universal driver with an arm64-only WSI warns: %s / %s", c.detail.c_str(),
+	      c.fix.c_str());
+	write_file(wsi, fake_fat_macho({kX86_64, kArm64}));
+	c = icd_check();
+	CHECK(c.status == CheckStatus::Pass &&
+	              contains(c.detail, "libvulkan_nouveau: arm64 + x86_64") &&
+	              contains(c.detail, "libmacnv_wsi_metal: x86_64 + arm64"),
+	      "universal driver and WSI: %s", c.detail.c_str());
+	write_file(lib, "not a mach-o file");
+	c = icd_check();
+	CHECK(c.status == CheckStatus::Pass &&
+	              contains(c.detail, "libvulkan_nouveau: unknown architecture"),
+	      "non-Mach-O driver is reported, not fatal: %s", c.detail.c_str());
+	write_file(lib, std::string("\xca\xfe\xba\xbe\x00\x00", 6));
+	c = icd_check();
+	CHECK(contains(c.detail, "unknown architecture"), "truncated fat header: %s",
+	      c.detail.c_str());
+	report("doctor_vulkan_arch_slices");
+}
+
 int main()
 {
 	std::printf("Running macnv CLI tests...\n");
@@ -1886,7 +2162,8 @@ int main()
 	     {"MACNV_HOME", "MACNV_CUDA_LIB", "MACNV_CUDART_LIB", "MACNV_CUBLAS_LIB",
 	      "MACNV_WIRE_LIB", "MACNV_METAL_LIB", "MACNV_FW_DIR", "MACNV_FW_DEST",
 	      "MACNV_CUDA_SYSROOT", "MACNV_CUDA_ARCH", "MACNV_TINYGPU_APP", "XDG_DATA_HOME",
-	      "MACNV_VULKAN_LIB", "MACNV_VULKAN_ICD", "XDG_STATE_HOME", "DYLD_LIBRARY_PATH"})
+	      "MACNV_VULKAN_LIB", "MACNV_VULKAN_ICD", "XDG_STATE_HOME", "DYLD_LIBRARY_PATH",
+	      "SDL_VULKAN_LIBRARY", "DYLD_FALLBACK_LIBRARY_PATH"})
 		::unsetenv(name);
 
 	test_path_layouts();
@@ -1898,6 +2175,9 @@ int main()
 	test_app_list_and_lifecycle();
 	test_doctor_checks();
 	test_vulkan_registration();
+	test_exec_vulkan_universal_loader();
+	test_runtime_install_universal();
+	test_doctor_vulkan_arch_slices();
 	test_nvk_registration_refresh();
 	test_homebrew_nvk();
 	test_setup_flow();
