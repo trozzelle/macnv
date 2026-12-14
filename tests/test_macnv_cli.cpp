@@ -739,11 +739,9 @@ void test_app_list_and_lifecycle()
 		}
 	}
 	CHECK(gaming_child(brew, {"bottle", "enable", "Steam"}) == 0 &&
-	              read_file(args_file) ==
-	                      "--prefix\n" + brew_opt + "\nenable\nSteam\n",
+	              read_file(args_file) == "--prefix\n" + brew_opt + "\nenable\nSteam\n",
 	      "bottle configuration needs a stable prefix: %s", read_file(args_file).c_str());
-	const std::string want_install_args =
-		"--prefix\n" + brew_opt + "\n--no-vulkan-loader\n";
+	const std::string want_install_args = "--prefix\n" + brew_opt + "\n--no-vulkan-loader\n";
 	CHECK(gaming_child(brew, {"install", "--no-vulkan-loader"}) == 0 &&
 	              read_file(args_file) == want_install_args,
 	      "Homebrew gaming install uses stable prefix: %s", read_file(args_file).c_str());
@@ -780,10 +778,8 @@ void test_app_list_and_lifecycle()
 			}
 			return {};
 		};
-		const std::string want_icd =
-			brew_opt + "/share/vulkan/icd.d/nouveau_icd.json";
-		const std::string want_sdl =
-			brew_opt + "/apps/gaming/lib/libvulkan.1.dylib";
+		const std::string want_icd = brew_opt + "/share/vulkan/icd.d/nouveau_icd.json";
+		const std::string want_sdl = brew_opt + "/apps/gaming/lib/libvulkan.1.dylib";
 		CHECK(vk_rc == 0 && vk_val("VK_DRIVER_FILES") == want_icd &&
 		              vk_val("VK_ICD_FILENAMES") == want_icd &&
 		              vk_val("SDL_VULKAN_LIBRARY") == want_sdl,
@@ -824,8 +820,8 @@ void test_app_list_and_lifecycle()
 		      cuda_val("MACNV_CUDA_LIB").c_str());
 		for (const auto &kv : cuda_env) {
 			CHECK(!contains(kv.second, "/Cellar/"),
-			      "exec cuda env %s must not reference /Cellar/: %s",
-			      kv.first.c_str(), kv.second.c_str());
+			      "exec cuda env %s must not reference /Cellar/: %s", kv.first.c_str(),
+			      kv.second.c_str());
 		}
 	}
 	(void)capture_stdout([&] { return cmd_app(brew_next, {"remove", "gaming"}); }, rc);
