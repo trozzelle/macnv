@@ -2099,10 +2099,36 @@ static void test_gart_l2_cache_and_uncached(void)
 	CHECK(lv == dual_lv(&mh.g->mm) && pte_addr(&mh.g->mm, w) == 0x20200000ull);
 	free(huge_pages);
 
+	/* Non-contiguous 2 MiB-aligned sysmem (two disjoint 1 MiB runs) must fall back to leaf
+	 * PTEs rather than a PDE1 huge page. */
+	const uint64_t noncontig_va = huge_va + (4ull << 20);
+	const size_t noncontig_npages = (2u << 20) / 4096u;
+	uint64_t *noncontig_pages = (uint64_t *)calloc(noncontig_npages, sizeof(*noncontig_pages));
+	CHECK(noncontig_pages != NULL);
+	for (size_t i = 0; i < noncontig_npages; i++) {
+		if (i < noncontig_npages / 2u)
+			noncontig_pages[i] = 0x21000000ull + (uint64_t)i * 4096ull;
+		else
+			noncontig_pages[i] =
+				0x22000000ull + (uint64_t)(i - noncontig_npages / 2u) * 4096ull;
+	}
+	CHECK(tinynv_vk_vm_map_sysmem(vmh, noncontig_va, 2ull << 20, noncontig_pages,
+	                              noncontig_npages, 0) == TINYNV_OK);
+	lv = -1;
+	CHECK(lookup(&mh.g->mm, vmh->root_page_table, noncontig_va, &lv, w) == TINYNV_PT_PAGE);
+	CHECK(lv == leaf_lv(&mh.g->mm) && pte_aperture(&mh.g->mm, w) == 2 &&
+	      !pte_is_uncached(&mh.g->mm, w) && pte_addr(&mh.g->mm, w) == 0x21000000ull);
+	lv = -1;
+	CHECK(lookup(&mh.g->mm, vmh->root_page_table, noncontig_va + (1ull << 20), &lv, w) ==
+	      TINYNV_PT_PAGE);
+	CHECK(lv == leaf_lv(&mh.g->mm) && pte_aperture(&mh.g->mm, w) == 2 &&
+	      !pte_is_uncached(&mh.g->mm, w) && pte_addr(&mh.g->mm, w) == 0x22000000ull);
+	free(noncontig_pages);
+
 	CHECK(tinynv_vk_vm_destroy(vmh) == TINYNV_OK);
 	mock_gpu_fini(&mh);
 
-	/* 4. Blackwell (MMU v3, 0xc96f): stays uncached until verified on hardware. */
+	/* 3. Blackwell (MMU v3, 0xc96f): stays uncached until verified on hardware. */
 	mock_gpu_t m3;
 	mock_gpu_init(&m3, 3, 1);
 	m3.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;

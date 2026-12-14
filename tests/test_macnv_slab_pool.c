@@ -1174,6 +1174,26 @@ static void test_huge_page_iova_alignment(void)
 	CHECK(macnv_slab_pool_free(pool, big2.cpu_addr) == 0);
 
 	macnv_slab_pool_destroy(pool);
+
+	/* Multi-segment IOVA phase mismatch: padding computed from segment 0 lands in segment 1
+	 * at a non-2 MiB-aligned IOVA, so huge_pad_locked rejects the useless pad and falls back
+	 * to an unpadded allocation at offset 0. */
+	const struct macnv_slab_segment segs[2] = {
+		{.iova = 0xb4020000ull, .len = 1u * mib},
+		{.iova = 0xb8000000ull, .len = 7u * mib},
+	};
+	struct shm_adapter ma = shm_adapter_layout(segs, 2);
+	struct macnv_slab_allocator_ops mops = shm_ops(&ma);
+	struct macnv_slab_pool *mpool = make_pool(1, 1, 8u * mib, &mops);
+	if (!mpool)
+		return;
+
+	struct macnv_slab_alloc_info mbig = {0};
+	CHECK(macnv_slab_pool_alloc(mpool, 4u * mib, &mbig) == 0);
+	CHECK(mbig.slab_offset == 0);
+	CHECK(mbig.first_iova == 0xb4020000ull);
+	CHECK(macnv_slab_pool_free(mpool, mbig.cpu_addr) == 0);
+	macnv_slab_pool_destroy(mpool);
 }
 
 int main(void)
@@ -1195,7 +1215,6 @@ int main(void)
 	test_huge_page_iova_alignment();
 
 	if (g_fail) {
-
 		fprintf(stderr, "test_macnv_slab_pool: FAIL (%d check(s))\n", g_fail);
 		return 1;
 	}

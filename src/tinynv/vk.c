@@ -869,7 +869,8 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   /* Coalesce contiguous 4 KiB IOVA runs so 2 MiB-aligned extents map as 2 MiB huge pages. */
   size_t nranges = 0;
   for (size_t i = 0; i < npages; i++) {
-    if (nranges > 0 && ranges[nranges - 1].paddr + ranges[nranges - 1].size == iova_pages_4k[i]) {
+    if (nranges > 0 && ranges[nranges - 1].size <= UINT64_MAX - ranges[nranges - 1].paddr &&
+        ranges[nranges - 1].paddr + ranges[nranges - 1].size == iova_pages_4k[i]) {
       ranges[nranges - 1].size += VK_PAGE;
     } else {
       ranges[nranges++] = (tinynv_paddr_range_t){.paddr = iova_pages_4k[i], .size = VK_PAGE};

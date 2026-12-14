@@ -369,11 +369,18 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+static atomic_uint last_exec_npushes;
+static atomic_uint last_exec_last_push_bytes;
+
 static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
                                    uint32_t nwaits, const struct macnv_vk_push *pushes,
                                    uint32_t npushes, const struct macnvd_vk_sem_op *signals,
                                    uint32_t nsignals)
 {
+	if (npushes > 0 && pushes) {
+		atomic_store(&last_exec_npushes, npushes);
+		atomic_store(&last_exec_last_push_bytes, pushes[npushes - 1].size_bytes);
+	}
 	int rc = mvk_submit(ctx, p, waits, nwaits, pushes, npushes, signals, nsignals);
 	if (rc == 0)
 		mvk_gpu_retire();
@@ -1341,12 +1348,20 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
 	PFN_vkCmdUpdateBuffer cmd_update_buf =
 		(PFN_vkCmdUpdateBuffer)gdpa(dev, "vkCmdUpdateBuffer");
+	PFN_vkCmdExecuteCommands cmd_exec_cmds =
+		(PFN_vkCmdExecuteCommands)gdpa(dev, "vkCmdExecuteCommands");
+	PFN_vkCmdWriteTimestamp cmd_write_ts =
+		(PFN_vkCmdWriteTimestamp)gdpa(dev, "vkCmdWriteTimestamp");
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkQueueWaitIdle queue_wait_idle = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
 	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
 	assert(create_dsl && destroy_dsl && create_dp && destroy_dp && alloc_ds && update_ds &&
 	       create_buf && destroy_buf && alloc_mem && free_mem && bind_buf && create_sampler &&
 	       destroy_sampler && create_event && destroy_event && create_qp && destroy_qp &&
 	       reset_qp && get_qp_results && create_cp && destroy_cp && reset_cp && alloc_cb &&
-	       begin_cb && end_cb && cmd_update_buf && destroy_dev);
+	       begin_cb && end_cb && cmd_update_buf && cmd_exec_cmds && cmd_write_ts && get_queue &&
+	       queue_submit && queue_wait_idle && destroy_dev);
 
 	/* VkDescriptorPool uses host-mapped L2-cached GART so frequent vkUpdateDescriptorSets
 	 * writes do not flood the copy engine upload queue or stall GR0 on cross-channel waits. */
@@ -1505,6 +1520,65 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		failed = 1;
 	}
 
+	/* Also verify VK_QUERY_TYPE_OCCLUSION (SEPARATE layout) with
+	 * VK_QUERY_POOL_CREATE_RESET_BIT_KHR: VRAM allocation, zero uncached GART, and
+	 * VK_NOT_READY readback (skipping the second report download when none are available). */
+	const int uncached_before_occ = g_mvk.map_gart_uncached_count;
+	const int vram_before_occ = g_mvk.live_vram;
+	VkQueryPoolCreateInfo occ_qpci = {
+		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+		.flags = VK_QUERY_POOL_CREATE_RESET_BIT_KHR,
+		.queryType = VK_QUERY_TYPE_OCCLUSION,
+		.queryCount = 4,
+	};
+	VkQueryPool occ_qp = VK_NULL_HANDLE;
+	assert(create_qp(dev2, &occ_qpci, NULL, &occ_qp) == VK_SUCCESS);
+	if (g_mvk.live_vram <= vram_before_occ) {
+		fprintf(stderr, "Expected VRAM allocation for occlusion VkQueryPool (%d -> %d)\n",
+		        vram_before_occ, g_mvk.live_vram);
+		failed = 1;
+	}
+	if (g_mvk.map_gart_uncached_count != uncached_before_occ) {
+		fprintf(stderr,
+		        "Unexpected uncached GART mapping for occlusion VkQueryPool (%d -> %d)\n",
+		        uncached_before_occ, g_mvk.map_gart_uncached_count);
+		failed = 1;
+	}
+	reset_qp(dev2, occ_qp, 0, 4);
+	const int submits_before_occ_get = g_mvk.submits;
+	VkResult occ_qr = get_qp_results(dev2, occ_qp, 0, 4, sizeof(qres), qres, sizeof(uint64_t),
+	                                 VK_QUERY_RESULT_64_BIT);
+	if (occ_qr != VK_NOT_READY) {
+		fprintf(stderr, "Expected VK_NOT_READY for unexecuted occlusion pool, got %d\n",
+		        occ_qr);
+		failed = 1;
+	}
+	if (g_mvk.submits - submits_before_occ_get != 1) {
+		fprintf(stderr,
+		        "Expected 1 GPU download for unavailable SEPARATE query pool, got %d\n",
+		        g_mvk.submits - submits_before_occ_get);
+		failed = 1;
+	}
+
+	/* Also verify pipeline statistics query pool with pipelineStatistics == 0 (reports_bytes == 0). */
+	VkQueryPoolCreateInfo stat0_qpci = {
+		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+		.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
+		.queryCount = 2,
+		.pipelineStatistics = 0,
+	};
+	VkQueryPool stat0_qp = VK_NULL_HANDLE;
+	assert(create_qp(dev2, &stat0_qpci, NULL, &stat0_qp) == VK_SUCCESS);
+	reset_qp(dev2, stat0_qp, 0, 2);
+	VkResult stat0_qr =
+		get_qp_results(dev2, stat0_qp, 0, 2, sizeof(qres), qres, sizeof(uint64_t),
+	                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+	if (stat0_qr != VK_NOT_READY) {
+		fprintf(stderr, "Expected VK_NOT_READY for 0-stat pipeline query pool, got %d\n",
+		        stat0_qr);
+		failed = 1;
+	}
+
 	/* Command buffer upload chunks allocate a VRAM shadow BO when bar_size_B == 0 and
 	 * prepend an NV90B5 copy preamble in vkEndCommandBuffer. */
 	VkCommandPoolCreateInfo cpci = {
@@ -1522,6 +1596,16 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	VkCommandBuffer cb = VK_NULL_HANDLE;
 	assert(alloc_cb(dev, &cbai, &cb) == VK_SUCCESS);
+	VkCommandPool sec_cp = VK_NULL_HANDLE;
+	assert(create_cp(dev, &cpci, NULL, &sec_cp) == VK_SUCCESS);
+	VkCommandBufferAllocateInfo sec_cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = sec_cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+		.commandBufferCount = 1,
+	};
+	VkCommandBuffer sec_cb = VK_NULL_HANDLE;
+	assert(alloc_cb(dev, &sec_cbai, &sec_cb) == VK_SUCCESS);
 	VkCommandBufferBeginInfo cbbi = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 	};
@@ -1537,10 +1621,64 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		failed = 1;
 	}
 	assert(reset_cp(dev, cp, 0) == VK_SUCCESS);
+
+	/* Secondary command buffer cmd->upload executed via vkCmdExecuteCommands: verify VRAM
+	 * shadow BO allocation, subchannel/last_hdr_dw preservation across the copy preamble, and
+	 * primary submission with a trailing timestamp write. */
+	VkQueryPool dev_ts_qp = VK_NULL_HANDLE;
+	assert(create_qp(dev, &qpci, NULL, &dev_ts_qp) == VK_SUCCESS);
+	VkCommandBufferInheritanceInfo sec_inh = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+	};
+	VkCommandBufferBeginInfo sec_cbbi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.pInheritanceInfo = &sec_inh,
+	};
+	const int vram_before_sec = g_mvk.live_vram;
+	assert(begin_cb(sec_cb, &sec_cbbi) == VK_SUCCESS);
+	cmd_update_buf(sec_cb, buf, 0, sizeof(payload), payload);
+	assert(end_cb(sec_cb) == VK_SUCCESS);
+	if (g_mvk.live_vram <= vram_before_sec) {
+		fprintf(stderr, "Expected VRAM shadow BO for secondary cmd->upload (%d -> %d)\n",
+		        vram_before_sec, g_mvk.live_vram);
+		failed = 1;
+	}
+	assert(begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_exec_cmds(cb, 1, &sec_cb);
+	cmd_write_ts(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dev_ts_qp, 0);
+	assert(end_cb(cb) == VK_SUCCESS);
+	VkQueue q = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &q);
+	VkSubmitInfo empty_si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	assert(queue_submit(q, 1, &empty_si, VK_NULL_HANDLE) == VK_SUCCESS);
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+	atomic_store(&last_exec_npushes, 0);
+	atomic_store(&last_exec_last_push_bytes, 0);
+	VkSubmitInfo cb_si = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &cb,
+	};
+	assert(queue_submit(q, 1, &cb_si, VK_NULL_HANDLE) == VK_SUCCESS);
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+	/* Primary begin (0), secondary VRAM upload preamble (1), secondary body (2), and trailing
+	 * primary timestamp (3). */
+	const uint32_t exec_npushes = atomic_load(&last_exec_npushes);
+	const uint32_t exec_last_sz = atomic_load(&last_exec_last_push_bytes);
+	if (exec_npushes != 4u || exec_last_sz == 0u) {
+		fprintf(stderr, "Secondary CB upload/exec push mismatch: npushes=%u last_sz=%u\n",
+		        exec_npushes, exec_last_sz);
+		failed = 1;
+	}
+	assert(reset_cp(dev, cp, 0) == VK_SUCCESS);
 	assert(begin_cb(cb, &cbbi) == VK_SUCCESS);
 	assert(end_cb(cb) == VK_SUCCESS);
+	destroy_cp(dev, sec_cp, NULL);
 	destroy_cp(dev, cp, NULL);
+	destroy_qp(dev, dev_ts_qp, NULL);
 
+	destroy_qp(dev2, stat0_qp, NULL);
+	destroy_qp(dev2, occ_qp, NULL);
 	destroy_qp(dev2, qp, NULL);
 	destroy_dev(dev2, NULL);
 	destroy_event(dev, ev, NULL);

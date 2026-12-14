@@ -1,5 +1,5 @@
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index d9509d5..61bcace 100644
+index d9509d5..9659df9 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -22,6 +22,7 @@
@@ -62,7 +62,7 @@ index d9509d5..61bcace 100644
  
     /* Pick whichever of the current upload BO and the new BO will have more
      * room left to be the BO for the next upload.  If our upload size is
-@@ -386,12 +410,112 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
+@@ -386,12 +410,114 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
        nvkmd_mem_sync_map_to_gpu(mem->mem, 0, mem->mem->size_B);
  }
  
@@ -88,6 +88,7 @@ index d9509d5..61bcace 100644
 +   if (orig_pushes == 0)
 +      return;
 +   const uint8_t saved_prev_subc = cmd->prev_subc;
++   const uint32_t saved_last_hdr_dw = cmd->push.last_hdr_dw;
 +
 +   uint32_t remaining = n_uploads;
 +   list_for_each_entry(struct nvk_cmd_mem, mem, &cmd->owned_mem, link) {
@@ -140,6 +141,7 @@ index d9509d5..61bcace 100644
 +
 +   nvk_cmd_buffer_flush_push(cmd, false);
 +   cmd->prev_subc = saved_prev_subc;
++   cmd->push.last_hdr_dw = saved_last_hdr_dw;
 +
 +   if (vk_command_buffer_has_error(&cmd->vk))
 +      return;
@@ -175,7 +177,7 @@ index d9509d5..61bcace 100644
  
     /* We only need to flush the memory objects we own because, if there are
      * secondaries, they will have been flushed in their EndCommandBuffer()
-@@ -550,13 +674,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -550,13 +676,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
     return barriers;
  }
  
@@ -251,7 +253,7 @@ index d9509d5..61bcace 100644
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     enum nvkmd_engines engines =
        nvk_queue_engines_from_queue_flags(queue_flags);
-@@ -663,30 +847,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -663,30 +849,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        }
     }
  
@@ -284,7 +286,7 @@ index d9509d5..61bcace 100644
  }
  
  void
-@@ -702,6 +864,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -702,6 +866,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     for (uint32_t d = 0; d < dep_count; d++) {
        const VkDependencyInfo *dep = &deps[d];
  
@@ -298,7 +300,7 @@ index d9509d5..61bcace 100644
        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
           barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-@@ -744,6 +913,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -744,6 +915,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     if (!barriers)
        return;
  
@@ -662,10 +664,10 @@ index 2a671c4..3ab4066 100644
     return VK_SUCCESS;
  }
 diff --git a/src/nouveau/vulkan/nvk_query_pool.c b/src/nouveau/vulkan/nvk_query_pool.c
-index af6f89f..bd2960f 100644
+index af6f89f..5503064 100644
 --- a/src/nouveau/vulkan/nvk_query_pool.c
 +++ b/src/nouveau/vulkan/nvk_query_pool.c
-@@ -166,20 +166,46 @@ nvk_CreateQueryPool(VkDevice device,
+@@ -166,20 +166,47 @@ nvk_CreateQueryPool(VkDevice device,
     }
  
     if (mem_size > 0) {
@@ -697,6 +699,7 @@ index af6f89f..bd2960f 100644
 +            if (result == VK_SUCCESS)
 +               result = nvk_upload_queue_sync(dev, &dev->upload);
 +            if (result != VK_SUCCESS) {
++               nvk_upload_queue_discard(dev, &dev->upload);
 +               nvkmd_mem_unref(pool->mem);
 +               vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 +               return result;
@@ -725,7 +728,7 @@ index af6f89f..bd2960f 100644
        }
     }
  
-@@ -314,8 +340,34 @@ nvk_ResetQueryPool(VkDevice device,
+@@ -314,8 +341,38 @@ nvk_ResetQueryPool(VkDevice device,
                     uint32_t firstQuery,
                     uint32_t queryCount)
  {
@@ -735,7 +738,7 @@ index af6f89f..bd2960f 100644
 +   if (unlikely(!queryCount))
 +      return;
 +
-+   if (pool->mem->map == NULL) {
++   if (pool->mem != NULL && pool->mem->map == NULL) {
 +      VkResult result = VK_SUCCESS;
 +      if (pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE) {
 +         result = nvk_upload_queue_fill(dev, &dev->upload,
@@ -753,14 +756,18 @@ index af6f89f..bd2960f 100644
 +         }
 +      }
 +      if (result == VK_SUCCESS)
-+         (void)nvk_upload_queue_sync(dev, &dev->upload);
++         result = nvk_upload_queue_sync(dev, &dev->upload);
++      if (result != VK_SUCCESS) {
++         nvk_upload_queue_discard(dev, &dev->upload);
++         (void)vk_device_set_lost(&dev->vk, "Failed to reset VRAM query pool");
++      }
 +      return;
 +   }
 +
     if (pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE) {
        assert(pool->mem->flags & NVKMD_MEM_COHERENT);
        uint32_t *available = nvk_query_available_map(pool, firstQuery);
-@@ -917,6 +969,126 @@ cpu_write_query_result(void *dst, uint32_t idx,
+@@ -917,6 +974,145 @@ cpu_write_query_result(void *dst, uint32_t idx,
     }
  }
  
@@ -779,12 +786,15 @@ index af6f89f..bd2960f 100644
 +
 +   const uint32_t report_count = vk_query_pool_report_count(&pool->vk);
 +   const size_t reports_bytes = (size_t)queryCount * pool->query_stride;
-+   const size_t avail_bytes = pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE
++   const bool need_avail_buf =
++      pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE ||
++      pool->layout == NVK_QUERY_POOL_LAYOUT_ALIGNED_INTERLEAVED;
++   const size_t avail_bytes = need_avail_buf
 +      ? (size_t)queryCount * sizeof(uint32_t) : 0;
 +
 +   uint32_t *avail_buf = avail_bytes ? malloc(avail_bytes) : NULL;
-+   uint8_t *report_buf = malloc(reports_bytes);
-+   if ((avail_bytes && !avail_buf) || !report_buf) {
++   uint8_t *report_buf = reports_bytes ? malloc(reports_bytes) : NULL;
++   if ((avail_bytes && !avail_buf) || (reports_bytes && !report_buf)) {
 +      free(avail_buf);
 +      free(report_buf);
 +      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -793,6 +803,7 @@ index af6f89f..bd2960f 100644
 +   VkResult status = VK_SUCCESS;
 +   const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
 +   const uint64_t abs_timeout_ns = wait ? os_time_get_absolute_timeout(NVK_QUERY_TIMEOUT) : 0;
++   bool any_available = false;
 +
 +   for (;;) {
 +      if (pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE) {
@@ -800,6 +811,7 @@ index af6f89f..bd2960f 100644
 +                                            nvk_query_available_addr(pool, firstQuery),
 +                                            avail_bytes);
 +      } else {
++         assert(reports_bytes > 0);
 +         status = nvk_upload_queue_download(dev, &dev->upload, report_buf,
 +                                            nvk_query_available_addr(pool, firstQuery),
 +                                            reports_bytes);
@@ -808,14 +820,17 @@ index af6f89f..bd2960f 100644
 +         goto out;
 +
 +      bool all_ready = true;
++      any_available = false;
 +      for (uint32_t i = 0; i < queryCount; i++) {
 +         uint32_t av = pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE
 +            ? avail_buf[i]
 +            : *(const uint32_t *)(report_buf + (size_t)i * pool->query_stride);
-+         if (av == 0) {
++         if (pool->layout == NVK_QUERY_POOL_LAYOUT_ALIGNED_INTERLEAVED)
++            avail_buf[i] = av;
++         if (av != 0)
++            any_available = true;
++         else
 +            all_ready = false;
-+            break;
-+         }
 +      }
 +      if (!wait || all_ready)
 +         break;
@@ -830,30 +845,41 @@ index af6f89f..bd2960f 100644
 +      os_time_sleep(100);
 +   }
 +
-+   if (pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE) {
-+      /* Download reports AFTER observing availability so report reads cannot
-+       * race ahead of GPU report writes. */
-+      status = nvk_upload_queue_download(dev, &dev->upload, report_buf,
-+                                         nvk_query_report_addr(pool, firstQuery),
-+                                         reports_bytes);
-+      if (status != VK_SUCCESS)
-+         goto out;
++   if (reports_bytes > 0 && (any_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))) {
++      if (pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE) {
++         /* Download reports AFTER observing availability so report reads cannot
++          * race ahead of GPU report writes. */
++         status = nvk_upload_queue_download(dev, &dev->upload, report_buf,
++                                            nvk_query_report_addr(pool, firstQuery),
++                                            reports_bytes);
++         if (status != VK_SUCCESS)
++            goto out;
++      } else if (pool->layout == NVK_QUERY_POOL_LAYOUT_ALIGNED_INTERLEAVED &&
++                 report_count > 0) {
++         /* Re-download reports AFTER observing availability so interleaved
++          * report reads cannot race ahead of GPU availability writes. */
++         status = nvk_upload_queue_download(dev, &dev->upload, report_buf,
++                                            nvk_query_available_addr(pool, firstQuery),
++                                            reports_bytes);
++         if (status != VK_SUCCESS)
++            goto out;
++      }
 +   }
 +
 +   status = VK_SUCCESS;
 +   for (uint32_t i = 0; i < queryCount; i++) {
 +      bool available = wait;
 +      if (!available) {
-+         uint32_t av = pool->layout == NVK_QUERY_POOL_LAYOUT_SEPARATE
++         uint32_t av = need_avail_buf
 +            ? avail_buf[i]
 +            : *(const uint32_t *)(report_buf + (size_t)i * pool->query_stride);
 +         available = (av != 0);
 +      }
 +      bool write_results = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
 +
-+      const uint8_t *entry = report_buf + (size_t)i * pool->query_stride;
++      const uint8_t *entry = report_buf ? report_buf + (size_t)i * pool->query_stride : NULL;
 +      const struct nvk_query_report *src =
-+         pool->layout == NVK_QUERY_POOL_LAYOUT_ALIGNED_INTERLEAVED
++         (entry != NULL && pool->layout == NVK_QUERY_POOL_LAYOUT_ALIGNED_INTERLEAVED)
 +            ? (const struct nvk_query_report *)(entry + pool->reports_start)
 +            : (const struct nvk_query_report *)entry;
 +
@@ -887,7 +913,7 @@ index af6f89f..bd2960f 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_GetQueryPoolResults(VkDevice device,
                          VkQueryPool queryPool,
-@@ -934,6 +1106,13 @@ nvk_GetQueryPoolResults(VkDevice device,
+@@ -934,6 +1130,13 @@ nvk_GetQueryPoolResults(VkDevice device,
     if (vk_device_is_lost(&dev->vk))
        return VK_ERROR_DEVICE_LOST;
  
@@ -943,10 +969,83 @@ index 4061705..4f5fcc5 100644
  nvk_queue_submit(struct vk_queue *vk_queue,
                   struct vk_queue_submit *submit)
 diff --git a/src/nouveau/vulkan/nvk_upload_queue.c b/src/nouveau/vulkan/nvk_upload_queue.c
-index 6602cd9..c0a36f9 100644
+index 6602cd9..937c8ce 100644
 --- a/src/nouveau/vulkan/nvk_upload_queue.c
 +++ b/src/nouveau/vulkan/nvk_upload_queue.c
-@@ -283,3 +283,80 @@ nvk_upload_queue_fill(struct nvk_device *dev,
+@@ -13,6 +13,13 @@
+ #include "nv_push.h"
+ #include "nv_push_cl90b5.h"
+ 
++static void
++nvk_upload_queue_reset_push_locked(struct nvk_upload_queue *queue)
++{
++   nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
++                nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
++}
++
+ VkResult
+ nvk_upload_queue_init(struct nvk_device *dev,
+                       struct nvk_upload_queue *queue)
+@@ -32,8 +39,7 @@ nvk_upload_queue_init(struct nvk_device *dev,
+    if (result != VK_SUCCESS)
+       goto fail_ctx;
+ 
+-   nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
+-                nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
++   nvk_upload_queue_reset_push_locked(queue);
+ 
+    return VK_SUCCESS;
+ 
+@@ -49,6 +55,8 @@ void
+ nvk_upload_queue_finish(struct nvk_device *dev,
+                         struct nvk_upload_queue *queue)
+ {
++   if (queue->download_mem != NULL)
++      nvkmd_mem_unref(queue->download_mem);
+    nvk_mem_stream_finish(dev, &queue->stream);
+    nvkmd_ctx_destroy(queue->ctx);
+    simple_mtx_destroy(&queue->mutex);
+@@ -69,18 +77,18 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
+ 
+    /* nvk_mem_stream_flush() will not update last_time_point if it fails.  If
+     * we do fail and lose the device, nvk_upload_queue_sync won't wait forever
+-    * on a time point that will never signal.
++    * on a time point that will never signal.  Always reset queue->push so
++    * failed commands referencing soon-to-be-freed VAs cannot survive to a
++    * later flush.
+     */
+    result = nvk_mem_stream_push(dev, &queue->stream, queue->ctx,
+                                 queue->push_data,
+                                 nv_push_dw_count(&queue->push),
+                                 &queue->last_time_point);
++   nvk_upload_queue_reset_push_locked(queue);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
+-                nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
+-
+    if (time_point_out != NULL)
+       *time_point_out = queue->last_time_point;
+ 
+@@ -131,6 +139,16 @@ nvk_upload_queue_sync(struct nvk_device *dev,
+    return result;
+ }
+ 
++void
++nvk_upload_queue_discard(struct nvk_device *dev,
++                         struct nvk_upload_queue *queue)
++{
++   (void)dev;
++   simple_mtx_lock(&queue->mutex);
++   nvk_upload_queue_reset_push_locked(queue);
++   simple_mtx_unlock(&queue->mutex);
++}
++
+ static VkResult
+ nvk_upload_queue_upload_locked(struct nvk_device *dev,
+                                struct nvk_upload_queue *queue,
+@@ -283,3 +301,87 @@ nvk_upload_queue_fill(struct nvk_device *dev,
  
     return result;
  }
@@ -960,7 +1059,19 @@ index 6602cd9..c0a36f9 100644
 +
 +   assert(src_addr % 4 == 0);
 +   assert(size % 4 == 0);
++   if (size == 0)
++      return VK_SUCCESS;
 +
++   if (queue->download_mem == NULL) {
++      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
++                                          NVK_MEM_STREAM_MAX_ALLOC_SIZE, 0,
++                                          NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,
++                                          &queue->download_mem);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   const uint64_t data_addr = queue->download_mem->va->addr;
 +   uint8_t *dst_bytes = dst;
 +   while (size > 0) {
 +      const uint32_t cmd_size_dw = 12;
@@ -972,14 +1083,6 @@ index 6602cd9..c0a36f9 100644
 +      struct nv_push *p = &queue->push;
 +
 +      const uint32_t data_size = MIN2(size, NVK_MEM_STREAM_MAX_ALLOC_SIZE);
-+
-+      uint64_t data_addr;
-+      void *data_map;
-+      result = nvk_mem_stream_alloc(dev, &queue->stream, data_size, 4,
-+                                    &data_addr, &data_map);
-+      if (result != VK_SUCCESS)
-+         return result;
-+
 +      assert(data_size <= (1 << 17));
 +
 +      P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
@@ -1001,10 +1104,13 @@ index 6602cd9..c0a36f9 100644
 +      });
 +
 +      result = nvk_upload_queue_sync_locked(dev, queue);
-+      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         nvk_upload_queue_reset_push_locked(queue);
 +         return result;
++      }
 +
-+      memcpy(dst_bytes, data_map, data_size);
++      nvkmd_mem_sync_map_from_gpu(queue->download_mem, 0, data_size);
++      memcpy(dst_bytes, queue->download_mem->map, data_size);
 +
 +      src_addr += data_size;
 +      dst_bytes += data_size;
@@ -1028,10 +1134,35 @@ index 6602cd9..c0a36f9 100644
 +   return result;
 +}
 diff --git a/src/nouveau/vulkan/nvk_upload_queue.h b/src/nouveau/vulkan/nvk_upload_queue.h
-index 0e8c8df..faf472e 100644
+index 0e8c8df..976fb0e 100644
 --- a/src/nouveau/vulkan/nvk_upload_queue.h
 +++ b/src/nouveau/vulkan/nvk_upload_queue.h
-@@ -46,4 +46,8 @@ VkResult nvk_upload_queue_fill(struct nvk_device *dev,
+@@ -12,12 +12,14 @@
+ 
+ struct nvk_device;
+ struct nvkmd_ctx;
++struct nvkmd_mem;
+ 
+ struct nvk_upload_queue {
+    simple_mtx_t mutex;
+ 
+    struct nvkmd_ctx *ctx;
+    struct nvk_mem_stream stream;
++   struct nvkmd_mem *download_mem;
+    uint64_t last_time_point;
+ 
+    uint32_t push_data[4096];
+@@ -37,6 +39,9 @@ VkResult nvk_upload_queue_flush(struct nvk_device *dev,
+ VkResult nvk_upload_queue_sync(struct nvk_device *dev,
+                                struct nvk_upload_queue *queue);
+ 
++void nvk_upload_queue_discard(struct nvk_device *dev,
++                              struct nvk_upload_queue *queue);
++
+ VkResult nvk_upload_queue_upload(struct nvk_device *dev,
+                                  struct nvk_upload_queue *queue,
+                                  uint64_t dst_addr,
+@@ -46,4 +51,8 @@ VkResult nvk_upload_queue_fill(struct nvk_device *dev,
                                 struct nvk_upload_queue *queue,
                                 uint64_t dst_addr, uint32_t data, size_t size);
  
