@@ -1240,9 +1240,9 @@ int tinynv_vk_chan_sync_internal(tinynv_vk_chan_t *ch, int timeout_ms, tinynv_vk
   return tinynv_vk_chan_wait_fence(ch, ch->fence_seq, timeout_ms, relax, arg);
 }
 
-/* How many ring entries are submitted and not yet consumed, by the engine's own read pointer. */
-static uint32_t vk_ring_used(const tinynv_vk_chan_t *ch) {
-  uint32_t gpget = nv_rd32(&ch->vm->gpu->dev.vram, ch->gpget_paddr) % ch->entries;
+/* Conservative count of ring entries in flight using the cached read pointer (no BAR1 read). */
+static uint32_t vk_ring_used_cached(const tinynv_vk_chan_t *ch) {
+  uint32_t gpget = ch->gpget_cached % ch->entries;
   uint32_t gpput = (uint32_t)(ch->put % ch->entries);
   return gpput >= gpget ? gpput - gpget : ch->entries - gpget + gpput;
 }
@@ -1290,21 +1290,29 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
                   nwaits, nsignals);
 
-  /* GSP-RM writes 0xffff last, in the status halfword at byte 14 of NvNotification[0] (ERROR), on a robust
-   * channel fault. Check it before touching the ring, including on a nowait retry: a stopped channel cannot
-   * make room, whereas a healthy channel waiting on a host semaphore may take arbitrarily long to do so. */
-  if (vk_chan_faulted(ch, 0))
+  /* A channel already known to have faulted accepts no further work (zero BAR1 reads on the healthy path). */
+  if (ch->fault_reported)
     return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
 
-  /* Room in the ring and at the scratch buffer's write position. Without it, everything submitted so far has to retire
-   * first: then every ring entry has been consumed and no batch in the scratch buffer can still be fetched, so both
-   * start over. A nowait caller is told so at once, with nothing submitted. Otherwise the wait may drop the caller's
-   * lock, and another submit may land meanwhile, so the check is repeated until the fence waited for is the latest. */
-  while (vk_ring_used(ch) + need_entries >= ch->entries || ch->scratch_pos + wait_dw + sig_dw > cap_dw) {
+  tinynv_gpu_t *g = ch->vm->gpu;
+
+  /* Room in the ring and at the scratch buffer's write position. Check cached GPGET and scratch_pos first (no BAR1
+   * reads on the hot path). When either looks full: if the channel's trailing fence already retired, every entry and
+   * scratch batch has been consumed so both reset with zero BAR1 traffic; otherwise refresh GPGET once from BAR1 and,
+   * if still full, check the error notifier before returning NOT_READY or waiting so a stopped channel fails fast. */
+  while (vk_ring_used_cached(ch) + need_entries >= ch->entries || ch->scratch_pos + wait_dw + sig_dw > cap_dw) {
     if (vk_fence_retired(ch, ch->fence_seq)) {
+      ch->gpget_cached = (uint32_t)(ch->put % ch->entries);
       ch->scratch_pos = 0;
       break;
     }
+    if (vk_ring_used_cached(ch) + need_entries >= ch->entries) {
+      ch->gpget_cached = nv_rd32(&g->dev.vram, ch->gpget_paddr) % ch->entries;
+      if (vk_ring_used_cached(ch) + need_entries < ch->entries && ch->scratch_pos + wait_dw + sig_dw <= cap_dw)
+        break;
+    }
+    if (vk_chan_faulted(ch, 0))
+      return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
     if (nowait) return TINYNV_ERR_NOT_READY;
     if ((rc = tinynv_vk_chan_wait_fence(ch, ch->fence_seq, 2000, relax, arg))) return rc;
   }
@@ -1343,12 +1351,14 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
   /* Ensure host-DMA scratch pushbuffer writes land before GPFIFO/doorbell. */
   vk_barrier_oshst();
 
-  tinynv_gpu_t *g = ch->vm->gpu;
-  for (uint32_t i = 0; i < nent; i++) {
-    uint32_t slot = (uint32_t)(ch->put % ch->entries);
-    nv_wr_block(&g->dev.vram, ch->fifo_paddr + (uint64_t)slot * 8ull, &entries_buf[i], 8);
-    ch->put++;
+  uint32_t start_slot = (uint32_t)(ch->put % ch->entries);
+  uint32_t first = ch->entries - start_slot;
+  if (first > nent) first = nent;
+  nv_wr_block(&g->dev.vram, ch->fifo_paddr + (uint64_t)start_slot * 8ull, entries_buf, (size_t)first * 8u);
+  if (first < nent) {
+    nv_wr_block(&g->dev.vram, ch->fifo_paddr, entries_buf + first, (size_t)(nent - first) * 8u);
   }
+  ch->put += nent;
   uint32_t new_put = (uint32_t)(ch->put % ch->entries);
   nv_wr32(&g->dev.vram, ch->gpput_paddr, new_put);
 

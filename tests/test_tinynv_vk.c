@@ -128,6 +128,7 @@ typedef struct {
 	int stall; /* invalidates never complete: every waiting call times out after a second */
 	uint32_t doorbells, last_token;
 	uint32_t dma_allocs, dma_frees;
+	uint32_t vram_rd32_count, vram_wr_block_count;
 	/* When set, every write to video memory is followed by a walk of probe_va, as the MMU could make at that moment,
 	 * counting the walks that did not find probe_want. */
 	tinynv_mm_t *probe_mm;
@@ -159,6 +160,7 @@ static uint32_t mmu_mock_vram_rd32(tinynv_mmio_t *m, uint64_t off)
 {
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + 4 <= hw->vram_size);
+	hw->vram_rd32_count++;
 	uint32_t v = 0;
 	memcpy(&v, hw->vram + off, 4);
 	return v;
@@ -182,6 +184,7 @@ static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *s
 {
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
+	hw->vram_wr_block_count++;
 	memcpy(hw->vram + off, src, n);
 	if (hw->probe_mm) {
 		hw->probe_n++;
@@ -1921,6 +1924,78 @@ static void test_vram_bo_ref_and_forget(void)
 	mock_gpu_fini(&m);
 }
 
+/* Healthy submits batch contiguous GPFIFO writes into 1-2 nv_wr_block calls and avoid per-submit
+ * notifier/GPGET BAR1 reads, refreshing GPGET from BAR1 only when the cached view looks full. */
+static void test_submit_bar1_batching_and_gpget_cache(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+
+	tinynv_vk_push_t pushes[10];
+	for (uint32_t i = 0; i < 10; i++)
+		pushes[i] = (tinynv_vk_push_t){
+			.va = 0x10000000ull + (uint64_t)i * 0x1000ull,
+			.size_bytes = 64u,
+			.flags = (i & 1u) ? TINYNV_VK_PUSH_NO_PREFETCH : 0u,
+		};
+
+	/* Healthy non-wrapping 10-push submit: 1 BAR1 read (gpput fence), 1 contiguous wr_block. */
+	m.hw.vram_rd32_count = 0;
+	m.hw.vram_wr_block_count = 0;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 10, NULL, 0) == TINYNV_OK);
+	CHECK(m.hw.vram_rd32_count == 1u);
+	CHECK(m.hw.vram_wr_block_count == 1u);
+
+	/* Second submit while first is still in flight also takes 1 BAR1 read and 1 wr_block. */
+	m.hw.vram_rd32_count = 0;
+	m.hw.vram_wr_block_count = 0;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 10, NULL, 0) == TINYNV_OK);
+	CHECK(m.hw.vram_rd32_count == 1u);
+	CHECK(m.hw.vram_wr_block_count == 1u);
+
+	/* Wrapping across ring end: 2 contiguous wr_block calls, all entries placed accurately. */
+	gpu_retire(&m, ch, 1);
+	ch->put = ch->entries - 3u;
+	ch->gpget_cached = (uint32_t)ch->put;
+	nv_wr32(&m.g->dev.vram, ch->gpget_paddr, (uint32_t)ch->put);
+	m.hw.vram_rd32_count = 0;
+	m.hw.vram_wr_block_count = 0;
+	const uint64_t wrap_put = ch->put;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 5, NULL, 0) == TINYNV_OK);
+	CHECK(m.hw.vram_rd32_count == 1u);
+	CHECK(m.hw.vram_wr_block_count == 2u);
+	for (uint32_t i = 0; i < 5; i++) {
+		uint64_t e = 0;
+		nv_rd_block(&m.g->dev.vram, ch->fifo_paddr + ((wrap_put + i) % ch->entries) * 8u,
+		            &e, 8u);
+		CHECK(e == tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u,
+		                                   (i & 1u) != 0));
+	}
+
+	/* Cached GPGET looks full while hardware GPGET advanced (fence not yet retired):
+	 * refreshes GPGET from BAR1 once and submits without stalling. */
+	ch->gpget_cached = (uint32_t)((ch->put + 2u) % ch->entries);
+	nv_wr32(&m.g->dev.vram, ch->gpget_paddr, (uint32_t)(ch->put % ch->entries));
+	m.hw.vram_rd32_count = 0;
+	m.hw.vram_wr_block_count = 0;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 4, NULL, 0) == TINYNV_OK);
+	CHECK(m.hw.vram_rd32_count == 2u); /* 1 GPGET refresh + 1 gpput readback */
+	CHECK(m.hw.vram_wr_block_count == 1u);
+
+	/* Ring genuinely full and faulted: slow path reads notifier and returns TINYNV_ERR_DRIVER. */
+	ch->gpget_cached = (uint32_t)((ch->put + 1u) % ch->entries);
+	nv_wr32(&m.g->dev.vram, ch->gpget_paddr, ch->gpget_cached);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0003u);
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 4, NULL, 0) == TINYNV_ERR_DRIVER);
+	CHECK(ch->fault_reported == 1);
+
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -1962,6 +2037,7 @@ int main(void)
 	test_vm_create_failure_quarantine();
 	test_binds_record_matches_model();
 	test_vram_bo_ref_and_forget();
+	test_submit_bar1_batching_and_gpget_cache();
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }
