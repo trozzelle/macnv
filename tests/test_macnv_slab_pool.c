@@ -1139,6 +1139,43 @@ static void test_process_quota(void)
 	macnv_slab_pool_destroy(pool);
 }
 
+/* Large (>= 2 MiB) allocations align to a 2 MiB DART IOVA boundary when space allows,
+ * leaving a reusable prefix block for smaller allocations, coalescing cleanly on free, and
+ * falling back to unaligned fit when a slab can only fit without padding. */
+static void test_huge_page_iova_alignment(void)
+{
+	const size_t mib = 1024u * 1024u;
+	struct shm_adapter a = shm_adapter_split(1);
+	/* Simulate Apple DART 16 KiB guard-page offset (+128 KiB off 2 MiB). */
+	a.next_iova = 0xb4020000ull;
+	struct macnv_slab_allocator_ops ops = shm_ops(&a);
+	struct macnv_slab_pool *pool = make_pool(1, 1, 8u * mib, &ops);
+	if (!pool)
+		return;
+
+	struct macnv_slab_alloc_info big1 = {0}, small = {0}, big2 = {0};
+	CHECK(macnv_slab_pool_alloc(pool, 4u * mib, &big1) == 0);
+	CHECK((big1.first_iova & (2u * mib - 1u)) == 0);
+	CHECK(big1.first_iova == 0xb4200000ull);
+	CHECK(big1.slab_offset == (2u * mib - KIB(128)));
+
+	/* Leading prefix block (< 2 MiB) is immediately reusable by small allocations. */
+	CHECK(macnv_slab_pool_alloc(pool, KIB(64), &small) == 0);
+	CHECK(small.slab_id == big1.slab_id);
+	CHECK(small.slab_offset == 0);
+	CHECK(small.first_iova == 0xb4020000ull);
+
+	/* Free both and verify complete coalescing: a full 8 MiB allocation fits via fallback. */
+	CHECK(macnv_slab_pool_free(pool, big1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, small.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_alloc(pool, 8u * mib, &big2) == 0);
+	CHECK(big2.slab_offset == 0);
+	CHECK(big2.first_iova == 0xb4020000ull);
+	CHECK(macnv_slab_pool_free(pool, big2.cpu_addr) == 0);
+
+	macnv_slab_pool_destroy(pool);
+}
+
 int main(void)
 {
 	test_preallocate();
@@ -1155,8 +1192,10 @@ int main(void)
 	test_retention_and_scrub();
 	test_owner_quota();
 	test_process_quota();
+	test_huge_page_iova_alignment();
 
 	if (g_fail) {
+
 		fprintf(stderr, "test_macnv_slab_pool: FAIL (%d check(s))\n", g_fail);
 		return 1;
 	}

@@ -1000,15 +1000,15 @@ static int test_gart_chunk_premap_and_exec_pipeline(PFN_vkGetInstanceProcAddr gi
 		failed = 1;
 	}
 
-	/* 2. Pipelined NOREPLY VK_EXEC across >32 consecutive submits + sync boundary + fence wait. */
+	/* 2. Pipelined NOREPLY VK_EXEC across >64 consecutive submits + sync boundary + fence wait. */
 	VkQueue queue = VK_NULL_HANDLE;
 	get_queue(dev, 0, 0, &queue);
 	VkFence fence = VK_NULL_HANDLE;
 	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	assert(create_fence(dev, &fci, NULL, &fence) == VK_SUCCESS);
-	for (int i = 0; i < 40; i++) {
+	for (int i = 0; i < 70; i++) {
 		VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
-		assert(queue_submit(queue, 1, &si, (i == 39) ? fence : VK_NULL_HANDLE) ==
+		assert(queue_submit(queue, 1, &si, (i == 69) ? fence : VK_NULL_HANDLE) ==
 		       VK_SUCCESS);
 	}
 	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
@@ -1225,10 +1225,11 @@ static int test_noreply_exec_device_loss(PFN_vkGetInstanceProcAddr gipa)
 }
 
 /* Verify that when bar_size_B == 0:
- *  - dev->images (TIC), dev->samplers (TSC), and non-host-only VkDescriptorPools allocate VRAM;
- *  - vkUpdateDescriptorSets / vkCopyDescriptorSets upload through dev->upload cleanly;
- *  - VkEvent (event_heap) and VkQueryPool map via MACNV_VK_BO_GART_UNCACHED (VOL=1), while
- *    regular HOST_VISIBLE vkAllocateMemory uses cached GART. */
+ *  - dev->images (TIC) and dev->samplers (TSC) allocate VRAM;
+ *  - VkDescriptorPool stays in L2-cached GART so vkUpdateDescriptorSets needs no CE submit;
+ *  - VkEvent (event_heap) maps via MACNV_VK_BO_GART_UNCACHED (VOL=1);
+ *  - VkQueryPool allocates VRAM and supports host reset/readback via dev->upload;
+ *  - command buffer upload chunks allocate VRAM shadow BOs and prepend upload copies cleanly. */
 static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr gipa)
 {
 	mvk_init();
@@ -1325,15 +1326,31 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	PFN_vkDestroyEvent destroy_event = (PFN_vkDestroyEvent)gdpa(dev, "vkDestroyEvent");
 	PFN_vkCreateQueryPool create_qp = (PFN_vkCreateQueryPool)gdpa(dev, "vkCreateQueryPool");
 	PFN_vkDestroyQueryPool destroy_qp = (PFN_vkDestroyQueryPool)gdpa(dev, "vkDestroyQueryPool");
+	PFN_vkResetQueryPool reset_qp = (PFN_vkResetQueryPool)gdpa(dev, "vkResetQueryPool");
+	PFN_vkGetQueryPoolResults get_qp_results =
+		(PFN_vkGetQueryPoolResults)gdpa(dev, "vkGetQueryPoolResults");
+	PFN_vkCreateCommandPool create_cp =
+		(PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
+	PFN_vkDestroyCommandPool destroy_cp =
+		(PFN_vkDestroyCommandPool)gdpa(dev, "vkDestroyCommandPool");
+	PFN_vkResetCommandPool reset_cp = (PFN_vkResetCommandPool)gdpa(dev, "vkResetCommandPool");
+	PFN_vkAllocateCommandBuffers alloc_cb =
+		(PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+	PFN_vkBeginCommandBuffer begin_cb =
+		(PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
+	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+	PFN_vkCmdUpdateBuffer cmd_update_buf =
+		(PFN_vkCmdUpdateBuffer)gdpa(dev, "vkCmdUpdateBuffer");
 	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
 	assert(create_dsl && destroy_dsl && create_dp && destroy_dp && alloc_ds && update_ds &&
 	       create_buf && destroy_buf && alloc_mem && free_mem && bind_buf && create_sampler &&
 	       destroy_sampler && create_event && destroy_event && create_qp && destroy_qp &&
-	       destroy_dev);
+	       reset_qp && get_qp_results && create_cp && destroy_cp && reset_cp && alloc_cb &&
+	       begin_cb && end_cb && cmd_update_buf && destroy_dev);
 
-	/* Non-host-only VkDescriptorPool must allocate VRAM, not GART. */
+	/* VkDescriptorPool uses host-mapped L2-cached GART so frequent vkUpdateDescriptorSets
+	 * writes do not flood the copy engine upload queue or stall GR0 on cross-channel waits. */
 	const int vram_before_dp = g_mvk.live_vram;
-	const int gart_before_dp = g_mvk.live_gart;
 	VkDescriptorPoolSize dps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                            .descriptorCount = 8};
 	VkDescriptorPoolCreateInfo dpci = {
@@ -1344,10 +1361,9 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	VkDescriptorPool dp = VK_NULL_HANDLE;
 	assert(create_dp(dev, &dpci, NULL, &dp) == VK_SUCCESS);
-	if (g_mvk.live_vram != vram_before_dp + 1 || g_mvk.live_gart != gart_before_dp) {
-		fprintf(stderr,
-		        "VkDescriptorPool should allocate VRAM (vram %d->%d, gart %d->%d)\n",
-		        vram_before_dp, g_mvk.live_vram, gart_before_dp, g_mvk.live_gart);
+	if (g_mvk.live_vram != vram_before_dp) {
+		fprintf(stderr, "VkDescriptorPool should stay in L2-cached GART (vram %d->%d)\n",
+		        vram_before_dp, g_mvk.live_vram);
 		failed = 1;
 	}
 
@@ -1426,7 +1442,13 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		.dstBinding = 0,
 		.descriptorCount = 1,
 	};
+	const int submits_before_ds = g_mvk.submits;
 	update_ds(dev, 2, writes, 1, &copy);
+	if (g_mvk.submits != submits_before_ds) {
+		fprintf(stderr, "vkUpdateDescriptorSets unexpectedly triggered %d GPU submit(s)\n",
+		        g_mvk.submits - submits_before_ds);
+		failed = 1;
+	}
 
 	/* Sampler creation/destruction exercises VRAM TSC table upload + clear. */
 	VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -1445,11 +1467,12 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		failed = 1;
 	}
 
-	/* VkQueryPool must independently map via MACNV_VK_BO_GART_UNCACHED (VOL=1).
-	 * Use a separate VkDevice so it cannot share dev's uncached GART chunk pool. */
+	/* VkQueryPool must allocate in VRAM (NVKMD_MEM_LOCAL) when bar_size_B == 0 rather than
+	 * uncached GART, and host reset/readback must route cleanly through dev->upload. */
 	VkDevice dev2 = VK_NULL_HANDLE;
 	assert(create_dev(pdev, &dci, NULL, &dev2) == VK_SUCCESS);
 	const int uncached_before_qp = g_mvk.map_gart_uncached_count;
+	const int vram_before_qp = g_mvk.live_vram;
 	VkQueryPoolCreateInfo qpci = {
 		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1457,11 +1480,66 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	VkQueryPool qp = VK_NULL_HANDLE;
 	assert(create_qp(dev2, &qpci, NULL, &qp) == VK_SUCCESS);
-	if (g_mvk.map_gart_uncached_count <= uncached_before_qp) {
-		fprintf(stderr, "Expected uncached GART mapping for VkQueryPool (got %d -> %d)\n",
+	if (g_mvk.live_vram <= vram_before_qp) {
+		fprintf(stderr, "Expected VRAM allocation for VkQueryPool (vram %d -> %d)\n",
+		        vram_before_qp, g_mvk.live_vram);
+		failed = 1;
+	}
+	if (g_mvk.map_gart_uncached_count != uncached_before_qp) {
+		fprintf(stderr, "Unexpected uncached GART mapping for VkQueryPool (%d -> %d)\n",
 		        uncached_before_qp, g_mvk.map_gart_uncached_count);
 		failed = 1;
 	}
+	reset_qp(dev2, qp, 0, 4);
+	uint64_t qres[4] = {0};
+	if (get_qp_results(dev2, qp, 0, 0, sizeof(qres), qres, sizeof(uint64_t),
+	                   VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+		fprintf(stderr, "Expected VK_SUCCESS for zero-count vkGetQueryPoolResults\n");
+		failed = 1;
+	}
+	VkResult qr = get_qp_results(dev2, qp, 0, 4, sizeof(qres), qres, sizeof(uint64_t),
+	                             VK_QUERY_RESULT_64_BIT);
+	if (qr != VK_NOT_READY) {
+		fprintf(stderr, "Expected VK_NOT_READY for unexecuted VRAM query pool, got %d\n",
+		        qr);
+		failed = 1;
+	}
+
+	/* Command buffer upload chunks allocate a VRAM shadow BO when bar_size_B == 0 and
+	 * prepend an NV90B5 copy preamble in vkEndCommandBuffer. */
+	VkCommandPoolCreateInfo cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		.queueFamilyIndex = 0,
+	};
+	VkCommandPool cp = VK_NULL_HANDLE;
+	assert(create_cp(dev, &cpci, NULL, &cp) == VK_SUCCESS);
+	VkCommandBufferAllocateInfo cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+	VkCommandBuffer cb = VK_NULL_HANDLE;
+	assert(alloc_cb(dev, &cbai, &cb) == VK_SUCCESS);
+	VkCommandBufferBeginInfo cbbi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	};
+	uint32_t payload[1024];
+	memset(payload, 0x5a, sizeof(payload));
+	const int vram_before_cb = g_mvk.live_vram;
+	assert(begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_update_buf(cb, buf, 0, sizeof(payload), payload);
+	assert(end_cb(cb) == VK_SUCCESS);
+	if (g_mvk.live_vram <= vram_before_cb) {
+		fprintf(stderr, "Expected VRAM shadow BO for cmd->upload (vram %d -> %d)\n",
+		        vram_before_cb, g_mvk.live_vram);
+		failed = 1;
+	}
+	assert(reset_cp(dev, cp, 0) == VK_SUCCESS);
+	assert(begin_cb(cb, &cbbi) == VK_SUCCESS);
+	assert(end_cb(cb) == VK_SUCCESS);
+	destroy_cp(dev, cp, NULL);
 
 	destroy_qp(dev2, qp, NULL);
 	destroy_dev(dev2, NULL);

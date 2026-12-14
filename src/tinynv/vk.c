@@ -866,12 +866,19 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   if ((rc = vk_binds_reserve(vm, 1))) return rc;
   tinynv_paddr_range_t *ranges = calloc(npages, sizeof(*ranges));
   if (!ranges) return VK_ERR(TINYNV_ERR_OOM, "out of memory for sysmem page ranges");
-  for (size_t i = 0; i < npages; i++)
-    ranges[i] = (tinynv_paddr_range_t){.paddr = iova_pages_4k[i], .size = VK_PAGE};
+  /* Coalesce contiguous 4 KiB IOVA runs so 2 MiB-aligned extents map as 2 MiB huge pages. */
+  size_t nranges = 0;
+  for (size_t i = 0; i < npages; i++) {
+    if (nranges > 0 && ranges[nranges - 1].paddr + ranges[nranges - 1].size == iova_pages_4k[i]) {
+      ranges[nranges - 1].size += VK_PAGE;
+    } else {
+      ranges[nranges++] = (tinynv_paddr_range_t){.paddr = iova_pages_4k[i], .size = VK_PAGE};
+    }
+  }
 
   const uint32_t pte_flags =
       TINYNV_PTE_SYSMEM | ((!uncached && vk_gart_l2_cached(vm->gpu)) ? 0u : TINYNV_PTE_UNCACHED);
-  rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, ranges, (int)npages,
+  rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, ranges, (int)nranges,
                                             pte_flags, pte_kind, 1, &vm->pt_budget));
   free(ranges);
   if (rc) return vk_change_failed(vm, va, size, rc, NULL);
