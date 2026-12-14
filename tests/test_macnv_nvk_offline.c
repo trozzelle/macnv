@@ -1294,9 +1294,10 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	VkDevice dev = VK_NULL_HANDLE;
 	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
 
-	/* Device init allocates zero_page + dev->images (TIC) + dev->samplers (TSC) in VRAM. */
-	if (g_mvk.live_vram < 3) {
-		fprintf(stderr, "Expected >= 3 VRAM BOs after device init (TIC/TSC/zero), got %d\n",
+	/* Device init allocates dev->images (TIC) and dev->samplers (TSC) in VRAM
+	 * (zero_page is host-mapped and falls back to GART when bar_size_B == 0). */
+	if (g_mvk.live_vram < 2) {
+		fprintf(stderr, "Expected >= 2 VRAM BOs after device init (TIC/TSC), got %d\n",
 		        g_mvk.live_vram);
 		failed = 1;
 	}
@@ -1350,20 +1351,20 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		failed = 1;
 	}
 
-	/* Allocate two sets, update one with multiple writes and copy into the second. */
-	VkDescriptorSetLayoutBinding bindings[2] = {
-		{.binding = 0,
-		 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		 .descriptorCount = 1,
-		 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-		{.binding = 1,
-		 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		 .descriptorCount = 1,
-		 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-	};
+	/* Allocate two sets, update one with sparse non-contiguous writes, and copy into the
+	 * second. Avoid nested array-of-struct initializers so clang-format agrees across
+	 * versions. */
+	VkDescriptorSetLayoutBinding bindings[3];
+	memset(bindings, 0, sizeof(bindings));
+	for (uint32_t i = 0; i < 3; i++) {
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
 	VkDescriptorSetLayoutCreateInfo dslci = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 2,
+		.bindingCount = 3,
 		.pBindings = bindings,
 	};
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -1403,20 +1404,20 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	assert(bind_buf(dev, buf, bmem, 0) == VK_SUCCESS);
 
 	VkDescriptorBufferInfo dbi = {.buffer = buf, .offset = 0, .range = 4096};
-	VkWriteDescriptorSet writes[2] = {
-		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		 .dstSet = sets[0],
-		 .dstBinding = 0,
-		 .descriptorCount = 1,
-		 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		 .pBufferInfo = &dbi},
-		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		 .dstSet = sets[0],
-		 .dstBinding = 1,
-		 .descriptorCount = 1,
-		 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		 .pBufferInfo = &dbi},
-	};
+	VkWriteDescriptorSet writes[2];
+	memset(writes, 0, sizeof(writes));
+	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[0].dstSet = sets[0];
+	writes[0].dstBinding = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[0].pBufferInfo = &dbi;
+	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[1].dstSet = sets[0];
+	writes[1].dstBinding = 2;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[1].pBufferInfo = &dbi;
 	VkCopyDescriptorSet copy = {
 		.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
 		.srcSet = sets[0],
@@ -1433,26 +1434,37 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	assert(create_sampler(dev, &sci, NULL, &sampler) == VK_SUCCESS);
 	destroy_sampler(dev, sampler, NULL);
 
-	/* VkEvent and VkQueryPool must map via MACNV_VK_BO_GART_UNCACHED (VOL=1). */
-	const int uncached_before = g_mvk.map_gart_uncached_count;
+	/* VkEvent must map via MACNV_VK_BO_GART_UNCACHED (VOL=1). */
+	const int uncached_before_ev = g_mvk.map_gart_uncached_count;
 	VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
 	VkEvent ev = VK_NULL_HANDLE;
 	assert(create_event(dev, &eci, NULL, &ev) == VK_SUCCESS);
+	if (g_mvk.map_gart_uncached_count <= uncached_before_ev) {
+		fprintf(stderr, "Expected uncached GART mapping for VkEvent (got %d -> %d)\n",
+		        uncached_before_ev, g_mvk.map_gart_uncached_count);
+		failed = 1;
+	}
 
+	/* VkQueryPool must independently map via MACNV_VK_BO_GART_UNCACHED (VOL=1).
+	 * Use a separate VkDevice so it cannot share dev's uncached GART chunk pool. */
+	VkDevice dev2 = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev2) == VK_SUCCESS);
+	const int uncached_before_qp = g_mvk.map_gart_uncached_count;
 	VkQueryPoolCreateInfo qpci = {
 		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType = VK_QUERY_TYPE_TIMESTAMP,
 		.queryCount = 4,
 	};
 	VkQueryPool qp = VK_NULL_HANDLE;
-	assert(create_qp(dev, &qpci, NULL, &qp) == VK_SUCCESS);
-	if (g_mvk.map_gart_uncached_count <= uncached_before) {
-		fprintf(stderr, "Expected uncached GART mapping for VkEvent/VkQueryPool (got %d)\n",
-		        g_mvk.map_gart_uncached_count);
+	assert(create_qp(dev2, &qpci, NULL, &qp) == VK_SUCCESS);
+	if (g_mvk.map_gart_uncached_count <= uncached_before_qp) {
+		fprintf(stderr, "Expected uncached GART mapping for VkQueryPool (got %d -> %d)\n",
+		        uncached_before_qp, g_mvk.map_gart_uncached_count);
 		failed = 1;
 	}
 
-	destroy_qp(dev, qp, NULL);
+	destroy_qp(dev2, qp, NULL);
+	destroy_dev(dev2, NULL);
 	destroy_event(dev, ev, NULL);
 	destroy_dp(dev, dp, NULL);
 	destroy_dsl(dev, dsl, NULL);

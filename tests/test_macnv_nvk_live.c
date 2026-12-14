@@ -397,8 +397,12 @@ static void init_device(struct test *t)
 	                                 .queueFamilyIndex = family,
 	                                 .queueCount = 1,
 	                                 .pQueuePriorities = &priority};
+	VkPhysicalDeviceSynchronization2Features sync2 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+		.synchronization2 = VK_TRUE};
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+		.pNext = &sync2,
 		.timelineSemaphore = VK_TRUE};
 	VkPhysicalDeviceFeatures features = {.sparseBinding = VK_TRUE};
 	VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1110,6 +1114,137 @@ static void test_gart_l2_coherency_and_queries(const struct test *t)
 	puts("[PASS] GART L2 coherency (32 rounds) + uncached VkQueryPool WAIT_BIT");
 }
 
+/* Verify host-to-GPU vkCmdWaitEvents / vkCmdWaitEvents2 coherency on L2-cached GART.
+ * Pre-warms GPU L2 with an initial pattern inside the same command buffer, signals
+ * ev_prewarmed so the host knows both the submit preamble and the pre-warm copy have
+ * retired, overwrites the same GART buffer on the CPU, then signals ev_host_ready.
+ * Without L2_SYSMEM_INVALIDATE after the event acquire, the post-wait copy would read
+ * stale L2 lines instead of the newly written CPU pattern. */
+static void test_gart_l2_host_wait_event(const struct test *t)
+{
+	const VkDeviceSize bytes = 4096;
+	const uint32_t nwords = (uint32_t)(bytes / sizeof(uint32_t));
+	VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+	host_props |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+	struct buffer src = make_buffer(t, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props);
+	struct buffer pre = make_buffer(t, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props);
+	struct buffer post = make_buffer(t, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props);
+
+	uint32_t *src_map = NULL, *pre_map = NULL, *post_map = NULL;
+	CHECK(vkMapMemory(t->device, src.memory, 0, bytes, 0, (void **)&src_map));
+	CHECK(vkMapMemory(t->device, pre.memory, 0, bytes, 0, (void **)&pre_map));
+	CHECK(vkMapMemory(t->device, post.memory, 0, bytes, 0, (void **)&post_map));
+
+	VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+	VkEvent ev_prewarmed = VK_NULL_HANDLE, ev_host_ready = VK_NULL_HANDLE;
+	CHECK(vkCreateEvent(t->device, &eci, NULL, &ev_prewarmed));
+	CHECK(vkCreateEvent(t->device, &eci, NULL, &ev_host_ready));
+
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	                                    .commandPool = t->pool,
+	                                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	                                    .commandBufferCount = 1};
+	CHECK(vkAllocateCommandBuffers(t->device, &cbai, &cmd));
+
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	CHECK(vkCreateFence(t->device, &fci, NULL, &fence));
+
+	for (uint32_t pass = 0; pass < 3; pass++) {
+		const uint32_t pat_before = 0x11111111u ^ (pass * 0x01020304u);
+		const uint32_t pat_after = 0x22222222u ^ (pass * 0x05060708u);
+		for (uint32_t i = 0; i < nwords; i++) {
+			src_map[i] = pat_before;
+			pre_map[i] = 0xdeadbeefu;
+			post_map[i] = 0xdeadbeefu;
+		}
+		CHECK(vkResetEvent(t->device, ev_prewarmed));
+		CHECK(vkResetEvent(t->device, ev_host_ready));
+		CHECK(vkResetCommandBuffer(cmd, 0));
+
+		VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		                               .flags =
+		                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+		CHECK(vkBeginCommandBuffer(cmd, &bi));
+		VkBufferCopy copy = {.size = bytes};
+		vkCmdCopyBuffer(cmd, src.handle, pre.handle, 1, &copy);
+		vkCmdSetEvent(cmd, ev_prewarmed, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		if (pass == 0) {
+			VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+			                      .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+			                      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+			vkCmdWaitEvents(cmd, 1, &ev_host_ready, VK_PIPELINE_STAGE_HOST_BIT,
+			                VK_PIPELINE_STAGE_TRANSFER_BIT, 1, &mb, 0, NULL, 0, NULL);
+		} else if (pass == 1) {
+			VkMemoryBarrier2 mb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			                        .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+			                        .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+			                        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+			                        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+			VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			                        .memoryBarrierCount = 1,
+			                        .pMemoryBarriers = &mb2};
+			vkCmdWaitEvents2(cmd, 1, &ev_host_ready, &dep);
+		} else {
+			vkCmdWaitEvents(cmd, 1, &ev_host_ready, VK_PIPELINE_STAGE_HOST_BIT,
+			                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, NULL, 0, NULL, 0, NULL);
+		}
+		vkCmdCopyBuffer(cmd, src.handle, post.handle, 1, &copy);
+		barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cmd));
+
+		CHECK(vkResetFences(t->device, 1, &fence));
+		VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                   .commandBufferCount = 1,
+		                   .pCommandBuffers = &cmd};
+		CHECK(vkQueueSubmit(t->queue, 1, &si, fence));
+
+		uint64_t start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		for (;;) {
+			VkResult ev_rc = vkGetEventStatus(t->device, ev_prewarmed);
+			if (ev_rc == VK_EVENT_SET)
+				break;
+			if (ev_rc != VK_EVENT_RESET)
+				FAIL("vkGetEventStatus(ev_prewarmed) returned %d", (int)ev_rc);
+			if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start_ns > WAIT_NS)
+				FAIL("timed out waiting for GPU pre-warm event on pass %u", pass);
+			usleep(100);
+		}
+
+		for (uint32_t i = 0; i < nwords; i++)
+			src_map[i] = pat_after;
+		CHECK(vkSetEvent(t->device, ev_host_ready));
+		CHECK(vkWaitForFences(t->device, 1, &fence, VK_TRUE, WAIT_NS));
+
+		for (uint32_t i = 0; i < nwords; i++) {
+			if (pre_map[i] != pat_before)
+				FAIL("host wait event pass %u pre word %u: got %#x, expected %#x",
+				     pass, i, pre_map[i], pat_before);
+			if (post_map[i] != pat_after)
+				FAIL("host wait event pass %u post word %u: got %#x, expected %#x",
+				     pass, i, post_map[i], pat_after);
+		}
+	}
+
+	vkDestroyFence(t->device, fence, NULL);
+	vkFreeCommandBuffers(t->device, t->pool, 1, &cmd);
+	vkDestroyEvent(t->device, ev_host_ready, NULL);
+	vkDestroyEvent(t->device, ev_prewarmed, NULL);
+	vkUnmapMemory(t->device, post.memory);
+	vkUnmapMemory(t->device, pre.memory);
+	vkUnmapMemory(t->device, src.memory);
+	vkDestroyBuffer(t->device, post.handle, NULL);
+	vkFreeMemory(t->device, post.memory, NULL);
+	vkDestroyBuffer(t->device, pre.handle, NULL);
+	vkFreeMemory(t->device, pre.memory, NULL);
+	vkDestroyBuffer(t->device, src.handle, NULL);
+	vkFreeMemory(t->device, src.memory, NULL);
+	puts("[PASS] GART L2 host-to-GPU vkCmdWaitEvents/vkCmdWaitEvents2 coherency (3 passes)");
+}
+
 static void destroy(const struct test *t)
 {
 	VkDevice dev = t->device;
@@ -1168,6 +1303,7 @@ int main(void)
 	verify(mapped);
 	vkUnmapMemory(t.device, t.staging.memory);
 	test_gart_l2_coherency_and_queries(&t);
+	test_gart_l2_host_wait_event(&t);
 	destroy(&t);
 	alarm(0);
 	puts("test_macnv_nvk_live: PASS");
