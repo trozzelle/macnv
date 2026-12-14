@@ -68,7 +68,7 @@ Details: [recipes/sd/README.md](../recipes/sd/README.md).
 
 ## `gaming` (DXVK, vkd3d-proton & universal Vulkan loader)
 
-- **Pins:** DXVK `2.6.1`, `vkd3d-proton` `2.14.1`, and Khronos `Vulkan-Headers` / `Vulkan-Loader` `v1.4.363.0` (built universal `arm64;x86_64`).
+- **Pins:** DXVK `2.6.1`, `vkd3d-proton` `3.2`, and Khronos `Vulkan-Headers` / `Vulkan-Loader` `v1.4.363.0` (built universal `arm64;x86_64`).
 - **Prerequisites:** an installed prefix with Mesa NVK (`libvulkan_nouveau.dylib` + ICD manifest; universal `arm64 + x86_64` client libraries recommended for Rosetta 2 Wine/CrossOver), plus `cmake` and `zstd` (pass `--no-vulkan-loader` to skip building the universal loader). Does not require CUDA headers or `macnv-nvcc`.
 - **Installs:** `<prefix>/apps/gaming/bin/macnv-wine`, `<prefix>/apps/gaming/lib/libvulkan.1.dylib` (universal), `<prefix>/apps/gaming/dxvk/{x64,x32}`, and `<prefix>/apps/gaming/vkd3d-proton/{x64,x86}`.
 

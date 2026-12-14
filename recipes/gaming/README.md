@@ -1,6 +1,6 @@
 # Gaming Recipe (DXVK + vkd3d-proton over Mesa NVK)
 
-Opt-in recipe that stages pinned **DXVK** v2.6.1 (Direct3D 8/9/10/11 to Vulkan) and **vkd3d-proton** v2.14.1 (Direct3D 12 to Vulkan) under `<prefix>/apps/gaming/`, builds a universal `arm64 + x86_64` Khronos Vulkan loader, and launches Windows games through Wine or CrossOver (Rosetta 2 `x86_64` bottles and native `arm64` WoW64 builds) on macnv's NVK Vulkan driver.
+Opt-in recipe that stages pinned **DXVK** v2.6.1 (Direct3D 8/9/10/11 to Vulkan) and **vkd3d-proton** v3.2 (Direct3D 12 to Vulkan) under `<prefix>/apps/gaming/`, builds a universal `arm64 + x86_64` Khronos Vulkan loader, and launches Windows games through Wine or CrossOver (Rosetta 2 `x86_64` bottles and native `arm64` WoW64 builds) on macnv's NVK Vulkan driver.
 
 The recipe uses only an installed macnv prefix. It never reads a source or build tree.
 

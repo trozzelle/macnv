@@ -414,7 +414,7 @@ if [[ "$out" == *"$TMP/no-app/bin/macnv"* ]]; then ok "MACNV_HOME takes preceden
 # --- 6. gaming recipe: static contract ---------------------------------------------
 GAMING="$RECIPES/gaming"
 GAMING_DXVK_SHA256="7ee0bef415910c943d3bda47d9d6821b9c8ca7a74f1e9f6151707d268cf3ce7f"
-GAMING_VKD3D_SHA256="ac70ccfe01d610b51ca67a0a44e4f24f5da29c665facc0c2faf47e0818d23168"
+GAMING_VKD3D_SHA256="48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b"
 GAMING_VULKAN_VERSION="1.4.363.0"
 GAMING_VULKAN_HEADERS_SHA256="4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e"
 GAMING_VULKAN_LOADER_SHA256="941eff558fc74f248745fb7df367640cf89a8457f216dae498a74ae14b6ba6f7"
@@ -453,7 +453,7 @@ done
 
 # Pins and the universal loader build flags.
 # shellcheck disable=SC2016
-for pin in 'DXVK_VERSION="2.6.1"' 'VKD3D_VERSION="2.14.1"' "VULKAN_LOADER_VERSION=\"$GAMING_VULKAN_VERSION\"" \
+for pin in 'DXVK_VERSION="2.6.1"' 'VKD3D_VERSION="3.2"' "VULKAN_LOADER_VERSION=\"$GAMING_VULKAN_VERSION\"" \
   "$GAMING_DXVK_SHA256" "$GAMING_VKD3D_SHA256" "$GAMING_VULKAN_HEADERS_SHA256" "$GAMING_VULKAN_LOADER_SHA256" \
   'CMAKE_OSX_ARCHITECTURES="arm64;x86_64"' 'CMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"' ':-15.0}}'; do
   if grep -qF -- "$pin" "$GAMING/install.sh"; then ok "gaming/install.sh pins $pin"; else bad "gaming/install.sh pins $pin"; fi
@@ -468,7 +468,7 @@ new_sdk() {
 GP="$TMP/gaming-dry"
 new_sdk "$GP"
 out="$("$GAMING/install.sh" --prefix "$GP" --dry-run 2>&1)"; rc=$?
-if [[ $rc -eq 0 && "$out" == *"v2.6.1"* && "$out" == *"v2.14.1"* && "$out" == *"sha256 $GAMING_DXVK_SHA256"* &&
+if [[ $rc -eq 0 && "$out" == *"v2.6.1"* && "$out" == *"v3.2"* && "$out" == *"sha256 $GAMING_DXVK_SHA256"* &&
       "$out" == *"sha256 $GAMING_VKD3D_SHA256"* && "$out" == *"Vulkan-Loader/archive/refs/tags/vulkan-sdk-$GAMING_VULKAN_VERSION.tar.gz"* &&
       "$out" == *"sha256 $GAMING_VULKAN_LOADER_SHA256"* && "$out" == *"install bin:  $GP/apps/gaming/bin/macnv-wine"* &&
       "$out" == *"install lib:  $GP/apps/gaming/lib/libvulkan.1.dylib"* ]]; then
@@ -519,17 +519,17 @@ if [[ $rc -eq 0 && "$out" == *"$GP/apps/gaming/bin/macnv-wine"* ]]; then ok "gam
 # against their own SHA-256: no network.
 if command -v zstd >/dev/null 2>&1 && command -v shasum >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
   FX="$TMP/gaming-fixture"
-  mkdir -p "$FX/src/dxvk-2.6.1/x64" "$FX/src/dxvk-2.6.1/x32" "$FX/src/vkd3d-proton-2.14.1/x64" "$FX/src/vkd3d-proton-2.14.1/x86" "$FX/tmp"
+  mkdir -p "$FX/src/dxvk-2.6.1/x64" "$FX/src/dxvk-2.6.1/x32" "$FX/src/vkd3d-proton-3.2/x64" "$FX/src/vkd3d-proton-3.2/x86" "$FX/tmp"
   for dll in d3d8 d3d9 d3d10core d3d11 dxgi; do
     printf 'dxvk-x64-%s\n' "$dll" > "$FX/src/dxvk-2.6.1/x64/$dll.dll"
     printf 'dxvk-x32-%s\n' "$dll" > "$FX/src/dxvk-2.6.1/x32/$dll.dll"
   done
   for dll in d3d12 d3d12core; do
-    printf 'vkd3d-x64-%s\n' "$dll" > "$FX/src/vkd3d-proton-2.14.1/x64/$dll.dll"
-    printf 'vkd3d-x86-%s\n' "$dll" > "$FX/src/vkd3d-proton-2.14.1/x86/$dll.dll"
+    printf 'vkd3d-x64-%s\n' "$dll" > "$FX/src/vkd3d-proton-3.2/x64/$dll.dll"
+    printf 'vkd3d-x86-%s\n' "$dll" > "$FX/src/vkd3d-proton-3.2/x86/$dll.dll"
   done
   COPYFILE_DISABLE=1 tar -czf "$FX/dxvk.tar.gz" -C "$FX/src" dxvk-2.6.1
-  COPYFILE_DISABLE=1 tar -cf - -C "$FX/src" vkd3d-proton-2.14.1 | zstd -q -o "$FX/vkd3d.tar.zst"
+  COPYFILE_DISABLE=1 tar -cf - -C "$FX/src" vkd3d-proton-3.2 | zstd -q -o "$FX/vkd3d.tar.zst"
   # An archive with the right SHA-256 but without d3d11.dll, and one that is not an archive.
   mkdir -p "$FX/src-bad/dxvk-2.6.1/x64"
   printf 'x\n' > "$FX/src-bad/dxvk-2.6.1/x64/dxgi.dll"
@@ -597,7 +597,7 @@ EOF
   new_sdk "$FP"
   out="$(gaming_install "$FP" --no-vulkan-loader 2>&1)"; rc=$?
   if [[ $rc -eq 0 && -x "$FP/apps/gaming/bin/macnv-wine" && "$out" == *"dxvk-2.6.1.tar.gz (SHA-256 verified)"* &&
-        "$out" == *"vkd3d-proton-2.14.1.tar.zst (SHA-256 verified)"* ]]; then
+        "$out" == *"vkd3d-proton-3.2.tar.zst (SHA-256 verified)"* ]]; then
     ok "gaming install.sh --no-vulkan-loader installs the launcher from SHA-256 verified archives"
   else
     bad "gaming install.sh --no-vulkan-loader installs the launcher from SHA-256 verified archives (rc=$rc)" "$out"
@@ -629,7 +629,7 @@ EOF
   fx_cache="$FX/cache-mismatch"
   good_vkd3d_sha="$fx_vkd3d_sha"; fx_vkd3d_sha="$(printf '0%.0s' $(seq 1 64))"
   out="$(gaming_install "$FP_BAD" --no-vulkan-loader 2>&1)"; rc=$?
-  if [[ $rc -eq 1 && "$out" == *"SHA-256 mismatch"* && ! -e "$FP_BAD/apps" && ! -e "$fx_cache/vkd3d-proton-2.14.1.tar.zst" &&
+  if [[ $rc -eq 1 && "$out" == *"SHA-256 mismatch"* && ! -e "$FP_BAD/apps" && ! -e "$fx_cache/vkd3d-proton-3.2.tar.zst" &&
         -z "$(find "$fx_cache" -name '*.tmp')" ]]; then
     ok "gaming install.sh rejects an archive with the wrong SHA-256 before installing anything"
   else
