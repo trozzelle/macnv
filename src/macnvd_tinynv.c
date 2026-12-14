@@ -1048,6 +1048,17 @@ static int tnv_vk_vram_alloc(void *ctx, uint64_t size, uint64_t align, void **bo
 	return 0;
 }
 
+static int tnv_vk_vram_ref(void *ctx, void *bo)
+{
+	tinynv_status_t st;
+
+	(void)ctx;
+	st = tinynv_vk_vram_ref((tinynv_vk_bo_handle_t)bo);
+	if (st != TINYNV_OK)
+		fprintf(stderr, "[macnvd] Vulkan VRAM ref failed: %s\n", tinynv_last_error());
+	return status_to_lx(st);
+}
+
 static int tnv_vk_vram_free(void *ctx, void *bo)
 {
 	tinynv_status_t st;
@@ -1063,7 +1074,7 @@ static int tnv_vk_vram_free(void *ctx, void *bo)
 static void tnv_vk_vram_forget(void *ctx, void *bo)
 {
 	(void)ctx;
-	(void)bo; /* a VM that could not be torn down maps it: libtinynv keeps it counted as leaked */
+	tinynv_vk_vram_forget((tinynv_vk_bo_handle_t)bo);
 }
 
 static int tnv_vk_gart_alloc(void *ctx, uint64_t owner_id, int32_t peer_pid, uint64_t size,
@@ -1236,6 +1247,7 @@ static const struct macnvd_vk_ops g_tinynv_vk_ops = {
 	.sem_read = tnv_vk_sem_read,
 	.sem_write = tnv_vk_sem_write,
 	.vram_alloc = tnv_vk_vram_alloc,
+	.vram_ref = tnv_vk_vram_ref,
 	.vram_free = tnv_vk_vram_free,
 	.vram_forget = tnv_vk_vram_forget,
 	.gart_alloc = tnv_vk_gart_alloc,

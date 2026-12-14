@@ -183,6 +183,145 @@ diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
    gnu_symbol_visibility : 'hidden',
    install : true,
  )
+diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
+index 6873c38..d98a376 100644
+--- a/src/nouveau/vulkan/nvk_buffer.c
++++ b/src/nouveau/vulkan/nvk_buffer.c
+@@ -118,6 +118,12 @@ nvk_CreateBuffer(VkDevice device,
+    if (!buffer)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   const VkExternalMemoryBufferCreateInfo *ext_info =
++      vk_find_struct_const(pCreateInfo->pNext,
++                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (ext_info != NULL)
++      buffer->external_handle_types = ext_info->handleTypes;
++
+    if (buffer->vk.size > 0 &&
+        (buffer->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                                    NVK_BUFFER_CREATE_CAPTURE_REPLAY_BITS))) {
+@@ -175,24 +181,32 @@ nvk_DestroyBuffer(VkDevice device,
+    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-nvk_GetDeviceBufferMemoryRequirements(
+-   VkDevice device,
+-   const VkDeviceBufferMemoryRequirements *pInfo,
+-   VkMemoryRequirements2 *pMemoryRequirements)
++static void
++nvk_get_buffer_memory_requirements(const struct nvk_physical_device *pdev,
++                                   uint64_t size,
++                                   VkBufferUsageFlags2KHR usage_flags,
++                                   VkBufferCreateFlags create_flags,
++                                   VkExternalMemoryHandleTypeFlags handle_types,
++                                   VkMemoryRequirements2 *pMemoryRequirements)
+ {
+-   VK_FROM_HANDLE(nvk_device, dev, device);
+-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+-
+    const uint32_t alignment =
+-      nvk_get_buffer_alignment(nvk_device_physical(dev),
+-                               pInfo->pCreateInfo->usage,
+-                               pInfo->pCreateInfo->flags);
++      nvk_get_buffer_alignment(pdev, usage_flags, create_flags);
++
++   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
++   if (!pdev->nvkmd->kmd_info.has_dma_buf && handle_types != 0) {
++      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++         const VkMemoryPropertyFlags flags = pdev->mem_types[i].propertyFlags;
++         if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++             !((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++               pdev->info.bar_size_B > 0))
++            memory_types &= ~BITFIELD_BIT(i);
++      }
++   }
+ 
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+-      .size = align64(pInfo->pCreateInfo->size, alignment),
++      .size = align64(size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = memory_types,
+    };
+ 
+    vk_foreach_struct_const(ext, pMemoryRequirements->pNext) {
+@@ -210,6 +224,42 @@ nvk_GetDeviceBufferMemoryRequirements(
+    }
+ }
+ 
++VKAPI_ATTR void VKAPI_CALL
++nvk_GetBufferMemoryRequirements2(VkDevice device,
++                                 const VkBufferMemoryRequirementsInfo2 *pInfo,
++                                 VkMemoryRequirements2 *pMemoryRequirements)
++{
++   VK_FROM_HANDLE(nvk_device, dev, device);
++   VK_FROM_HANDLE(nvk_buffer, buffer, pInfo->buffer);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   nvk_get_buffer_memory_requirements(pdev, buffer->vk.size, buffer->vk.usage,
++                                      buffer->vk.create_flags,
++                                      buffer->external_handle_types,
++                                      pMemoryRequirements);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_GetDeviceBufferMemoryRequirements(
++   VkDevice device,
++   const VkDeviceBufferMemoryRequirements *pInfo,
++   VkMemoryRequirements2 *pMemoryRequirements)
++{
++   VK_FROM_HANDLE(nvk_device, dev, device);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   const VkExternalMemoryBufferCreateInfo *ext_info =
++      vk_find_struct_const(pInfo->pCreateInfo->pNext,
++                           EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   const VkExternalMemoryHandleTypeFlags handle_types =
++      ext_info != NULL ? ext_info->handleTypes : 0;
++
++   nvk_get_buffer_memory_requirements(pdev, pInfo->pCreateInfo->size,
++                                      vk_buffer_usage_flags(pInfo->pCreateInfo),
++                                      pInfo->pCreateInfo->flags,
++                                      handle_types,
++                                      pMemoryRequirements);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_GetPhysicalDeviceExternalBufferProperties(
+    VkPhysicalDevice physicalDevice,
+@@ -231,12 +281,19 @@ nvk_GetPhysicalDeviceExternalBufferProperties(
+     * Even when we do support it, doing sparse on external memory sounds
+     * sketchy.  Also, just disallowing flags is the safe option.
+     */
++   VK_FROM_HANDLE(nvk_physical_device, pdev, physicalDevice);
+    if (pExternalBufferInfo->flags)
+       goto unsupported;
+ 
+    switch (pExternalBufferInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
++      pExternalBufferProperties->externalMemoryProperties =
++         pdev->nvkmd->kmd_info.has_dma_buf ? nvk_dma_buf_mem_props
++                                           : nvk_opaque_fd_mem_props;
++      return;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
++      if (!pdev->nvkmd->kmd_info.has_dma_buf)
++         goto unsupported;
+       pExternalBufferProperties->externalMemoryProperties =
+          nvk_dma_buf_mem_props;
+       return;
+diff --git a/src/nouveau/vulkan/nvk_buffer.h b/src/nouveau/vulkan/nvk_buffer.h
+index 684c59c..1e9adec 100644
+--- a/src/nouveau/vulkan/nvk_buffer.h
++++ b/src/nouveau/vulkan/nvk_buffer.h
+@@ -18,6 +18,8 @@ struct nvkmd_va;
+ struct nvk_buffer {
+    struct vk_buffer vk;
+ 
++   VkExternalMemoryHandleTypeFlags external_handle_types;
++
+    /** Reserved VA for sparse buffers, NULL otherwise. */
+    struct nvkmd_va *va;
+ };
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
@@ -214,7 +353,16 @@ diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
-@@ -172,6 +172,7 @@
+@@ -78,6 +78,8 @@
+
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
++      if (!pdev->nvkmd->kmd_info.has_dma_buf)
++         return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+       result = nvkmd_dev_import_dma_buf(dev->nvkmd, &dev->vk.base, fd, &mem);
+       if (result != VK_SUCCESS)
+          return result;
+@@ -172,6 +174,7 @@
 
        mem->dedicated_image = image;
 
@@ -222,7 +370,7 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_dev
        if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
            image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
           /* This image might be shared with GL so we need to set the BO flags
-@@ -181,7 +182,9 @@
+@@ -181,7 +184,9 @@
           alignment = MAX2(alignment, image->planes[0].nil.align_B);
           pte_kind = image->planes[0].nil.pte_kind;
           tile_mode = image->planes[0].nil.tile_mode;
@@ -233,65 +381,131 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_dev
           /* If it's a dedicated alloc and it's not modifiers or shared, then
            * it's marked for compression and larger pages, so we set the pinned
            * bit and up the alignment.
-diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
---- a/src/nouveau/vulkan/nvk_buffer.c
-+++ b/src/nouveau/vulkan/nvk_buffer.c
-@@ -231,7 +231,8 @@
-     * Even when we do support it, doing sparse on external memory sounds
-     * sketchy.  Also, just disallowing flags is the safe option.
-     */
--   if (pExternalBufferInfo->flags)
-+   VK_FROM_HANDLE(nvk_physical_device, pdev, physicalDevice);
-+   if (pExternalBufferInfo->flags || !pdev->nvkmd->kmd_info.has_dma_buf)
-       goto unsupported;
+@@ -207,21 +212,38 @@
+    const enum nvkmd_mem_flags flags =
+       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
 
-    switch (pExternalBufferInfo->handleType) {
++   if (export_info != NULL && export_info->handleTypes != 0 &&
++       !pdev->nvkmd->kmd_info.has_dma_buf) {
++      if ((export_info->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) ||
++          (flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP))) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
++   }
++
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
+
+    const bool is_import = fd_info && fd_info->handleType;
+    if (is_import) {
+-      assert(fd_info->handleType ==
+-               VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+-             fd_info->handleType ==
+-               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++      if (fd_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++          (!pdev->nvkmd->kmd_info.has_dma_buf ||
++           fd_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
+
+       result = nvkmd_dev_import_dma_buf(dev->nvkmd, &dev->vk.base,
+                                         fd_info->fd, &mem->mem);
+       if (result != VK_SUCCESS)
+          goto fail_alloc;
+
++      if ((flags & ~mem->mem->flags & ~NVKMD_MEM_PLACEMENT_FLAGS) ||
++          pAllocateInfo->allocationSize > mem->mem->size_B) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_mem;
++      }
++
+       /* We can't really assert anything for dma-bufs because they could come
+        * in from some other device.
+        */
+@@ -532,10 +551,14 @@
+ {
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    VK_FROM_HANDLE(nvk_device_memory, mem, pGetFdInfo->memory);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+    switch (pGetFdInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
++      return nvkmd_mem_export_dma_buf(mem->mem, &mem->vk.base, pFD);
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
++      if (!pdev->nvkmd->kmd_info.has_dma_buf)
++         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+       return nvkmd_mem_export_dma_buf(mem->mem, &mem->vk.base, pFD);
+    default:
+       assert(!"unsupported handle type");
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index e5267ef..7733d91 100644
 --- a/src/nouveau/vulkan/nvk_image.c
 +++ b/src/nouveau/vulkan/nvk_image.c
-@@ -543,6 +543,9 @@
-
+@@ -543,6 +543,11 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
+ 
     const VkExternalMemoryProperties *ext_mem_props = NULL;
     if (external_info != NULL && external_info->handleType != 0) {
-+      if (!pdev->nvkmd->kmd_info.has_dma_buf)
++      if (!pdev->nvkmd->kmd_info.has_dma_buf &&
++          (pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
++          pdev->info.bar_size_B < pdev->info.vram_size_B)
 +         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 +
        bool tiling_has_explicit_layout;
        switch (pImageFormatInfo->tiling) {
        case VK_IMAGE_TILING_LINEAR:
-@@ -899,6 +902,7 @@
+@@ -559,7 +564,7 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
+       switch (external_info->handleType) {
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+          /* No special restrictions */
+-         if (tiling_has_explicit_layout) {
++         if (tiling_has_explicit_layout && pdev->nvkmd->kmd_info.has_dma_buf) {
+             /* With an explicit memory layout, we don't care which type of
+              * fd the image belongs too. Both OPAQUE_FD and DMA_BUF are
+              * interchangeable here.
+@@ -574,7 +579,7 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
+          /* VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT requires
+           * VK_IMAGE_TILING_LINEAR or VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+           */
+-         if (!tiling_has_explicit_layout)
++         if (!tiling_has_explicit_layout || !pdev->nvkmd->kmd_info.has_dma_buf)
+             return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+          ext_mem_props = &nvk_dma_buf_mem_props;
+@@ -899,6 +904,7 @@ nvk_image_init(struct nvk_device *dev,
     for (uint8_t plane = 0; plane < NVK_MAX_IMAGE_PLANES; plane++)
        explicit_offsets_B[plane] = -1;
-
+ 
 +#if MESA_SYSTEM_HAS_KMS_DRM
     /* This section is removed by the optimizer for non-ANDROID builds */
     if (vk_image_is_android_native_buffer(&image->vk)) {
        VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
-@@ -914,6 +918,7 @@
+@@ -914,6 +920,7 @@ nvk_image_init(struct nvk_device *dev,
           explicit_offsets_B[plane] = eci.pPlaneLayouts[plane].offset;
        }
     }
 +#endif
-
+ 
     uint32_t max_alignment_B = 0;
     const VkImageAlignmentControlCreateInfoMESA *alignment =
-@@ -926,6 +931,7 @@
-
+@@ -926,6 +933,7 @@ nvk_image_init(struct nvk_device *dev,
+ 
     const struct vk_format_ycbcr_info *ycbcr_info =
        vk_format_get_ycbcr_info(image->vk.format);
 +#if MESA_SYSTEM_HAS_KMS_DRM
     if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
        const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit_info =
           vk_find_struct_const(pCreateInfo->pNext,
-@@ -999,6 +1005,7 @@
+@@ -999,6 +1007,7 @@ nvk_image_init(struct nvk_device *dev,
           }
        }
     }
 +#endif
-
+ 
     simple_mtx_init(&image->tiled_shadow_mutex, mtx_plain);
-
-@@ -1026,7 +1033,11 @@
+ 
+@@ -1026,7 +1035,11 @@ nvk_image_init(struct nvk_device *dev,
        nil_info[plane] = (struct nil_image_init_info) {
           .dim = vk_image_type_to_nil_dim(image->vk.image_type),
           .format = nil_format(nvk_format_to_pipe_format(format)),
@@ -303,16 +517,16 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
           .extent_px = {
              .width = image->vk.extent.width / width_scale,
              .height = image->vk.extent.height / height_scale,
-@@ -1112,7 +1123,7 @@
+@@ -1112,7 +1125,7 @@ nvk_image_init(struct nvk_device *dev,
                            "Invalid image creation parameters");
-
+ 
        image->stencil_copy_temp.plane_align_B =
 -         image->stencil_copy_temp.nil.align_B;
 +         MAX2(image->stencil_copy_temp.nil.align_B, pdev->nvkmd->bind_align_B);
     }
-
+ 
     uint64_t plane_offset_B = 0;
-@@ -1158,7 +1169,9 @@
+@@ -1158,7 +1171,9 @@ nvk_image_init(struct nvk_device *dev,
        plane_offset_B =
           align64(plane_offset_B, image->stencil_copy_temp.plane_align_B);
        image->stencil_copy_temp.plane_offset_B = plane_offset_B;
@@ -323,7 +537,25 @@ diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
        image->image_size_B = plane_offset_B;
        image->image_align_B = MAX2(image->stencil_copy_temp.plane_align_B,
                                    image->image_align_B);
-@@ -1358,11 +1371,14 @@
+@@ -1334,6 +1349,17 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
+       }
+    }
+ 
++   if (!pdev->nvkmd->kmd_info.has_dma_buf &&
++       image->vk.external_handle_types != 0) {
++      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++         const VkMemoryPropertyFlags flags = pdev->mem_types[i].propertyFlags;
++         if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++             !((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++               pdev->info.bar_size_B > 0))
++            memory_types &= ~BITFIELD_BIT(i);
++      }
++   }
++
+    uint64_t size_B = 0;
+    uint32_t align_B = 0;
+    if (image->disjoint) {
+@@ -1358,11 +1384,14 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
        switch (ext->sType) {
        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
           VkMemoryDedicatedRequirements *dedicated = (void *)ext;
@@ -416,8 +648,7 @@ diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_p
 -      .KHR_external_fence_fd = true,
 +      .KHR_external_fence_fd = MESA_SYSTEM_HAS_KMS_DRM,
        .KHR_external_memory = true,
--      .KHR_external_memory_fd = true,
-+      .KHR_external_memory_fd = MESA_SYSTEM_HAS_KMS_DRM,
+       .KHR_external_memory_fd = true,
        .KHR_external_semaphore = true,
 -      .KHR_external_semaphore_fd = true,
 +      .KHR_external_semaphore_fd = MESA_SYSTEM_HAS_KMS_DRM,

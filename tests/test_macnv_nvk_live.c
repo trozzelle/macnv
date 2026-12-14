@@ -75,37 +75,225 @@ struct test {
 
 static void external_queries(VkPhysicalDevice physical)
 {
-	const VkExternalMemoryHandleTypeFlagBits types[] = {
-		VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-		VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
-	for (unsigned i = 0; i < 2; i++) {
-		VkPhysicalDeviceExternalBufferInfo buffer = {
-			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
-			.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			.handleType = types[i]};
-		VkExternalBufferProperties props = {
-			.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
-		vkGetPhysicalDeviceExternalBufferProperties(physical, &buffer, &props);
-		if (props.externalMemoryProperties.externalMemoryFeatures != 0)
-			FAIL("unsupported external buffer features for %#x", types[i]);
+	const VkExternalMemoryFeatureFlags want_feat = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+	                                               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+
+	VkPhysicalDeviceExternalBufferInfo buffer = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	VkExternalBufferProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+	vkGetPhysicalDeviceExternalBufferProperties(physical, &buffer, &props);
+	if ((props.externalMemoryProperties.externalMemoryFeatures & want_feat) != want_feat ||
+	    props.externalMemoryProperties.compatibleHandleTypes !=
+	            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+		FAIL("expected OPAQUE_FD buffer export/import support");
+
+	buffer.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	memset(&props, 0, sizeof(props));
+	props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+	vkGetPhysicalDeviceExternalBufferProperties(physical, &buffer, &props);
+	if (props.externalMemoryProperties.externalMemoryFeatures != 0)
+		FAIL("unexpected DMA-BUF external buffer features: %#x",
+		     props.externalMemoryProperties.externalMemoryFeatures);
+
+	const VkImageTiling tilings[] = {VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TILING_LINEAR};
+	for (unsigned t = 0; t < 2; t++) {
 		VkPhysicalDeviceExternalImageFormatInfo ext = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-			.handleType = types[i]};
+			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
 		VkPhysicalDeviceImageFormatInfo2 image = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+			.pNext = &ext,
 			.format = VK_FORMAT_R8G8B8A8_UNORM,
 			.type = VK_IMAGE_TYPE_2D,
-			.tiling = VK_IMAGE_TILING_LINEAR,
+			.tiling = tilings[t],
 			.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+		VkExternalImageFormatProperties eifp = {
+			.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
 		VkImageFormatProperties2 out = {
-			.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+			.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &eifp};
 		CHECK(vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &out));
-		image.pNext = &ext;
+		if ((eifp.externalMemoryProperties.externalMemoryFeatures & want_feat) !=
+		            want_feat ||
+		    eifp.externalMemoryProperties.compatibleHandleTypes !=
+		            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+			FAIL("expected OPAQUE_FD image support for tiling %u", t);
+		ext.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 		if (vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &out) !=
 		    VK_ERROR_FORMAT_NOT_SUPPORTED)
-			FAIL("unsupported external image handle %#x", types[i]);
+			FAIL("unexpected DMA-BUF external image support for tiling %u", t);
 	}
-	puts("[PASS] external memory: no FD or DMA-BUF buffer/image support");
+	puts("[PASS] external memory: OPAQUE_FD supported, DMA-BUF disabled");
+}
+
+static void external_memory_roundtrip(VkPhysicalDevice physical, uint32_t family,
+                                      const VkPhysicalDeviceMemoryProperties *mp)
+{
+	uint32_t vram_type = UINT32_MAX, host_type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+		const VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
+		if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+		    !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && vram_type == UINT32_MAX)
+			vram_type = i;
+		if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+		            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+		    host_type == UINT32_MAX)
+			host_type = i;
+	}
+	if (vram_type == UINT32_MAX || host_type == UINT32_MAX)
+		FAIL("missing VRAM or host memory type for external memory roundtrip");
+
+	const float priority = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+	                                     .queueFamilyIndex = family,
+	                                     .queueCount = 1,
+	                                     .pQueuePriorities = &priority};
+	const char *exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
+	const VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+	                                .queueCreateInfoCount = 1,
+	                                .pQueueCreateInfos = &qci,
+	                                .enabledExtensionCount = 1,
+	                                .ppEnabledExtensionNames = exts};
+	VkDevice dev_a = VK_NULL_HANDLE, dev_b = VK_NULL_HANDLE;
+	CHECK(vkCreateDevice(physical, &dci, NULL, &dev_a));
+	CHECK(vkCreateDevice(physical, &dci, NULL, &dev_b));
+	PFN_vkGetMemoryFdKHR get_fd =
+		(PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev_a, "vkGetMemoryFdKHR");
+	if (!get_fd)
+		FAIL("vkGetMemoryFdKHR missing");
+
+	const VkDeviceSize size = 65536;
+	const uint32_t pattern = 0x5a3c1e77u;
+
+	/* Exporter A: allocate exportable VRAM buffer, fill it on GPU, export OPAQUE_FD. */
+	VkExternalMemoryBufferCreateInfo embci = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                          .pNext = &embci,
+	                          .size = size,
+	                          .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+	                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                          .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+	VkBuffer buf_a = VK_NULL_HANDLE;
+	CHECK(vkCreateBuffer(dev_a, &bci, NULL, &buf_a));
+	VkMemoryRequirements req_a;
+	vkGetBufferMemoryRequirements(dev_a, buf_a, &req_a);
+	VkExportMemoryAllocateInfo eai = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+	                                  .handleTypes =
+	                                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	VkMemoryAllocateInfo ai_a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                             .pNext = &eai,
+	                             .allocationSize = req_a.size,
+	                             .memoryTypeIndex = vram_type};
+	VkDeviceMemory mem_a = VK_NULL_HANDLE;
+	CHECK(vkAllocateMemory(dev_a, &ai_a, NULL, &mem_a));
+	CHECK(vkBindBufferMemory(dev_a, buf_a, mem_a, 0));
+
+	VkQueue qa = VK_NULL_HANDLE;
+	vkGetDeviceQueue(dev_a, family, 0, &qa);
+	VkCommandPool pool_a = VK_NULL_HANDLE;
+	VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+	                               .queueFamilyIndex = family};
+	CHECK(vkCreateCommandPool(dev_a, &pci, NULL, &pool_a));
+	VkCommandBuffer cmd_a = VK_NULL_HANDLE;
+	VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	                                    .commandPool = pool_a,
+	                                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	                                    .commandBufferCount = 1};
+	CHECK(vkAllocateCommandBuffers(dev_a, &cbai, &cmd_a));
+	VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	                                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+	CHECK(vkBeginCommandBuffer(cmd_a, &cbi));
+	vkCmdFillBuffer(cmd_a, buf_a, 0, size, pattern);
+	CHECK(vkEndCommandBuffer(cmd_a));
+	VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                   .commandBufferCount = 1,
+	                   .pCommandBuffers = &cmd_a};
+	CHECK(vkQueueSubmit(qa, 1, &si, VK_NULL_HANDLE));
+	CHECK(vkQueueWaitIdle(qa));
+
+	int exp_fd = -1;
+	VkMemoryGetFdInfoKHR gfi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+	                            .memory = mem_a,
+	                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	CHECK(get_fd(dev_a, &gfi, &exp_fd));
+	if (exp_fd < 0)
+		FAIL("vkGetMemoryFdKHR returned invalid fd %d", exp_fd);
+
+	/* Importer B: import fd into VRAM, destroy exporter A completely, copy out to host. */
+	VkBuffer buf_b = VK_NULL_HANDLE, stage_b = VK_NULL_HANDLE;
+	CHECK(vkCreateBuffer(dev_b, &bci, NULL, &buf_b));
+	VkImportMemoryFdInfoKHR imfi = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+	                                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	                                .fd = exp_fd};
+	VkMemoryAllocateInfo ai_b = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                             .pNext = &imfi,
+	                             .allocationSize = req_a.size,
+	                             .memoryTypeIndex = vram_type};
+	VkDeviceMemory mem_b = VK_NULL_HANDLE;
+	CHECK(vkAllocateMemory(dev_b, &ai_b, NULL, &mem_b));
+	CHECK(vkBindBufferMemory(dev_b, buf_b, mem_b, 0));
+
+	/* Tear down exporter A while importer B still reads the shared VRAM BO. */
+	vkDestroyCommandPool(dev_a, pool_a, NULL);
+	vkDestroyBuffer(dev_a, buf_a, NULL);
+	vkFreeMemory(dev_a, mem_a, NULL);
+	vkDestroyDevice(dev_a, NULL);
+
+	VkBufferCreateInfo sbci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                           .size = size,
+	                           .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                           .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+	CHECK(vkCreateBuffer(dev_b, &sbci, NULL, &stage_b));
+	VkMemoryRequirements sreq;
+	vkGetBufferMemoryRequirements(dev_b, stage_b, &sreq);
+	VkMemoryAllocateInfo sai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                            .allocationSize = sreq.size,
+	                            .memoryTypeIndex = host_type};
+	VkDeviceMemory smem = VK_NULL_HANDLE;
+	CHECK(vkAllocateMemory(dev_b, &sai, NULL, &smem));
+	CHECK(vkBindBufferMemory(dev_b, stage_b, smem, 0));
+
+	VkQueue qb = VK_NULL_HANDLE;
+	vkGetDeviceQueue(dev_b, family, 0, &qb);
+	VkCommandPool pool_b = VK_NULL_HANDLE;
+	CHECK(vkCreateCommandPool(dev_b, &pci, NULL, &pool_b));
+	cbai.commandPool = pool_b;
+	VkCommandBuffer cmd_b = VK_NULL_HANDLE;
+	CHECK(vkAllocateCommandBuffers(dev_b, &cbai, &cmd_b));
+	CHECK(vkBeginCommandBuffer(cmd_b, &cbi));
+	VkBufferCopy copy = {.size = size};
+	vkCmdCopyBuffer(cmd_b, buf_b, stage_b, 1, &copy);
+	VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+	                      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+	                      .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+	vkCmdPipelineBarrier(cmd_b, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+	                     1, &mb, 0, NULL, 0, NULL);
+	CHECK(vkEndCommandBuffer(cmd_b));
+	si.pCommandBuffers = &cmd_b;
+	CHECK(vkQueueSubmit(qb, 1, &si, VK_NULL_HANDLE));
+	CHECK(vkQueueWaitIdle(qb));
+
+	void *mapped = NULL;
+	CHECK(vkMapMemory(dev_b, smem, 0, size, 0, &mapped));
+	const uint32_t *words = (const uint32_t *)mapped;
+	for (uint32_t i = 0; i < size / sizeof(uint32_t); i++) {
+		if (words[i] != pattern)
+			FAIL("external memory word %u: got %#x, expected %#x", i, words[i],
+			     pattern);
+	}
+	vkUnmapMemory(dev_b, smem);
+	vkDestroyCommandPool(dev_b, pool_b, NULL);
+	vkDestroyBuffer(dev_b, stage_b, NULL);
+	vkFreeMemory(dev_b, smem, NULL);
+	vkDestroyBuffer(dev_b, buf_b, NULL);
+	vkFreeMemory(dev_b, mem_b, NULL);
+	vkDestroyDevice(dev_b, NULL);
+	puts("[PASS] external memory: cross-device OPAQUE_FD VRAM export/import data verified");
 }
 
 /* Before CUDA starts there is exactly one connection to the test daemon. Shut
@@ -225,6 +413,7 @@ static void init_device(struct test *t)
 		vkDestroyDevice(cycle, NULL);
 	}
 	puts("[PASS] six sequential device create/idle/destroy cycles");
+	external_memory_roundtrip(physical, family, &t->memory);
 	CHECK(vkCreateDevice(physical, &device, NULL, &t->device));
 	VkDevice other;
 	CHECK(vkCreateDevice(physical, &device, NULL, &other));

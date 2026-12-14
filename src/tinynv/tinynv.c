@@ -1696,12 +1696,27 @@ tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t 
   return (tinynv_status_t)rc;
 }
 
+tinynv_status_t tinynv_vk_vram_ref(tinynv_vk_bo_handle_t bo) {
+  if (!bo) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_bo_ref(bo);
+  pthread_mutex_unlock(&g_lock);
+  return (tinynv_status_t)rc;
+}
+
 tinynv_status_t tinynv_vk_vram_free(tinynv_vk_bo_handle_t bo) {
   if (!bo) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
   int rc = tinynv_vk_bo_free(bo);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
+}
+
+void tinynv_vk_vram_forget(tinynv_vk_bo_handle_t bo) {
+  if (!bo) return;
+  pthread_mutex_lock(&g_lock);
+  tinynv_vk_bo_forget(bo);
+  pthread_mutex_unlock(&g_lock);
 }
 
 tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,

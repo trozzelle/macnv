@@ -22,7 +22,9 @@
 #include <unistd.h>
 
 #define MVK_SLABS 8u
+#ifndef MVK_SLAB_BYTES
 #define MVK_SLAB_BYTES (1u << 20)
+#endif
 #define MVK_SEM_SLOTS (MACNV_VK_SEM_PAGE_BYTES / 8u)
 #define MVK_LOG 512
 
@@ -296,36 +298,69 @@ static int mvk_sem_write(void *ctx, void *p, uint32_t slot, uint64_t v)
 	return 0;
 }
 
+struct mvk_vram {
+	uint64_t size;
+	uint32_t refs;
+	bool leaked;
+};
+
 static int mvk_vram_alloc(void *ctx, uint64_t size, uint64_t align, void **bo, uint64_t *sz)
 {
 	const uint64_t a = align > 4096u ? align : 4096u;
-	uint64_t *rec = malloc(sizeof(*rec));
+	struct mvk_vram *rec = calloc(1, sizeof(*rec));
 
 	(void)ctx;
 	if (!rec)
 		return -MACNV_LX_ENOMEM;
-	*rec = (size + a - 1u) & ~(a - 1u);
-	*sz = *rec;
+	rec->size = (size + a - 1u) & ~(a - 1u);
+	rec->refs = 1;
+	*sz = rec->size;
 	*bo = rec;
 	g_mvk.live_vram++;
 	return 0;
 }
 
+static int mvk_vram_ref(void *ctx, void *bo)
+{
+	struct mvk_vram *rec = bo;
+
+	(void)ctx;
+	if (!rec || !rec->refs || rec->leaked)
+		return -MACNV_LX_EINVAL;
+	rec->refs++;
+	return 0;
+}
+
 static int mvk_vram_free(void *ctx, void *bo)
 {
+	struct mvk_vram *rec = bo;
+
 	(void)ctx;
-	free(bo);
-	g_mvk.live_vram--;
-	mvk_log("vram_free", 0);
+	if (!rec || !rec->refs)
+		return -MACNV_LX_EINVAL;
+	if (--rec->refs == 0) {
+		if (!rec->leaked)
+			g_mvk.live_vram--;
+		free(rec);
+		mvk_log("vram_free", 0);
+	}
 	return 0;
 }
 
 static void mvk_vram_forget(void *ctx, void *bo)
 {
+	struct mvk_vram *rec = bo;
+
 	(void)ctx;
-	free(bo);
-	g_mvk.live_vram--;
-	g_mvk.forgotten_vram++;
+	if (!rec || !rec->refs)
+		return;
+	if (!rec->leaked) {
+		rec->leaked = true;
+		g_mvk.live_vram--;
+		g_mvk.forgotten_vram++;
+	}
+	if (--rec->refs == 0)
+		free(rec);
 }
 
 static int mvk_gart_alloc(void *ctx, uint64_t owner, int32_t pid, uint64_t size,
@@ -595,6 +630,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.sem_read = mvk_sem_read,
 	.sem_write = mvk_sem_write,
 	.vram_alloc = mvk_vram_alloc,
+	.vram_ref = mvk_vram_ref,
 	.vram_free = mvk_vram_free,
 	.vram_forget = mvk_vram_forget,
 	.gart_alloc = mvk_gart_alloc,

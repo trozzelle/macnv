@@ -15,7 +15,10 @@
  *       struct macnv_slab_bundle_hdr  bundle;
  *       struct macnv_slab_desc        descs[bundle.nslab_fds]; // 1:1 with SCM_RIGHTS fds
  *       uint8_t                       op_payload[...];         // op-specific bytes
- *   - Without the flag there are no fds and the payload is the op-specific bytes alone.
+ *   - Whenever (hdr.flags & MACNV_FLAG_HAS_FDS) is set (mutually exclusive with
+ *     MACNV_FLAG_HAS_SLAB_FDS), raw op-specific SCM_RIGHTS fds travel on the header without a
+ *     Slab Bundle prefix.
+ *   - Without either flag there are no fds and the payload is the op-specific bytes alone.
  *
  * Return convention for every function in this header: 0 on success, otherwise a negated Linux
  * asm-generic errno (-MACNV_LX_*). After any failure from macnv_wire_send() or
@@ -49,6 +52,7 @@ extern "C" {
 #define MACNV_FLAG_ASYNC (1u << 0)
 #define MACNV_FLAG_NOREPLY (1u << 1)
 #define MACNV_FLAG_HAS_SLAB_FDS (1u << 2)
+#define MACNV_FLAG_HAS_FDS (1u << 3) /* raw op-specific SCM_RIGHTS fds (no Slab Bundle prefix) */
 
 /* Canonical Linux asm-generic wire errno magnitudes (wire status is 0 or -MACNV_LX_*) */
 #define MACNV_LX_EPERM 1
@@ -136,6 +140,10 @@ enum macnv_op {
 	MACNV_OP_TELEMETRY = 0x010,
 	MACNV_OP_POWER_GET = 0x011,
 	MACNV_OP_POWER_SET = 0x012,
+
+	/* Vulkan external memory (0x013..0x014): OPAQUE_FD export/import of VRAM BOs */
+	MACNV_OP_VK_BO_EXPORT = 0x013,
+	MACNV_OP_VK_BO_IMPORT = 0x014,
 
 	/* Native Compute / CUDA (0x100..0x11A) */
 	MACNV_OP_CUDA_INFO = 0x100,
@@ -627,6 +635,7 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_MAX_PENDING_WAITS 64u
 #define MACNV_VK_MAX_PENDING_BINDS 256u
 #define MACNV_VK_MAX_QUEUED_EXECS 256u /* VK_EXECs waiting for ring room, over every channel */
+#define MACNV_VK_MAX_EXPORTS 4096u     /* live exported OPAQUE_FD handles across the daemon */
 /* Per-request limits */
 #define MACNV_VK_MAX_BIND_OPS 4096u
 #define MACNV_VK_MAX_PUSHES 4096u
@@ -765,6 +774,19 @@ struct macnv_vk_bo_alloc_resp {
 };
 
 /*
+ * VK_BO_EXPORT takes struct macnv_vk_id_req (bo_id) and replies with MACNV_FLAG_HAS_FDS
+ * carrying one opaque POSIX fd (empty payload). Only VRAM BOs may be exported.
+ *
+ * VK_BO_IMPORT carries MACNV_FLAG_HAS_FDS with one exported fd and this request struct, and
+ * replies with struct macnv_vk_bo_alloc_resp (slab_id = MACNV_VK_NO_SLAB) for the new handle
+ * in vm_id backed by the same physical VRAM BO.
+ */
+struct macnv_vk_bo_import_req {
+	uint32_t vm_id;
+	uint32_t flags; /* 0 */
+};
+
+/*
  * VK_VM_BIND: this header, then ops[nops], waits[nwaits], signals[nsignals]. Every op is checked
  * (ids, BO ownership and bounds, address range, syncs) before the first one runs, so a request
  * refused for its arguments changes nothing. The ops then run in order; a later failure - of the
@@ -884,6 +906,8 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bo_alloc_req) == 24,
                     "macnv_vk_bo_alloc_req must be 24 bytes");
 MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bo_alloc_resp) == 32,
                     "macnv_vk_bo_alloc_resp must be 32 bytes");
+MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bo_import_req) == 8,
+                    "macnv_vk_bo_import_req must be 8 bytes");
 MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_vm_bind_req) == 16,
                     "macnv_vk_vm_bind_req must be 16 bytes");
 MACNV_STATIC_ASSERT(sizeof(struct macnv_vk_bind_op) == 40, "macnv_vk_bind_op must be 40 bytes");

@@ -111,10 +111,12 @@ typedef struct tinynv_vk_bo {
   uint64_t size;
   int nranges;
   tinynv_paddr_range_t *ranges;
-  /* How many VM ranges map this BO now; the BO refuses to be freed while it is not zero. */
+  /* Owner/export reference count (>= 1 while live). Physical VRAM is freed only when the last ref drops. */
+  uint32_t refs;
+  /* How many VM ranges map this BO now; the last ref refuses to be freed while it is not zero. */
   uint32_t map_count;
-  /* Set when a failed map may have left the BO's pages where the MMU can still reach them: its memory is counted as
-   * leaked, and freeing it takes the handle without releasing the memory. */
+  /* Set when a failed map or torn-down VM may have left the BO's pages where the MMU can still reach them: its memory
+   * is counted as leaked once, and dropping the last ref takes the handle without releasing the physical memory. */
   int leaked;
 } tinynv_vk_bo_t;
 
@@ -208,10 +210,15 @@ uint64_t tinynv_vk_vm_fence_read(const tinynv_vk_vm_t *vm, uint32_t chan_slot);
 void tinynv_vk_vm_fence_write(const tinynv_vk_vm_t *vm, uint32_t chan_slot, uint64_t val);
 
 int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk_bo_t **out);
-/* Refuses (TINYNV_ERR_INVALID) while any VM still maps the BO. TINYNV_ERR_DRIVER means the BO was leaked by a map
- * that could not be undone: the struct is freed, its memory is not. */
+/* Take an additional reference on a live, non-leaked VRAM BO so it can be shared across VMs or exports. */
+int tinynv_vk_bo_ref(tinynv_vk_bo_t *bo);
+/* Drop one reference on the BO. Refuses (TINYNV_ERR_INVALID) on the last ref while any VM still maps the BO.
+ * TINYNV_ERR_DRIVER on the last ref means the BO was leaked: the struct is freed, its memory is not. */
 int tinynv_vk_bo_free(tinynv_vk_bo_t *bo);
-/* Give up on a BO whose memory something may still reach: the struct goes, the memory is counted as leaked. */
+/* Give up one reference on a BO whose memory a wedged VM may still reach: marks it leaked once and frees the struct
+ * only when the last reference drops. */
+void tinynv_vk_bo_forget(tinynv_vk_bo_t *bo);
+/* Give up on a newly allocated BO whose memory something may still reach: the struct goes, the memory is counted as leaked. */
 void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo);
 /* What clearing a new BO needs from the copy engine: zero writes zeros over [va, va+bytes) of the driver's own tree and
  * waits for them, idle confirms nothing queued on the engine is still running. Both return 0 on success. */

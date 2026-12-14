@@ -95,10 +95,12 @@ static void fuzz_stream(const uint8_t *data, size_t size)
 				abort(); /* failure must not hand out resources */
 			break;
 		}
-		if (nf > MACNV_MAX_WIRE_SLABS ||
-		    ((h.flags & MACNV_FLAG_HAS_SLAB_FDS) != 0) != (nf > 0))
+		bool has_slab_fds = (h.flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
+		bool has_raw_fds = (h.flags & MACNV_FLAG_HAS_FDS) != 0;
+		if (nf > MACNV_MAX_WIRE_SLABS || (has_slab_fds && has_raw_fds) ||
+		    ((has_slab_fds || has_raw_fds) != (nf > 0)))
 			abort();
-		if (nf > 0) {
+		if (has_slab_fds) {
 			struct macnv_slab_desc descs[MACNV_MAX_WIRE_SLABS];
 			const uint8_t *op = NULL;
 			uint32_t op_len = 0;

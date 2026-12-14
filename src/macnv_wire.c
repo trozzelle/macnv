@@ -455,7 +455,11 @@ int macnv_wire_send(int fd, const struct macnv_msg_hdr *hdr, const void *payload
 		return -MACNV_LX_EINVAL;
 	if (nfds > MACNV_MAX_WIRE_SLABS || (nfds > 0 && !fds))
 		return -MACNV_LX_EINVAL;
-	if (((hdr->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0) != (nfds > 0))
+	bool has_slab_fds = (hdr->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
+	bool has_raw_fds = (hdr->flags & MACNV_FLAG_HAS_FDS) != 0;
+	if (has_slab_fds && has_raw_fds)
+		return -MACNV_LX_EINVAL;
+	if ((has_slab_fds || has_raw_fds) != (nfds > 0))
 		return -MACNV_LX_EINVAL;
 
 	struct iovec iov[2] = {
@@ -506,14 +510,16 @@ int macnv_wire_recv(int fd, struct macnv_msg_hdr *hdr_out, uint8_t **payload_out
 		return rc;
 
 	const struct macnv_msg_hdr *h = hdr_out;
-	bool has_fds_flag = (h->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
+	bool has_slab_fds = (h->flags & MACNV_FLAG_HAS_SLAB_FDS) != 0;
+	bool has_raw_fds = (h->flags & MACNV_FLAG_HAS_FDS) != 0;
 	if (h->magic != MACNV_WIRE_MAGIC || h->version != MACNV_WIRE_VERSION) {
 		rc = -MACNV_LX_EPROTO;
 	} else if (h->payload_len > MACNV_MAX_PAYLOAD_BYTES) {
 		rc = -MACNV_LX_EMSGSIZE;
-	} else if (has_fds_flag != (nf > 0) || nf > max_fds) {
+	} else if ((has_slab_fds && has_raw_fds) || ((has_slab_fds || has_raw_fds) != (nf > 0)) ||
+	           nf > max_fds) {
 		rc = -MACNV_LX_EPROTO;
-	} else if (has_fds_flag && (uint64_t)h->payload_len <
+	} else if (has_slab_fds && (uint64_t)h->payload_len <
 	                                   sizeof(struct macnv_slab_bundle_hdr) +
 	                                           (uint64_t)nf * sizeof(struct macnv_slab_desc)) {
 		rc = -MACNV_LX_EPROTO;
@@ -766,7 +772,8 @@ int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const 
                     uint32_t req_len, uint8_t **resp_out, uint32_t *resp_len_out,
                     int32_t *status_out)
 {
-	if (!status_out || (flags & (MACNV_FLAG_NOREPLY | MACNV_FLAG_HAS_SLAB_FDS)))
+	if (!status_out ||
+	    (flags & (MACNV_FLAG_NOREPLY | MACNV_FLAG_HAS_SLAB_FDS | MACNV_FLAG_HAS_FDS)))
 		return -MACNV_LX_EINVAL;
 	if (resp_out)
 		*resp_out = NULL;
@@ -897,6 +904,8 @@ int macnv_wire_call_slab(int fd, uint16_t op, uint32_t req_id, const void *req, 
 		rc = -MACNV_LX_EPROTO;
 	else if (rh.status != 0)
 		*status_out = rh.status;
+	else if (rh.flags & MACNV_FLAG_HAS_FDS)
+		rc = -MACNV_LX_EPROTO;
 	else if (rh.flags & MACNV_FLAG_HAS_SLAB_FDS)
 		rc = (nfds != 1u || !payload)
 		             ? -MACNV_LX_EPROTO
