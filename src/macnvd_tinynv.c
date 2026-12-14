@@ -1139,7 +1139,7 @@ static int tnv_vk_map_vram(void *ctx, void *vm, uint64_t va, uint64_t size, void
 }
 
 static int tnv_vk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void *drv,
-                           uint64_t offset, uint8_t pte_kind)
+                           uint64_t offset, uint8_t pte_kind, bool uncached)
 {
 	const struct tnv_vk_gart *rec = (const struct tnv_vk_gart *)drv;
 	uint64_t *pages = NULL;
@@ -1152,8 +1152,11 @@ static int tnv_vk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void
 	rc = tnv_vk_pages(rec->slab_id, rec->slab_offset + offset, size, &pages, &npages);
 	if (rc != 0)
 		return rc;
-	rc = status_to_lx(tinynv_vk_vm_map_sysmem(((struct tnv_vk_vm *)vm)->vm, va, size, pages,
-	                                          npages, pte_kind));
+	rc = status_to_lx(uncached ? tinynv_vk_vm_map_sysmem_uncached(((struct tnv_vk_vm *)vm)->vm,
+	                                                              va, size, pages, npages,
+	                                                              pte_kind)
+	                           : tinynv_vk_vm_map_sysmem(((struct tnv_vk_vm *)vm)->vm, va, size,
+	                                                     pages, npages, pte_kind));
 	free(pages);
 	return rc;
 }

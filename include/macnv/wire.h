@@ -647,9 +647,11 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_NO_SLAB 0xffffffffu
 #define MACNV_VK_TIMEOUT_INFINITE UINT64_MAX
 
-/* VK_BO_ALLOC flags: exactly one placement */
+/* VK_BO_ALLOC flags: exactly one placement, plus optional placement modifiers */
 #define MACNV_VK_BO_VRAM (1u << 0) /* video memory, GPU-only */
 #define MACNV_VK_BO_GART (1u << 1) /* host memory in a client-mappable slab */
+#define MACNV_VK_BO_GART_UNCACHED                                                                  \
+	(1u << 2) /* GART modifier: map uncached (VOL=1), e.g. PBDMA events */
 
 /* VK_VM_BIND op kinds */
 #define MACNV_VK_BIND_MAP 1u        /* map [bo_offset, bo_offset + range) of bo_id at va */

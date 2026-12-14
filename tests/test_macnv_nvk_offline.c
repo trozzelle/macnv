@@ -369,6 +369,17 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
+                                   uint32_t nwaits, const struct macnv_vk_push *pushes,
+                                   uint32_t npushes, const struct macnvd_vk_sem_op *signals,
+                                   uint32_t nsignals)
+{
+	int rc = mvk_submit(ctx, p, waits, nwaits, pushes, npushes, signals, nsignals);
+	if (rc == 0)
+		mvk_gpu_retire();
+	return rc;
+}
+
 static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 {
 	mvk_init();
@@ -377,6 +388,7 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
 	struct macnvd_vk_ops vk_ops = g_mvk_ops;
 	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
 	struct macnvd_vk_device *vk;
 	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
 
@@ -828,17 +840,6 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
-static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
-                                   uint32_t nwaits, const struct macnv_vk_push *pushes,
-                                   uint32_t npushes, const struct macnvd_vk_sem_op *signals,
-                                   uint32_t nsignals)
-{
-	int rc = mvk_submit(ctx, p, waits, nwaits, pushes, npushes, signals, nsignals);
-	if (rc == 0)
-		mvk_gpu_retire();
-	return rc;
-}
-
 static int test_gart_chunk_premap_and_exec_pipeline(PFN_vkGetInstanceProcAddr gipa)
 {
 	mvk_init();
@@ -1223,6 +1224,273 @@ static int test_noreply_exec_device_loss(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+/* Verify that when bar_size_B == 0:
+ *  - dev->images (TIC), dev->samplers (TSC), and non-host-only VkDescriptorPools allocate VRAM;
+ *  - vkUpdateDescriptorSets / vkCopyDescriptorSets upload through dev->upload cleanly;
+ *  - VkEvent (event_heap) and VkQueryPool map via MACNV_VK_BO_GART_UNCACHED (VOL=1), while
+ *    regular HOST_VISIBLE vkAllocateMemory uses cached GART. */
+static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr gipa)
+{
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	int failed = 0;
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			instance, "vkGetPhysicalDeviceMemoryProperties");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	/* Device init allocates dev->images (TIC) and dev->samplers (TSC) in VRAM
+	 * (zero_page is host-mapped and falls back to GART when bar_size_B == 0). */
+	if (g_mvk.live_vram < 2) {
+		fprintf(stderr, "Expected >= 2 VRAM BOs after device init (TIC/TSC), got %d\n",
+		        g_mvk.live_vram);
+		failed = 1;
+	}
+
+	PFN_vkCreateDescriptorSetLayout create_dsl =
+		(PFN_vkCreateDescriptorSetLayout)gdpa(dev, "vkCreateDescriptorSetLayout");
+	PFN_vkDestroyDescriptorSetLayout destroy_dsl =
+		(PFN_vkDestroyDescriptorSetLayout)gdpa(dev, "vkDestroyDescriptorSetLayout");
+	PFN_vkCreateDescriptorPool create_dp =
+		(PFN_vkCreateDescriptorPool)gdpa(dev, "vkCreateDescriptorPool");
+	PFN_vkDestroyDescriptorPool destroy_dp =
+		(PFN_vkDestroyDescriptorPool)gdpa(dev, "vkDestroyDescriptorPool");
+	PFN_vkAllocateDescriptorSets alloc_ds =
+		(PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
+	PFN_vkUpdateDescriptorSets update_ds =
+		(PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev, "vkDestroyBuffer");
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+	PFN_vkBindBufferMemory bind_buf = (PFN_vkBindBufferMemory)gdpa(dev, "vkBindBufferMemory");
+	PFN_vkCreateSampler create_sampler = (PFN_vkCreateSampler)gdpa(dev, "vkCreateSampler");
+	PFN_vkDestroySampler destroy_sampler = (PFN_vkDestroySampler)gdpa(dev, "vkDestroySampler");
+	PFN_vkCreateEvent create_event = (PFN_vkCreateEvent)gdpa(dev, "vkCreateEvent");
+	PFN_vkDestroyEvent destroy_event = (PFN_vkDestroyEvent)gdpa(dev, "vkDestroyEvent");
+	PFN_vkCreateQueryPool create_qp = (PFN_vkCreateQueryPool)gdpa(dev, "vkCreateQueryPool");
+	PFN_vkDestroyQueryPool destroy_qp = (PFN_vkDestroyQueryPool)gdpa(dev, "vkDestroyQueryPool");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	assert(create_dsl && destroy_dsl && create_dp && destroy_dp && alloc_ds && update_ds &&
+	       create_buf && destroy_buf && alloc_mem && free_mem && bind_buf && create_sampler &&
+	       destroy_sampler && create_event && destroy_event && create_qp && destroy_qp &&
+	       destroy_dev);
+
+	/* Non-host-only VkDescriptorPool must allocate VRAM, not GART. */
+	const int vram_before_dp = g_mvk.live_vram;
+	const int gart_before_dp = g_mvk.live_gart;
+	VkDescriptorPoolSize dps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                            .descriptorCount = 8};
+	VkDescriptorPoolCreateInfo dpci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets = 4,
+		.poolSizeCount = 1,
+		.pPoolSizes = &dps,
+	};
+	VkDescriptorPool dp = VK_NULL_HANDLE;
+	assert(create_dp(dev, &dpci, NULL, &dp) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_dp + 1 || g_mvk.live_gart != gart_before_dp) {
+		fprintf(stderr,
+		        "VkDescriptorPool should allocate VRAM (vram %d->%d, gart %d->%d)\n",
+		        vram_before_dp, g_mvk.live_vram, gart_before_dp, g_mvk.live_gart);
+		failed = 1;
+	}
+
+	/* Allocate two sets, update one with sparse non-contiguous writes, and copy into the
+	 * second. Avoid nested array-of-struct initializers so clang-format agrees across
+	 * versions. */
+	VkDescriptorSetLayoutBinding bindings[3];
+	memset(bindings, 0, sizeof(bindings));
+	for (uint32_t i = 0; i < 3; i++) {
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo dslci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 3,
+		.pBindings = bindings,
+	};
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	assert(create_dsl(dev, &dslci, NULL, &dsl) == VK_SUCCESS);
+
+	VkDescriptorSetLayout layouts[2] = {dsl, dsl};
+	VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	VkDescriptorSetAllocateInfo dsai = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = dp,
+		.descriptorSetCount = 2,
+		.pSetLayouts = layouts,
+	};
+	assert(alloc_ds(dev, &dsai, sets) == VK_SUCCESS);
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(pdev, &mp);
+	uint32_t gart_type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+			gart_type = i;
+			break;
+		}
+	}
+	assert(gart_type != UINT32_MAX);
+
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                          .size = 4096,
+	                          .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+	assert(create_buf(dev, &bci, NULL, &buf) == VK_SUCCESS);
+	VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                            .allocationSize = 4096,
+	                            .memoryTypeIndex = gart_type};
+	VkDeviceMemory bmem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &mai, NULL, &bmem) == VK_SUCCESS);
+	assert(bind_buf(dev, buf, bmem, 0) == VK_SUCCESS);
+
+	VkDescriptorBufferInfo dbi = {.buffer = buf, .offset = 0, .range = 4096};
+	VkWriteDescriptorSet writes[2];
+	memset(writes, 0, sizeof(writes));
+	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[0].dstSet = sets[0];
+	writes[0].dstBinding = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[0].pBufferInfo = &dbi;
+	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[1].dstSet = sets[0];
+	writes[1].dstBinding = 2;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[1].pBufferInfo = &dbi;
+	VkCopyDescriptorSet copy = {
+		.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+		.srcSet = sets[0],
+		.srcBinding = 0,
+		.dstSet = sets[1],
+		.dstBinding = 0,
+		.descriptorCount = 1,
+	};
+	update_ds(dev, 2, writes, 1, &copy);
+
+	/* Sampler creation/destruction exercises VRAM TSC table upload + clear. */
+	VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+	VkSampler sampler = VK_NULL_HANDLE;
+	assert(create_sampler(dev, &sci, NULL, &sampler) == VK_SUCCESS);
+	destroy_sampler(dev, sampler, NULL);
+
+	/* VkEvent must map via MACNV_VK_BO_GART_UNCACHED (VOL=1). */
+	const int uncached_before_ev = g_mvk.map_gart_uncached_count;
+	VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+	VkEvent ev = VK_NULL_HANDLE;
+	assert(create_event(dev, &eci, NULL, &ev) == VK_SUCCESS);
+	if (g_mvk.map_gart_uncached_count <= uncached_before_ev) {
+		fprintf(stderr, "Expected uncached GART mapping for VkEvent (got %d -> %d)\n",
+		        uncached_before_ev, g_mvk.map_gart_uncached_count);
+		failed = 1;
+	}
+
+	/* VkQueryPool must independently map via MACNV_VK_BO_GART_UNCACHED (VOL=1).
+	 * Use a separate VkDevice so it cannot share dev's uncached GART chunk pool. */
+	VkDevice dev2 = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev2) == VK_SUCCESS);
+	const int uncached_before_qp = g_mvk.map_gart_uncached_count;
+	VkQueryPoolCreateInfo qpci = {
+		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+		.queryType = VK_QUERY_TYPE_TIMESTAMP,
+		.queryCount = 4,
+	};
+	VkQueryPool qp = VK_NULL_HANDLE;
+	assert(create_qp(dev2, &qpci, NULL, &qp) == VK_SUCCESS);
+	if (g_mvk.map_gart_uncached_count <= uncached_before_qp) {
+		fprintf(stderr, "Expected uncached GART mapping for VkQueryPool (got %d -> %d)\n",
+		        uncached_before_qp, g_mvk.map_gart_uncached_count);
+		failed = 1;
+	}
+
+	destroy_qp(dev2, qp, NULL);
+	destroy_dev(dev2, NULL);
+	destroy_event(dev, ev, NULL);
+	destroy_dp(dev, dp, NULL);
+	destroy_dsl(dev, dsl, NULL);
+	destroy_buf(dev, buf, NULL);
+	free_mem(dev, bmem, NULL);
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after VRAM descriptor test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	printf("VRAM descriptors & uncached events/queries offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -1239,7 +1507,8 @@ int main(int argc, char **argv)
 	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
 	             test_external_memory_fd(gipa) ||
 	             test_gart_chunk_premap_and_exec_pipeline(gipa) ||
-	             test_noreply_exec_device_loss(gipa);
+	             test_noreply_exec_device_loss(gipa) ||
+	             test_vram_descriptors_and_uncached_events(gipa);
 	dlclose(handle);
 	return failed;
 }

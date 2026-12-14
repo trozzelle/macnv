@@ -63,6 +63,7 @@ struct vk_vm;
 struct vk_bo {
 	uint32_t id;
 	bool gart;
+	bool uncached;
 	struct vk_vm *vm;
 	void *drv; /* VRAM BO, or the GART slice's driver handle */
 	uint64_t size;
@@ -879,7 +880,7 @@ static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct ma
 		rc = ops->map_sparse(ops->ctx, v->drv, op->va, op->range);
 	else if (bo->gart)
 		rc = ops->map_gart(ops->ctx, v->drv, op->va, op->range, bo->drv, op->bo_offset,
-		                   op->pte_kind);
+		                   op->pte_kind, bo->uncached);
 	else
 		rc = ops->map_vram(ops->ctx, v->drv, op->va, op->range, bo->drv, op->bo_offset,
 		                   op->pte_kind);
@@ -1405,11 +1406,15 @@ static int op_bo_alloc(struct vk_req *r)
 
 	if ((rc = load_exact(r, &q, sizeof(q))) != 0)
 		return rc;
+	const uint32_t placement = q.flags & (MACNV_VK_BO_VRAM | MACNV_VK_BO_GART);
+	const uint32_t modifiers = q.flags & ~(MACNV_VK_BO_VRAM | MACNV_VK_BO_GART);
 	if (!(v = find_vm(c, q.vm_id)) || q.size == 0 ||
-	    (q.flags != MACNV_VK_BO_VRAM && q.flags != MACNV_VK_BO_GART) ||
+	    (placement != MACNV_VK_BO_VRAM && placement != MACNV_VK_BO_GART) ||
+	    (modifiers & ~MACNV_VK_BO_GART_UNCACHED) != 0 ||
+	    (placement != MACNV_VK_BO_GART && (modifiers & MACNV_VK_BO_GART_UNCACHED) != 0) ||
 	    (q.align & (q.align - 1u)) != 0)
 		return -MACNV_LX_EINVAL;
-	if (q.flags == MACNV_VK_BO_GART && q.size > MACNV_SLAB_MAX_ALLOC_BYTES)
+	if (placement == MACNV_VK_BO_GART && q.size > MACNV_SLAB_MAX_ALLOC_BYTES)
 		return -MACNV_LX_ENOMEM;
 	if (c->bos.n >= MACNV_VK_MAX_BOS)
 		return -MACNV_LX_ENOSPC;
@@ -1423,7 +1428,9 @@ static int op_bo_alloc(struct vk_req *r)
 		return rc;
 	}
 	bo->vm = v;
-	bo->gart = q.flags == MACNV_VK_BO_GART;
+	bo->gart = placement == MACNV_VK_BO_GART;
+	bo->uncached = (modifiers & MACNV_VK_BO_GART_UNCACHED) != 0;
+
 	struct macnv_vk_bo_alloc_resp *o = &r->out.bo;
 	if (bo->gart) {
 		(void)macnvd_cuda_reap_exited_peers(r->vk->cuda);

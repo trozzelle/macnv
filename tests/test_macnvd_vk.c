@@ -2047,6 +2047,54 @@ static void test_export_limits(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_gart_uncached_flag(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+
+	/* Invalid combinations involving MACNV_VK_BO_GART_UNCACHED are rejected. */
+	struct macnv_vk_bo_alloc_req bad = {.vm_id = vm, .size = 4096};
+	bad.flags = MACNV_VK_BO_VRAM | MACNV_VK_BO_GART_UNCACHED;
+	uint32_t id = cl_send(&a, MACNV_OP_VK_BO_ALLOC, 0, &bad, sizeof(bad));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_ALLOC, NULL, 0, NULL, NULL), EINVAL_);
+
+	bad.flags = MACNV_VK_BO_GART_UNCACHED;
+	id = cl_send(&a, MACNV_OP_VK_BO_ALLOC, 0, &bad, sizeof(bad));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_ALLOC, NULL, 0, NULL, NULL), EINVAL_);
+
+	bad.flags = MACNV_VK_BO_GART | (1u << 3);
+	id = cl_send(&a, MACNV_OP_VK_BO_ALLOC, 0, &bad, sizeof(bad));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_ALLOC, NULL, 0, NULL, NULL), EINVAL_);
+
+	bad.flags = MACNV_VK_BO_GART | MACNV_VK_BO_GART_UNCACHED;
+	bad.size = MACNV_SLAB_MAX_ALLOC_BYTES + 4096ull;
+	id = cl_send(&a, MACNV_OP_VK_BO_ALLOC, 0, &bad, sizeof(bad));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_ALLOC, NULL, 0, NULL, NULL), -MACNV_LX_ENOMEM);
+
+	/* Cached vs uncached GART BOs propagate bo->uncached to ops->map_gart. */
+	const uint32_t b_cached = bo_new(&a, vm, MACNV_VK_BO_GART, 4096);
+	const uint32_t b_uncached =
+		bo_new(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_UNCACHED, 4096);
+
+	struct macnv_vk_bind_op op_c = {
+		.op = MACNV_VK_BIND_MAP, .bo_id = b_cached, .va = VA(16), .range = 4096};
+	struct macnv_vk_bind_op op_u = {
+		.op = MACNV_VK_BIND_MAP, .bo_id = b_uncached, .va = VA(32), .range = 4096};
+
+	const int uncached_before = g_mvk.map_gart_uncached_count;
+	CHECK_EQ(vm_bind(&a, vm, &op_c, 1, NULL, 0, NULL, 0), 0);
+	CHECK(!g_mvk.last_gart_uncached);
+	CHECK_EQ(g_mvk.map_gart_uncached_count, uncached_before);
+
+	CHECK_EQ(vm_bind(&a, vm, &op_u, 1, NULL, 0, NULL, 0), 0);
+	CHECK(g_mvk.last_gart_uncached);
+	CHECK_EQ(g_mvk.map_gart_uncached_count, uncached_before + 1);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -2090,8 +2138,10 @@ int main(void)
 	test_vm_faulted_check_is_throttled();
 	test_bo_export_import();
 	test_export_limits();
+	test_gart_uncached_flag();
 
 	macnvd_vk_destroy(g_vk);
+
 	g_peer_alive = false;
 	(void)macnvd_cuda_reap_exited_peers(g_cuda);
 	macnvd_cuda_destroy(g_cuda);

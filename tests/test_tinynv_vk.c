@@ -298,6 +298,13 @@ static uint64_t pte_aperture(tinynv_mm_t *mm, const uint64_t w[2])
 	                             : NV_GET_E(w, NV_MMU_VER3_PTE, APERTURE);
 }
 
+static int pte_is_uncached(tinynv_mm_t *mm, const uint64_t w[2])
+{
+	if (mm->dev->mmu_ver == 2)
+		return NV_GET_E(w, NV_MMU_VER2_PTE, VOL) != 0;
+	return NV_GET_E(w, NV_MMU_VER3_PTE, PCF) == TINYNV_PCF_RW_UNCACHED;
+}
+
 /* A page at `va` backed by physical `pa`, at the given level. */
 static void expect_page(tinynv_mm_t *mm, uint64_t root, uint64_t va, uint64_t pa, int want_lv)
 {
@@ -1996,6 +2003,90 @@ static void test_submit_bar1_batching_and_gpget_cache(void)
 	mock_gpu_fini(&m);
 }
 
+/* L2-cached GART maps regular sysmem with VOL=0 on Ampere/Ada (0xc56f), keeps explicit uncached
+ * sysmem at VOL=1, emits L2_SYSMEM_INVALIDATE + SYNC_WAIT on pushes[0] + SET_REFERENCE on
+ * non-empty submits, and respects TINYNV_VK_GART_UNCACHED=1 and Blackwell (0xc96f) fallback. */
+static void test_gart_l2_cache_and_uncached(void)
+{
+	unsetenv("TINYNV_VK_GART_UNCACHED");
+
+	/* 1. Ampere/Ada (MMU v2, 0xc56f): cached sysmem vs explicit uncached sysmem + L2 sync. */
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	m.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+
+	const uint64_t page_a = 0x100000ull;
+	const uint64_t page_b = 0x101000ull;
+	const uint64_t va_cached = TINYNV_VK_VA_START + 0x100000ull;
+	const uint64_t va_uncached = TINYNV_VK_VA_START + 0x101000ull;
+	CHECK(tinynv_vk_vm_map_sysmem(vm, va_cached, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_map_sysmem_uncached(vm, va_uncached, 0x1000ull, &page_b, 1, 0) ==
+	      TINYNV_OK);
+	uint64_t w[2];
+	CHECK(lookup(&m.g->mm, vm->root_page_table, va_cached, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_aperture(&m.g->mm, w) == 2 && !pte_is_uncached(&m.g->mm, w));
+	CHECK(lookup(&m.g->mm, vm->root_page_table, va_uncached, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_aperture(&m.g->mm, w) == 2 && pte_is_uncached(&m.g->mm, w));
+
+	/* Submit with 2 pushes and 0 waits: preamble (5 dw), pushes[0] (forced SYNC_WAIT),
+	 * pushes[1] (no SYNC_WAIT), postamble (2 dw SET_REFERENCE + 8 dw fence release). */
+	const uint64_t p0 = ch->put;
+	tinynv_vk_push_t pushes[2] = {
+		{.va = 0x10000000ull, .size_bytes = 64u, .flags = 0u},
+		{.va = 0x10001000ull, .size_bytes = 32u, .flags = 0u},
+	};
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 2, NULL, 0) == TINYNV_OK);
+	CHECK(ch->put == p0 + 4u);
+
+	uint64_t e[4] = {0};
+	nv_rd_block(&m.g->dev.vram, ch->fifo_paddr + (p0 % ch->entries) * 8u, e, sizeof(e));
+	CHECK(e[0] == tinynv_ring_entry_flags(ch->scratch_va, 5u, 0));
+	CHECK(e[1] == tinynv_ring_entry_flags(pushes[0].va, pushes[0].size_bytes / 4u, 1));
+	CHECK(e[2] == tinynv_ring_entry_flags(pushes[1].va, pushes[1].size_bytes / 4u, 0));
+	CHECK(e[3] == tinynv_ring_entry_flags(ch->scratch_va + 5u * 4u, 10u, 0));
+
+	const uint32_t *scpu = (const uint32_t *)ch->scratch_dma.va;
+	CHECK(scpu[0] == (0x20000000u | (4u << 16) | (NVC56F_MEM_OP_A >> 2)));
+	CHECK(scpu[1] == 0u && scpu[2] == 0u && scpu[3] == 0u);
+	CHECK(scpu[4] ==
+	      (NVC56F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE << NVC56F_MEM_OP_D_OPERATION_LO));
+	CHECK(scpu[5] == (0x20000000u | (1u << 16) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(scpu[6] == 0u);
+
+	/* Empty submit (npushes == 0) skips L2 sync preamble/postamble (only 1 ring entry). */
+	const uint64_t p1 = ch->put;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, NULL, 0, NULL, 0) == TINYNV_OK);
+	CHECK(ch->put == p1 + 1u);
+
+	/* Opt-out env var forces uncached sysmem and skips L2 sync. */
+	CHECK(setenv("TINYNV_VK_GART_UNCACHED", "1", 1) == 0);
+	const uint64_t va_optout = TINYNV_VK_VA_START + 0x102000ull;
+	CHECK(tinynv_vk_vm_map_sysmem(vm, va_optout, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
+	CHECK(lookup(&m.g->mm, vm->root_page_table, va_optout, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_aperture(&m.g->mm, w) == 2 && pte_is_uncached(&m.g->mm, w));
+	const uint64_t p2 = ch->put;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 1, NULL, 0) == TINYNV_OK);
+	CHECK(ch->put == p2 + 2u); /* push + fence only, no preamble */
+	unsetenv("TINYNV_VK_GART_UNCACHED");
+
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+
+	/* 2. Blackwell (MMU v3, 0xc96f): stays uncached until verified on hardware. */
+	mock_gpu_t m3;
+	mock_gpu_init(&m3, 3, 1);
+	m3.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;
+	tinynv_vk_vm_t *vm3 = fake_vm(&m3);
+	CHECK(tinynv_vk_vm_map_sysmem(vm3, va_cached, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
+	CHECK(lookup(&m3.g->mm, vm3->root_page_table, va_cached, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_aperture(&m3.g->mm, w) == 2 && pte_is_uncached(&m3.g->mm, w));
+	CHECK(tinynv_vk_vm_destroy(vm3) == TINYNV_OK);
+	mock_gpu_fini(&m3);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -2038,6 +2129,8 @@ int main(void)
 	test_binds_record_matches_model();
 	test_vram_bo_ref_and_forget();
 	test_submit_bar1_batching_and_gpget_cache();
+	test_gart_l2_cache_and_uncached();
 	printf("test_tinynv_vk: PASS\n");
+
 	return 0;
 }

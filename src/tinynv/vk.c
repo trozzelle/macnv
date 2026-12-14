@@ -19,9 +19,22 @@
 #define VK_MTHDBUF_BYTES 0x5000ull
 #define VK_GR0_MASK                                                                                \
   (TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_2D | TINYNV_VK_ENGINE_M2MF)
-/* Scratch dwords per 64-bit semaphore acquire, and per release plus its non-stall interrupt. */
+/* Scratch dwords per 64-bit semaphore acquire, per release + interrupt, and per L2 sysmem sync. */
 #define VK_WAIT_DW 6u
 #define VK_SIGNAL_DW 8u
+#define VK_L2_INVAL_DW 5u
+#define VK_L2_FLUSH_DW 2u
+
+/* Client GART BOs are mapped L2-cached (VOL=0 on Ampere/Ada) when the channel class supports
+ * NVC56F L2_SYSMEM_INVALIDATE + SET_REFERENCE. Semaphore, fence, scratch DMA, and explicit
+ * uncached GART (e.g. PBDMA event heap) pages stay uncached. Set TINYNV_VK_GART_UNCACHED=1 to
+ * force uncached GART globally. */
+static int vk_gart_l2_cached(const tinynv_gpu_t *g) {
+  if (!g || g->dev.class_gpfifo != TINYNV_CLASS_GPFIFO_AMPERE) return 0;
+  const char *e = getenv("TINYNV_VK_GART_UNCACHED");
+  if (e && e[0] == '1' && e[1] == '\0') return 0;
+  return 1;
+}
 
 /* Record why, and answer with a status. */
 #define VK_ERR(code, ...) (tinynv_fail(__VA_ARGS__), (int)(code))
@@ -838,7 +851,8 @@ int tinynv_vk_vm_map_bo_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
 }
 
 int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
-                                     const uint64_t *iova_pages_4k, size_t npages, uint8_t pte_kind) {
+                                     const uint64_t *iova_pages_4k, size_t npages, uint8_t pte_kind,
+                                     int uncached) {
   if (!vm || !iova_pages_4k) return VK_ERR(TINYNV_ERR_INVALID, "invalid arguments to map sysmem");
   int rc;
   if ((rc = vk_validate_client_va(va, size)) || (rc = vk_validate_kind(vm, pte_kind))) return rc;
@@ -855,8 +869,10 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   for (size_t i = 0; i < npages; i++)
     ranges[i] = (tinynv_paddr_range_t){.paddr = iova_pages_4k[i], .size = VK_PAGE};
 
+  const uint32_t pte_flags =
+      TINYNV_PTE_SYSMEM | ((!uncached && vk_gart_l2_cached(vm->gpu)) ? 0u : TINYNV_PTE_UNCACHED);
   rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, ranges, (int)npages,
-                                            TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED, pte_kind, 1, &vm->pt_budget));
+                                            pte_flags, pte_kind, 1, &vm->pt_budget));
   free(ranges);
   if (rc) return vk_change_failed(vm, va, size, rc, NULL);
   vk_binds_remove(vm, va, size);
@@ -1271,21 +1287,26 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
                     (unsigned long long)va, sz);
   }
 
+  const int l2_sync = vk_gart_l2_cached(ch->vm->gpu) && npushes > 0;
+  const int has_preamble = (nwaits > 0) || l2_sync;
+
   if (npushes >= ch->entries)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit push count %u exceeds ring capacity %u", npushes,
                   ch->entries);
-  uint32_t need_entries = (nwaits > 0 ? 1u : 0u) + npushes + 1u;
+  uint32_t need_entries = (has_preamble ? 1u : 0u) + npushes + 1u;
   if (need_entries >= ch->entries)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit needs %u GPFIFO entries (ring holds %u)", need_entries,
                   ch->entries);
 
   /* Wait + signal scratch dwords are reserved together so a single submit never wraps mid-way. */
   const uint32_t cap_dw = TINYNV_VK_SCRATCH_BYTES / 4u;
-  if (nwaits > cap_dw / VK_WAIT_DW || nsignals >= cap_dw / VK_SIGNAL_DW)
+  const uint32_t pre_extra = l2_sync ? VK_L2_INVAL_DW : 0u;
+  const uint32_t post_extra = l2_sync ? VK_L2_FLUSH_DW : 0u;
+  if (nwaits > (cap_dw - pre_extra) / VK_WAIT_DW || nsignals >= (cap_dw - post_extra) / VK_SIGNAL_DW)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
                   nwaits, nsignals);
-  uint32_t wait_dw = nwaits * VK_WAIT_DW;
-  uint32_t sig_dw = (nsignals + 1u) * VK_SIGNAL_DW;
+  uint32_t wait_dw = nwaits * VK_WAIT_DW + pre_extra;
+  uint32_t sig_dw = post_extra + (nsignals + 1u) * VK_SIGNAL_DW;
   if (wait_dw > cap_dw - sig_dw)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
                   nwaits, nsignals);
@@ -1323,25 +1344,28 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
   uint64_t entries_buf[TINYNV_VK_RING_ENTRIES];
   uint32_t nent = 0;
 
-  /* 1. Wait batch: 64-bit acquires with a strict unsigned >=, the comparison the CPU side makes too. */
-  if (nwaits > 0) {
+  /* 1. Preamble batch: strict 64-bit acquires followed by L2 clean-sysmem invalidate (when cached GART is active). */
+  if (has_preamble) {
     tinynv_cmdbuf_t cb = {.words = scratch_cpu, .n = 0, .cap = wait_dw};
     for (uint32_t i = 0; i < nwaits; i++)
       if (tinynv_cmd_wait_strict(&cb, tinynv_vk_vm_sem_va(ch->vm, waits[i].sem_slot), waits[i].value))
         return TINYNV_ERR_DRIVER;
+    if (l2_sync && tinynv_cmd_l2_sysmem_invalidate(&cb)) return TINYNV_ERR_DRIVER;
     entries_buf[nent++] = tinynv_ring_entry_flags(scratch_va, cb.n, 0);
   }
 
-  /* 2. Client pushbuffers directly as GPFIFO entries. */
+  /* 2. Client pushbuffers directly as GPFIFO entries. Force SYNC_WAIT on pushes[0] when l2_sync is active so
+   * PBDMA does not prefetch cached pushbuffer bytes before L2_SYSMEM_INVALIDATE retires. */
   for (uint32_t i = 0; i < npushes; i++) {
-    int no_prefetch = (pushes[i].flags & TINYNV_VK_PUSH_NO_PREFETCH) != 0;
+    int no_prefetch = ((pushes[i].flags & TINYNV_VK_PUSH_NO_PREFETCH) != 0) || (l2_sync && i == 0);
     entries_buf[nent++] = tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u, no_prefetch);
   }
 
-  /* 3. Signal + internal channel-fence release batch. */
+  /* 3. Postamble batch: flush dirty L2 writes to host RAM (when cached GART is active), then release signals/fence. */
   uint32_t *scpu = scratch_cpu + wait_dw;
   uint64_t sva = scratch_va + (uint64_t)wait_dw * 4ull;
   tinynv_cmdbuf_t scb = {.words = scpu, .n = 0, .cap = sig_dw};
+  if (l2_sync && tinynv_cmd_l2_flush_sysmem(&scb)) return TINYNV_ERR_DRIVER;
   for (uint32_t i = 0; i < nsignals; i++)
     if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, signals[i].sem_slot), signals[i].value))
       return TINYNV_ERR_DRIVER;

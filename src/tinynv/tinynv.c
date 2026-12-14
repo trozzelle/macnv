@@ -1733,10 +1733,21 @@ tinynv_status_t tinynv_vk_vm_map_sysmem(tinynv_vk_vm_handle_t vm, uint64_t va, u
                                        uint8_t pte_kind) {
   if (!vm || !iova_pages_4k) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);
-  int rc = tinynv_vk_vm_map_sysmem_internal(vm, va, size, iova_pages_4k, npages, pte_kind);
+  int rc = tinynv_vk_vm_map_sysmem_internal(vm, va, size, iova_pages_4k, npages, pte_kind, 0);
   pthread_mutex_unlock(&g_lock);
   return (tinynv_status_t)rc;
 }
+
+tinynv_status_t tinynv_vk_vm_map_sysmem_uncached(tinynv_vk_vm_handle_t vm, uint64_t va,
+                                                uint64_t size, const uint64_t *iova_pages_4k,
+                                                size_t npages, uint8_t pte_kind) {
+  if (!vm || !iova_pages_4k) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_vk_vm_map_sysmem_internal(vm, va, size, iova_pages_4k, npages, pte_kind, 1);
+  pthread_mutex_unlock(&g_lock);
+  return (tinynv_status_t)rc;
+}
+
 
 tinynv_status_t tinynv_vk_vm_map_sparse(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size) {
   if (!vm) return TINYNV_ERR_INVALID;

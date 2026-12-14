@@ -237,7 +237,8 @@ int tinynv_vk_vm_map_bo_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
                                  uint64_t bo_offset, uint8_t pte_kind);
 int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size,
                                      const uint64_t *iova_pages_4k, size_t npages,
-                                     uint8_t pte_kind);
+                                     uint8_t pte_kind, int uncached);
+
 int tinynv_vk_vm_map_sparse_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size);
 int tinynv_vk_vm_unmap_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size);
 

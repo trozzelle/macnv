@@ -1,5 +1,525 @@
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index d9509d5..fd6f076 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -22,6 +22,7 @@
+ 
+ #include "clb097.h"
+ #include "clb197.h"
++#include "clc097.h"
+ #include "clcb97.h"
+ #include "nv_push_cl906f.h"
+ #include "nv_push_cla16f.h"
+@@ -550,13 +551,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+    return barriers;
+ }
+ 
++static bool
++nvk_dep_has_host_write(const VkDependencyInfo *dep)
++{
++   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
++      const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
++      if ((bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
++          (bar->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT))
++         return true;
++   }
++
++   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
++      const VkBufferMemoryBarrier2 *bar = &dep->pBufferMemoryBarriers[i];
++      if ((bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
++          (bar->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT))
++         return true;
++   }
++
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
++      if ((bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
++          (bar->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT))
++         return true;
++   }
++
++   return false;
++}
++
++static void
++nvk_cmd_emit_host_wfi_invalidate_sysmem(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 12);
++   uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
++
++   if (pdev->info.cls_eng3d >= HOPPER_A) {
++      __push_immd(p, last_subchannel, NVC86F_WFI, 0);
++      __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
++      P_NVC86F_MEM_OP_A(p, {});
++      P_NVC86F_MEM_OP_B(p, 0);
++      P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
++      P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
++   } else {
++      __push_immd(p, last_subchannel, NV906F_SET_REFERENCE, 0);
++   }
++
++   /* Pascal+ requires MEM_OP_A..C before MEM_OP_D; Maxwell B only has C/D. */
++   if (pdev->info.cls_eng3d >= PASCAL_A) {
++      __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
++      P_NVC86F_MEM_OP_A(p, {});
++      P_NVC86F_MEM_OP_B(p, 0);
++      P_NVC86F_MEM_OP_C(p, {});
++      P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
++   } else if (pdev->info.cls_eng3d >= MAXWELL_B) {
++      __push_mthd(p, last_subchannel, NVC86F_MEM_OP_D);
++      P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
++   } else {
++      __push_mthd(p, last_subchannel, NV906F_MEM_OP_B);
++      P_NV906F_MEM_OP_B(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
++   }
++}
++
+ void
+ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+                        const VkDependencyInfo *dep,
+                        bool wait)
+ {
+-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+    enum nvkmd_engines engines =
+       nvk_queue_engines_from_queue_flags(queue_flags);
+@@ -663,30 +724,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+       }
+    }
+ 
+-   if (barriers & NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM) {
+-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+-      uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
+-
+-      if (pdev->info.cls_eng3d >= HOPPER_A) {
+-         __push_immd(p, last_subchannel, NVC86F_WFI, 0);
+-         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
+-         P_NVC86F_MEM_OP_A(p, {});
+-         P_NVC86F_MEM_OP_B(p, 0);
+-         P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
+-         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
+-      } else {
+-         __push_immd(p, last_subchannel, NV906F_SET_REFERENCE, 0);
+-      }
+-
+-      /* MEM_OP_D path is really usable starting with Maxwell B */
+-      if (pdev->info.cls_eng3d >= MAXWELL_B) {
+-         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_D);
+-         P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
+-      } else {
+-         __push_mthd(p, last_subchannel, NV906F_MEM_OP_B);
+-         P_NV906F_MEM_OP_B(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
+-      }
+-   }
++   if (barriers & NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM)
++      nvk_cmd_emit_host_wfi_invalidate_sysmem(cmd);
+ }
+ 
+ void
+@@ -702,6 +741,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+    for (uint32_t d = 0; d < dep_count; d++) {
+       const VkDependencyInfo *dep = &deps[d];
+ 
++      /* With L2-cached non-snooped GART (bar_size_B == 0), any host-to-GPU
++       * barrier or vkCmdWaitEvents must invalidate clean sysmem lines in GPU
++       * L2 after the wait/acquire before subsequent GPU reads.
++       */
++      if (pdev->info.bar_size_B == 0 && nvk_dep_has_host_write(dep))
++         barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
++
+       for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+          const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
+          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
+@@ -744,6 +790,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+    if (!barriers)
+       return;
+ 
++   if (barriers & NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM) {
++      nvk_cmd_emit_host_wfi_invalidate_sysmem(cmd);
++      barriers &= ~NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
++      if (!barriers)
++         return;
++   }
++
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 24);
+ 
+    if (barriers & NVK_BARRIER_INVALIDATE_TEX_DATA) {
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index e9d95d7..d2dfc9a 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -77,16 +77,37 @@ nvk_descriptor_writer_finish(struct nvk_descriptor_writer *w)
+ {
+    if (w->set != NULL && w->set->pool->mem != NULL &&
+        w->dirty_start < w->dirty_end) {
+-
+-      /* Our flush needs to be aligned */
+-      uint32_t align_B = w->pdev->info.nc_atom_size_B;
+-      w->dirty_start = ROUND_DOWN_TO(w->dirty_start, align_B);
+-      w->dirty_end = align(w->dirty_end, align_B);
+-
+-      nvkmd_mem_sync_map_to_gpu(w->set->pool->mem,
+-                                w->set->mem_offset_B + w->dirty_start,
+-                                w->dirty_end - w->dirty_start);
++      if (w->set->pool->mem->map == NULL) {
++         /* Align only to the 4-byte requirement of nvk_upload_queue_upload so
++          * sparse updates do not overwrite neighboring descriptors.
++          */
++         w->dirty_start = ROUND_DOWN_TO(w->dirty_start, 4);
++         w->dirty_end = align(w->dirty_end, 4);
++         assert(w->dirty_end <= w->set_size_B);
++
++         struct nvk_device *dev =
++            container_of(w->set->pool->base.device, struct nvk_device, vk);
++         VkResult result = nvk_upload_queue_upload(
++            dev, &dev->upload,
++            w->set->pool->mem->va->addr + w->set->mem_offset_B + w->dirty_start,
++            (const char *)w->set_map + w->dirty_start,
++            w->dirty_end - w->dirty_start);
++         if (result != VK_SUCCESS)
++            vk_device_set_lost(&dev->vk, "Failed to upload descriptor set");
++      } else {
++         /* Our flush needs to be aligned */
++         uint32_t align_B = w->pdev->info.nc_atom_size_B;
++         w->dirty_start = ROUND_DOWN_TO(w->dirty_start, align_B);
++         w->dirty_end = align(w->dirty_end, align_B);
++
++         nvkmd_mem_sync_map_to_gpu(w->set->pool->mem,
++                                   w->set->mem_offset_B + w->dirty_start,
++                                   w->dirty_end - w->dirty_start);
++      }
+    }
++
++   w->dirty_start = UINT32_MAX;
++   w->dirty_end = 0;
+ }
+ 
+ static void
+@@ -108,6 +129,19 @@ nvk_descriptor_writer_next_set(struct nvk_descriptor_writer *w,
+    nvk_descriptor_writer_init_set(pdev, w, set);
+ }
+ 
++static inline const void *
++desc_ubo_read_data(const struct nvk_descriptor_set *src, uint32_t binding,
++                   uint32_t elem, uint32_t elem_size_B)
++{
++   const struct nvk_descriptor_set_binding_layout *binding_layout =
++      &src->layout->binding[binding];
++
++   uint32_t offset = binding_layout->offset + elem * binding_layout->stride;
++   assert(offset + elem_size_B <= src->size_B);
++
++   return (const char *)src->map + offset;
++}
++
+ static inline void *
+ desc_ubo_data(struct nvk_descriptor_writer *w, uint32_t binding,
+               uint32_t elem, uint32_t elem_size_B)
+@@ -118,8 +152,16 @@ desc_ubo_data(struct nvk_descriptor_writer *w, uint32_t binding,
+    uint32_t offset = binding_layout->offset + elem * binding_layout->stride;
+    assert(offset + elem_size_B <= w->set_size_B);
+ 
+-   w->dirty_start = MIN2(w->dirty_start, offset);
+-   w->dirty_end = MAX2(w->dirty_end, offset + elem_size_B);
++   if (elem_size_B > 0) {
++      if (w->set != NULL && w->set->pool->mem != NULL &&
++          w->set->pool->mem->map == NULL &&
++          w->dirty_start < w->dirty_end &&
++          (offset > w->dirty_end || offset + elem_size_B < w->dirty_start))
++         nvk_descriptor_writer_finish(w);
++
++      w->dirty_start = MIN2(w->dirty_start, offset);
++      w->dirty_end = MAX2(w->dirty_end, offset + elem_size_B);
++   }
+ 
+    return (char *)w->set_map + offset;
+ }
+@@ -503,8 +545,6 @@ nvk_UpdateDescriptorSets(VkDevice device,
+       default:
+          break;
+       }
+-
+-      nvk_descriptor_writer_finish(&w);
+    }
+ 
+    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
+@@ -514,10 +554,6 @@ nvk_UpdateDescriptorSets(VkDevice device,
+ 
+       nvk_descriptor_writer_next_set(&w, dst);
+ 
+-      /* This one is actually a reader */
+-      struct nvk_descriptor_writer r;
+-      nvk_descriptor_writer_init_set(pdev, &r, src);
+-
+       const struct nvk_descriptor_set_binding_layout *src_binding_layout =
+          &src->layout->binding[copy->srcBinding];
+       const struct nvk_descriptor_set_binding_layout *dst_binding_layout =
+@@ -527,9 +563,9 @@ nvk_UpdateDescriptorSets(VkDevice device,
+          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
+             const uint32_t copy_size = MIN2(dst_binding_layout->stride,
+                                             src_binding_layout->stride);
+-            const void *src_map = desc_ubo_data(&r, copy->srcBinding,
+-                                                copy->srcArrayElement + j,
+-                                                copy_size);
++            const void *src_map = desc_ubo_read_data(src, copy->srcBinding,
++                                                     copy->srcArrayElement + j,
++                                                     copy_size);
+             write_desc(&w, copy->dstBinding,
+                        copy->dstArrayElement + j,
+                        src_map, copy_size);
+@@ -648,8 +684,11 @@ nvk_destroy_descriptor_pool(struct nvk_device *dev,
+ 
+    util_vma_heap_finish(&pool->heap);
+ 
+-   if (pool->mem != NULL)
++   if (pool->mem != NULL) {
++      if (pool->mem->map == NULL)
++         nvk_upload_queue_sync(dev, &dev->upload);
+       nvkmd_mem_unref(pool->mem);
++   }
+ 
+    if (pool->host_mem != NULL)
+       vk_free2(&dev->vk.alloc, pAllocator, pool->host_mem);
+@@ -729,6 +768,27 @@ nvk_CreateDescriptorPool(VkDevice _device,
+ 
+    if (mem_size > 0) {
+       if (pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT) {
++         pool->host_mem = vk_zalloc2(&dev->vk.alloc, pAllocator, mem_size,
++                                     16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++         if (pool->host_mem == NULL) {
++            nvk_destroy_descriptor_pool(dev, pAllocator, pool);
++            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++         }
++      } else if (pdev->info.bar_size_B == 0) {
++         result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
++                                      mem_size, 0, NVKMD_MEM_LOCAL,
++                                      &pool->mem);
++         if (result != VK_SUCCESS) {
++            nvk_destroy_descriptor_pool(dev, pAllocator, pool);
++            return result;
++         }
++
++         /* The BO may be larger thanks to GPU page alignment.  We may as well
++          * make that extra space available to the client.
++          */
++         assert(pool->mem->size_B >= mem_size);
++         mem_size = pool->mem->size_B;
++
+          pool->host_mem = vk_zalloc2(&dev->vk.alloc, pAllocator, mem_size,
+                                      16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+          if (pool->host_mem == NULL) {
+diff --git a/src/nouveau/vulkan/nvk_descriptor_table.c b/src/nouveau/vulkan/nvk_descriptor_table.c
+index 4bb5e1d..90e426e 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_table.c
++++ b/src/nouveau/vulkan/nvk_descriptor_table.c
+@@ -68,8 +68,12 @@ nvk_descriptor_table_init(struct nvk_device *dev,
+    assert(util_is_power_of_two_nonzero(min_descriptor_count));
+    assert(util_is_power_of_two_nonzero(max_descriptor_count));
+ 
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   enum nvkmd_mem_map_flags map_flags =
++      pdev->info.bar_size_B > 0 ? NVKMD_MEM_MAP_WR : 0;
++
+    result = nvk_mem_arena_init(dev, &table->arena, NVKMD_MEM_LOCAL,
+-                               NVKMD_MEM_MAP_WR, true /* contiguous */,
++                               map_flags, true /* contiguous */,
+                                max_descriptor_count * descriptor_size);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -93,6 +97,8 @@ void
+ nvk_descriptor_table_finish(struct nvk_device *dev,
+                             struct nvk_descriptor_table *table)
+ {
++   if (!nvk_mem_arena_is_mapped(&table->arena))
++      nvk_upload_queue_sync(dev, &dev->upload);
+    nvk_mem_arena_finish(dev, &table->arena);
+    vk_free(&dev->vk.alloc, table->in_use);
+    vk_free(&dev->vk.alloc, table->free_table);
+@@ -110,26 +116,50 @@ nvk_descriptor_table_map_locked(struct nvk_descriptor_table *table,
+                                               table->desc_size);
+ }
+ 
+-static void
+-nvk_descriptor_table_write_locked(struct nvk_descriptor_table *table,
++static VkResult
++nvk_descriptor_table_write_locked(struct nvk_device *dev,
++                                  struct nvk_descriptor_table *table,
+                                   uint32_t index,
+                                   const void *desc_data, size_t desc_size)
+ {
+-   void *map = nvk_descriptor_table_map_locked(table, index);
+-
++   assert(index < table->alloc);
++   assert(BITSET_TEST(table->in_use, index));
+    assert(desc_size == table->desc_size);
+-   memcpy(map, desc_data, table->desc_size);
+-   nvk_mem_arena_set_map_dirty(&table->arena);
++
++   if (nvk_mem_arena_is_mapped(&table->arena)) {
++      void *map = nvk_descriptor_table_map_locked(table, index);
++      memcpy(map, desc_data, table->desc_size);
++      nvk_mem_arena_set_map_dirty(&table->arena);
++      return VK_SUCCESS;
++   }
++
++   uint64_t addr = nvk_descriptor_table_base_address(table) +
++                   (uint64_t)index * table->desc_size;
++   return nvk_upload_queue_upload(dev, &dev->upload, addr,
++                                  desc_data, desc_size);
+ }
+ 
+ static void
+-nvk_descriptor_table_clear_locked(struct nvk_descriptor_table *table,
++nvk_descriptor_table_clear_locked(struct nvk_device *dev,
++                                  struct nvk_descriptor_table *table,
+                                   uint32_t index)
+ {
+-   void *map = nvk_descriptor_table_map_locked(table, index);
++   assert(index < table->alloc);
++   assert(BITSET_TEST(table->in_use, index));
++
++   if (nvk_mem_arena_is_mapped(&table->arena)) {
++      void *map = nvk_descriptor_table_map_locked(table, index);
++      memset(map, 0, table->desc_size);
++      nvk_mem_arena_set_map_dirty(&table->arena);
++      return;
++   }
+ 
+-   memset(map, 0, table->desc_size);
+-   nvk_mem_arena_set_map_dirty(&table->arena);
++   uint64_t addr = nvk_descriptor_table_base_address(table) +
++                   (uint64_t)index * table->desc_size;
++   VkResult result = nvk_upload_queue_fill(dev, &dev->upload, addr, 0,
++                                           table->desc_size);
++   if (result != VK_SUCCESS)
++      vk_device_set_lost(&dev->vk, "Failed to clear descriptor table entry");
+ }
+ 
+ static VkResult
+@@ -190,6 +220,34 @@ nvk_descriptor_table_take_locked(struct nvk_device *dev,
+    }
+ }
+ 
++static int
++compar_u32(const void *_a, const void *_b)
++{
++   const uint32_t *a = _a, *b = _b;
++   return *a - *b;
++}
++
++static void
++nvk_descriptor_table_compact_free_table(struct nvk_descriptor_table *table)
++{
++   if (table->free_count <= 1)
++      return;
++
++   qsort(table->free_table, table->free_count,
++         sizeof(*table->free_table), compar_u32);
++
++   uint32_t j = 1;
++   for (uint32_t i = 1; i < table->free_count; i++) {
++      if (table->free_table[i] == table->free_table[j - 1])
++         continue;
++
++      assert(table->free_table[i] > table->free_table[j - 1]);
++      table->free_table[j++] = table->free_table[i];
++   }
++
++   table->free_count = j;
++}
++
+ static VkResult
+ nvk_descriptor_table_add_locked(struct nvk_device *dev,
+                                 struct nvk_descriptor_table *table,
+@@ -200,12 +258,20 @@ nvk_descriptor_table_add_locked(struct nvk_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   nvk_descriptor_table_write_locked(table, *index_out, desc_data, desc_size);
++   result = nvk_descriptor_table_write_locked(dev, table, *index_out,
++                                              desc_data, desc_size);
++   if (result != VK_SUCCESS) {
++      if (table->free_count >= table->alloc)
++         nvk_descriptor_table_compact_free_table(table);
++      assert(table->free_count < table->alloc);
++      BITSET_CLEAR(table->in_use, *index_out);
++      table->free_table[table->free_count++] = *index_out;
++      return result;
++   }
+ 
+    return VK_SUCCESS;
+ }
+ 
+-
+ VkResult
+ nvk_descriptor_table_add(struct nvk_device *dev,
+                          struct nvk_descriptor_table *table,
+@@ -230,9 +296,14 @@ nvk_descriptor_table_insert_locked(struct nvk_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   nvk_descriptor_table_write_locked(table, index, desc_data, desc_size);
++   result = nvk_descriptor_table_write_locked(dev, table, index,
++                                              desc_data, desc_size);
++   if (result != VK_SUCCESS) {
++      BITSET_CLEAR(table->in_use, index);
++      return result;
++   }
+ 
+-   return result;
++   return VK_SUCCESS;
+ }
+ 
+ VkResult
+@@ -249,34 +320,6 @@ nvk_descriptor_table_insert(struct nvk_device *dev,
+    return result;
+ }
+ 
+-static int
+-compar_u32(const void *_a, const void *_b)
+-{
+-   const uint32_t *a = _a, *b = _b;
+-   return *a - *b;
+-}
+-
+-static void
+-nvk_descriptor_table_compact_free_table(struct nvk_descriptor_table *table)
+-{
+-   if (table->free_count <= 1)
+-      return;
+-
+-   qsort(table->free_table, table->free_count,
+-         sizeof(*table->free_table), compar_u32);
+-
+-   uint32_t j = 1;
+-   for (uint32_t i = 1; i < table->free_count; i++) {
+-      if (table->free_table[i] == table->free_table[j - 1])
+-         continue;
+-
+-      assert(table->free_table[i] > table->free_table[j - 1]);
+-      table->free_table[j++] = table->free_table[i];
+-   }
+-
+-   table->free_count = j;
+-}
+-
+ static void
+ nvk_descriptor_table_remove_locked(struct nvk_device *dev,
+                                    struct nvk_descriptor_table *table,
+@@ -284,7 +327,7 @@ nvk_descriptor_table_remove_locked(struct nvk_device *dev,
+ {
+    assert(BITSET_TEST(table->in_use, index));
+ 
+-   nvk_descriptor_table_clear_locked(table, index);
++   nvk_descriptor_table_clear_locked(dev, table, index);
+ 
+    /* There may be duplicate entries in the free table.  For most operations,
+     * this is fine as we always consult nvk_descriptor_table::in_use when
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 257ced8..3fcfd72 100644
+index 257ced8..3bb565a 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
 @@ -12,6 +12,9 @@
@@ -24,6 +544,25 @@ index 257ced8..3fcfd72 100644
     if (NAK_CAN_PRINTF)
        status = vk_check_printf_status(&dev->vk, &dev->printf);
  
+@@ -295,7 +303,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+       result = nvk_descriptor_table_add(dev, &dev->images,
+                                         &null_desc, sizeof(null_desc),
+                                         &null_image_index);
+-      assert(result == VK_SUCCESS);
++      if (result != VK_SUCCESS)
++         goto fail_images;
+       assert(null_image_index == 0);
+ 
+       result = nvk_descriptor_table_init(dev, &dev->samplers,
+@@ -345,7 +354,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_edb_bview_cache;
+ 
+       result = nvk_heap_init(dev, &dev->event_heap,
+-                             NVKMD_MEM_LOCAL | NVKMD_MEM_COHERENT,
++                             NVKMD_MEM_LOCAL | NVKMD_MEM_COHERENT | NVKMD_MEM_UNCACHED,
+                              NVKMD_MEM_MAP_WR,
+                              0 /* overalloc */, false /* contiguous */);
+       if (result != VK_SUCCESS)
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
 index fdd4090..896119a 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
@@ -48,6 +587,55 @@ index fdd4090..896119a 100644
     nvkmd_mem_unref(mem->mem);
  
     vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+diff --git a/src/nouveau/vulkan/nvk_event.c b/src/nouveau/vulkan/nvk_event.c
+index 2a671c4..3ab4066 100644
+--- a/src/nouveau/vulkan/nvk_event.c
++++ b/src/nouveau/vulkan/nvk_event.c
+@@ -71,7 +71,7 @@ nvk_GetEventStatus(VkDevice device,
+ {
+    VK_FROM_HANDLE(nvk_event, event, _event);
+ 
+-   return *event->status;
++   return __atomic_load_n(event->status, __ATOMIC_ACQUIRE);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -80,7 +80,7 @@ nvk_SetEvent(VkDevice device,
+ {
+    VK_FROM_HANDLE(nvk_event, event, _event);
+ 
+-   *event->status = VK_EVENT_SET;
++   __atomic_store_n(event->status, VK_EVENT_SET, __ATOMIC_RELEASE);
+ 
+    return VK_SUCCESS;
+ }
+@@ -91,7 +91,7 @@ nvk_ResetEvent(VkDevice device,
+ {
+    VK_FROM_HANDLE(nvk_event, event, _event);
+ 
+-   *event->status = VK_EVENT_RESET;
++   __atomic_store_n(event->status, VK_EVENT_RESET, __ATOMIC_RELEASE);
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/src/nouveau/vulkan/nvk_query_pool.c b/src/nouveau/vulkan/nvk_query_pool.c
+index af6f89f..2b62cc0 100644
+--- a/src/nouveau/vulkan/nvk_query_pool.c
++++ b/src/nouveau/vulkan/nvk_query_pool.c
+@@ -166,9 +166,12 @@ nvk_CreateQueryPool(VkDevice device,
+    }
+ 
+    if (mem_size > 0) {
++      enum nvkmd_mem_flags mem_flags = NVKMD_MEM_GART;
++      if (pdev->info.bar_size_B == 0)
++         mem_flags |= NVKMD_MEM_COHERENT | NVKMD_MEM_UNCACHED;
+       result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                           mem_size, 0 /* align_B */,
+-                                          NVKMD_MEM_GART,
++                                          mem_flags,
+                                           NVKMD_MEM_MAP_RDWR,
+                                           &pool->mem);
+       if (result != VK_SUCCESS) {
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
 index 4061705..4f5fcc5 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
@@ -91,10 +679,10 @@ index 4061705..4f5fcc5 100644
                   struct vk_queue_submit *submit)
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
-index 0000000..a8821e0
+index 0000000..db4e83c
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,121 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -153,8 +741,9 @@ index 0000000..a8821e0
 +
 +   simple_mtx_t heap_mutex, pool_mutex;
 +   struct util_vma_heap heap, replay_heap;
-+   struct list_head chunks;
++   struct list_head chunks, uncached_chunks;
 +};
++
 +NVKMD_DECL_SUBCLASS(dev, macnv);
 +
 +struct nvkmd_macnv_mem {
@@ -678,10 +1267,10 @@ index 0000000..70e940a
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
-index 0000000..7c8a0e3
+index 0000000..26e2f91
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,401 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -1033,6 +1622,8 @@ index 0000000..7c8a0e3
 +   dev->base.va_end = r.va_end;
 +   list_inithead(&dev->base.mems);
 +   list_inithead(&dev->chunks);
++   list_inithead(&dev->uncached_chunks);
++
 +   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
 +   simple_mtx_init(&dev->heap_mutex, mtx_plain);
 +   simple_mtx_init(&dev->pool_mutex, mtx_plain);
@@ -1083,16 +1674,17 @@ index 0000000..7c8a0e3
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..4c01e14
+index 0000000..513bde1
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,303 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
 +#include <sys/stat.h>
 +
 +#define CHUNK_SIZE (16ull << 20)
++#define UNCACHED_CHUNK_SIZE (1ull << 20)
 +/* util_vma_heap reserves address zero to indicate allocation failure. */
 +#define CHUNK_BASE (1ull << 32)
 +
@@ -1103,6 +1695,7 @@ index 0000000..4c01e14
 +   void *map;
 +   uint32_t bo_id, users;
 +   uint64_t size;
++   bool uncached;
 +};
 +
 +static void
@@ -1122,6 +1715,8 @@ index 0000000..4c01e14
 +{
 +   list_for_each_entry_safe(struct macnv_chunk, c, &dev->chunks, link)
 +      destroy_chunk(dev, c);
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->uncached_chunks, link)
++      destroy_chunk(dev, c);
 +}
 +
 +static bool
@@ -1139,9 +1734,11 @@ index 0000000..4c01e14
 +
 +static VkResult
 +alloc_gart_locked(struct nvkmd_macnv_dev *dev, struct vk_object_base *log,
-+                  struct nvkmd_macnv_mem *mem, uint64_t align)
++                  struct nvkmd_macnv_mem *mem, uint64_t align, bool uncached)
 +{
-+   list_for_each_entry(struct macnv_chunk, c, &dev->chunks, link) {
++   struct list_head *list = uncached ? &dev->uncached_chunks : &dev->chunks;
++   const uint64_t def_size = uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE;
++   list_for_each_entry(struct macnv_chunk, c, list, link) {
 +      if (c->va->addr % align != 0)
 +         continue;
 +      if (suballoc(c, mem, align))
@@ -1151,8 +1748,9 @@ index 0000000..4c01e14
 +   if (!c)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   struct macnv_vk_bo_alloc_req req = {
-+      .vm_id = dev->vm_id, .flags = MACNV_VK_BO_GART,
-+      .size = MAX2(CHUNK_SIZE, mem->base.size_B), .align = align,
++      .vm_id = dev->vm_id,
++      .flags = MACNV_VK_BO_GART | (uncached ? MACNV_VK_BO_GART_UNCACHED : 0u),
++      .size = MAX2(def_size, mem->base.size_B), .align = align,
 +   };
 +   struct macnv_vk_bo_alloc_resp r;
 +   VkResult result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
@@ -1170,11 +1768,12 @@ index 0000000..4c01e14
 +   c->map = dev->conn->slabs[r.slab_id].map + r.slab_offset;
 +   c->bo_id = r.bo_id;
 +   c->size = req.size;
++   c->uncached = uncached;
 +
 +   /* Map the entire chunk once into a single linear GPU VA range so suballocations
 +    * share it without per-slice VK_VM_BIND RPCs or page-table updates.
 +    */
-+   const uint64_t va_align = c->size == CHUNK_SIZE ? CHUNK_SIZE : align;
++   const uint64_t va_align = c->size == def_size ? def_size : align;
 +   result = nvkmd_dev_alloc_va(&dev->base, log, NVKMD_VA_GART, 0,
 +                               c->size, va_align, 0, &c->va);
 +   if (result == VK_SUCCESS)
@@ -1188,7 +1787,7 @@ index 0000000..4c01e14
 +   }
 +
 +   util_vma_heap_init(&c->heap, CHUNK_BASE, c->size);
-+   list_add(&c->link, &dev->chunks);
++   list_add(&c->link, list);
 +   if (!suballoc(c, mem, align)) {
 +      destroy_chunk(dev, c);
 +      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1206,8 +1805,10 @@ index 0000000..4c01e14
 +   if (mem->chunk) {
 +      simple_mtx_lock(&dev->pool_mutex);
 +      struct macnv_chunk *c = mem->chunk;
++      struct list_head *list = c->uncached ? &dev->uncached_chunks : &dev->chunks;
++      const uint64_t def_size = c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE;
 +      util_vma_heap_free(&c->heap, CHUNK_BASE + mem->offset, base->size_B);
-+      if (--c->users == 0 && (c->size > CHUNK_SIZE || !list_is_singular(&dev->chunks)))
++      if (--c->users == 0 && (c->size > def_size || !list_is_singular(list)))
 +         destroy_chunk(dev, c);
 +      simple_mtx_unlock(&dev->pool_mutex);
 +   } else if (mem->bo_id) {
@@ -1229,15 +1830,17 @@ index 0000000..4c01e14
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   align = MAX2(align, base->pdev->bind_align_B);
 +   size = align64(size, align);
-+   bool gart = flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP);
++   const bool uncached = (flags & NVKMD_MEM_UNCACHED) != 0;
++   const bool gart = (flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_UNCACHED)) != 0;
 +   nvkmd_mem_init(base, &mem->base, &nvkmd_macnv_mem_ops, flags, size,
 +                  base->pdev->bind_align_B);
 +   VkResult result;
 +   if (gart) {
 +      simple_mtx_lock(&dev->pool_mutex);
-+      result = alloc_gart_locked(dev, log, mem, align);
++      result = alloc_gart_locked(dev, log, mem, align, uncached);
 +      simple_mtx_unlock(&dev->pool_mutex);
 +   } else {
++
 +      struct macnv_vk_bo_alloc_req req = {
 +         .vm_id = dev->vm_id, .flags = MACNV_VK_BO_VRAM, .size = size, .align = align,
 +      };
@@ -2293,3 +2896,17 @@ index c6ffb94..619e28f 100644
     if (mem->flags & NVKMD_MEM_COHERENT)
        return;
  
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 3239bf2..3a1009c 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -56,6 +56,9 @@ enum nvkmd_mem_flags {
+ 
+    /** This memory object has coherent CPU maps */
+    NVKMD_MEM_COHERENT   = 1 << 5,
++
++   /** Map host memory uncached (VOL=1) for PBDMA-polled regions (events/queries) */
++   NVKMD_MEM_UNCACHED   = 1 << 6,
+ };
+ 
+ #define NVKMD_MEM_PLACEMENT_FLAGS \
