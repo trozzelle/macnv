@@ -29,6 +29,7 @@
 
 #define DEFAULT_INITIAL_SLABS 4u
 #define DEFAULT_SLAB_SIZE (64ULL << 20)
+#define HUGE_PAGE_ALIGN (2ULL << 20)
 
 struct slab_block {
 	uint8_t *cpu;
@@ -323,16 +324,43 @@ void macnv_slab_pool_destroy(struct macnv_slab_pool *pool)
 }
 
 /*
+ * Computes the leading byte padding required inside free block b so an allocation of need bytes
+ * starts on a 2 MiB-aligned DART IOVA (enabling GPU 2 MiB huge-page PTEs). Returns false if b
+ * cannot fit need bytes at a page-aligned, 2 MiB IOVA-aligned offset.
+ */
+static bool huge_pad_locked(const struct macnv_slab_pool *pool, const struct pool_slab *s,
+                            const struct slab_block *b, size_t need, size_t *pad_out)
+{
+	if (need < HUGE_PAGE_ALIGN || b->size < need)
+		return false;
+	uint64_t iova = iova_at_locked(s, b->slab_off);
+	uint64_t rem = iova & (HUGE_PAGE_ALIGN - 1u);
+	size_t pad = rem ? (size_t)(HUGE_PAGE_ALIGN - rem) : 0u;
+	if ((pad & (pool->page_size - 1u)) != 0 || pad > b->size || b->size - pad < need)
+		return false;
+	/* Multi-segment slabs can change IOVA phase across a segment boundary; verify alignment. */
+	if (pad > 0 && (iova_at_locked(s, b->slab_off + pad) & (HUGE_PAGE_ALIGN - 1u)) != 0)
+		return false;
+	*pad_out = pad;
+	return true;
+}
+
+/*
  * Best-fitting free block of at least need bytes. With unbound_empty false, only slabs bound to
  * owner are searched (owner 0: the UNOWNED slabs); with it true, only UNOWNED slabs holding no
- * live allocation.
+ * live allocation. For >= 2 MiB requests, prefers a block that can start on a 2 MiB-aligned IOVA
+ * (returning the leading pad in *pad_out) and falls back to an unaligned fit if none exists.
  */
 static struct slab_block *best_fit_locked(struct macnv_slab_pool *pool, size_t need, uint64_t owner,
-                                          bool unbound_empty)
+                                          bool unbound_empty, size_t *pad_out)
 {
 	const enum macnv_slab_state want =
 		(owner == 0 || unbound_empty) ? MACNV_SLAB_STATE_UNOWNED : MACNV_SLAB_STATE_ACTIVE;
-	struct slab_block *best = NULL;
+	struct slab_block *best_plain = NULL;
+	struct slab_block *best_huge = NULL;
+	size_t best_huge_pad = 0;
+	size_t best_huge_avail = SIZE_MAX;
+
 	for (struct slab_block *b = pool->blocks; b; b = b->next) {
 		if (b->used || b->size < need)
 			continue;
@@ -341,13 +369,29 @@ static struct slab_block *best_fit_locked(struct macnv_slab_pool *pool, size_t n
 		                (unbound_empty ? s->active_allocs == 0 : s->owner_id == owner);
 		if (!eligible)
 			continue;
-		if (!best || b->size < best->size) {
-			best = b;
-			if (b->size == need)
-				break;
+		if (!best_plain || b->size < best_plain->size)
+			best_plain = b;
+		size_t pad = 0;
+		if (huge_pad_locked(pool, s, b, need, &pad)) {
+			size_t avail = b->size - pad;
+			if (!best_huge || avail < best_huge_avail ||
+			    (avail == best_huge_avail && pad < best_huge_pad)) {
+				best_huge = b;
+				best_huge_pad = pad;
+				best_huge_avail = avail;
+				if (avail == need && pad == 0)
+					break;
+			}
+		} else if (need < HUGE_PAGE_ALIGN && b->size == need) {
+			break;
 		}
 	}
-	return best;
+	if (best_huge) {
+		*pad_out = best_huge_pad;
+		return best_huge;
+	}
+	*pad_out = 0;
+	return best_plain;
 }
 
 /* Zeroes a whole slab's usable range. Called without dma_lock while the slab is SCRUBBING. */
@@ -392,14 +436,15 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, 
                      struct macnv_slab_alloc_info *out)
 {
 	pthread_mutex_lock(&pool->dma_lock);
-	struct slab_block *best = best_fit_locked(pool, need, owner, false);
+	size_t pad = 0;
+	struct slab_block *best = best_fit_locked(pool, need, owner, false, &pad);
 	bool bind = false;
 	if (!best && owner != 0) {
 		if (quota_slabs_locked(pool, owner, pid) >= pool->max_per_owner) {
 			pthread_mutex_unlock(&pool->dma_lock);
 			return CLAIM_QUOTA;
 		}
-		best = best_fit_locked(pool, need, owner, true);
+		best = best_fit_locked(pool, need, owner, true, &pad);
 		bind = best != NULL;
 	}
 	if (!best) {
@@ -407,12 +452,40 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, 
 		return 0;
 	}
 
-	if (best->size > need) {
-		struct slab_block *rem = (struct slab_block *)calloc(1, sizeof(*rem));
-		if (!rem) {
+	struct slab_block *prefix = NULL;
+	struct slab_block *rem = NULL;
+	if (pad > 0) {
+		prefix = (struct slab_block *)calloc(1, sizeof(*prefix));
+		if (!prefix) {
 			pthread_mutex_unlock(&pool->dma_lock);
 			return -1;
 		}
+	}
+	if (best->size > pad + need) {
+		rem = (struct slab_block *)calloc(1, sizeof(*rem));
+		if (!rem) {
+			free(prefix);
+			pthread_mutex_unlock(&pool->dma_lock);
+			return -1;
+		}
+	}
+	if (prefix) {
+		prefix->cpu = best->cpu;
+		prefix->slab_off = best->slab_off;
+		prefix->size = pad;
+		prefix->slab_id = best->slab_id;
+		prefix->prev = best->prev;
+		prefix->next = best;
+		if (best->prev)
+			best->prev->next = prefix;
+		else
+			pool->blocks = prefix;
+		best->prev = prefix;
+		best->cpu += pad;
+		best->slab_off += pad;
+		best->size -= pad;
+	}
+	if (rem) {
 		rem->cpu = best->cpu + need;
 		rem->slab_off = best->slab_off + need;
 		rem->size = best->size - need;
@@ -424,6 +497,7 @@ static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, 
 		best->next = rem;
 		best->size = need;
 	}
+
 	best->used = true;
 	pool->used_bytes += need;
 	if (pool->used_bytes > pool->peak_bytes)
