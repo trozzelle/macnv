@@ -94,6 +94,27 @@ VULKAN_LOADER_SHA256="$(printf '%s' "$VULKAN_LOADER_SHA256" | tr 'A-F' 'a-f')"
 
 case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
 PREFIX="${PREFIX%/}"
+if [[ "$PREFIX" == */Cellar/macnv/*/libexec ]]; then
+  _stable="${PREFIX%/Cellar/macnv/*/libexec}/opt/macnv/libexec"
+  if [[ "$_stable" -ef "$PREFIX" ]]; then PREFIX="$_stable"; fi
+fi
+
+ensure_apps_dir() {
+  local apps_dir="$1" target parent_real
+  if [[ -L "$apps_dir" && ! -d "$apps_dir" ]]; then
+    target="$(readlink "$apps_dir")"
+    case "$target" in
+      /*) ;;
+      *)
+        parent_real="$(cd "$(dirname "$apps_dir")" && pwd -P)"
+        target="$parent_real/$target"
+        ;;
+    esac
+    mkdir -p "$target"
+  else
+    mkdir -p "$apps_dir"
+  fi
+}
 
 CACHE="${MACNV_APP_SRC_DIR:-$HOME/.cache/macnv/src/$APP}"
 DEST="$PREFIX/apps/$APP/bin"
@@ -293,7 +314,7 @@ done
 # --no-vulkan-loader reinstall: it would keep shadowing the system and SDK loaders.
 step "Staging $APP_ROOT"
 [[ ! -L "$APP_ROOT" ]] || die "$APP_ROOT is a symbolic link; refusing to replace it"
-mkdir -p "$PREFIX/apps"
+ensure_apps_dir "$PREFIX/apps"
 stage_dir="$(mktemp -d "$PREFIX/apps/.$APP.stage.XXXXXX")"
 tmp_paths+=("$stage_dir")
 mkdir -p "$stage_dir/bin" "$stage_dir/lib"
@@ -320,6 +341,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DLL_ROOT="$APP_ROOT"
 LIB_ROOT="$APP_ROOT/lib"
+PREFIX_ROOT="$(cd "$APP_ROOT/../.." && pwd)"
+if [[ ! -d "$PREFIX_ROOT/share/vulkan" && ! -d "$PREFIX_ROOT/lib" ]]; then
+  if [[ -n "${MACNV_HOME:-}" && -d "$MACNV_HOME" ]]; then
+    PREFIX_ROOT="${MACNV_HOME%/}"
+  elif [[ -d "$APP_ROOT/../../../../opt/macnv/libexec" ]]; then
+    PREFIX_ROOT="$(cd "$APP_ROOT/../../../../opt/macnv/libexec" && pwd)"
+  fi
+fi
 
 die() { echo "macnv-wine: $*" >&2; exit 1; }
 warn() { echo "macnv-wine: warning: $*" >&2; }
@@ -341,7 +370,7 @@ find_vulkan_loader() {
   local cand
   for cand in \
     "$LIB_ROOT/libvulkan.1.dylib" \
-    "$APP_ROOT/../../lib/libvulkan.1.dylib" \
+    "$PREFIX_ROOT/lib/libvulkan.1.dylib" \
     "${VULKAN_SDK:+$VULKAN_SDK/lib/libvulkan.1.dylib}" \
     "/usr/local/lib/libvulkan.1.dylib" \
     "/opt/homebrew/lib/libvulkan.1.dylib"; do
@@ -507,8 +536,8 @@ if (( is_crossover )); then
   cx_icd="${MACNV_VULKAN_ICD:-${VK_DRIVER_FILES:-}}"
   if [[ -z "$cx_icd" ]]; then
     for cx_icd_name in macnv_nouveau_icd.json nouveau_icd.json; do
-      if [[ -f "$APP_ROOT/../../share/vulkan/icd.d/$cx_icd_name" ]]; then
-        cx_icd="$(cd "$APP_ROOT/../../share/vulkan/icd.d" && pwd)/$cx_icd_name"
+      if [[ -f "$PREFIX_ROOT/share/vulkan/icd.d/$cx_icd_name" ]]; then
+        cx_icd="$(cd "$PREFIX_ROOT/share/vulkan/icd.d" && pwd)/$cx_icd_name"
         break
       fi
     done

@@ -251,7 +251,7 @@ When NVK is installed, `macnv setup` and `macnv sdk register` publish `libraries
 
 `--no-vulkan` skips writing the loader file, including on later NVK installs, until you run `macnv sdk register` without that flag. `--system` only writes the system SDK pointer. If Homebrew provides a shared ICD, registration skips the user copy unless you pass `--force`. It warns only if the shared ICD does not point to this driver. `sdk unregister` and prefix or package uninstall remove the matching user ICD. For Homebrew, run `macnv sdk unregister` before `brew uninstall macnv`.
 
-`macnv app run` fails fast with `macnv app install <app>` when the app is not installed. `remove` deletes only `<prefix>/apps/<app>`. From a source checkout, apps install into `$MACNV_HOME`, else `~/.local/macnv`. See [RECIPES.md](RECIPES.md) and [SDK.md](SDK.md).
+`macnv app run` fails fast with `macnv app install <app>` when the app is not installed. `remove` deletes only `<prefix>/apps/<app>`. From a source checkout, apps install into `$MACNV_HOME`, else `~/.local/macnv`. On Homebrew installations, `<prefix>/apps` symlinks to `$(brew --prefix)/var/macnv/apps` so installed apps survive `brew upgrade macnv`. See [RECIPES.md](RECIPES.md) and [SDK.md](SDK.md).
 
 ## Environment variables
 

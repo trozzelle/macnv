@@ -704,14 +704,68 @@ void test_app_list_and_lifecycle()
 	      "gaming bottle shortcut: %s", read_file(args_file).c_str());
 	const auto keg = t.path() + "/Cellar/macnv/0.2.0";
 	const auto brew = make_fake_prefix(keg + "/libexec");
+	const auto brew_var_apps = t.path() + "/var/macnv/apps";
 	fs::create_directories(t.path() + "/opt");
+	fs::create_directories(brew_var_apps);
 	fs::create_directory_symlink(keg, t.path() + "/opt/macnv");
+	fs::create_directory_symlink("../../../../var/macnv/apps", keg + "/libexec/apps");
 	write_file(brew.libexec_dir + "/recipes/gaming/bottle.sh",
 	           "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
+	write_file(brew.libexec_dir + "/recipes/gaming/install.sh",
+	           "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
+	CHECK(app_target_prefix(brew) == t.path() + "/opt/macnv/libexec",
+	      "Homebrew app_target_prefix uses stable opt prefix: %s",
+	      app_target_prefix(brew).c_str());
 	CHECK(gaming_child(brew, {"bottle", "enable", "Steam"}) == 0 &&
 	              read_file(args_file) ==
 	                      "--prefix\n" + t.path() + "/opt/macnv/libexec\nenable\nSteam\n",
 	      "bottle configuration needs a stable prefix: %s", read_file(args_file).c_str());
+	const std::string want_install_args =
+		"--prefix\n" + t.path() + "/opt/macnv/libexec\n--no-vulkan-loader\n";
+	CHECK(gaming_child(brew, {"install", "--no-vulkan-loader"}) == 0 &&
+	              read_file(args_file) == want_install_args,
+	      "Homebrew gaming install uses stable prefix: %s", read_file(args_file).c_str());
+	write_file(brew_var_apps + "/gaming/bin/macnv-wine", "#!/bin/sh\n", 0755);
+	write_file(brew_var_apps + "/gaming/lib/libvulkan.1.dylib", "stub\n", 0644);
+	write_file(keg + "/libexec/lib/libvulkan_nouveau.dylib", "stub\n", 0644);
+	write_file(
+		keg + "/libexec/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	CHECK(is_app_installed(brew, "gaming"), "Homebrew gaming visible through var/macnv/apps");
+	/* Simulate brew upgrade 0.2.0 -> 0.3.0 (deleting 0.2.0): persisted app survives. */
+	const auto keg_next = t.path() + "/Cellar/macnv/0.3.0";
+	const auto brew_next = make_fake_prefix(keg_next + "/libexec");
+	fs::create_directory_symlink("../../../../var/macnv/apps", keg_next + "/libexec/apps");
+	write_file(keg_next + "/libexec/lib/libvulkan_nouveau.dylib", "stub\n", 0644);
+	write_file(
+		keg_next + "/libexec/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	fs::remove(t.path() + "/opt/macnv");
+	fs::create_directory_symlink(keg_next, t.path() + "/opt/macnv");
+	fs::remove_all(keg);
+	CHECK(is_app_installed(brew_next, "gaming"),
+	      "persisted gaming app survives Homebrew keg upgrade");
+	{
+		ScopedEnv sdl("SDL_VULKAN_LIBRARY", nullptr);
+		ScopedEnv icd("MACNV_VULKAN_ICD", nullptr);
+		std::vector<std::pair<std::string, std::string>> vk_env;
+		std::string vk_err;
+		const int vk_rc = build_exec_env(brew_next, "vulkan", vk_env, vk_err);
+		std::string sdl_vk;
+		for (const auto &kv : vk_env) {
+			if (kv.first == "SDL_VULKAN_LIBRARY")
+				sdl_vk = kv.second;
+		}
+		const std::string want_sdl =
+			t.path() + "/opt/macnv/libexec/apps/gaming/lib/libvulkan.1.dylib";
+		CHECK(vk_rc == 0 && sdl_vk == want_sdl,
+		      "exec vulkan uses stable Homebrew gaming loader (rc=%d err=%s sdl=%s)", vk_rc,
+		      vk_err.c_str(), sdl_vk.c_str());
+	}
+	(void)capture_stdout([&] { return cmd_app(brew_next, {"remove", "gaming"}); }, rc);
+	CHECK(rc == 0 && !exists(brew_var_apps + "/gaming") &&
+	              fs::is_symlink(keg_next + "/libexec/apps"),
+	      "remove deletes only apps/gaming and preserves the libexec/apps symlink");
 	CHECK(gaming_child(p, {"run", "--crossover", "game.exe"}) == 4 &&
 	              read_file(args_file) ==
 	                      gaming_args("run.sh", {"run", "--crossover", "game.exe"}),
@@ -1444,7 +1498,8 @@ void test_uninstall()
 	r = run_uninstall(brew, go, hooks_for(log, false));
 	text = drain(log);
 	CHECK(r.exit_code == 0 && r.origin == InstallOrigin::Homebrew &&
-	              contains(text, "brew uninstall macnv") && commands.empty(),
+	              contains(text, "brew uninstall macnv") && contains(text, "var/macnv") &&
+	              commands.empty(),
 	      "Homebrew guidance: %s", text.c_str());
 	std::fclose(log);
 	log = std::tmpfile();

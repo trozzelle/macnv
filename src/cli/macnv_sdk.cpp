@@ -711,9 +711,10 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		 * native and Rosetta 2 processes (SDL, Wine) load the same library. apps_dir is the
 		 * installed prefix's, or the target prefix's for a source checkout.
 		 */
-		const std::string gaming_lib = paths.apps_dir + "/gaming/lib";
+		const InstallPaths stable = resolve_stable_service_paths(paths);
+		const std::string gaming_lib = stable.apps_dir + "/gaming/lib";
 		const std::string loader = gaming_lib + "/libvulkan.1.dylib";
-		if (!paths.apps_dir.empty() && is_regular_file(loader) &&
+		if (!stable.apps_dir.empty() && is_regular_file(loader) &&
 		    ::access(loader.c_str(), R_OK) == 0) {
 			if (!env_nonempty("SDL_VULKAN_LIBRARY"))
 				out.emplace_back("SDL_VULKAN_LIBRARY", loader);

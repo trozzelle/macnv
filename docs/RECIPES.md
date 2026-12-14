@@ -9,7 +9,7 @@ Every recipe under `recipes/<app>/`:
 - consumes only the installed prefix (`bin/macnv`, `bin/macnv-nvcc`, `lib/libcuda.dylib`, `lib/libcudart.dylib`, `lib/libcublas.dylib`, `share/macnv/cuda-sysroot/include`). It never reads the macnv source or build tree;
 - checks those prerequisites first and lists every missing piece before doing anything else;
 - keeps its upstream checkout in `~/.cache/macnv/src/<app>` (override with `MACNV_APP_SRC_DIR`), and refuses to build one that is not at the pinned commit or has local changes to tracked files;
-- installs binaries only into `<prefix>/apps/<app>/bin/`, with an `@executable_path`-relative rpath to the prefix's `lib/`, so `macnv app remove <app>` leaves the SDK intact and the app moves with the prefix;
+- installs binaries only into `<prefix>/apps/<app>/bin/`, with an `@executable_path`-relative rpath to the prefix's `lib/`, so `macnv app remove <app>` leaves the SDK intact and the app moves with the prefix (on Homebrew, `<prefix>/apps` symlinks to `$(brew --prefix)/var/macnv/apps` and the rpath resolves through `opt/macnv/libexec/lib` so installed apps survive `brew upgrade macnv`);
 - pins upstream to an exact commit.
 
 Each recipe provides `install.sh`, `run.sh`, and a `README.md`. `install.sh` accepts `--prefix <dir>` (default `$MACNV_HOME` or `~/.local/macnv`), `--arch <sm_XX>` (default `auto`: ask `macnv-nvcc --print-arch`, falling back to `sm_86`), `--reconfigure`, `--dry-run` (validates the SDK prefix and prints the plan), and `-h`/`--help`, and exits `2` on unknown options. Installed copies live in `<prefix>/libexec/macnv/recipes/<app>/`, so prebuilt, `.pkg`, and Homebrew users can install recipes without cloning macnv. `run.sh` launches every tool through `<prefix>/bin/macnv exec cuda`.

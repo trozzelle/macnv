@@ -498,9 +498,10 @@ UninstallResult run_uninstall(const InstallPaths &paths, const UninstallOptions 
 		if (opts.purge)
 			std::fprintf(
 				out,
-				"To also remove user config, cache, firmware, state, logs:\n"
+				"To also remove user config, cache, firmware, state, logs, apps:\n"
 				"  rm -rf ~/.config/macnv ~/.cache/macnv ~/.local/share/macnv\n"
-				"  rm -rf ~/.local/state/macnv ~/Library/Logs/macnv\n");
+				"  rm -rf ~/.local/state/macnv ~/Library/Logs/macnv\n"
+				"  rm -rf \"$(brew --prefix)/var/macnv\"\n");
 		print_tinygpu_note(out);
 		return res;
 	}

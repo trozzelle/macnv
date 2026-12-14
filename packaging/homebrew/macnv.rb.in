@@ -39,6 +39,15 @@ class Macnv < Formula
       (share/"vulkan/icd.d").mkpath
       (share/"vulkan/icd.d/macnv_nouveau_icd.json").write(JSON.pretty_generate(manifest) + "\n")
     end
+
+    # Keep opt-in recipe apps (gaming, llama, sd) in Homebrew's persistent var/
+    # tree so `brew upgrade macnv` never wipes installed apps or breaks
+    # configured CrossOver bottles.
+    libexec.install_symlink var/"macnv/apps" => "apps"
+  end
+
+  def post_install
+    (var/"macnv/apps").mkpath
   end
 
   def caveats
@@ -79,5 +88,7 @@ class Macnv < Formula
     icd = JSON.parse(registered.read).fetch("ICD")
     assert_equal (opt_libexec/"lib/libvulkan_nouveau.dylib").to_s, icd.fetch("library_path")
     assert_equal JSON.parse(staged.read).fetch("ICD").fetch("api_version"), icd.fetch("api_version")
+    assert_predicate libexec/"apps", :symlink?
+    assert_equal (var/"macnv/apps").realpath, (libexec/"apps").realpath
   end
 end

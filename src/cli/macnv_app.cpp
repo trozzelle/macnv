@@ -101,7 +101,7 @@ bool is_known_app_recipe(const std::string &name)
 std::string app_target_prefix(const InstallPaths &paths)
 {
 	if (paths.mode == LayoutMode::Installed)
-		return strip_trailing_slashes(paths.root);
+		return strip_trailing_slashes(resolve_stable_service_paths(paths).root);
 	return default_install_prefix();
 }
 
@@ -229,10 +229,7 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 		             app.c_str(), known_app_names().c_str());
 		return 2;
 	}
-	const std::string prefix =
-		sub == "bottle" && paths.mode == LayoutMode::Installed
-			? strip_trailing_slashes(resolve_stable_service_paths(paths).root)
-			: app_target_prefix(paths);
+	const std::string prefix = app_target_prefix(paths);
 
 	if (sub == "bottle" && app != "gaming") {
 		std::fprintf(stderr, "macnv app bottle: only the gaming recipe has bottles\n");
