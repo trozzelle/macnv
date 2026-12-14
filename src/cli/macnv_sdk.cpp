@@ -693,8 +693,9 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 {
 	out.clear();
 	err.clear();
+	const InstallPaths stable = resolve_stable_service_paths(paths);
 	if (runtime == "vulkan") {
-		const auto icd = find_vulkan_icd(paths);
+		const auto icd = find_vulkan_icd(stable);
 		if (!is_regular_file(icd) || ::access(icd.c_str(), R_OK) != 0 ||
 		    (!env_nonempty("MACNV_VULKAN_ICD") &&
 		     !is_regular_file(vulkan_icd_target(icd)))) {
@@ -711,9 +712,9 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		 * native and Rosetta 2 processes (SDL, Wine) load the same library. apps_dir is the
 		 * installed prefix's, or the target prefix's for a source checkout.
 		 */
-		const std::string gaming_lib = paths.apps_dir + "/gaming/lib";
+		const std::string gaming_lib = stable.apps_dir + "/gaming/lib";
 		const std::string loader = gaming_lib + "/libvulkan.1.dylib";
-		if (!paths.apps_dir.empty() && is_regular_file(loader) &&
+		if (!stable.apps_dir.empty() && is_regular_file(loader) &&
 		    ::access(loader.c_str(), R_OK) == 0) {
 			if (!env_nonempty("SDL_VULKAN_LIBRARY"))
 				out.emplace_back("SDL_VULKAN_LIBRARY", loader);
@@ -729,32 +730,32 @@ int build_exec_env(const InstallPaths &paths, const std::string &runtime,
 		err = "unknown runtime '" + runtime + "' (expected cuda, nv, metal, or vulkan)";
 		return -EINVAL;
 	}
-	const std::string cuda_lib = find_cuda_library(paths);
-	const std::string metal_lib = find_metal_library(paths);
+	const std::string cuda_lib = find_cuda_library(stable);
+	const std::string metal_lib = find_metal_library(stable);
 	if (cuda && cuda_lib.empty()) {
-		err = "libcuda" + std::string(kDylibExt) + " not found in " + paths.lib_dir +
+		err = "libcuda" + std::string(kDylibExt) + " not found in " + stable.lib_dir +
 		      " (rebuild or reinstall macnv)";
 		return -ENOENT;
 	}
 	if (!cuda && metal_lib.empty()) {
-		err = "libmacnv_metal" + std::string(kDylibExt) + " not found in " + paths.lib_dir +
-		      " (the Metal fabric is not installed)";
+		err = "libmacnv_metal" + std::string(kDylibExt) + " not found in " +
+		      stable.lib_dir + " (the Metal fabric is not installed)";
 		return -ENOENT;
 	}
 	auto keep_or_set = [&](const char *name, const std::string &value) {
 		if (!value.empty() && !env_nonempty(name))
 			out.emplace_back(name, value);
 	};
-	if (paths.mode == LayoutMode::Installed)
-		keep_or_set("MACNV_HOME", paths.root);
+	if (stable.mode == LayoutMode::Installed)
+		keep_or_set("MACNV_HOME", stable.root);
 	keep_or_set("MACNV_SOCKET", default_socket_path());
 	keep_or_set("MACNV_CUDA_LIB", cuda_lib);
-	keep_or_set("MACNV_CUDART_LIB", find_cudart_library(paths));
-	keep_or_set("MACNV_CUBLAS_LIB", find_cublas_library(paths));
-	keep_or_set("MACNV_WIRE_LIB", find_wire_library(paths));
+	keep_or_set("MACNV_CUDART_LIB", find_cudart_library(stable));
+	keep_or_set("MACNV_CUBLAS_LIB", find_cublas_library(stable));
+	keep_or_set("MACNV_WIRE_LIB", find_wire_library(stable));
 	keep_or_set("MACNV_METAL_LIB", metal_lib);
-	if (paths.mode == LayoutMode::Installed) {
-		std::string dyld = paths.lib_dir;
+	if (stable.mode == LayoutMode::Installed) {
+		std::string dyld = stable.lib_dir;
 		if (const char *prev = env_nonempty("DYLD_LIBRARY_PATH"))
 			dyld += std::string(":") + prev;
 		out.emplace_back("DYLD_LIBRARY_PATH", dyld);

@@ -704,14 +704,130 @@ void test_app_list_and_lifecycle()
 	      "gaming bottle shortcut: %s", read_file(args_file).c_str());
 	const auto keg = t.path() + "/Cellar/macnv/0.2.0";
 	const auto brew = make_fake_prefix(keg + "/libexec");
+	const auto brew_var_apps = t.path() + "/var/macnv/apps";
 	fs::create_directories(t.path() + "/opt");
+	fs::create_directories(brew_var_apps);
 	fs::create_directory_symlink(keg, t.path() + "/opt/macnv");
+	fs::create_directory_symlink("../../../../var/macnv/apps", keg + "/libexec/apps");
 	write_file(brew.libexec_dir + "/recipes/gaming/bottle.sh",
 	           "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
+	write_file(brew.libexec_dir + "/recipes/gaming/install.sh",
+	           "printf '%s\\n' \"$@\" > '" + args_file + "'\n");
+	const std::string brew_opt = t.path() + "/opt/macnv/libexec";
+	CHECK(app_target_prefix(brew) == brew_opt,
+	      "Homebrew app_target_prefix uses stable opt prefix: %s",
+	      app_target_prefix(brew).c_str());
+	{
+		const JsonValue brew_list = parse_json(format_app_list_json(brew));
+		CHECK(field(brew_list, "prefix").as_string() == brew_opt,
+		      "Homebrew app list --json prefix uses opt: %s",
+		      field(brew_list, "prefix").as_string().c_str());
+		const auto &brew_apps = field(brew_list, "apps").as_array();
+		CHECK(brew_apps.size() == 3u, "Homebrew app list has three apps");
+		if (brew_apps.size() == 3u) {
+			for (const auto &entry : brew_apps) {
+				const std::string name = field(entry, "name").as_string();
+				CHECK(field(entry, "bin_dir").as_string() ==
+				              brew_opt + "/apps/" + name + "/bin",
+				      "Homebrew bin_dir uses opt for %s: %s", name.c_str(),
+				      field(entry, "bin_dir").as_string().c_str());
+			}
+			CHECK(field(brew_apps[2], "recipe_dir").as_string() ==
+			              brew_opt + "/libexec/macnv/recipes/gaming",
+			      "Homebrew recipe_dir uses opt: %s",
+			      field(brew_apps[2], "recipe_dir").as_string().c_str());
+		}
+	}
 	CHECK(gaming_child(brew, {"bottle", "enable", "Steam"}) == 0 &&
-	              read_file(args_file) ==
-	                      "--prefix\n" + t.path() + "/opt/macnv/libexec\nenable\nSteam\n",
+	              read_file(args_file) == "--prefix\n" + brew_opt + "\nenable\nSteam\n",
 	      "bottle configuration needs a stable prefix: %s", read_file(args_file).c_str());
+	const std::string want_install_args = "--prefix\n" + brew_opt + "\n--no-vulkan-loader\n";
+	CHECK(gaming_child(brew, {"install", "--no-vulkan-loader"}) == 0 &&
+	              read_file(args_file) == want_install_args,
+	      "Homebrew gaming install uses stable prefix: %s", read_file(args_file).c_str());
+	write_file(brew_var_apps + "/gaming/bin/macnv-wine", "#!/bin/sh\n", 0755);
+	write_file(brew_var_apps + "/gaming/lib/libvulkan.1.dylib", "stub\n", 0644);
+	write_file(keg + "/libexec/lib/libvulkan_nouveau.dylib", "stub\n", 0644);
+	write_file(
+		keg + "/libexec/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	CHECK(is_app_installed(brew, "gaming"), "Homebrew gaming visible through var/macnv/apps");
+	/* Simulate brew upgrade 0.2.0 -> 0.3.0 (deleting 0.2.0): persisted app survives. */
+	const auto keg_next = t.path() + "/Cellar/macnv/0.3.0";
+	const auto brew_next = make_fake_prefix(keg_next + "/libexec");
+	fs::create_directory_symlink("../../../../var/macnv/apps", keg_next + "/libexec/apps");
+	write_file(keg_next + "/libexec/lib/libvulkan_nouveau.dylib", "stub\n", 0644);
+	write_file(
+		keg_next + "/libexec/share/vulkan/icd.d/nouveau_icd.json",
+		R"({"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}})");
+	fs::remove(t.path() + "/opt/macnv");
+	fs::create_directory_symlink(keg_next, t.path() + "/opt/macnv");
+	fs::remove_all(keg);
+	CHECK(is_app_installed(brew_next, "gaming"),
+	      "persisted gaming app survives Homebrew keg upgrade");
+	{
+		ScopedEnv sdl("SDL_VULKAN_LIBRARY", nullptr);
+		ScopedEnv icd("MACNV_VULKAN_ICD", nullptr);
+		std::vector<std::pair<std::string, std::string>> vk_env;
+		std::string vk_err;
+		const int vk_rc = build_exec_env(brew_next, "vulkan", vk_env, vk_err);
+		auto vk_val = [&](const char *name) -> std::string {
+			for (const auto &kv : vk_env) {
+				if (kv.first == name)
+					return kv.second;
+			}
+			return {};
+		};
+		const std::string want_icd = brew_opt + "/share/vulkan/icd.d/nouveau_icd.json";
+		const std::string want_sdl = brew_opt + "/apps/gaming/lib/libvulkan.1.dylib";
+		CHECK(vk_rc == 0 && vk_val("VK_DRIVER_FILES") == want_icd &&
+		              vk_val("VK_ICD_FILENAMES") == want_icd &&
+		              vk_val("SDL_VULKAN_LIBRARY") == want_sdl,
+		      "exec vulkan uses stable Homebrew paths (rc=%d err=%s drv=%s icd=%s sdl=%s)",
+		      vk_rc, vk_err.c_str(), vk_val("VK_DRIVER_FILES").c_str(),
+		      vk_val("VK_ICD_FILENAMES").c_str(), vk_val("SDL_VULKAN_LIBRARY").c_str());
+		for (const auto &kv : vk_env) {
+			CHECK(!contains(kv.second, "/Cellar/"),
+			      "exec vulkan env %s must not reference /Cellar/: %s",
+			      kv.first.c_str(), kv.second.c_str());
+		}
+	}
+	{
+		ScopedEnv home_env("MACNV_HOME", nullptr);
+		ScopedEnv cuda_env_var("MACNV_CUDA_LIB", nullptr);
+		ScopedEnv cudart_env("MACNV_CUDART_LIB", nullptr);
+		ScopedEnv cublas_env("MACNV_CUBLAS_LIB", nullptr);
+		ScopedEnv wire_env("MACNV_WIRE_LIB", nullptr);
+		ScopedEnv dyld_env("DYLD_LIBRARY_PATH", nullptr);
+		std::vector<std::pair<std::string, std::string>> cuda_env;
+		std::string cuda_err;
+		const int cuda_rc = build_exec_env(brew_next, "cuda", cuda_env, cuda_err);
+		auto cuda_val = [&](const char *name) -> std::string {
+			for (const auto &kv : cuda_env) {
+				if (kv.first == name)
+					return kv.second;
+			}
+			return {};
+		};
+		CHECK(cuda_rc == 0 && cuda_val("MACNV_HOME") == brew_opt &&
+		              cuda_val("MACNV_CUDA_LIB") == brew_opt + "/lib/libcuda.dylib" &&
+		              cuda_val("MACNV_CUDART_LIB") == brew_opt + "/lib/libcudart.dylib" &&
+		              cuda_val("MACNV_CUBLAS_LIB") == brew_opt + "/lib/libcublas.dylib" &&
+		              cuda_val("MACNV_WIRE_LIB") == brew_opt + "/lib/libmacnv_wire.dylib" &&
+		              cuda_val("DYLD_LIBRARY_PATH") == brew_opt + "/lib",
+		      "exec cuda uses stable Homebrew paths (rc=%d err=%s home=%s cuda=%s)",
+		      cuda_rc, cuda_err.c_str(), cuda_val("MACNV_HOME").c_str(),
+		      cuda_val("MACNV_CUDA_LIB").c_str());
+		for (const auto &kv : cuda_env) {
+			CHECK(!contains(kv.second, "/Cellar/"),
+			      "exec cuda env %s must not reference /Cellar/: %s", kv.first.c_str(),
+			      kv.second.c_str());
+		}
+	}
+	(void)capture_stdout([&] { return cmd_app(brew_next, {"remove", "gaming"}); }, rc);
+	CHECK(rc == 0 && !exists(brew_var_apps + "/gaming") &&
+	              fs::is_symlink(keg_next + "/libexec/apps"),
+	      "remove deletes only apps/gaming and preserves the libexec/apps symlink");
 	CHECK(gaming_child(p, {"run", "--crossover", "game.exe"}) == 4 &&
 	              read_file(args_file) ==
 	                      gaming_args("run.sh", {"run", "--crossover", "game.exe"}),
@@ -1444,7 +1560,8 @@ void test_uninstall()
 	r = run_uninstall(brew, go, hooks_for(log, false));
 	text = drain(log);
 	CHECK(r.exit_code == 0 && r.origin == InstallOrigin::Homebrew &&
-	              contains(text, "brew uninstall macnv") && commands.empty(),
+	              contains(text, "brew uninstall macnv") && contains(text, "var/macnv") &&
+	              commands.empty(),
 	      "Homebrew guidance: %s", text.c_str());
 	std::fclose(log);
 	log = std::tmpfile();

@@ -983,8 +983,85 @@ $(cat "$STUB_CX_LOG")"; fi
   out="$(wine_run run -- --dry-run game.exe 2>&1)"; rc=$?
   if [[ $rc -eq 0 && "$(head -n 2 "$STUB_WINE_ARGS")" == "--dry-run
 game.exe" ]]; then ok "gaming run.sh passes arguments after -- to Wine unchanged"; else bad "gaming run.sh passes arguments after -- to Wine unchanged (rc=$rc)" "$out"; fi
+
+  # Homebrew persistent var/macnv/apps: gaming install creates the symlink target if absent,
+  # survives a keg upgrade (0.2.0 -> 0.3.0 with 0.2.0 removed), and macnv-wine finds the ICD
+  # through both the opt/ symlink and the physical var/macnv/apps path.
+  HB="$TMP/hb-gaming"
+  hb_keg1="$HB/Cellar/macnv/0.2.0"
+  hb_opt="$HB/opt/macnv/libexec"
+  mkdir -p "$HB/opt"
+  new_sdk "$hb_keg1/libexec"
+  ln -s "../Cellar/macnv/0.2.0" "$HB/opt/macnv"
+  ln -s "../../../../var/macnv/apps" "$hb_keg1/libexec/apps"
+  out="$(gaming_install "$hb_keg1/libexec" --no-vulkan-loader 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && -L "$hb_keg1/libexec/apps" && -x "$HB/var/macnv/apps/gaming/bin/macnv-wine" ]]; then
+    ok "gaming install.sh installs into Homebrew var/macnv/apps through a dangling libexec/apps symlink"
+  else
+    bad "gaming install.sh installs into Homebrew var/macnv/apps through a dangling libexec/apps symlink (rc=$rc)" "$out"
+  fi
+  hb_keg2="$HB/Cellar/macnv/0.3.0"
+  new_sdk "$hb_keg2/libexec"
+  ln -s "../../../../var/macnv/apps" "$hb_keg2/libexec/apps"
+  ln -sfn "../Cellar/macnv/0.3.0" "$HB/opt/macnv"
+  rm -rf "$hb_keg1"
+  : > "$STUB_CX_LOG"
+  out="$(MACNV_VULKAN_ICD='' VK_DRIVER_FILES='' CX_LIBVULKAN="$CX_LIB_FAKE" CX_BOTTLE=Steam CX_BOTTLE_PATH="$CXBOTTLES" MACNV_WINE_BIN="$CXB/wine" "$hb_opt/apps/gaming/bin/macnv-wine" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 ]] && grep -Fq "VK_DRIVER_FILES=$hb_opt/share/vulkan/icd.d/macnv_nouveau_icd.json" "$STUB_CX_LOG"; then
+    ok "gaming macnv-wine resolves stable Homebrew ICD across a keg upgrade"
+  else
+    bad "gaming macnv-wine resolves stable Homebrew ICD across a keg upgrade (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"
+  fi
+  : > "$STUB_CX_LOG"
+  out="$(MACNV_HOME='' MACNV_VULKAN_ICD='' VK_DRIVER_FILES='' CX_LIBVULKAN="$CX_LIB_FAKE" CX_BOTTLE=Steam CX_BOTTLE_PATH="$CXBOTTLES" MACNV_WINE_BIN="$CXB/wine" "$HB/var/macnv/apps/gaming/bin/macnv-wine" game.exe 2>&1)"; rc=$?
+  if [[ $rc -eq 0 ]] && grep -Fq "VK_DRIVER_FILES=$hb_opt/share/vulkan/icd.d/macnv_nouveau_icd.json" "$STUB_CX_LOG"; then
+    ok "gaming macnv-wine resolves Homebrew ICD when launched via physical var/macnv/apps path"
+  else
+    bad "gaming macnv-wine resolves Homebrew ICD when launched via physical var/macnv/apps path (rc=$rc)" "$out
+$(cat "$STUB_CX_LOG")"
+  fi
 else
   skip "gaming installer, launcher and run.sh fixtures (zstd, shasum or curl missing)"
+fi
+
+# --- 6c2. Homebrew persistent apps rpath for llama and sd -----------------------------------
+HB_CUDA="$TMP/hb-cuda"
+hb_ckeg="$HB_CUDA/Cellar/macnv/0.2.0"
+hb_copt="$HB_CUDA/opt/macnv/libexec"
+mkdir -p "$HB_CUDA/opt" "$hb_ckeg/libexec/bin" "$hb_ckeg/libexec/lib" "$hb_ckeg/libexec/share/macnv/cuda-sysroot/include"
+cp "$MOCK/bin/macnv-nvcc" "$hb_ckeg/libexec/bin/macnv-nvcc"
+chmod +x "$hb_ckeg/libexec/bin/macnv-nvcc"
+for lib in libcuda.dylib libcudart.dylib libcublas.dylib; do : > "$hb_ckeg/libexec/lib/$lib"; done
+ln -s "../Cellar/macnv/0.2.0" "$HB_CUDA/opt/macnv"
+ln -s "../../../../var/macnv/apps" "$hb_ckeg/libexec/apps"
+for state in dangling existing; do
+  [[ "$state" == existing ]] && mkdir -p "$HB_CUDA/var/macnv/apps"
+  for app in llama sd; do
+    out="$("$ROOT/recipes/$app/install.sh" --prefix "$hb_ckeg/libexec" --dry-run 2>&1)"; rc=$?
+    if [[ $rc -eq 0 && "$out" == *"prefix:          $hb_copt"* && "$out" == *"rpath @executable_path/../../../../../opt/macnv/libexec/lib"* ]]; then
+      ok "$app/install.sh --dry-run computes upgrade-safe Homebrew rpath ($state var/macnv/apps)"
+    else
+      bad "$app/install.sh --dry-run computes upgrade-safe Homebrew rpath ($state var/macnv/apps, rc=$rc)" "$out"
+    fi
+  done
+done
+for app in llama sd; do
+  out="$("$ROOT/recipes/$app/install.sh" --prefix "$hb_ckeg/libexec/../libexec///" --dry-run 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"prefix:          $hb_copt"* && "$out" == *"rpath @executable_path/../../../../../opt/macnv/libexec/lib"* ]]; then
+    ok "$app/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix"
+  else
+    bad "$app/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix (rc=$rc)" "$out"
+  fi
+done
+mkdir -p "$hb_ckeg/libexec/share/vulkan/icd.d"
+: > "$hb_ckeg/libexec/lib/libvulkan_nouveau.dylib"
+: > "$hb_ckeg/libexec/share/vulkan/icd.d/macnv_nouveau_icd.json"
+out="$("$ROOT/recipes/gaming/install.sh" --prefix "$hb_ckeg/libexec/../libexec///" --no-vulkan-loader --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"prefix:       $hb_copt"* ]]; then
+  ok "gaming/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix"
+else
+  bad "gaming/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix (rc=$rc)" "$out"
 fi
 
 # --- 6d. gaming bottle.sh: CrossOver bottle enable/disable/status --------------------------

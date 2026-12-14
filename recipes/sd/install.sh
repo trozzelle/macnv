@@ -24,7 +24,10 @@ SUBMODULES=(ggml thirdparty/libwebp thirdparty/libwebm)
 BINARIES=(sd-cli sd-server)
 DEFAULT_ARCH="sm_86"
 # Installed binaries live in <prefix>/apps/sd/bin and load the SDK libraries
-# from <prefix>/lib, so the prefix stays relocatable.
+# from <prefix>/lib via an @executable_path-relative rpath. When <prefix>/apps
+# is a symlink (e.g. Homebrew libexec/apps -> var/macnv/apps), dyld resolves
+# @executable_path from the binary's canonical path, so compute the relative
+# path from the physical destination to the stable <prefix>/lib.
 APP_RPATH="@executable_path/../../../lib"
 
 usage() {
@@ -98,7 +101,78 @@ if [[ "$ARCH" != auto ]]; then
 fi
 
 case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-PREFIX="${PREFIX%/}"
+if [[ -d "$PREFIX" ]]; then PREFIX="$(CDPATH='' cd -- "$PREFIX" && pwd -L)"; fi
+while [[ "$PREFIX" == */ && "$PREFIX" != "/" ]]; do PREFIX="${PREFIX%/}"; done
+if [[ "$PREFIX" == */Cellar/macnv/*/libexec ]]; then
+  _stable="${PREFIX%/Cellar/macnv/*/libexec}/opt/macnv/libexec"
+  if [[ "$_stable" -ef "$PREFIX" ]]; then PREFIX="$_stable"; fi
+fi
+
+ensure_apps_dir() {
+  local apps_dir="$1" target parent_real
+  if [[ -L "$apps_dir" && ! -d "$apps_dir" ]]; then
+    target="$(readlink "$apps_dir")"
+    case "$target" in
+      /*) ;;
+      *)
+        parent_real="$(cd "$(dirname "$apps_dir")" && pwd -P)"
+        target="$parent_real/$target"
+        ;;
+    esac
+    mkdir -p "$target"
+  else
+    mkdir -p "$apps_dir"
+  fi
+}
+
+compute_app_rpath() {
+  local apps_dir="$PREFIX/apps" apps_real dest_real target_lib base base_real rest rel target parent_real
+  if [[ ! -L "$apps_dir" ]]; then
+    printf '%s\n' '@executable_path/../../../lib'
+    return 0
+  fi
+  if [[ -d "$apps_dir" ]]; then
+    apps_real="$(cd "$apps_dir" && pwd -P)"
+  else
+    target="$(readlink "$apps_dir")"
+    case "$target" in
+      /*) ;;
+      *)
+        parent_real="$(cd "$PREFIX" && pwd -P)"
+        target="$parent_real/$target"
+        ;;
+    esac
+    apps_real="$(/usr/bin/perl -MCwd=realpath -e '
+      my @out;
+      for my $s (split m{/}, $ARGV[0]) {
+        next if $s eq "" || $s eq ".";
+        if ($s eq "..") { pop @out; } else { push @out, $s; }
+      }
+      my @tail;
+      while (@out) {
+        my $cur = "/" . join("/", @out);
+        if (-e $cur) {
+          my $r = realpath($cur);
+          print join("/", ($r eq "/" ? "" : $r), @tail);
+          exit 0;
+        }
+        unshift @tail, pop @out;
+      }
+      print "/" . join("/", @tail);
+    ' "$target")"
+  fi
+  dest_real="$apps_real/$APP/bin"
+  if [[ "$PREFIX" == */opt/*/libexec && -L "${PREFIX%/libexec}" ]]; then
+    base="${PREFIX%/opt/*}"
+    rest="${PREFIX#"$base"/}"
+    base_real="$(cd "${base:-/}" && pwd -P)"
+    target_lib="${base_real%/}/$rest/lib"
+  else
+    target_lib="$(cd "$PREFIX" && pwd -P)/lib"
+  fi
+  rel="$(/usr/bin/perl -MFile::Spec -e 'print File::Spec->abs2rel($ARGV[0], $ARGV[1])' "$target_lib" "$dest_real")"
+  printf '@executable_path/%s\n' "$rel"
+}
 
 SRC="${MACNV_APP_SRC_DIR:-$HOME/.cache/macnv/src/$APP}"
 BUILD="$SRC/build-macnv"
@@ -119,6 +193,8 @@ missing_sdk=()
 (( ${#missing_sdk[@]} == 0 )) ||
   die "the macnv CUDA SDK in $PREFIX is incomplete; missing:$(printf '\n    %s' "${missing_sdk[@]}")
     Install the SDK first (./install.sh, then macnv runtime install cuda-headers) or pass --prefix <sdk prefix>."
+
+APP_RPATH="$(compute_app_rpath)"
 
 # --- CUDA architecture ---------------------------------------------------------
 if [[ "$ARCH" == auto ]]; then
@@ -260,6 +336,7 @@ cmake --build "$BUILD" --config Release -j "$(sysctl -n hw.ncpu)" --target "${BI
 
 # --- Install ----------------------------------------------------------------------
 step "Installing into $DEST"
+ensure_apps_dir "$PREFIX/apps"
 mkdir -p "$DEST"
 for bin in "${BINARIES[@]}"; do
   built="$BUILD/bin/$bin"

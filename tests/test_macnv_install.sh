@@ -173,10 +173,14 @@ for exe in macnv macnv-stat macnv-nvcc; do
 done
 grep -q 'lib/"pkgconfig"' "$RENDERED" || fail "rendered formula missing pkg-config registration"
 grep -q 'lib/"cmake/macnv"' "$RENDERED" || fail "rendered formula missing CMake registration"
+grep -q 'libexec.install_symlink var/"macnv/apps" => "apps"' "$RENDERED" || fail "rendered formula missing persistent var/macnv/apps symlink"
+! grep -q 'def post_install' "$RENDERED" || fail "rendered formula must not use deprecated def post_install"
+grep -q '(var/"macnv/apps").mkpath' "$RENDERED" || fail "rendered formula missing var/macnv/apps mkpath"
 grep -q 'macnv setup' "$RENDERED" || fail "rendered formula caveats missing macnv setup"
 grep -q 'macnv service restart' "$RENDERED" || fail "rendered formula caveats missing macnv service restart"
 grep -q 'macnv-stat --help' "$RENDERED" || fail "rendered formula test missing macnv-stat smoke check"
 grep -q 'macnvd --help' "$RENDERED" || fail "rendered formula test missing macnvd smoke check"
+grep -q 'assert_predicate libexec/"apps", :symlink?' "$RENDERED" || fail "rendered formula test missing libexec/apps symlink check"
 if command -v ruby >/dev/null 2>&1; then
   ruby -c "$RENDERED" >/dev/null || fail "rendered formula failed ruby -c"
 fi
