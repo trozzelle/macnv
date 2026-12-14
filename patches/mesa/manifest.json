@@ -4,7 +4,7 @@
   "patches": [
     {
       "file": "0001-nvk-macos-build.patch",
-      "sha256": "6f67b7966cb83a78e01d541e4dc4d5db04a1bc0279fb1dff53839921faad9ca8"
+      "sha256": "2fd6bb796cb026d52c311363d886e8fc1d0653e8cf6e3f2281e2ca6f11977136"
     },
     {
       "file": "0002-nvk-apple-silicon-heaps.patch",
@@ -12,7 +12,7 @@
     },
     {
       "file": "0003-nvk-macnv-backend.patch",
-      "sha256": "c54d4225f1e477b83908aa4a3ba8a62afb3a9319b54bc671f93646bc9903df8d"
+      "sha256": "f3842b6b885109e97782235d8c0ddf4ff97cd8d8fa0a997aca21de7cff6b0683"
     },
     {
       "file": "0004-nvk-macnv-metal-wsi.patch",

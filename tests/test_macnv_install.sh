@@ -912,6 +912,12 @@ else
   if [[ -f "$ROOT/build/nvk/install/lib/libvulkan_nouveau.dylib" ]]; then
     "$ROOT/scripts/verify-nvk.sh" "$STAGE_PREFIX/lib/libvulkan_nouveau.dylib"
     cmp "$STAGE_PREFIX/share/vulkan/icd.d/nouveau_icd.json" "$ROOT/build/nvk/install/share/vulkan/icd.d/nouveau_icd.json"
+    if [[ -d "$ROOT/build/nvk/install/share/drirc.d" ]]; then
+      for conf in 00-mesa-defaults.conf 00-nvk-defaults.conf; do
+        cmp "$STAGE_PREFIX/share/drirc.d/$conf" "$ROOT/build/nvk/install/share/drirc.d/$conf" ||
+          fail "missing or mismatched staged share/drirc.d/$conf"
+      done
+    fi
   fi
   for lic in LICENSE THIRD_PARTY_LICENSES.md; do
     [[ -s "$STAGE_PREFIX/share/macnv/licenses/$lic" ]] || fail "missing staged license: $lic"

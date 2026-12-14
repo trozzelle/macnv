@@ -93,6 +93,8 @@ std::string find_metal_library(const InstallPaths &p);
 /* Staging and removal always use prefix-relative paths, never environment overrides. */
 inline constexpr const char *kVulkanLibrary = "lib/libvulkan_nouveau.dylib";
 inline constexpr const char *kVulkanIcd = "share/vulkan/icd.d/nouveau_icd.json";
+inline constexpr const char *kVulkanDrircMesa = "share/drirc.d/00-mesa-defaults.conf";
+inline constexpr const char *kVulkanDrircNvk = "share/drirc.d/00-nvk-defaults.conf";
 std::string vulkan_root(const InstallPaths &p);
 std::string find_vulkan_library(const InstallPaths &p);
 std::string find_vulkan_icd(const InstallPaths &p);

@@ -371,15 +371,26 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 
 static atomic_uint last_exec_npushes;
 static atomic_uint last_exec_last_push_bytes;
+static atomic_uint last_exec_push1_flags;
+static atomic_uint last_exec_nsignals;
+static atomic_uint last_exec_bad_push_va;
 
 static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
                                    uint32_t nwaits, const struct macnv_vk_push *pushes,
                                    uint32_t npushes, const struct macnvd_vk_sem_op *signals,
                                    uint32_t nsignals)
 {
+	atomic_store(&last_exec_nsignals, nsignals);
 	if (npushes > 0 && pushes) {
 		atomic_store(&last_exec_npushes, npushes);
 		atomic_store(&last_exec_last_push_bytes, pushes[npushes - 1].size_bytes);
+		atomic_store(&last_exec_push1_flags, npushes > 1 ? pushes[1].flags : 0u);
+		uint32_t bad = 0;
+		for (uint32_t i = 0; i < npushes; i++) {
+			if (pushes[i].va == 0 || pushes[i].va >= (1ull << 48))
+				bad++;
+		}
+		atomic_store(&last_exec_bad_push_va, bad);
 	}
 	int rc = mvk_submit(ctx, p, waits, nwaits, pushes, npushes, signals, nsignals);
 	if (rc == 0)
@@ -1661,8 +1672,8 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	assert(queue_submit(q, 1, &cb_si, VK_NULL_HANDLE) == VK_SUCCESS);
 	assert(queue_wait_idle(q) == VK_SUCCESS);
-	/* Primary begin (0), secondary VRAM upload preamble (1), secondary body (2), and trailing
-	 * primary timestamp (3). */
+	/* Hoisted submit-level VRAM copy preamble (0), primary begin (1), secondary body (2), and
+	 * trailing primary timestamp (3). */
 	const uint32_t exec_npushes = atomic_load(&last_exec_npushes);
 	const uint32_t exec_last_sz = atomic_load(&last_exec_last_push_bytes);
 	if (exec_npushes != 4u || exec_last_sz == 0u) {
@@ -1707,6 +1718,410 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	return failed;
 }
 
+struct wsi_mem_alloc_info_mesa_test {
+	VkStructureType sType;
+	const void *pNext;
+	bool implicit_sync;
+};
+
+static uint32_t query_ssbo_align(PFN_vkGetInstanceProcAddr gipa, const char *engine_name)
+{
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .pApplicationName = "test_macnv_nvk_offline",
+	                               .pEngineName = engine_name,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance inst = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &inst) == VK_SUCCESS);
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+	PFN_vkGetPhysicalDeviceProperties get_props =
+		(PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+	PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(inst, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+	VkPhysicalDeviceProperties props;
+	get_props(pdev, &props);
+	destroy_inst(inst, NULL);
+	return (uint32_t)props.limits.minStorageBufferOffsetAlignment;
+}
+
+/* Verify Vulkan memory/submit optimizations and relocatable drirc lookup:
+ *  - 2 MiB VRAM VA co-alignment for >= 2 MiB allocations;
+ *  - VOL=1 uncached GART for host-visible WSI presentation staging buffers;
+ *  - Hoisted submit-level vram_copies batching, >= 4 KiB VRAM pushbuffer promotion (including
+ *    promoted secondary CBs), PBDMA no_prefetch on the first push after the preamble, and
+ *    folded push_stream timeline signal (single VK_EXEC RPC per submit);
+ *  - Relocatable drirc.d lookup via dladdr() for engine="vkd3d" (nvk_ssbo_align_4b=true) while
+ *    still honoring explicit DRIRC_CONFIGDIR overrides. */
+static int test_vram_pushbuf_huge_va_wsi_and_drirc(PFN_vkGetInstanceProcAddr gipa)
+{
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	int failed = 0;
+
+	/* 1. Relocatable drirc.d lookup (engine="vkd3d" -> minStorageBufferOffsetAlignment == 4)
+	 * and DRIRC_CONFIGDIR override precedence. */
+	const char *prev_drirc = getenv("DRIRC_CONFIGDIR");
+	char *saved_drirc = prev_drirc ? strdup(prev_drirc) : NULL;
+	unsetenv("DRIRC_CONFIGDIR");
+	const uint32_t vkd3d_align = query_ssbo_align(gipa, "vkd3d");
+	const uint32_t other_align = query_ssbo_align(gipa, "macnv-test");
+	setenv("DRIRC_CONFIGDIR", "/nonexistent", 1);
+	const uint32_t override_align = query_ssbo_align(gipa, "vkd3d");
+	if (saved_drirc) {
+		setenv("DRIRC_CONFIGDIR", saved_drirc, 1);
+		free(saved_drirc);
+	} else {
+		unsetenv("DRIRC_CONFIGDIR");
+	}
+	if (vkd3d_align != 4u || other_align != 16u || override_align != 16u) {
+		fprintf(stderr,
+		        "Relocatable drirc.d mismatch: vkd3d=%u (want 4) other=%u (want 16) "
+		        "override=%u (want 16)\n",
+		        vkd3d_align, other_align, override_align);
+		failed = 1;
+	}
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			instance, "vkGetPhysicalDeviceMemoryProperties");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const VkPhysicalDeviceVulkan12Features vk12 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.bufferDeviceAddress = VK_TRUE,
+		.timelineSemaphore = VK_TRUE,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.pNext = &vk12,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev, "vkDestroyBuffer");
+	PFN_vkBindBufferMemory bind_buf = (PFN_vkBindBufferMemory)gdpa(dev, "vkBindBufferMemory");
+	PFN_vkGetBufferDeviceAddress get_bda =
+		(PFN_vkGetBufferDeviceAddress)gdpa(dev, "vkGetBufferDeviceAddress");
+	PFN_vkCreateCommandPool create_cp =
+		(PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
+	PFN_vkDestroyCommandPool destroy_cp =
+		(PFN_vkDestroyCommandPool)gdpa(dev, "vkDestroyCommandPool");
+	PFN_vkAllocateCommandBuffers alloc_cb =
+		(PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+	PFN_vkBeginCommandBuffer begin_cb =
+		(PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
+	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+	PFN_vkCmdUpdateBuffer cmd_update_buf =
+		(PFN_vkCmdUpdateBuffer)gdpa(dev, "vkCmdUpdateBuffer");
+	PFN_vkCmdFillBuffer cmd_fill_buf = (PFN_vkCmdFillBuffer)gdpa(dev, "vkCmdFillBuffer");
+	PFN_vkCmdExecuteCommands cmd_exec_cmds =
+		(PFN_vkCmdExecuteCommands)gdpa(dev, "vkCmdExecuteCommands");
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkCreateFence create_fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+	PFN_vkDestroyFence destroy_fence = (PFN_vkDestroyFence)gdpa(dev, "vkDestroyFence");
+	PFN_vkResetFences reset_fences = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
+	PFN_vkWaitForFences wait_fences = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkQueueWaitIdle queue_wait_idle = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	assert(alloc_mem && free_mem && create_buf && destroy_buf && bind_buf && get_bda &&
+	       create_cp && destroy_cp && alloc_cb && begin_cb && end_cb && cmd_update_buf &&
+	       cmd_fill_buf && cmd_exec_cmds && get_queue && create_fence && destroy_fence &&
+	       reset_fences && wait_fences && queue_submit && queue_wait_idle && destroy_dev);
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(pdev, &mp);
+	uint32_t vram_type = UINT32_MAX;
+	uint32_t gart_type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		if (vram_type == UINT32_MAX &&
+		    (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+			vram_type = i;
+		if (gart_type == UINT32_MAX &&
+		    !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+		    (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+			gart_type = i;
+	}
+	assert(vram_type != UINT32_MAX && gart_type != UINT32_MAX);
+
+	/* 2. >= 2 MiB VRAM allocation receives a 2 MiB-aligned GPU VA. */
+	const VkMemoryAllocateFlagsInfo bda_flags = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
+	const VkMemoryAllocateInfo vram_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &bda_flags,
+		.allocationSize = 2ull << 20,
+		.memoryTypeIndex = vram_type,
+	};
+	VkDeviceMemory vram_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &vram_ai, NULL, &vram_mem) == VK_SUCCESS);
+	const VkBufferCreateInfo vram_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 2ull << 20,
+		.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	};
+	VkBuffer vram_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &vram_bci, NULL, &vram_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, vram_buf, vram_mem, 0) == VK_SUCCESS);
+	const VkBufferDeviceAddressInfo bdai = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+		.buffer = vram_buf,
+	};
+	const VkDeviceAddress vram_va = get_bda(dev, &bdai);
+	if (vram_va == 0 || (vram_va & ((2ull << 20) - 1)) != 0) {
+		fprintf(stderr, "2 MiB VRAM allocation VA %#llx is not 2 MiB aligned\n",
+		        (unsigned long long)vram_va);
+		failed = 1;
+	}
+
+	/* 3. Host-visible WSI presentation staging buffer maps as VOL=1 uncached GART,
+	 * while ordinary host-visible allocations remain L2-cached GART. */
+	const int unc_before = g_mvk.map_gart_uncached_count;
+	const struct wsi_mem_alloc_info_mesa_test wsi_ai = {
+		.sType =
+			(VkStructureType)1000001003, /* VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA */
+		.pNext = NULL,
+		.implicit_sync = false,
+	};
+	const VkMemoryAllocateInfo gart_wsi_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &wsi_ai,
+		.allocationSize = 2ull << 20,
+		.memoryTypeIndex = gart_type,
+	};
+	VkDeviceMemory wsi_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &gart_wsi_ai, NULL, &wsi_mem) == VK_SUCCESS);
+	const int unc_after_wsi = g_mvk.map_gart_uncached_count;
+	const VkMemoryAllocateInfo gart_reg_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 65536,
+		.memoryTypeIndex = gart_type,
+	};
+	VkDeviceMemory reg_gart_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &gart_reg_ai, NULL, &reg_gart_mem) == VK_SUCCESS);
+	if (unc_after_wsi != unc_before + 1 || g_mvk.map_gart_uncached_count != unc_after_wsi) {
+		fprintf(stderr, "WSI uncached GART mismatch: before=%d after_wsi=%d after_reg=%d\n",
+		        unc_before, unc_after_wsi, g_mvk.map_gart_uncached_count);
+		failed = 1;
+	}
+	free_mem(dev, reg_gart_mem, NULL);
+	free_mem(dev, wsi_mem, NULL);
+
+	/* 4. Hoisted submit-level vram_copies + >= 4 KiB VRAM pushbuffer promotion (primary +
+	 * secondary CB) + no_prefetch + folded push_stream.sync into submit->signals. */
+	const VkCommandPoolCreateInfo cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		.queueFamilyIndex = 0,
+	};
+	VkCommandPool cp = VK_NULL_HANDLE;
+	VkCommandPool sec_cp = VK_NULL_HANDLE;
+	assert(create_cp(dev, &cpci, NULL, &cp) == VK_SUCCESS);
+	assert(create_cp(dev, &cpci, NULL, &sec_cp) == VK_SUCCESS);
+	VkCommandBuffer cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	const VkCommandBufferAllocateInfo cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 2,
+	};
+	assert(alloc_cb(dev, &cbai, cbs) == VK_SUCCESS);
+	VkCommandBuffer sec_cb = VK_NULL_HANDLE;
+	const VkCommandBufferAllocateInfo sec_cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = sec_cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+		.commandBufferCount = 1,
+	};
+	assert(alloc_cb(dev, &sec_cbai, &sec_cb) == VK_SUCCESS);
+
+	const VkCommandBufferBeginInfo cbbi = {.sType =
+	                                               VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	const VkCommandBufferInheritanceInfo inh = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+	};
+	const VkCommandBufferBeginInfo sec_cbbi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.pInheritanceInfo = &inh,
+	};
+	uint32_t small_data[1024];
+	memset(small_data, 0x3c, sizeof(small_data));
+
+	/* Warm up queue state (TIC/TSC/SLM and dev->upload) with a minimal CB submit so the
+	 * measured submit below isolates our hoisted preamble + folded push_stream signal. */
+	VkQueue q = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &q);
+	assert(begin_cb(cbs[0], &cbbi) == VK_SUCCESS);
+	assert(end_cb(cbs[0]) == VK_SUCCESS);
+	const VkSubmitInfo warm_si = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &cbs[0],
+	};
+	assert(queue_submit(q, 1, &warm_si, VK_NULL_HANDLE) == VK_SUCCESS);
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+
+	/* Small CB (< 4 KiB pushbuffer) with upload: only upload shadow BO in VRAM, no pushbuf shadow. */
+	const int vram_before_small = g_mvk.live_vram;
+	assert(begin_cb(cbs[0], &cbbi) == VK_SUCCESS);
+	cmd_update_buf(cbs[0], vram_buf, 0, sizeof(small_data), small_data);
+	assert(end_cb(cbs[0]) == VK_SUCCESS);
+	const int vram_after_small = g_mvk.live_vram;
+	if (vram_after_small != vram_before_small + 1) {
+		fprintf(stderr, "Expected 1 VRAM BO (upload only) for small CB, got %d -> %d\n",
+		        vram_before_small, vram_after_small);
+		failed = 1;
+	}
+
+	/* Large secondary CB (>= 4 KiB pushbuffer): promotes pushbuf to VRAM. */
+	const int vram_before_sec = g_mvk.live_vram;
+	assert(begin_cb(sec_cb, &sec_cbbi) == VK_SUCCESS);
+	for (uint32_t i = 0; i < 400; i++)
+		cmd_fill_buf(sec_cb, vram_buf, (VkDeviceSize)i * 16u, 16u, i);
+	assert(end_cb(sec_cb) == VK_SUCCESS);
+	const int vram_after_sec = g_mvk.live_vram;
+	if (vram_after_sec <= vram_before_sec) {
+		fprintf(stderr,
+		        "Expected VRAM pushbuf shadow for >= 4 KiB secondary CB (%d -> %d)\n",
+		        vram_before_sec, vram_after_sec);
+		failed = 1;
+	}
+
+	/* Large primary CB (>= 4 KiB pushbuffer) executing promoted secondary CB + upload. */
+	const int vram_before_big = g_mvk.live_vram;
+	assert(begin_cb(cbs[1], &cbbi) == VK_SUCCESS);
+	for (uint32_t i = 0; i < 400; i++)
+		cmd_fill_buf(cbs[1], vram_buf, (VkDeviceSize)(i + 512) * 16u, 16u, i);
+	cmd_exec_cmds(cbs[1], 1, &sec_cb);
+	cmd_update_buf(cbs[1], vram_buf, 65536, sizeof(small_data), small_data);
+	assert(end_cb(cbs[1]) == VK_SUCCESS);
+	if (g_mvk.live_vram <= vram_before_big) {
+		fprintf(stderr, "Expected VRAM pushbuf shadow for >= 4 KiB primary CB (%d -> %d)\n",
+		        vram_before_big, g_mvk.live_vram);
+		failed = 1;
+	}
+
+	const VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	VkFence fence = VK_NULL_HANDLE;
+	assert(create_fence(dev, &fci, NULL, &fence) == VK_SUCCESS);
+
+	const VkSubmitInfo si = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 2,
+		.pCommandBuffers = cbs,
+	};
+	/* First submit flushes any lazy meta/upload state; second submit exercises steady-state
+	 * re-submission with a single folded VK_EXEC RPC. */
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+
+	atomic_store(&last_exec_npushes, 0);
+	atomic_store(&last_exec_push1_flags, 0);
+	atomic_store(&last_exec_nsignals, 0);
+	atomic_store(&last_exec_bad_push_va, 0);
+	const int submits_before = g_mvk.submits;
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const int submits_delta = g_mvk.submits - submits_before;
+	const uint32_t push1_flags = atomic_load(&last_exec_push1_flags);
+	const uint32_t nsignals = atomic_load(&last_exec_nsignals);
+	const uint32_t bad_va = atomic_load(&last_exec_bad_push_va);
+	if (submits_delta != 1 || !(push1_flags & MACNV_VK_PUSH_NO_PREFETCH) || nsignals < 3u ||
+	    bad_va != 0u) {
+		fprintf(stderr,
+		        "VRAM pushbuf submit mismatch: submits_delta=%d (want 1) push1_flags=%#x "
+		        "(want NO_PREFETCH) nsignals=%u (want >=3) bad_va=%u (want 0)\n",
+		        submits_delta, push1_flags, nsignals, bad_va);
+		failed = 1;
+	}
+
+	destroy_fence(dev, fence, NULL);
+	destroy_cp(dev, sec_cp, NULL);
+	destroy_cp(dev, cp, NULL);
+	destroy_buf(dev, vram_buf, NULL);
+	free_mem(dev, vram_mem, NULL);
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after VRAM pushbuf/drirc test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	printf("VRAM pushbuf, 2 MiB VA, uncached WSI & relocatable drirc offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -1724,7 +2139,8 @@ int main(int argc, char **argv)
 	             test_external_memory_fd(gipa) ||
 	             test_gart_chunk_premap_and_exec_pipeline(gipa) ||
 	             test_noreply_exec_device_loss(gipa) ||
-	             test_vram_descriptors_and_uncached_events(gipa);
+	             test_vram_descriptors_and_uncached_events(gipa) ||
+	             test_vram_pushbuf_huge_va_wsi_and_drirc(gipa);
 	dlclose(handle);
 	return failed;
 }

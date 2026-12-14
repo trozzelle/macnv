@@ -946,14 +946,16 @@ CheckStatus status_of(const std::vector<DoctorCheck> &checks, const char *name)
 	return c ? c->status : CheckStatus::Fail;
 }
 
-// Produce the two build artifacts offline; let the CLI stage and register them.
+// Produce the build artifacts offline; let the CLI stage and register them.
 void stage_nvk_builder(const InstallPaths &p)
 {
 	write_file(p.libexec_dir + "/nvk/scripts/build-nvk.sh", R"(#!/bin/sh
 set -eu
-mkdir -p "$4/install/lib" "$4/install/share/vulkan/icd.d"
+mkdir -p "$4/install/lib" "$4/install/share/vulkan/icd.d" "$4/install/share/drirc.d"
 echo driver > "$4/install/lib/libvulkan_nouveau.dylib"
 echo '{"ICD":{"api_version":"1.4.321","library_path":"../../../lib/libvulkan_nouveau.dylib"}}' > "$4/install/share/vulkan/icd.d/nouveau_icd.json"
+echo '<driconf/>' > "$4/install/share/drirc.d/00-mesa-defaults.conf"
+echo '<driconf/>' > "$4/install/share/drirc.d/00-nvk-defaults.conf"
 )",
 	           0755);
 }
@@ -970,9 +972,12 @@ void test_nvk_registration_refresh()
 	const auto user = user_vulkan_icd_path(env.home_dir);
 	const auto sdk = user_sdk_json_path(env);
 	const auto lib = p.root + "/" + kVulkanLibrary;
+	const auto drirc_mesa = p.root + "/" + kVulkanDrircMesa;
+	const auto drirc_nvk = p.root + "/" + kVulkanDrircNvk;
 	CHECK(cmd_sdk(p, {"register", "--no-vulkan"}) == 0, "opt out before NVK install");
 	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0 && !exists(user),
 	      "NVK install respects loader opt-out");
+	CHECK(exists(drirc_mesa) && exists(drirc_nvk), "NVK install stages share/drirc.d configs");
 	auto json = parse_json(read_file(sdk));
 	CHECK(field(json, "vulkan_icd_disabled").as_bool() &&
 	              field(field(json, "libraries"), "vulkan").as_string() == lib,
@@ -980,9 +985,11 @@ void test_nvk_registration_refresh()
 	CHECK(register_sdk(p, {}, env).exit_code == 0 && vulkan_icd_target(user) == lib &&
 	              !parse_json(read_file(sdk)).find("vulkan_icd_disabled"),
 	      "plain registration re-enables loader discovery");
-	CHECK(cmd_runtime(p, {"remove", "nvk"}) == 0 && !exists(user), "remove NVK");
+	CHECK(cmd_runtime(p, {"remove", "nvk"}) == 0 && !exists(user) && !exists(drirc_mesa) &&
+	              !exists(drirc_nvk),
+	      "remove NVK cleans ICD and drirc.d");
 	CHECK(register_sdk(p, {}, env).exit_code == 0 && !exists(user), "register before NVK");
-	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0, "reinstall NVK");
+	CHECK(cmd_runtime(p, {"install", "nvk"}) == 0 && exists(drirc_nvk), "reinstall NVK");
 	std::string err;
 	// Exercise refresh without any shared ICD, even on hosts with Homebrew macnv.
 	CHECK(refresh_vulkan_registration(p, env, err) == 0 && vulkan_icd_target(user) == lib,
