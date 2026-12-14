@@ -959,11 +959,12 @@ static int test_gart_chunk_premap_and_exec_pipeline(PFN_vkGetInstanceProcAddr gi
 			.memoryTypeIndex = gart_type,
 		};
 		assert(alloc_mem(dev, &mai, NULL, &mems[i]) == VK_SUCCESS);
+		VkBufferUsageFlags bda_usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		bda_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 		VkBufferCreateInfo bci = {
 			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 			.size = 65536,
-			.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-			         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+			.usage = bda_usage,
 		};
 		assert(create_buf(dev, &bci, NULL, &bufs[i]) == VK_SUCCESS);
 		assert(bind_buf(dev, bufs[i], mems[i], 0) == VK_SUCCESS);
@@ -1034,6 +1035,194 @@ static int test_gart_chunk_premap_and_exec_pipeline(PFN_vkGetInstanceProcAddr gi
 	return failed;
 }
 
+enum noreply_wait_probe {
+	NOREPLY_PROBE_SHORT_WAIT,
+	NOREPLY_PROBE_ZERO_WAIT,
+	NOREPLY_PROBE_FENCE_STATUS,
+};
+
+static int test_noreply_exec_loss_case(PFN_vkGetInstanceProcAddr gipa, int submit_err,
+                                       enum noreply_wait_probe probe_mode, bool test_multi_zero)
+{
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+
+	struct macnvd_cuda_device *cuda;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	struct macnvd_vk_device *vk;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	int failed = 0;
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const VkPhysicalDeviceVulkan12Features vk12 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.timelineSemaphore = VK_TRUE,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.pNext = &vk12,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkCreateFence create_fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+	PFN_vkDestroyFence destroy_fence = (PFN_vkDestroyFence)gdpa(dev, "vkDestroyFence");
+	PFN_vkWaitForFences wait_fences = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
+	PFN_vkGetFenceStatus get_fence_status = (PFN_vkGetFenceStatus)gdpa(dev, "vkGetFenceStatus");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkQueueWaitIdle queue_wait_idle = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
+	PFN_vkDeviceWaitIdle device_wait_idle = (PFN_vkDeviceWaitIdle)gdpa(dev, "vkDeviceWaitIdle");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	assert(get_queue && create_fence && destroy_fence && wait_fences && get_fence_status &&
+	       queue_submit && queue_wait_idle && device_wait_idle && destroy_dev);
+
+	VkQueue queue = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &queue);
+	assert(queue_wait_idle(queue) == VK_SUCCESS);
+
+	const VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	if (test_multi_zero) {
+		enum { MULTI_FENCE_COUNT = MACNV_VK_MAX_WAIT_ENTRIES + 4 };
+		VkFence multi[MULTI_FENCE_COUNT];
+		for (uint32_t i = 0; i < MULTI_FENCE_COUNT; i++)
+			assert(create_fence(dev, &fci, NULL, &multi[i]) == VK_SUCCESS);
+		const VkResult r_all = wait_fences(dev, MULTI_FENCE_COUNT, multi, VK_TRUE, 0);
+		const VkResult r_any = wait_fences(dev, MULTI_FENCE_COUNT, multi, VK_FALSE, 0);
+		if (r_all != VK_TIMEOUT || r_any != VK_TIMEOUT) {
+			fprintf(stderr, "Zero-timeout >MAX_WAIT_ENTRIES wait failed: %d / %d\n",
+			        r_all, r_any);
+			failed = 1;
+		}
+		for (uint32_t i = 0; i < MULTI_FENCE_COUNT; i++)
+			destroy_fence(dev, multi[i], NULL);
+	}
+
+	VkFence fence = VK_NULL_HANDLE;
+	assert(create_fence(dev, &fci, NULL, &fence) == VK_SUCCESS);
+
+	g_mvk.fail_submit = submit_err;
+	const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	assert(queue_submit(queue, 1, &si, fence) == VK_SUCCESS);
+
+	VkResult first = VK_SUCCESS;
+	if (probe_mode == NOREPLY_PROBE_SHORT_WAIT)
+		first = wait_fences(dev, 1, &fence, VK_TRUE, 100000ull);
+	else if (probe_mode == NOREPLY_PROBE_ZERO_WAIT)
+		first = wait_fences(dev, 1, &fence, VK_TRUE, 0);
+	else
+		first = get_fence_status(dev, fence);
+
+	if (first != VK_ERROR_DEVICE_LOST) {
+		fprintf(stderr, "Expected VK_ERROR_DEVICE_LOST for err=%d mode=%d, got %d\n",
+		        submit_err, (int)probe_mode, first);
+		failed = 1;
+	}
+	if (g_mvk.fail_submit != 0) {
+		fprintf(stderr, "fail_submit=%d was not consumed by NOREPLY submit\n",
+		        g_mvk.fail_submit);
+		failed = 1;
+	}
+
+	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	const VkResult second_wait = wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+	const VkResult idle_q = queue_wait_idle(queue);
+	const VkResult idle_d = device_wait_idle(dev);
+	const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+	if (second_wait != VK_ERROR_DEVICE_LOST || idle_q != VK_ERROR_DEVICE_LOST ||
+	    idle_d != VK_ERROR_DEVICE_LOST || elapsed >= 500000000ull) {
+		fprintf(stderr,
+		        "Device loss not sticky (err=%d mode=%d): wait=%d q=%d d=%d dt=%llu ns\n",
+		        submit_err, (int)probe_mode, second_wait, idle_q, idle_d,
+		        (unsigned long long)elapsed);
+		failed = 1;
+	}
+
+	destroy_fence(dev, fence, NULL);
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after NOREPLY loss test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	return failed;
+}
+
+static int test_noreply_exec_device_loss(PFN_vkGetInstanceProcAddr gipa)
+{
+	const int errs[] = {-MACNV_LX_ENOSPC, -MACNV_LX_EIO};
+	const enum noreply_wait_probe modes[] = {
+		NOREPLY_PROBE_SHORT_WAIT,
+		NOREPLY_PROBE_ZERO_WAIT,
+		NOREPLY_PROBE_FENCE_STATUS,
+	};
+	int failed = 0;
+	bool checked_multi = false;
+	for (size_t i = 0; i < sizeof(errs) / sizeof(errs[0]); i++) {
+		for (size_t j = 0; j < sizeof(modes) / sizeof(modes[0]); j++) {
+			failed |= test_noreply_exec_loss_case(gipa, errs[i], modes[j],
+			                                      !checked_multi);
+			checked_multi = true;
+		}
+	}
+	printf("NOREPLY VK_EXEC device loss offline: %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -1049,7 +1238,8 @@ int main(int argc, char **argv)
 	             probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
 	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
 	             test_external_memory_fd(gipa) ||
-	             test_gart_chunk_premap_and_exec_pipeline(gipa);
+	             test_gart_chunk_premap_and_exec_pipeline(gipa) ||
+	             test_noreply_exec_device_loss(gipa);
 	dlclose(handle);
 	return failed;
 }

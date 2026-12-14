@@ -49,7 +49,7 @@ index fdd4090..896119a 100644
  
     vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..e05f869 100644
+index 4061705..4f5fcc5 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -63,7 +63,7 @@ index 4061705..e05f869 100644
  
  #include "nvk_buffer.h"
  #include "nvk_cmd_buffer.h"
-@@ -283,6 +287,22 @@ fail:
+@@ -283,6 +287,25 @@ fail:
     return result;
  }
  
@@ -79,7 +79,10 @@ index 4061705..e05f869 100644
 +   VkResult result = vk_common_QueueWaitIdle(_queue);
 +   if (result != VK_SUCCESS || !queue->bind_ctx)
 +      return result;
-+   return nvkmd_ctx_sync(queue->bind_ctx, &vk->base);
++   result = nvkmd_ctx_sync(queue->bind_ctx, &vk->base);
++   if (result == VK_ERROR_DEVICE_LOST)
++      return vk_queue_set_lost(vk, "Bind context sync failed");
++   return result;
 +}
 +#endif
 +
@@ -675,10 +678,10 @@ index 0000000..70e940a
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
-index 0000000..2be8746
+index 0000000..7c8a0e3
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,399 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -749,6 +752,10 @@ index 0000000..2be8746
 +         VkResult err = VK_ERROR_DEVICE_LOST;
 +         if (h.status == -MACNV_LX_ETIME)
 +            err = VK_TIMEOUT;
++         else if (h.op == MACNV_OP_VK_EXEC ||
++                  h.op == MACNV_OP_VK_SYNC_WAIT ||
++                  h.op == MACNV_OP_VK_SYNC_QUERY)
++            fprintf(stderr, "NVK: macnvd opcode %u failed (%d)\n", h.op, h.status);
 +         else if (h.op == MACNV_OP_VK_BO_EXPORT &&
 +                  (h.status == -MACNV_LX_EMFILE || h.status == -MACNV_LX_ENOSPC))
 +            err = VK_ERROR_TOO_MANY_OBJECTS;
@@ -1514,10 +1521,10 @@ index 0000000..77f08e9
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
 new file mode 100644
-index 0000000..5969df3
+index 0000000..8bc6af6
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_sync.c
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,419 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +
@@ -1754,8 +1761,6 @@ index 0000000..5969df3
 +wait_rpc(struct nvkmd_macnv_dev *dev, struct wait_request *req,
 +         bool any, uint64_t timeout)
 +{
-+   if (!timeout)
-+      return VK_TIMEOUT;
 +   req->hdr.flags = any ? MACNV_VK_WAIT_ANY : 0;
 +   req->hdr.timeout_ns = timeout;
 +   return macnv_call(dev, MACNV_OP_VK_SYNC_WAIT, req,
@@ -1839,6 +1844,8 @@ index 0000000..5969df3
 +               const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags,
 +               uint64_t deadline)
 +{
++   if (vk_device_is_lost_no_report(device))
++      return VK_ERROR_DEVICE_LOST;
 +   if (!count)
 +      return VK_SUCCESS;
 +   const bool any = flags & VK_SYNC_WAIT_ANY;
@@ -1849,7 +1856,7 @@ index 0000000..5969df3
 +   bool spun = false;
 +   struct wait_request req;
 +   for (;;) {
-+      if (macnv_connection_lost(dev->conn))
++      if (macnv_connection_lost(dev->conn) || vk_device_is_lost_no_report(device))
 +         return VK_ERROR_DEVICE_LOST;
 +      if (!spun) {
 +         spun = true;
@@ -1868,7 +1875,7 @@ index 0000000..5969df3
 +         if (s != VK_TIMEOUT)
 +            return s;
 +      }
-+      if (macnv_connection_lost(dev->conn))
++      if (macnv_connection_lost(dev->conn) || vk_device_is_lost_no_report(device))
 +         return VK_ERROR_DEVICE_LOST;
 +      req.hdr.count = 0;
 +      for (uint32_t i = 0; i < count; i++) {
@@ -1915,6 +1922,8 @@ index 0000000..5969df3
 +   VkResult result = wait_many(device, count, waits, flags, deadline);
 +   if (macnv_connection_lost(dev->conn))
 +      return vk_device_set_lost(device, "macnvd connection lost");
++   if (result == VK_ERROR_DEVICE_LOST)
++      return vk_device_set_lost(device, "macnvd sync wait failed");
 +   if (result == VK_SUCCESS && !(flags & VK_SYNC_WAIT_PENDING))
 +      macnv_reap_aliases(dev);
 +   return result;
