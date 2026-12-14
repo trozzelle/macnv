@@ -4,6 +4,16 @@ All notable changes to macnv are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-13
+
+### Added
+- **Daemon version reporting & mismatch detection:** `macnvd` now reports its version in the Wire v3 telemetry, CUDA info, and Vulkan info responses (`daemon_version[16]`, reusing the 16-byte reserved tail with zero ABI change on `arm64` or `x86_64`). `macnv doctor` and `macnv service status` display the running daemon version and warn with `macnv service restart` remediation when it does not match the installed `macnv` version (including legacy `<= 0.3.2` daemons). `macnv-stat` displays the sanitized daemon version in both human and `--json` output, and connecting CUDA (`cuInit`) and Vulkan (`macnv_wire_vk_info`) clients log a one-time warning to `stderr` on mismatch.
+- **Post-upgrade daemon restart guidance:** Homebrew formula caveats and in-place upgrades via `scripts/install-release.sh` now remind users to run `macnv service restart` so the running LaunchAgent matches the upgraded CLI and Vulkan/CUDA libraries.
+
+### Hardware status
+- **Hardware-verified:** NVIDIA GeForce RTX 3090 (`10de:2204`, `GA102`, `sm_86`) over Thunderbolt with an Apple Silicon `M5 Max` host: live `macnv doctor` and `macnv service status` version mismatch detection against a running `v0.3.2` daemon, plus full offline ASan/UBSan, cross-architecture `arm64 + x86_64` Wire v3 ABI, and installer verification.
+- **Unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs.
+
 ## [0.3.2] - 2026-12-13
 
 ### Fixed
@@ -90,7 +100,8 @@ First release of macnv.
 - **Experimental / unrun:** other Ampere (`GA10x`), Ada (`AD10x`, `sm_89`), and Blackwell (`GB20x`, `sm_120`) GPUs. Driver code paths exist; the maintainers have not run macnv on them.
 - **Offline only so far:** the unified CLI and packaging tooling are covered by offline tests; full end-to-end model inference benchmarks on the RTX 3090 are unrun.
 
-[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/trozzelle/macnv/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/trozzelle/macnv/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/trozzelle/macnv/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/trozzelle/macnv/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/trozzelle/macnv/compare/v0.2.0...v0.3.0
