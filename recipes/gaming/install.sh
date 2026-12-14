@@ -93,7 +93,8 @@ VULKAN_HEADERS_SHA256="$(printf '%s' "$VULKAN_HEADERS_SHA256" | tr 'A-F' 'a-f')"
 VULKAN_LOADER_SHA256="$(printf '%s' "$VULKAN_LOADER_SHA256" | tr 'A-F' 'a-f')"
 
 case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-PREFIX="${PREFIX%/}"
+if [[ -d "$PREFIX" ]]; then PREFIX="$(CDPATH='' cd -- "$PREFIX" && pwd -L)"; fi
+while [[ "$PREFIX" == */ && "$PREFIX" != "/" ]]; do PREFIX="${PREFIX%/}"; done
 if [[ "$PREFIX" == */Cellar/macnv/*/libexec ]]; then
   _stable="${PREFIX%/Cellar/macnv/*/libexec}/opt/macnv/libexec"
   if [[ "$_stable" -ef "$PREFIX" ]]; then PREFIX="$_stable"; fi

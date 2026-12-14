@@ -43,11 +43,8 @@ class Macnv < Formula
     # Keep opt-in recipe apps (gaming, llama, sd) in Homebrew's persistent var/
     # tree so `brew upgrade macnv` never wipes installed apps or breaks
     # configured CrossOver bottles.
-    libexec.install_symlink var/"macnv/apps" => "apps"
-  end
-
-  def post_install
     (var/"macnv/apps").mkpath
+    libexec.install_symlink var/"macnv/apps" => "apps"
   end
 
   def caveats

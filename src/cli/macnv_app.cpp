@@ -114,9 +114,12 @@ std::string find_app_recipe_dir(const InstallPaths &paths, const std::string &ap
 {
 	if (!is_known_app_recipe(app_name))
 		return {};
-	const std::string installed = paths.libexec_dir + "/recipes/" + app_name;
-	if (paths.mode == LayoutMode::Installed && is_directory(installed))
-		return installed;
+	if (paths.mode == LayoutMode::Installed) {
+		const std::string installed =
+			resolve_stable_service_paths(paths).libexec_dir + "/recipes/" + app_name;
+		if (is_directory(installed))
+			return installed;
+	}
 	const std::string in_tree = paths.root + "/recipes/" + app_name;
 	if (paths.mode == LayoutMode::InTree && is_directory(in_tree))
 		return in_tree;

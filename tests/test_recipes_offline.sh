@@ -1046,6 +1046,23 @@ for state in dangling existing; do
     fi
   done
 done
+for app in llama sd; do
+  out="$("$ROOT/recipes/$app/install.sh" --prefix "$hb_ckeg/libexec/../libexec///" --dry-run 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == *"prefix:          $hb_copt"* && "$out" == *"rpath @executable_path/../../../../../opt/macnv/libexec/lib"* ]]; then
+    ok "$app/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix"
+  else
+    bad "$app/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix (rc=$rc)" "$out"
+  fi
+done
+mkdir -p "$hb_ckeg/libexec/share/vulkan/icd.d"
+: > "$hb_ckeg/libexec/lib/libvulkan_nouveau.dylib"
+: > "$hb_ckeg/libexec/share/vulkan/icd.d/macnv_nouveau_icd.json"
+out="$("$ROOT/recipes/gaming/install.sh" --prefix "$hb_ckeg/libexec/../libexec///" --no-vulkan-loader --dry-run 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"prefix:       $hb_copt"* ]]; then
+  ok "gaming/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix"
+else
+  bad "gaming/install.sh --dry-run normalizes .. and trailing slashes in Homebrew --prefix (rc=$rc)" "$out"
+fi
 
 # --- 6d. gaming bottle.sh: CrossOver bottle enable/disable/status --------------------------
 # Throwaway CrossOver-style bottles and a throwaway SDK prefix; no CrossOver and no Wine.

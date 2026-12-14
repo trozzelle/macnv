@@ -101,7 +101,8 @@ if [[ "$ARCH" != auto ]]; then
 fi
 
 case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-PREFIX="${PREFIX%/}"
+if [[ -d "$PREFIX" ]]; then PREFIX="$(CDPATH='' cd -- "$PREFIX" && pwd -L)"; fi
+while [[ "$PREFIX" == */ && "$PREFIX" != "/" ]]; do PREFIX="${PREFIX%/}"; done
 if [[ "$PREFIX" == */Cellar/macnv/*/libexec ]]; then
   _stable="${PREFIX%/Cellar/macnv/*/libexec}/opt/macnv/libexec"
   if [[ "$_stable" -ef "$PREFIX" ]]; then PREFIX="$_stable"; fi
