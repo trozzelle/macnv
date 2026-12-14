@@ -1554,7 +1554,7 @@ static void test_telemetry_and_power(void)
 	CHECK_EQ(t.vram_free_bytes, 10ull << 30);
 	CHECK_EQ(t.active_clients, 2);
 	CHECK_EQ(t.slab_pool_bytes, 0);
-	CHECK_EQ(t.reserved_tail[0], 0);
+	CHECK(t.daemon_version[0] != '\0');
 	CHECK_EQ(t.reserved0[1], 0);
 
 	/* live VRAM follows the driver */

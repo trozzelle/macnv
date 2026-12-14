@@ -495,8 +495,10 @@ CUresult cuInit(unsigned int Flags)
 		return CUDA_ERROR_UNKNOWN;
 	}
 	memcpy(&g_info, resp, sizeof(g_info));
+	g_info.daemon_version[sizeof(g_info.daemon_version) - 1u] = '\0';
 	g_info.name[sizeof(g_info.name) - 1u] = '\0';
 	free(resp);
+	macnv_wire_warn_daemon_version("CUDA client", g_info.daemon_version);
 	g_initialized = true;
 	pthread_mutex_unlock(&g_mu);
 	return CUDA_SUCCESS;

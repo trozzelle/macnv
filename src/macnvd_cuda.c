@@ -37,6 +37,9 @@
 #define MACNV_CUDA_MAX_KERNEL_NAME_LEN 4096u
 #define MACNV_CUDA_MAX_LAUNCH_PARAMS (64u * 1024u)
 #define MACNV_TELEMETRY_VERSION 1u
+#ifndef MACNV_VERSION
+#define MACNV_VERSION "0.1.0-dev"
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -380,6 +383,10 @@ int macnvd_cuda_create(const struct macnvd_ops *ops, const struct macnvd_cuda_co
 		props.revision_id = dev->info.revision_id;
 	dev->info = props;
 	dev->info.name[sizeof(dev->info.name) - 1] = '\0';
+	if (dev->info.daemon_version[0] == '\0')
+		snprintf(dev->info.daemon_version, sizeof(dev->info.daemon_version), "%s",
+		         MACNV_VERSION);
+	dev->info.daemon_version[sizeof(dev->info.daemon_version) - 1] = '\0';
 
 	rc = ops->stream_create(ops->ctx, 0, &dev->internal_stream);
 	if (rc != 0) {
@@ -1567,6 +1574,7 @@ void macnvd_cuda_fill_telemetry(struct macnvd_cuda_device *dev, uint32_t active_
 			out->slab_used_bytes = used_b;
 		}
 	}
+	snprintf(out->daemon_version, sizeof(out->daemon_version), "%s", dev->info.daemon_version);
 	pthread_mutex_unlock(&dev->lock);
 
 	out->active_clients = active_clients;

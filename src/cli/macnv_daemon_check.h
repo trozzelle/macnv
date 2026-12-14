@@ -24,6 +24,15 @@ namespace macnv::cli
 int probe_macnvd(const std::string &sock_path, struct macnv_telemetry_resp *out_resp = nullptr,
                  int timeout_ms = 1500);
 
+/*
+ * Compare the running daemon's reported version against installed_ver.
+ * Returns true when they match; otherwise sets mismatch_detail_out and fix_out.
+ * daemon_ver_out receives the sanitized daemon version (empty if unreported/invalid).
+ */
+bool daemon_version_matches(const struct macnv_telemetry_resp &resp,
+                            const std::string &installed_ver, std::string &daemon_ver_out,
+                            std::string &mismatch_detail_out, std::string &fix_out);
+
 /* Host errno for a Linux wire errno magnitude or negated value (EIO when unknown, 0 for 0). */
 int wire_errno_to_host(int wire_rc);
 

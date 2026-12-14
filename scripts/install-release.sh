@@ -422,7 +422,11 @@ for _rel in $PRESERVED_PATHS; do
   fi
 done
 
+WAS_UPGRADE=0
 if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
+  if is_macnv_prefix "$PREFIX"; then
+    WAS_UPGRADE=1
+  fi
   BACKUP_DIR="${PREFIX}.bak.$$"
   rm -rf "$BACKUP_DIR"
   mv "$PREFIX" "$BACKUP_DIR"
@@ -472,6 +476,15 @@ if [ "$NO_SYMLINK" -eq 0 ]; then
   esac
 else
   printf '  Binary:  %s/bin/macnv\n' "$PREFIX"
+fi
+
+if [ "$WAS_UPGRADE" -eq 1 ]; then
+  cat <<'EOF'
+
+Upgraded an existing macnv installation. Restart the background daemon so it
+matches the new CLI and Vulkan/CUDA libraries:
+  macnv service restart
+EOF
 fi
 
 cat <<'EOF'

@@ -472,7 +472,8 @@ DoctorCheck check_prefix(const InstallPaths &paths, const DoctorProbes &probes)
 	return c;
 }
 
-DoctorCheck check_macnvd(const std::string &sock_path, const DoctorProbes &probes)
+DoctorCheck check_macnvd(const InstallPaths &paths, const std::string &sock_path,
+                         const DoctorProbes &probes)
 {
 	DoctorCheck c;
 	c.name = "macnvd";
@@ -486,8 +487,21 @@ DoctorCheck check_macnvd(const std::string &sock_path, const DoctorProbes &probe
 	}
 	t.gpu_name[sizeof(t.gpu_name) - 1u] = '\0';
 	t.sm_arch[sizeof(t.sm_arch) - 1u] = '\0';
+	t.daemon_version[sizeof(t.daemon_version) - 1u] = '\0';
+
+	const std::string installed_ver = read_macnv_version(paths);
+	std::string daemon_ver;
+	std::string mismatch_detail;
+	std::string mismatch_fix;
+	const bool version_ok =
+		daemon_version_matches(t, installed_ver, daemon_ver, mismatch_detail, mismatch_fix);
+
 	std::ostringstream oss;
-	oss << "Running on " << sock_path << " (" << (t.gpu_name[0] ? t.gpu_name : "NVIDIA GPU");
+	if (!version_ok)
+		oss << "Version mismatch (" << mismatch_detail << "); running";
+	else
+		oss << "Running v" << daemon_ver;
+	oss << " on " << sock_path << " (" << (t.gpu_name[0] ? t.gpu_name : "NVIDIA GPU");
 	if (t.sm_arch[0])
 		oss << ", " << t.sm_arch;
 	char pci[16];
@@ -505,8 +519,10 @@ DoctorCheck check_macnvd(const std::string &sock_path, const DoctorProbes &probe
 	}
 	oss << ", slabs " << mib(t.slab_used_bytes) << "/" << mib(t.slab_pool_bytes)
 	    << " MiB, clients=" << t.active_clients;
-	c.status = CheckStatus::Pass;
+	c.status = version_ok ? CheckStatus::Pass : CheckStatus::Warn;
 	c.detail = oss.str();
+	if (!version_ok)
+		c.fix = mismatch_fix;
 	return c;
 }
 
@@ -765,7 +781,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths, const std:
 	checks.push_back(check_firmware(paths, probes, gpu_dev));
 	checks.push_back(check_cuda_sysroot(paths, probes));
 	checks.push_back(check_prefix(paths, probes));
-	checks.push_back(check_macnvd(sock_path, probes));
+	checks.push_back(check_macnvd(paths, sock_path, probes));
 	checks.push_back(check_sdk_discovery(paths, probes));
 	check_vulkan(paths, probes.sdk_env, checks);
 	return checks;

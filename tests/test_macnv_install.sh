@@ -174,6 +174,7 @@ done
 grep -q 'lib/"pkgconfig"' "$RENDERED" || fail "rendered formula missing pkg-config registration"
 grep -q 'lib/"cmake/macnv"' "$RENDERED" || fail "rendered formula missing CMake registration"
 grep -q 'macnv setup' "$RENDERED" || fail "rendered formula caveats missing macnv setup"
+grep -q 'macnv service restart' "$RENDERED" || fail "rendered formula caveats missing macnv service restart"
 grep -q 'macnv-stat --help' "$RENDERED" || fail "rendered formula test missing macnv-stat smoke check"
 grep -q 'macnvd --help' "$RENDERED" || fail "rendered formula test missing macnvd smoke check"
 if command -v ruby >/dev/null 2>&1; then
@@ -354,8 +355,12 @@ printf '#!/bin/sh\necho llama-server\n' > "$REL_PREFIX/apps/llama/bin/llama-serv
 chmod +x "$REL_PREFIX/apps/llama/bin/llama-server"
 printf '/* cuda_runtime.h */\n' > "$REL_PREFIX/share/macnv/cuda-sysroot/include/cuda_runtime.h"
 user_state_before="$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+upgrade_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN")"
+grep -q 'Upgraded an existing macnv installation' <<<"$upgrade_out" ||
+  fail "in-place upgrade output must print upgrade banner"
+grep -q 'macnv service restart' <<<"$upgrade_out" ||
+  fail "in-place upgrade output must remind user to run macnv service restart"
 [[ -x "$REL_PREFIX/bin/macnv" ]] || fail "in-place upgrade lost bin/macnv"
 [[ ! -e "$REL_PREFIX/share/macnv/stale-file" ]] || fail "upgrade must replace the old macnv SDK files"
 [[ "$(tree_digest "$REL_PREFIX" apps share/macnv/cuda-sysroot)" == "$user_state_before" ]] ||
@@ -558,17 +563,23 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 EMPTY_PREFIX="$TMP_ROOT/empty-prefix"
 mkdir -p "$EMPTY_PREFIX"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$EMPTY_PREFIX" --no-symlink --no-register >/dev/null ||
+empty_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$EMPTY_PREFIX" --no-symlink --no-register)" ||
   fail "install-release.sh must install into an existing empty directory"
 [[ -f "$EMPTY_PREFIX/share/macnv/VERSION" ]] || fail "install into an empty directory missing VERSION"
+if grep -q 'Upgraded an existing macnv installation' <<<"$empty_out"; then
+  fail "fresh install into an empty directory must not print upgrade banner"
+fi
 
 DANGLING_PREFIX="$TMP_ROOT/dangling_prefix"
 ln -s "$TMP_ROOT/does_not_exist" "$DANGLING_PREFIX"
-MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
-  sh "$RENDERED_INSTALL" --prefix "$DANGLING_PREFIX" --no-symlink >/dev/null
+dangling_out="$(MACNV_RELEASE_BASE_URL="file://$REL_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$DANGLING_PREFIX" --no-symlink)"
 [[ -d "$DANGLING_PREFIX" && ! -L "$DANGLING_PREFIX" && -x "$DANGLING_PREFIX/bin/macnv" ]] ||
   fail "install-release.sh did not replace dangling symlink prefix"
+if grep -q 'Upgraded an existing macnv installation' <<<"$dangling_out"; then
+  fail "fresh install over dangling symlink must not print upgrade banner"
+fi
 
 TAMPER_DIST="$TMP_ROOT/tamper_dist"
 mkdir -p "$TAMPER_DIST"

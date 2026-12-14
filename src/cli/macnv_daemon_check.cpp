@@ -205,9 +205,60 @@ int probe_macnvd(const std::string &sock_path, struct macnv_telemetry_resp *out_
 		out_resp->sm_arch[sizeof(out_resp->sm_arch) - 1u] = '\0';
 		out_resp->chip_name[sizeof(out_resp->chip_name) - 1u] = '\0';
 		out_resp->gpu_name[sizeof(out_resp->gpu_name) - 1u] = '\0';
+		out_resp->daemon_version[sizeof(out_resp->daemon_version) - 1u] = '\0';
 	}
 	std::free(resp);
 	return 0;
+}
+
+bool daemon_version_matches(const struct macnv_telemetry_resp &resp,
+                            const std::string &installed_ver, std::string &daemon_ver_out,
+                            std::string &mismatch_detail_out, std::string &fix_out)
+{
+	daemon_ver_out.clear();
+	mismatch_detail_out.clear();
+	fix_out.clear();
+
+	constexpr size_t kMaxWireVerLen = sizeof(resp.daemon_version) - 1u;
+	bool has_raw_bytes = false;
+	for (size_t i = 0u; i < sizeof(resp.daemon_version) && resp.daemon_version[i] != '\0';
+	     ++i) {
+		has_raw_bytes = true;
+		const unsigned char c = static_cast<unsigned char>(resp.daemon_version[i]);
+		if (c >= 0x21u && c <= 0x7eu && daemon_ver_out.size() < kMaxWireVerLen)
+			daemon_ver_out.push_back(static_cast<char>(c));
+	}
+
+	std::string installed_clean;
+	installed_clean.reserve(installed_ver.size());
+	for (const unsigned char c : installed_ver) {
+		if (c >= 0x21u && c <= 0x7eu)
+			installed_clean.push_back(static_cast<char>(c));
+	}
+	const std::string installed_wire = installed_clean.substr(0u, kMaxWireVerLen);
+
+	if (!daemon_ver_out.empty() && daemon_ver_out == installed_wire)
+		return true;
+
+	const std::string &installed_disp =
+		installed_clean.empty() ? installed_ver : installed_clean;
+	if (daemon_ver_out.empty()) {
+		if (has_raw_bytes)
+			mismatch_detail_out = "running macnvd reported an invalid version, "
+			                      "installed macnv is " +
+			                      installed_disp;
+		else
+			mismatch_detail_out = "running macnvd did not report its version "
+			                      "(<= 0.3.2), installed macnv is " +
+			                      installed_disp;
+	} else {
+		mismatch_detail_out = "running macnvd " + daemon_ver_out +
+		                      " does not match installed macnv " + installed_disp;
+	}
+	fix_out = "Run 'macnv service restart' (or restart your manually started macnvd) so "
+	          "the daemon matches installed macnv " +
+	          installed_disp;
+	return false;
 }
 
 int wire_errno_to_host(int wire_rc)

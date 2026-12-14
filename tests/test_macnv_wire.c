@@ -26,6 +26,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifndef MACNV_VERSION
+#define MACNV_VERSION "0.1.0-dev"
+#endif
+
 static int g_fail;
 
 #define CHECK(cond)                                                                                \
@@ -1555,9 +1559,53 @@ static void test_vk_call_slab(void)
 	CHECK(count_open_fds() == before);
 }
 
+static void test_version_match(void)
+{
+	char msg[192];
+
+	/* Exact release and dev matches succeed with cleared msg. */
+	msg[0] = 'x';
+	CHECK(macnv_wire_check_version_match("0.3.3", "0.3.3", msg, sizeof(msg)) == 0);
+	CHECK(msg[0] == '\0');
+	CHECK(macnv_wire_check_version_match("0.1.0-dev", "0.1.0-dev", msg, sizeof(msg)) == 0);
+	/* NULL / empty client_version defaults to compiled-in MACNV_VERSION. */
+	CHECK(macnv_wire_check_version_match(NULL, MACNV_VERSION, msg, sizeof(msg)) == 0);
+	CHECK(macnv_wire_check_version_match(NULL, "", msg, sizeof(msg)) ==
+	      (strcmp(MACNV_VERSION, "0.1.0-dev") == 0 ? 0 : 1));
+	CHECK(macnv_wire_check_version_match("0.1.0-dev", "", msg, sizeof(msg)) == 0);
+
+	/* Versions >= 16 bytes match their 15-char wire-truncated daemon_version. */
+	CHECK(macnv_wire_check_version_match("0.3.3-preview.10", "0.3.3-preview.1", msg,
+	                                     sizeof(msg)) == 0);
+	CHECK(msg[0] == '\0');
+	CHECK(macnv_wire_check_version_match("0.3.3-preview.10", "0.3.3-preview.2", msg,
+	                                     sizeof(msg)) == 1);
+	CHECK(strstr(msg, "0.3.3-preview.2") != NULL && strstr(msg, "0.3.3-preview.10") != NULL);
+
+	/* Release client against legacy daemon (empty daemon_version) warns. */
+	CHECK(macnv_wire_check_version_match("0.3.3", "", msg, sizeof(msg)) == 1);
+	CHECK(strstr(msg, "<= 0.3.2") != NULL && strstr(msg, "0.3.3") != NULL &&
+	      strstr(msg, "macnv service restart") != NULL);
+
+	/* Mismatched versions warn and name both versions. */
+	CHECK(macnv_wire_check_version_match("0.3.3", "0.3.1", msg, sizeof(msg)) == 1);
+	CHECK(strstr(msg, "0.3.1") != NULL && strstr(msg, "0.3.3") != NULL &&
+	      strstr(msg, "macnv service restart") != NULL);
+
+	/* Control characters are stripped before comparing/printing; all-control is invalid. */
+	CHECK(macnv_wire_check_version_match("0.3.3", "0.3.3\n", msg, sizeof(msg)) == 0);
+	CHECK(macnv_wire_check_version_match("0.3.3", "\x1b\n\r", msg, sizeof(msg)) == 1);
+	CHECK(strstr(msg, "invalid version") != NULL && strchr(msg, '\x1b') == NULL);
+
+	/* NULL / zero-sized output buffer is safe. */
+	CHECK(macnv_wire_check_version_match("0.3.3", "0.3.1", NULL, 0) == 1);
+	CHECK(macnv_wire_check_version_match("0.3.3", "0.3.1", msg, 0) == 1);
+}
+
 int main(void)
 {
 	test_layout();
+	test_version_match();
 	test_roundtrip_basic();
 	test_large_payloads();
 	test_nonblocking();

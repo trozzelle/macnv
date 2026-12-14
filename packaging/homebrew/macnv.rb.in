@@ -47,6 +47,10 @@ class Macnv < Formula
       firmware, and configures the background service):
         macnv setup
 
+      After upgrading macnv, restart the background daemon so it matches the
+      installed CLI and Vulkan/CUDA libraries:
+        macnv service restart
+
       Build against the CUDA SDK:
         eval "$(macnv sdk env)"
 

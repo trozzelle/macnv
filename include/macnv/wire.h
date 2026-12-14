@@ -244,7 +244,7 @@ struct macnv_telemetry_resp {
 	uint64_t slab_pool_bytes;
 	uint64_t slab_used_bytes;
 	uint64_t uptime_ms;
-	uint64_t reserved_tail[2];
+	char daemon_version[16]; /* macnvd version (e.g. "0.3.3"); empty on <= 0.3.2 daemons */
 };
 
 MACNV_STATIC_ASSERT(sizeof(struct macnv_telemetry_resp) == 344,
@@ -332,7 +332,7 @@ struct macnv_cuda_info_resp {
 	uint32_t max_shared_per_sm;
 	uint32_t reserved1;
 	uint64_t total_mem;
-	uint64_t reserved_tail[2];
+	char daemon_version[16]; /* macnvd version (e.g. "0.3.3"); empty on <= 0.3.2 daemons */
 	char name[256];
 };
 
@@ -699,9 +699,9 @@ struct macnv_vk_info_resp {
 	uint64_t sem_va;           /* GPU address of semaphore slot 0 in every VM */
 	uint64_t gart_total_bytes; /* per-client DART-backed GTT ceiling (0 = unknown/legacy) */
 	uint64_t gart_free_bytes;  /* live free bytes within gart_total_bytes */
-	uint64_t reserved_tail[2];
-	char chip_name[16];    /* e.g. "GA102" */
-	char device_name[128]; /* marketing name */
+	char daemon_version[16];   /* macnvd version (e.g. "0.3.3"); empty on <= 0.3.2 daemons */
+	char chip_name[16];        /* e.g. "GA102" */
+	char device_name[128];     /* marketing name */
 };
 
 struct macnv_vk_dev_create_req {
@@ -978,6 +978,20 @@ void *macnv_wire_map_slab(int fd, size_t size);
 
 /* One bounded connection and VK_INFO exchange for discovery and budget queries. */
 int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info);
+
+/*
+ * Compare a daemon-reported version string against client_version (NULL or "" uses the compiled-in
+ * libmacnv_wire version). Returns 0 when they match (or when daemon_version is empty in a local
+ * "0.1.0-dev" build); otherwise returns 1 and writes a diagnostic message into msg when non-NULL.
+ */
+int macnv_wire_check_version_match(const char *client_version, const char *daemon_version,
+                                   char *msg, size_t msg_sz);
+
+/*
+ * Log a one-time warning to stderr if daemon_version does not match the compiled-in library
+ * version. Safe to call on every client connect / info exchange.
+ */
+void macnv_wire_warn_daemon_version(const char *client_label, const char *daemon_version);
 
 /*
  * Synchronous request/reply. `flags` must not contain NOREPLY or HAS_SLAB_FDS. On return 0 the

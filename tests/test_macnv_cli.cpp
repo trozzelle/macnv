@@ -14,6 +14,7 @@
 
 #include "cli/json.h"
 #include "cli/macnv_app.h"
+#include "cli/macnv_daemon_check.h"
 #include "cli/macnv_doctor.h"
 #include "cli/macnv_nvcc.h"
 #include "cli/macnv_paths.h"
@@ -744,6 +745,7 @@ struct FakeHost {
 	bool firmware_ok = true;
 	int firmware_err = -ENOENT;
 	bool daemon_up = false;
+	std::string daemon_version = "9.8.7";
 	int daemon_queries = 0;
 	std::vector<std::string> fw_chips_checked;
 
@@ -789,6 +791,8 @@ struct FakeHost {
 			t->pci_device_id = 0x2204;
 			std::snprintf(t->gpu_name, sizeof(t->gpu_name), "NVIDIA GeForce RTX 3090");
 			std::snprintf(t->sm_arch, sizeof(t->sm_arch), "sm_86");
+			std::snprintf(t->daemon_version, sizeof(t->daemon_version), "%s",
+			              daemon_version.c_str());
 			t->sensor_valid_mask = MACNV_SENSOR_VRAM_VALID | MACNV_SENSOR_TEMP_VALID;
 			t->vram_total_bytes = 24ull << 30;
 			t->vram_free_bytes = 20ull << 30;
@@ -1111,9 +1115,49 @@ void test_doctor_checks()
 	host.firmware_err = -EBADMSG;
 	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
 	const DoctorCheck *d = find_doctor_check(checks, "macnvd");
-	CHECK(d && d->status == CheckStatus::Pass && contains(d->detail, "sm_86") &&
-	              contains(d->detail, "VRAM 4096/24576 MiB"),
+	CHECK(d && d->status == CheckStatus::Pass && contains(d->detail, "v9.8.7") &&
+	              contains(d->detail, "sm_86") && contains(d->detail, "VRAM 4096/24576 MiB"),
 	      "live daemon detail: %s", d ? d->detail.c_str() : "");
+
+	/* Daemon version mismatch warns with restart remediation (explicit, legacy empty, invalid). */
+	host.daemon_version = "0.3.1";
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	d = find_doctor_check(checks, "macnvd");
+	CHECK(d && d->status == CheckStatus::Warn && contains(d->detail, "Version mismatch") &&
+	              contains(d->detail, "0.3.1") && contains(d->detail, "9.8.7") &&
+	              contains(d->fix, "macnv service restart"),
+	      "daemon version mismatch warning: %s", d ? d->detail.c_str() : "");
+
+	host.daemon_version.clear();
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	d = find_doctor_check(checks, "macnvd");
+	CHECK(d && d->status == CheckStatus::Warn && contains(d->detail, "<= 0.3.2") &&
+	              contains(d->detail, "9.8.7") && contains(d->fix, "macnv service restart"),
+	      "legacy daemon version warning: %s", d ? d->detail.c_str() : "");
+
+	host.daemon_version = "\x1b\n";
+	checks = run_doctor_checks(p, "/tmp/live.sock", host.probes());
+	d = find_doctor_check(checks, "macnvd");
+	CHECK(d && d->status == CheckStatus::Warn && contains(d->detail, "invalid version") &&
+	              contains(d->fix, "macnv service restart"),
+	      "invalid daemon version warning: %s", d ? d->detail.c_str() : "");
+
+	/* Versions >= 16 bytes match their 15-char wire-truncated daemon_version. */
+	{
+		struct macnv_telemetry_resp resp = {};
+		std::snprintf(resp.daemon_version, sizeof(resp.daemon_version), "%s",
+		              "0.3.3-preview.10");
+		std::string daemon_ver, detail, fix;
+		CHECK(daemon_version_matches(resp, "0.3.3-preview.10", daemon_ver, detail, fix),
+		      "16-byte installed version matches 15-char wire version: %s", detail.c_str());
+		CHECK(daemon_ver == "0.3.3-preview.1", "truncated wire version: %s",
+		      daemon_ver.c_str());
+		CHECK(!daemon_version_matches(resp, "0.3.3-preview.2", daemon_ver, detail, fix) &&
+		              contains(detail, "0.3.3-preview.1") &&
+		              contains(detail, "0.3.3-preview.2"),
+		      "distinct long version still mismatches: %s", detail.c_str());
+	}
+	host.daemon_version = "9.8.7";
 	gpu = find_doctor_check(checks, "nvidia_gpu");
 	CHECK(gpu && gpu->status == CheckStatus::Warn && contains(gpu->detail, "experimental"),
 	      "experimental Ampere card");
