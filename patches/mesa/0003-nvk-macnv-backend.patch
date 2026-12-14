@@ -1,5 +1,5 @@
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index d9509d5..5cc6943 100644
+index d9509d5..e2c2bc3 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -22,6 +22,7 @@
@@ -34,7 +34,7 @@ index d9509d5..5cc6943 100644
     util_dynarray_clear(&cmd->copy_memory_indirect_temps);
  
     memset(&cmd->state, 0, sizeof(cmd->state));
-@@ -184,22 +188,38 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
+@@ -184,22 +188,40 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
     return VK_SUCCESS;
  }
  
@@ -42,11 +42,13 @@ index d9509d5..5cc6943 100644
 +nvk_use_vram_pushbuf(void)
 +{
 +   static int cached = -1;
-+   if (unlikely(cached < 0)) {
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (unlikely(val < 0)) {
 +      const char *e = getenv("NVK_MACNV_VRAM_PUSHBUF");
-+      cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++      val = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
 +   }
-+   return cached != 0;
++   return val != 0;
 +}
 +
  static void
@@ -82,7 +84,7 @@ index d9509d5..5cc6943 100644
     }
  
     cmd->push.start = cmd->push.end;
-@@ -245,6 +265,20 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
+@@ -245,6 +267,20 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
     util_dynarray_append(&cmd->pushes, push);
  }
  
@@ -103,7 +105,7 @@ index d9509d5..5cc6943 100644
  VkResult
  nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
                              uint32_t size, uint32_t alignment,
-@@ -259,10 +293,14 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
+@@ -259,10 +295,14 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
  
     assert(offset <= NVK_CMD_MEM_SIZE);
     if (cmd->upload_mem != NULL && size <= NVK_CMD_MEM_SIZE - offset) {
@@ -119,7 +121,7 @@ index d9509d5..5cc6943 100644
  
        return VK_SUCCESS;
     }
-@@ -272,8 +310,13 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
+@@ -272,8 +312,13 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
     if (unlikely(result != VK_SUCCESS))
        return result;
  
@@ -134,7 +136,7 @@ index d9509d5..5cc6943 100644
  
     /* Pick whichever of the current upload BO and the new BO will have more
      * room left to be the BO for the next upload.  If our upload size is
-@@ -386,12 +429,81 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
+@@ -386,12 +431,81 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
        nvkmd_mem_sync_map_to_gpu(mem->mem, 0, mem->mem->size_B);
  }
  
@@ -216,7 +218,7 @@ index d9509d5..5cc6943 100644
  
     /* We only need to flush the memory objects we own because, if there are
      * secondaries, they will have been flushed in their EndCommandBuffer()
-@@ -432,6 +544,7 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -432,6 +546,7 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
         * do with it is reset it.  vkResetCommandPool() has similar language.
         */
        util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
@@ -224,7 +226,7 @@ index d9509d5..5cc6943 100644
  
        cmd->prev_subc = nvk_cmd_buffer_last_subchannel(other);
     }
-@@ -550,13 +663,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -550,13 +665,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
     return barriers;
  }
  
@@ -300,7 +302,7 @@ index d9509d5..5cc6943 100644
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     enum nvkmd_engines engines =
        nvk_queue_engines_from_queue_flags(queue_flags);
-@@ -663,30 +836,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -663,30 +838,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        }
     }
  
@@ -333,7 +335,7 @@ index d9509d5..5cc6943 100644
  }
  
  void
-@@ -702,6 +853,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -702,6 +855,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     for (uint32_t d = 0; d < dep_count; d++) {
        const VkDependencyInfo *dep = &deps[d];
  
@@ -347,7 +349,7 @@ index d9509d5..5cc6943 100644
        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
           barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-@@ -744,6 +902,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -744,6 +904,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     if (!barriers)
        return;
  
@@ -1104,7 +1106,7 @@ index af6f89f..5503064 100644
  
     if (flags & VK_QUERY_RESULT_WAIT_BIT) {
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..44f6eaf 100644
+index 4061705..040fa1c 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -1118,9 +1120,11 @@ index 4061705..44f6eaf 100644
  
  #include "nvk_buffer.h"
  #include "nvk_cmd_buffer.h"
-@@ -12,10 +16,13 @@
+@@ -11,13 +15,18 @@
+ #include "nvk_physical_device.h"
  #include "nv_push.h"
  
++#include "clcb97.h"
  #include "nv_push_cl9039.h"
 +#include "nv_push_cl906f.h"
  #include "nv_push_cl9097.h"
@@ -1131,8 +1135,11 @@ index 4061705..44f6eaf 100644
 +#include "nv_push_clb1c0.h"
  #include "nv_push_clc3c0.h"
  #include "nv_push_clc397.h"
++#include "nv_push_clc86f.h"
  
-@@ -205,6 +212,139 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
+ static VkResult
+ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push);
+@@ -205,6 +214,143 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
     return VK_SUCCESS;
  }
  
@@ -1176,7 +1183,7 @@ index 4061705..44f6eaf 100644
 +   while (emitted < total_copies) {
 +      const uint32_t batch = MIN2(total_copies - emitted, max_batch);
 +      const bool final_batch = (emitted + batch == total_copies);
-+      const uint32_t max_dw = batch * 10u + (final_batch ? 16u : 0u);
++      const uint32_t max_dw = batch * 11u + (final_batch ? 24u : 0u);
 +
 +      uint64_t push_addr;
 +      void *push_map;
@@ -1230,8 +1237,12 @@ index 4061705..44f6eaf 100644
 +      }
 +
 +      if (final_batch) {
-+         if (has_push)
-+            __push_immd(p, SUBC_NV90B5, NV906F_SET_REFERENCE, 0);
++         if (has_push) {
++            if (pdev->info.cls_eng3d >= HOPPER_A)
++               __push_immd(p, SUBC_NV90B5, NVC86F_WFI, 0);
++            else
++               __push_immd(p, SUBC_NV90B5, NV906F_SET_REFERENCE, 0);
++         }
 +
 +         if (has_upload) {
 +            if (queue->engines & NVKMD_ENGINE_COMPUTE) {
@@ -1272,7 +1283,7 @@ index 4061705..44f6eaf 100644
  static VkResult
  nvk_queue_submit_exec(struct nvk_queue *queue,
                        struct vk_queue_submit *submit)
-@@ -244,6 +384,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,6 +390,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -1286,7 +1297,7 @@ index 4061705..44f6eaf 100644
     for (unsigned i = 0; i < submit->command_buffer_count; i++) {
        struct nvk_cmd_buffer *cmd =
           container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-@@ -261,8 +408,9 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -261,8 +414,9 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
              .incomplete = push->incomplete,
@@ -1297,7 +1308,7 @@ index 4061705..44f6eaf 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -274,15 +422,57 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -274,15 +428,57 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
           goto fail;
     }
  
