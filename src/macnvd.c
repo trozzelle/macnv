@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 
 #ifndef MACNV_VERSION
@@ -26,6 +27,24 @@
 #ifndef MACNV_BUILD_ID
 #define MACNV_BUILD_ID "unknown"
 #endif
+
+static void raise_nofile_limit(void)
+{
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+		return;
+#ifdef OPEN_MAX
+	rlim_t target = (rlim_t)OPEN_MAX;
+#else
+	rlim_t target = 10240;
+#endif
+	if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target)
+		target = rl.rlim_max;
+	if (rl.rlim_cur < target) {
+		rl.rlim_cur = target;
+		(void)setrlimit(RLIMIT_NOFILE, &rl);
+	}
+}
 
 static bool stop_pending(int fd)
 {
@@ -174,6 +193,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	fprintf(stderr, "[macnvd] version %s (%s)\n", MACNV_VERSION, MACNV_BUILD_ID);
+	raise_nofile_limit();
 
 	int stop_pipe[2];
 	int rc = macnvd_open_stop_pipe(stop_pipe);

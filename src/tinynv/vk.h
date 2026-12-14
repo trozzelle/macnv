@@ -113,7 +113,7 @@ typedef struct tinynv_vk_bo {
   tinynv_paddr_range_t *ranges;
   /* Owner/export reference count (>= 1 while live). Physical VRAM is freed only when the last ref drops. */
   uint32_t refs;
-  /* How many VM ranges map this BO now; the last ref refuses to be freed while it is not zero (unless leaked). */
+  /* How many VM ranges map this BO now; the last ref refuses to be freed while it is not zero. */
   uint32_t map_count;
   /* Set when a failed map or torn-down VM may have left the BO's pages where the MMU can still reach them: its memory
    * is counted as leaked once, and dropping the last ref takes the handle without releasing the physical memory. */
@@ -212,8 +212,8 @@ void tinynv_vk_vm_fence_write(const tinynv_vk_vm_t *vm, uint32_t chan_slot, uint
 int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk_bo_t **out);
 /* Take an additional reference on a live, non-leaked VRAM BO so it can be shared across VMs or exports. */
 int tinynv_vk_bo_ref(tinynv_vk_bo_t *bo);
-/* Drop one reference on the BO. Refuses (TINYNV_ERR_INVALID) on the last ref while any VM still maps the BO (unless
- * leaked). TINYNV_ERR_DRIVER on the last ref means the BO was leaked: the struct is freed, its memory is not. */
+/* Drop one reference on the BO. Refuses (TINYNV_ERR_INVALID) on the last ref while any VM still maps the BO.
+ * TINYNV_ERR_DRIVER on the last ref means the BO was leaked: the struct is freed, its memory is not. */
 int tinynv_vk_bo_free(tinynv_vk_bo_t *bo);
 /* Give up one reference on a BO whose memory a wedged VM may still reach: marks it leaked once and frees the struct
  * only when the last reference drops. */

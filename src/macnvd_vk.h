@@ -1,8 +1,8 @@
 /*
  * macnv: macnvd_vk.h
  *
- * Daemon backend for the Wire v3 Vulkan opcodes (0x001..0x00F): per-connection VMs, BOs,
- * channels and sync objects, and NOREPLY error latching for VK_EXEC.
+ * Daemon backend for the Wire v3 Vulkan opcodes (0x001..0x00F, 0x013..0x014): per-connection
+ * VMs, BOs, channels and sync objects, and NOREPLY error latching for VK_EXEC.
  *
  * Nothing here waits on the GPU, so one client never stalls the daemon's poll loop for another:
  * work that cannot be done at once is deferred and finished by macnvd_vk_tick(), and its reply
@@ -153,8 +153,8 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk);
 const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk);
 
 /*
- * Serve one Vulkan request (0x001..0x00F) from the connection peer_fd. *cuda_slot is the
- * connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan
+ * Serve one Vulkan request (0x001..0x00F, 0x013..0x014) from the connection peer_fd. *cuda_slot
+ * is the connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan
  * client, created on first use. Replies go to peer_fd with macnv_wire_send(), except those of
  * deferred requests (see above), which macnvd_vk_tick() sends later.
  */

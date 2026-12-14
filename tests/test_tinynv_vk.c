@@ -1900,6 +1900,25 @@ static void test_vram_bo_ref_and_forget(void)
 	mock_dma_free(&m.pci, &sem1);
 	mock_dma_free(&m.pci, &fence1);
 	mock_gpu_fini(&m);
+
+	/* Forget while still mapped in a live VM: unmap / VM destroy frees the BO handle. */
+	mock_gpu_init(&m, 3, 1);
+	mm = &m.g->mm;
+	tinynv_vk_vm_t *vm3 = fake_vm(&m);
+	tinynv_vk_bo_t *bo_unmap = NULL, *bo_close = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo_unmap) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo_close) == TINYNV_OK);
+	const uint64_t paddr_unmap = bo_unmap->ranges[0].paddr;
+	const uint64_t paddr_close = bo_close->ranges[0].paddr;
+	CHECK(tinynv_vk_vm_map_bo(vm3, 32ull << 20, 0x10000ull, bo_unmap, 0, 6) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_map_bo(vm3, 48ull << 20, 0x10000ull, bo_close, 0, 6) == TINYNV_OK);
+	tinynv_vk_vram_forget(bo_unmap);
+	tinynv_vk_vram_forget(bo_close);
+	CHECK(tinynv_vk_vm_unmap(vm3, 32ull << 20, 0x10000ull) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm3) == TINYNV_OK);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, paddr_unmap) != 0);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, paddr_close) != 0);
+	mock_gpu_fini(&m);
 }
 
 int main(void)

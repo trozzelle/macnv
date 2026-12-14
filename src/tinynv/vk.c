@@ -690,6 +690,13 @@ static tinynv_vk_bind_t *vk_bind_first(tinynv_vk_bind_t *n, uint64_t va, uint64_
   return succ && succ->va < end ? succ : NULL;
 }
 
+static void vk_bo_unmap_drop(tinynv_vk_bo_t *bo) {
+  if (--bo->map_count == 0 && bo->refs == 0) {
+    free(bo->ranges);
+    free(bo);
+  }
+}
+
 /* Free a whole tree; when release is 0 the VM's page tables could not be torn down, so each mapped BO is permanently
  * marked leaked (its physical pages are never returned) before dropping this dead VM's binding count. */
 static void vk_binds_free(tinynv_vk_bind_t *n, int release) {
@@ -701,7 +708,7 @@ static void vk_binds_free(tinynv_vk_bind_t *n, int release) {
       n->bo->gpu->mm.leaked_bytes += n->bo->size;
       n->bo->gpu->mm.leaked_n++;
     }
-    n->bo->map_count--;
+    vk_bo_unmap_drop(n->bo);
     free(n);
     n = right;
   }
@@ -751,7 +758,7 @@ static void vk_binds_remove(tinynv_vk_vm_t *vm, uint64_t va, uint64_t size) {
     const uint64_t b_end = b->va + b->size;
     vm->binds = vk_bind_unlink(vm->binds, b);
     if (b->va >= va && b_end <= end) {
-      b->bo->map_count--;
+      vk_bo_unmap_drop(b->bo);
       vm->nbinds--;
       free(b);
       continue;

@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -510,6 +511,15 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 			        t);
 			failed = 1;
 		}
+		eifi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+		ifi.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+		if (get_img_fmt2(pdev, &ifi, &ifp) != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+			fprintf(stderr,
+			        "Image HOST_TRANSFER+OPAQUE_FD query unexpectedly succeeded "
+			        "(tiling=%d)\n",
+			        t);
+			failed = 1;
+		}
 	}
 
 	/* 3. Create two logical devices (exporter A, importer B) with VK_KHR_external_memory_fd. */
@@ -537,8 +547,26 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 	PFN_vkGetMemoryFdKHR get_mem_fd = (PFN_vkGetMemoryFdKHR)gdpa(dev_a, "vkGetMemoryFdKHR");
 	PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props =
 		(PFN_vkGetMemoryFdPropertiesKHR)gdpa(dev_a, "vkGetMemoryFdPropertiesKHR");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev_a, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev_a, "vkDestroyBuffer");
+	PFN_vkGetBufferMemoryRequirements get_buf_reqs =
+		(PFN_vkGetBufferMemoryRequirements)gdpa(dev_a, "vkGetBufferMemoryRequirements");
+	PFN_vkGetBufferMemoryRequirements2 get_buf_reqs2 =
+		(PFN_vkGetBufferMemoryRequirements2)gdpa(dev_a, "vkGetBufferMemoryRequirements2");
+	PFN_vkGetDeviceBufferMemoryRequirements get_dev_buf_reqs =
+		(PFN_vkGetDeviceBufferMemoryRequirements)gdpa(
+			dev_a, "vkGetDeviceBufferMemoryRequirements");
+	PFN_vkCreateImage create_img = (PFN_vkCreateImage)gdpa(dev_a, "vkCreateImage");
+	PFN_vkDestroyImage destroy_img = (PFN_vkDestroyImage)gdpa(dev_a, "vkDestroyImage");
+	PFN_vkGetImageMemoryRequirements2 get_img_reqs2 =
+		(PFN_vkGetImageMemoryRequirements2)gdpa(dev_a, "vkGetImageMemoryRequirements2");
+	PFN_vkGetDeviceImageMemoryRequirements get_dev_img_reqs =
+		(PFN_vkGetDeviceImageMemoryRequirements)gdpa(dev_a,
+	                                                     "vkGetDeviceImageMemoryRequirements");
 	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev_a, "vkDestroyDevice");
-	assert(alloc_mem && free_mem && get_mem_fd && get_mem_fd_props && destroy_dev);
+	assert(alloc_mem && free_mem && get_mem_fd && get_mem_fd_props && create_buf &&
+	       destroy_buf && get_buf_reqs && get_buf_reqs2 && get_dev_buf_reqs && create_img &&
+	       destroy_img && get_img_reqs2 && get_dev_img_reqs && destroy_dev);
 
 	VkPhysicalDeviceMemoryProperties mp;
 	get_mem_props(pdev, &mp);
@@ -552,6 +580,88 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 			gart_type = i;
 	}
 	assert(vram_type != UINT32_MAX && gart_type != UINT32_MAX);
+
+	/* 3b. External OPAQUE_FD buffer/image memoryTypeBits exclude GART and keep VRAM. */
+	VkExternalMemoryBufferCreateInfo ext_bci = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkBufferCreateInfo bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.pNext = &ext_bci,
+		.size = 65536,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	};
+	VkBuffer ext_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev_a, &bci, NULL, &ext_buf) == VK_SUCCESS);
+	VkMemoryRequirements buf_req = {0};
+	get_buf_reqs(dev_a, ext_buf, &buf_req);
+	VkBufferMemoryRequirementsInfo2 bmri2 = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+		.buffer = ext_buf,
+	};
+	VkMemoryRequirements2 buf_req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	get_buf_reqs2(dev_a, &bmri2, &buf_req2);
+	VkDeviceBufferMemoryRequirements dbmr = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+		.pCreateInfo = &bci,
+	};
+	VkMemoryRequirements2 dev_buf_req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	get_dev_buf_reqs(dev_a, &dbmr, &dev_buf_req2);
+	const uint32_t vram_bit = 1u << vram_type;
+	const uint32_t gart_bit = 1u << gart_type;
+	if ((buf_req.memoryTypeBits & gart_bit) || !(buf_req.memoryTypeBits & vram_bit) ||
+	    (buf_req2.memoryRequirements.memoryTypeBits & gart_bit) ||
+	    !(buf_req2.memoryRequirements.memoryTypeBits & vram_bit) ||
+	    (dev_buf_req2.memoryRequirements.memoryTypeBits & gart_bit) ||
+	    !(dev_buf_req2.memoryRequirements.memoryTypeBits & vram_bit)) {
+		fprintf(stderr, "External buffer memoryTypeBits unexpected: %#x / %#x / %#x\n",
+		        buf_req.memoryTypeBits, buf_req2.memoryRequirements.memoryTypeBits,
+		        dev_buf_req2.memoryRequirements.memoryTypeBits);
+		failed = 1;
+	}
+	destroy_buf(dev_a, ext_buf, NULL);
+
+	VkExternalMemoryImageCreateInfo ext_ici = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkImageCreateInfo ici = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.pNext = &ext_ici,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_R8G8B8A8_UNORM,
+		.extent = {64, 64, 1},
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+	};
+	VkImage ext_img = VK_NULL_HANDLE;
+	assert(create_img(dev_a, &ici, NULL, &ext_img) == VK_SUCCESS);
+	VkImageMemoryRequirementsInfo2 imri2 = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+		.image = ext_img,
+	};
+	VkMemoryRequirements2 img_req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	get_img_reqs2(dev_a, &imri2, &img_req2);
+	VkDeviceImageMemoryRequirements dimr = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+		.pCreateInfo = &ici,
+	};
+	VkMemoryRequirements2 dev_img_req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	get_dev_img_reqs(dev_a, &dimr, &dev_img_req2);
+	if ((img_req2.memoryRequirements.memoryTypeBits & gart_bit) ||
+	    !(img_req2.memoryRequirements.memoryTypeBits & vram_bit) ||
+	    (dev_img_req2.memoryRequirements.memoryTypeBits & gart_bit) ||
+	    !(dev_img_req2.memoryRequirements.memoryTypeBits & vram_bit)) {
+		fprintf(stderr, "External image memoryTypeBits unexpected: %#x / %#x\n",
+		        img_req2.memoryRequirements.memoryTypeBits,
+		        dev_img_req2.memoryRequirements.memoryTypeBits);
+		failed = 1;
+	}
+	destroy_img(dev_a, ext_img, NULL);
 
 	/* 4. Reject GART export and DMA_BUF export at vkAllocateMemory. */
 	VkExportMemoryAllocateInfo bad_exp = {
@@ -648,6 +758,27 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 		failed = 1;
 	close(bogus[0]);
 	close(bogus[1]);
+
+	/* Non-socket fds (pipe, kqueue) are rejected without losing dev_b's connection. */
+	int pipe_fds[2];
+	assert(pipe(pipe_fds) == 0);
+	im_info.fd = pipe_fds[0];
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE ||
+	    fcntl(pipe_fds[0], F_GETFD) < 0) {
+		fprintf(stderr, "Pipe fd import check failed\n");
+		failed = 1;
+	}
+	close(pipe_fds[0]);
+	close(pipe_fds[1]);
+	int kq_fd = kqueue();
+	assert(kq_fd >= 0);
+	im_info.fd = kq_fd;
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE ||
+	    fcntl(kq_fd, F_GETFD) < 0) {
+		fprintf(stderr, "Kqueue fd import check failed\n");
+		failed = 1;
+	}
+	close(kq_fd);
 
 	/* 7. Import into dev_b (takes ownership of fd1), destroy exporter dev_a first, re-export. */
 	int fd1_dup = dup(fd1);

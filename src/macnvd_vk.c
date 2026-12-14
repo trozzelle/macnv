@@ -1,7 +1,8 @@
 /*
  * macnv: macnvd_vk.c
  *
- * Wire v3 Vulkan opcodes (0x001..0x00F) over an injectable driver (struct macnvd_vk_ops).
+ * Wire v3 Vulkan opcodes (0x001..0x00F, 0x013..0x014) over an injectable driver
+ * (struct macnvd_vk_ops).
  *
  * Every object a client names is a non-zero 32-bit id resolved only in that client's own tables,
  * so one connection can never reach another's. Lifetimes are enforced here, before the driver is
@@ -30,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -1572,6 +1574,18 @@ void macnvd_vk_reap_exports(struct macnvd_vk_device *vk)
 	}
 }
 
+static uint32_t vk_max_exports(void)
+{
+	enum { VK_NOFILE_HEADROOM = 128 };
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY)
+		return MACNV_VK_MAX_EXPORTS;
+	if (rl.rlim_cur <= VK_NOFILE_HEADROOM)
+		return 0;
+	rlim_t avail = rl.rlim_cur - VK_NOFILE_HEADROOM;
+	return (avail < MACNV_VK_MAX_EXPORTS) ? (uint32_t)avail : MACNV_VK_MAX_EXPORTS;
+}
+
 static int set_fd_cloexec_nonblock(int fd)
 {
 	int fl = fcntl(fd, F_GETFL);
@@ -1594,9 +1608,10 @@ static int op_bo_export(struct vk_req *r)
 		return -MACNV_LX_EOPNOTSUPP;
 	if (bo->reachable)
 		return -MACNV_LX_EIO;
-	if (r->vk->nexports >= MACNV_VK_MAX_EXPORTS)
+	const uint32_t max_exports = vk_max_exports();
+	if (r->vk->nexports >= max_exports)
 		macnvd_vk_reap_exports(r->vk);
-	if (r->vk->nexports >= MACNV_VK_MAX_EXPORTS)
+	if (r->vk->nexports >= max_exports)
 		return -MACNV_LX_ENOSPC;
 	if (r->vk->next_export_id == 0)
 		return -MACNV_LX_ENOSPC;
@@ -1608,9 +1623,16 @@ static int op_bo_export(struct vk_req *r)
 	int sv[2] = {-1, -1};
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
 		int err = errno;
+		if (err == EMFILE || err == ENFILE) {
+			macnvd_vk_reap_exports(r->vk);
+			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0)
+				goto got_pair;
+			err = errno;
+		}
 		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
 		return (err == EMFILE || err == ENFILE) ? -MACNV_LX_EMFILE : -MACNV_LX_ENOMEM;
 	}
+got_pair:
 	if (set_fd_cloexec_nonblock(sv[0]) != 0 || set_fd_cloexec_nonblock(sv[1]) != 0) {
 		close(sv[0]);
 		close(sv[1]);

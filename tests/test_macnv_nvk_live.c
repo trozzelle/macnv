@@ -503,9 +503,9 @@ static void record_compute(struct test *t)
 	VkDevice dev = t->device;
 	t->storage =
 		make_buffer(t, COMPUTE_BYTES,
-		            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-		                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+	                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	VkDescriptorSetLayoutBinding binding = {.binding = 0,
 	                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 	                                        .descriptorCount = 1,
@@ -544,9 +544,9 @@ static void record_compute(struct test *t)
 	VkComputePipelineCreateInfo pipeline = {
 		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-		          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-		          .module = load_shader(dev, "build/nvk.comp.spv"),
-		          .pName = "main"},
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = load_shader(dev, "build/nvk.comp.spv"),
+	                  .pName = "main"},
 		.layout = t->compute_layout};
 	CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pipeline, NULL, &t->compute));
 	vkDestroyShaderModule(dev, pipeline.stage.module, NULL);
@@ -777,13 +777,13 @@ static void record_triangle(struct test *t)
 	VkDevice dev = t->device;
 	VkPipelineShaderStageCreateInfo stages[] = {
 		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-		 .stage = VK_SHADER_STAGE_VERTEX_BIT,
-		 .module = load_shader(dev, "build/nvk.vert.spv"),
-		 .pName = "main"},
+	         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+	         .module = load_shader(dev, "build/nvk.vert.spv"),
+	         .pName = "main"},
 		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-		 .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-		 .module = load_shader(dev, "build/nvk.frag.spv"),
-		 .pName = "main"}};
+	         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+	         .module = load_shader(dev, "build/nvk.frag.spv"),
+	         .pName = "main"}};
 	VkPipelineVertexInputStateCreateInfo input = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
 	VkPipelineInputAssemblyStateCreateInfo assembly = {
@@ -807,7 +807,7 @@ static void record_triangle(struct test *t)
 		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
 	VkPipelineColorBlendAttachmentState attachment = {
 		.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-		                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+	                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
 	VkPipelineColorBlendStateCreateInfo blend = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
 		.attachmentCount = 1,

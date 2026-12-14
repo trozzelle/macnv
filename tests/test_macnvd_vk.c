@@ -24,8 +24,10 @@
 #include "macnvd_vk_mock.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 
 static int g_fail;
@@ -1938,6 +1940,113 @@ static void test_bo_export_import(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_export_limits(void)
+{
+	struct rlimit orig_rl;
+	CHECK_EQ(getrlimit(RLIMIT_NOFILE, &orig_rl), 0);
+
+	/* Find highest open fd so a temporary soft limit stays above existing descriptors. */
+	int max_open = -1;
+	for (int fd = 0; fd < 256; fd++) {
+		if (fcntl(fd, F_GETFD) >= 0)
+			max_open = fd;
+	}
+	rlim_t target_lim = (rlim_t)(max_open + 36);
+	if (target_lim < 144)
+		target_lim = 144;
+	if (orig_rl.rlim_max != RLIM_INFINITY && target_lim > orig_rl.rlim_max)
+		return;
+
+	struct rlimit low_rl = orig_rl;
+	low_rl.rlim_cur = target_lim;
+	CHECK_EQ(setrlimit(RLIMIT_NOFILE, &low_rl), 0);
+
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 65536);
+
+	/* Dynamic cap = target_lim - 128. */
+	const uint32_t cap = (uint32_t)(target_lim - 128u);
+	int *efds = calloc(cap, sizeof(*efds));
+	CHECK(efds != NULL);
+	for (uint32_t i = 0; i < cap; i++)
+		efds[i] = -1;
+
+	struct macnv_vk_id_req exq = {.id = bo};
+	for (uint32_t i = 0; i < cap; i++) {
+		uint32_t id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+		CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efds[i], NULL), 0);
+		CHECK(efds[i] >= 0);
+	}
+
+	/* Cap reached with all exports still held -> -MACNV_LX_ENOSPC. */
+	int extra_fd = -1;
+	uint32_t id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &extra_fd, NULL),
+	         -MACNV_LX_ENOSPC);
+	CHECK_EQ(extra_fd, -1);
+
+	/* Closing one exported fd lets the next export reap automatically and succeed. */
+	close(efds[0]);
+	efds[0] = -1;
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efds[0], NULL), 0);
+	CHECK(efds[0] >= 0);
+
+	for (uint32_t i = 0; i < cap; i++) {
+		close(efds[i]);
+		efds[i] = -1;
+	}
+	free(efds);
+	macnvd_vk_reap_exports(g_vk);
+
+	/* Exhaust remaining fd headroom and verify EMFILE triggers reap + retry. */
+	int e0 = -1, e1 = -1;
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &e0, NULL), 0);
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &e1, NULL), 0);
+	/* Close peer fds without reaping so guard_fds remain open until EMFILE reap. */
+	close(e0);
+	close(e1);
+
+	int *fill = calloc((size_t)target_lim + 16u, sizeof(*fill));
+	CHECK(fill != NULL);
+	uint32_t nfill = 0;
+	while (nfill < (uint32_t)target_lim + 16u) {
+		int fd = open("/dev/null", O_RDONLY);
+		if (fd < 0)
+			break;
+		fill[nfill++] = fd;
+	}
+	CHECK(errno == EMFILE);
+
+	int retry_fd = -1;
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &retry_fd, NULL), 0);
+	CHECK(retry_fd >= 0);
+
+	/* With no stale exports left to reap, EMFILE returns -MACNV_LX_EMFILE cleanly. */
+	int fd_hold = open("/dev/null", O_RDONLY);
+	int emfile_fd = -1;
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &emfile_fd, NULL),
+	         -MACNV_LX_EMFILE);
+	CHECK_EQ(emfile_fd, -1);
+	if (fd_hold >= 0)
+		close(fd_hold);
+
+	for (uint32_t i = 0; i < nfill; i++)
+		close(fill[i]);
+	free(fill);
+	close(retry_fd);
+	cl_close(&a);
+	macnvd_vk_reap_exports(g_vk);
+	CHECK_EQ(setrlimit(RLIMIT_NOFILE, &orig_rl), 0);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -1980,6 +2089,7 @@ int main(void)
 	test_vm_faulted_rechecks_satisfied();
 	test_vm_faulted_check_is_throttled();
 	test_bo_export_import();
+	test_export_limits();
 
 	macnvd_vk_destroy(g_vk);
 	g_peer_alive = false;

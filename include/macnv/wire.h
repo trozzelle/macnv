@@ -15,7 +15,10 @@
  *       struct macnv_slab_bundle_hdr  bundle;
  *       struct macnv_slab_desc        descs[bundle.nslab_fds]; // 1:1 with SCM_RIGHTS fds
  *       uint8_t                       op_payload[...];         // op-specific bytes
- *   - Without the flag there are no fds and the payload is the op-specific bytes alone.
+ *   - Whenever (hdr.flags & MACNV_FLAG_HAS_FDS) is set (mutually exclusive with
+ *     MACNV_FLAG_HAS_SLAB_FDS), raw op-specific SCM_RIGHTS fds travel on the header without a
+ *     Slab Bundle prefix.
+ *   - Without either flag there are no fds and the payload is the op-specific bytes alone.
  *
  * Return convention for every function in this header: 0 on success, otherwise a negated Linux
  * asm-generic errno (-MACNV_LX_*). After any failure from macnv_wire_send() or
