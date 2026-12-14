@@ -162,6 +162,7 @@ typedef struct tinynv_vk_chan {
   uint32_t token;
   uint32_t entries;
   uint64_t put;
+  uint32_t gpget_cached; /* conservative cached GPGET slot; refreshed from BAR1 only when ring appears full */
   uint32_t fence_slot; /* == slot: this channel's 64-bit fence on the VM's fence page */
   uint64_t fence_seq;
   /* Waiters that may have dropped the caller's lock (see tinynv_vk_chan_wait_fence); the channel refuses to close
