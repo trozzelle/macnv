@@ -338,6 +338,10 @@ tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint6
 tinynv_status_t tinynv_vk_vm_map_sysmem(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
                                        const uint64_t *iova_pages_4k, size_t npages,
                                        uint8_t pte_kind);
+tinynv_status_t tinynv_vk_vm_map_sysmem_uncached(tinynv_vk_vm_handle_t vm, uint64_t va,
+                                                uint64_t size, const uint64_t *iova_pages_4k,
+                                                size_t npages, uint8_t pte_kind);
+
 tinynv_status_t tinynv_vk_vm_map_sparse(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
 tinynv_status_t tinynv_vk_vm_unmap(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size);
 

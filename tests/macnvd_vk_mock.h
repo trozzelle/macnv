@@ -72,6 +72,8 @@ struct mvk {
 	int fail_map_after; /* map, sparse and unmap calls fail_map lets through first */
 	int submits;
 	uint8_t last_vram_kind;
+	bool last_gart_uncached;
+	int map_gart_uncached_count;
 	uint32_t last_nwaits, last_npushes, last_nsignals;
 	struct macnvd_vk_sem_op last_waits[4], last_signals[4];
 	struct macnv_vk_push last_pushes[4];
@@ -428,7 +430,7 @@ static int mvk_map_vram(void *ctx, void *vm, uint64_t va, uint64_t size, void *b
 }
 
 static int mvk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void *drv, uint64_t off,
-                        uint8_t kind)
+                        uint8_t kind, bool uncached)
 {
 	const struct mvk_gart *g = drv;
 
@@ -437,6 +439,9 @@ static int mvk_map_gart(void *ctx, void *vm, uint64_t va, uint64_t size, void *d
 	(void)kind;
 	if (off > g->size || size > g->size - off)
 		return -MACNV_LX_EINVAL;
+	g_mvk.last_gart_uncached = uncached;
+	if (uncached)
+		g_mvk.map_gart_uncached_count++;
 	mvk_log("map_gart", va);
 	return mvk_take_fail_map();
 }

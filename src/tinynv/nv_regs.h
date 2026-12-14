@@ -532,8 +532,14 @@ static inline uint64_t nv_get128(const uint64_t w[2], int lo, int hi) {
 #define NV_PSEC_FALCON_ENGINE_RESET_HI 0
 
 // class methods: an offset inside a channel's class, not an address
-#define NVC56F_SEM_ADDR_LO 0x5c
 #define NVC56F_NON_STALL_INTERRUPT 0x20
+#define NVC56F_MEM_OP_A 0x28
+#define NVC56F_MEM_OP_D 0x34
+#define NVC56F_SET_REFERENCE 0x50
+#define NVC56F_SEM_ADDR_LO 0x5c
+#define NVC56F_MEM_OP_D_OPERATION_LO 27
+#define NVC56F_MEM_OP_D_OPERATION_HI 31
+#define NVC56F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE 0x0eu
 #define NVC6C0_SET_OBJECT 0x0
 #define NVC6C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A 0x7b0
 #define NVC6C0_SET_SHADER_SHARED_MEMORY_WINDOW_A 0x2a0

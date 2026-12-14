@@ -1007,6 +1007,109 @@ static void verify(const uint32_t *words)
 	       SIDE, SIDE);
 }
 
+/* Stress L2-cached GART coherency (CPU->GPU->CPU across 32 rounds on the same mapped GART VAs)
+ * and PBDMA-polled uncached VkQueryPool (vkCmdCopyQueryPoolResults with VK_QUERY_RESULT_WAIT_BIT). */
+static void test_gart_l2_coherency_and_queries(const struct test *t)
+{
+	const VkDeviceSize bytes = 4096;
+	const uint32_t nwords = (uint32_t)(bytes / sizeof(uint32_t));
+	VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+	host_props |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	VkBufferUsageFlags mid_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	mid_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+	struct buffer src = make_buffer(t, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props);
+	struct buffer mid = make_buffer(t, bytes, mid_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	struct buffer dst = make_buffer(t, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props);
+	struct buffer qres = make_buffer(t, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props);
+
+	uint32_t *src_map = NULL, *dst_map = NULL;
+	uint64_t *qres_map = NULL;
+	CHECK(vkMapMemory(t->device, src.memory, 0, bytes, 0, (void **)&src_map));
+	CHECK(vkMapMemory(t->device, dst.memory, 0, bytes, 0, (void **)&dst_map));
+	CHECK(vkMapMemory(t->device, qres.memory, 0, 16, 0, (void **)&qres_map));
+
+	VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+	                              .queryType = VK_QUERY_TYPE_TIMESTAMP,
+	                              .queryCount = 2};
+	VkQueryPool qp = VK_NULL_HANDLE;
+	CHECK(vkCreateQueryPool(t->device, &qpci, NULL, &qp));
+
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	                                    .commandPool = t->pool,
+	                                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	                                    .commandBufferCount = 1};
+	CHECK(vkAllocateCommandBuffers(t->device, &cbai, &cmd));
+
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	CHECK(vkCreateFence(t->device, &fci, NULL, &fence));
+
+	for (uint32_t iter = 0; iter < 32; iter++) {
+		const uint32_t seed = (iter + 1u) * 0x01010101u;
+		for (uint32_t i = 0; i < nwords; i++) {
+			src_map[i] = seed ^ (i * 0x9e3779b9u);
+			dst_map[i] = 0xdeadbeefu;
+		}
+		qres_map[0] = 0;
+		qres_map[1] = 0;
+
+		CHECK(vkResetCommandBuffer(cmd, 0));
+		VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		                               .flags =
+		                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+		CHECK(vkBeginCommandBuffer(cmd, &bi));
+		vkCmdResetQueryPool(cmd, qp, 0, 2);
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+		VkBufferCopy copy = {.size = bytes};
+		vkCmdCopyBuffer(cmd, src.handle, mid.handle, 1, &copy);
+		barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		vkCmdCopyBuffer(cmd, mid.handle, dst.handle, 1, &copy);
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+		VkQueryResultFlags qflags = VK_QUERY_RESULT_64_BIT;
+		qflags |= VK_QUERY_RESULT_WAIT_BIT;
+		vkCmdCopyQueryPoolResults(cmd, qp, 0, 2, qres.handle, 0, 8, qflags);
+		barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cmd));
+
+		CHECK(vkResetFences(t->device, 1, &fence));
+		VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                   .commandBufferCount = 1,
+		                   .pCommandBuffers = &cmd};
+		CHECK(vkQueueSubmit(t->queue, 1, &si, fence));
+		CHECK(vkWaitForFences(t->device, 1, &fence, VK_TRUE, WAIT_NS));
+
+		for (uint32_t i = 0; i < nwords; i++) {
+			const uint32_t want = seed ^ (i * 0x9e3779b9u);
+			if (dst_map[i] != want)
+				FAIL("GART L2 coherency iter %u word %u: got %#x, expected %#x",
+				     iter, i, dst_map[i], want);
+		}
+		if (qres_map[0] == 0 || qres_map[1] < qres_map[0])
+			FAIL("query pool wait iter %u: bad timestamps %" PRIu64 " -> %" PRIu64,
+			     iter, qres_map[0], qres_map[1]);
+	}
+
+	vkDestroyFence(t->device, fence, NULL);
+	vkFreeCommandBuffers(t->device, t->pool, 1, &cmd);
+	vkDestroyQueryPool(t->device, qp, NULL);
+	vkUnmapMemory(t->device, qres.memory);
+	vkUnmapMemory(t->device, dst.memory);
+	vkUnmapMemory(t->device, src.memory);
+	vkDestroyBuffer(t->device, qres.handle, NULL);
+	vkFreeMemory(t->device, qres.memory, NULL);
+	vkDestroyBuffer(t->device, dst.handle, NULL);
+	vkFreeMemory(t->device, dst.memory, NULL);
+	vkDestroyBuffer(t->device, mid.handle, NULL);
+	vkFreeMemory(t->device, mid.memory, NULL);
+	vkDestroyBuffer(t->device, src.handle, NULL);
+	vkFreeMemory(t->device, src.memory, NULL);
+	puts("[PASS] GART L2 coherency (32 rounds) + uncached VkQueryPool WAIT_BIT");
+}
+
 static void destroy(const struct test *t)
 {
 	VkDevice dev = t->device;
@@ -1064,6 +1167,7 @@ int main(void)
 	submit(&t);
 	verify(mapped);
 	vkUnmapMemory(t.device, t.staging.memory);
+	test_gart_l2_coherency_and_queries(&t);
 	destroy(&t);
 	alarm(0);
 	puts("test_macnv_nvk_live: PASS");

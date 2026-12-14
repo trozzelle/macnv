@@ -112,7 +112,8 @@ struct macnvd_vk_ops {
 	int (*map_vram)(void *ctx, void *vm, uint64_t va, uint64_t size, void *bo,
 	                uint64_t bo_offset, uint8_t pte_kind);
 	int (*map_gart)(void *ctx, void *vm, uint64_t va, uint64_t size, void *drv, uint64_t offset,
-	                uint8_t pte_kind);
+	                uint8_t pte_kind, bool uncached);
+
 	int (*map_sparse)(void *ctx, void *vm, uint64_t va, uint64_t size);
 	int (*unmap)(void *ctx, void *vm, uint64_t va, uint64_t size);
 

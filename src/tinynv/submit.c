@@ -137,6 +137,17 @@ int tinynv_cmd_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
   return tinynv_cmd_release_ts(c, addr, value, 0);
 }
 
+int tinynv_cmd_l2_sysmem_invalidate(tinynv_cmdbuf_t *c) {
+  uint32_t v[4] = {0u, 0u, 0u,
+                   NV_FLAG(NVC56F_MEM_OP_D_OPERATION, NVC56F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE)};
+  return tinynv_cmd_method(c, 0, NVC56F_MEM_OP_A, v, 4);
+}
+
+int tinynv_cmd_l2_flush_sysmem(tinynv_cmdbuf_t *c) {
+  uint32_t zero = 0u;
+  return tinynv_cmd_method(c, 0, NVC56F_SET_REFERENCE, &zero, 1);
+}
+
 // Ends a batch the way tinynv_cmd_release does - waits for idle, announces itself with the interrupt - and leaves the
 // gpu's clock at +8 of the report. Used only under the profile, so it is in no recording and replay never sees it.
 int tinynv_cmd_release_clocked(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {

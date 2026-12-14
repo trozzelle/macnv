@@ -59,6 +59,12 @@ int tinynv_cmd_inline_upload(tinynv_cmdbuf_t *c, uint64_t dst, const void *src, 
 // How many dwords such an upload will add to a batch, so a caller can reserve the room.
 #define TINYNV_INLINE_DWORDS(n) (8u + (uint32_t)(n) / 4u)   // 5 to set the four registers, 2 to launch, 1 header for the data
 int tinynv_cmd_memory_barrier(tinynv_cmdbuf_t *c);
+/* GPFIFO L2 cache maintenance for L2-cached client sysmem (Ampere/Ada 0xc56f):
+ * - l2_sysmem_invalidate (5 dwords): invalidates clean sysmem lines in GPU L2 so fresh CPU writes are visible.
+ * - l2_flush_sysmem (2 dwords): host WFI + sysmem flush barrier (SET_REFERENCE) before semaphore release. */
+
+int tinynv_cmd_l2_sysmem_invalidate(tinynv_cmdbuf_t *c);
+int tinynv_cmd_l2_flush_sysmem(tinynv_cmdbuf_t *c);
 
 // The die's shape, which is what decides how much local memory has to exist for a kernel that uses any.
 typedef struct { uint32_t num_gpcs, num_tpc_per_gpc, num_sm_per_tpc, max_warps_per_sm; } tinynv_die_t;
