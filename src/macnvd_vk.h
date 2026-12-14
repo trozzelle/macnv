@@ -92,10 +92,13 @@ struct macnvd_vk_ops {
 	int (*sem_read)(void *ctx, void *vm, uint32_t slot, uint64_t *value_out);
 	int (*sem_write)(void *ctx, void *vm, uint32_t slot, uint64_t value);
 
-	/* Video memory, cleared. vram_free consumes the BO even when it fails. vram_forget gives up
-	 * a BO a VM that could not be torn down may still map: its memory is never reused. */
+	/* Video memory, cleared. vram_ref takes an extra reference for shared export/import;
+	 * vram_free drops one reference (consuming the caller's ref even on failure). vram_forget
+	 * drops one reference on a BO a VM that could not be torn down may still map: its physical
+	 * memory is never reused. */
 	int (*vram_alloc)(void *ctx, uint64_t size, uint64_t align, void **bo_out,
 	                  uint64_t *size_out);
+	int (*vram_ref)(void *ctx, void *bo);
 	int (*vram_free)(void *ctx, void *bo);
 	void (*vram_forget)(void *ctx, void *bo);
 
@@ -158,6 +161,19 @@ const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
 void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_client **cuda_slot,
                       struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
                       const uint8_t *payload);
+
+/* Like macnvd_vk_handle(), with an optional incoming SCM_RIGHTS fd (in_fd >= 0 for
+ * MACNV_OP_VK_BO_IMPORT). Always takes ownership of in_fd and closes it before returning. */
+void macnvd_vk_handle_fd(struct macnvd_vk_device *vk, int peer_fd, struct macnv_client **cuda_slot,
+                         struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
+                         const uint8_t *payload, int in_fd);
+
+/* Pollable kqueue fd that fires POLLIN when any exported OPAQUE_FD has been closed by all
+ * holders (or -1 if unavailable). */
+int macnvd_vk_export_watch_fd(const struct macnvd_vk_device *vk);
+
+/* Non-blocking reap of exported OPAQUE_FD handles whose peer fds have all closed. */
+void macnvd_vk_reap_exports(struct macnvd_vk_device *vk);
 
 /*
  * Finish deferred work that is due: run queued VK_VM_BINDs whose waits are reached (in order,

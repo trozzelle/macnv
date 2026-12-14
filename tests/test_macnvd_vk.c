@@ -107,7 +107,8 @@ static bool readable(const struct cl *c)
 }
 
 /* Hand one request to the backend as the server would, in an 8-byte aligned buffer. */
-static uint32_t cl_send(struct cl *c, uint16_t op, uint32_t flags, const void *p, uint32_t len)
+static uint32_t cl_send_fd(struct cl *c, uint16_t op, uint32_t flags, const void *p, uint32_t len,
+                           int in_fd)
 {
 	struct macnv_msg_hdr h = {
 		.magic = MACNV_WIRE_MAGIC,
@@ -118,14 +119,25 @@ static uint32_t cl_send(struct cl *c, uint16_t op, uint32_t flags, const void *p
 		.payload_len = len,
 	};
 	uint8_t *copy = malloc(len ? len : 1u);
+	int pass_fd = -1;
 
 	if (!copy)
 		abort();
 	if (len)
 		memcpy(copy, p, len);
-	macnvd_vk_handle(g_vk, c->sv[1], &c->cc, &c->vc, &h, len ? copy : NULL);
+	if (in_fd >= 0) {
+		pass_fd = dup(in_fd);
+		if (pass_fd < 0)
+			abort();
+	}
+	macnvd_vk_handle_fd(g_vk, c->sv[1], &c->cc, &c->vc, &h, len ? copy : NULL, pass_fd);
 	free(copy);
 	return h.req_id;
+}
+
+static uint32_t cl_send(struct cl *c, uint16_t op, uint32_t flags, const void *p, uint32_t len)
+{
+	return cl_send_fd(c, op, flags, p, len, -1);
 }
 
 /* Receive the reply to req_id: its status, its payload (exactly resp_len bytes when status is 0)
@@ -1825,6 +1837,107 @@ static void test_vm_faulted_check_is_throttled(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_bo_export_import(void)
+{
+	struct cl a, b;
+	cl_open(&a);
+	cl_open(&b);
+	const uint32_t vma = dev_create(&a, NULL, NULL);
+	const uint32_t vmb = dev_create(&b, NULL, NULL);
+	const uint32_t ba = bo_new(&a, vma, MACNV_VK_BO_VRAM, 65536);
+	const uint32_t ga = bo_new(&a, vma, MACNV_VK_BO_GART, 65536);
+	CHECK_EQ(g_mvk.live_vram, 1);
+
+	/* GART export is refused; unknown id / nonzero reserved is EINVAL. */
+	struct macnv_vk_id_req exq = {.id = ga};
+	int efd = -1;
+	uint32_t id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efd, NULL), -MACNV_LX_EOPNOTSUPP);
+	CHECK_EQ(efd, -1);
+	exq = (struct macnv_vk_id_req){.id = 99999};
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efd, NULL), EINVAL_);
+	exq = (struct macnv_vk_id_req){.id = ba, .reserved = 1};
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efd, NULL), EINVAL_);
+
+	/* Export VRAM BO from client A. */
+	exq = (struct macnv_vk_id_req){.id = ba};
+	id = cl_send(&a, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&a, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efd, NULL), 0);
+	CHECK(efd >= 0);
+
+	/* Import twice into client B (MSG_PEEK keeps token reusable). */
+	struct macnv_vk_bo_import_req imq = {.vm_id = vmb};
+	struct macnv_vk_bo_alloc_resp imr1 = {0}, imr2 = {0};
+	id = cl_send_fd(&b, MACNV_OP_VK_BO_IMPORT, MACNV_FLAG_HAS_FDS, &imq, sizeof(imq), efd);
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_BO_IMPORT, &imr1, sizeof(imr1), NULL, NULL), 0);
+	CHECK(imr1.bo_id != 0);
+	CHECK_EQ(imr1.slab_id, MACNV_VK_NO_SLAB);
+	CHECK_EQ(imr1.actual_size, 65536u);
+
+	id = cl_send_fd(&b, MACNV_OP_VK_BO_IMPORT, MACNV_FLAG_HAS_FDS, &imq, sizeof(imq), efd);
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_BO_IMPORT, &imr2, sizeof(imr2), NULL, NULL), 0);
+	CHECK(imr2.bo_id != 0 && imr2.bo_id != imr1.bo_id);
+	CHECK_EQ(g_mvk.live_vram, 1);
+
+	/* Map in both A and B, then tear down exporter A completely; B keeps VRAM alive. */
+	struct macnv_vk_bind_op bind_a = op_map(ba, VA(32), 65536, 0, 0);
+	struct macnv_vk_bind_op bind_b = op_map(imr1.bo_id, VA(48), 65536, 0, 0);
+	CHECK_EQ(vm_bind(&a, vma, &bind_a, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(vm_bind(&b, vmb, &bind_b, 1, NULL, 0, NULL, 0), 0);
+	cl_close(&a);
+	CHECK_EQ(g_mvk.live_vram, 1);
+
+	/* Re-export from imported BO in B. */
+	int efd2 = -1;
+	exq = (struct macnv_vk_id_req){.id = imr1.bo_id};
+	id = cl_send(&b, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_BO_EXPORT, NULL, 0, &efd2, NULL), 0);
+	CHECK(efd2 >= 0);
+
+	/* Close efd -> export watch kqueue fires EV_EOF and reaps the export entry. */
+	close(efd);
+	struct pollfd kqp = {.fd = macnvd_vk_export_watch_fd(g_vk), .events = POLLIN};
+	CHECK(kqp.fd >= 0);
+	CHECK_EQ(poll(&kqp, 1, 1000), 1);
+	macnvd_vk_reap_exports(g_vk);
+
+	/* Invalid / bogus fd imports fail cleanly without killing B. */
+	id = cl_send_fd(&b, MACNV_OP_VK_BO_IMPORT, 0, &imq, sizeof(imq), -1);
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_BO_IMPORT, NULL, 0, NULL, NULL), EINVAL_);
+	int bogus[2];
+	CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, bogus), 0);
+	CHECK(send(bogus[0], "NOTATOKEN", 9, 0) == 9);
+	id = cl_send_fd(&b, MACNV_OP_VK_BO_IMPORT, MACNV_FLAG_HAS_FDS, &imq, sizeof(imq), bogus[1]);
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_BO_IMPORT, NULL, 0, NULL, NULL), EINVAL_);
+	/* Unexpected fd on non-import op is rejected cleanly. */
+	id = cl_send_fd(&b, MACNV_OP_VK_TIMESTAMP, MACNV_FLAG_HAS_FDS, NULL, 0, bogus[1]);
+	CHECK_EQ(cl_recv(&b, id, MACNV_OP_VK_TIMESTAMP, NULL, 0, NULL, NULL), EINVAL_);
+	close(bogus[0]);
+	close(bogus[1]);
+
+	/* Close B while efd2 is still open: efd2 keeps VRAM alive until closed and reaped. */
+	cl_close(&b);
+	CHECK_EQ(g_mvk.live_vram, 1);
+	close(efd2);
+	CHECK_EQ(poll(&kqp, 1, 1000), 1);
+	macnvd_vk_reap_exports(g_vk);
+	CHECK_EQ(g_mvk.live_vram, 0);
+
+	/* Export reply send failure rolls back export and drops refcount cleanly. */
+	struct cl c;
+	cl_open(&c);
+	const uint32_t vmc = dev_create(&c, NULL, NULL);
+	const uint32_t bc = bo_new(&c, vmc, MACNV_VK_BO_VRAM, 65536);
+	shutdown(c.sv[0], SHUT_RDWR);
+	exq = (struct macnv_vk_id_req){.id = bc};
+	(void)cl_send(&c, MACNV_OP_VK_BO_EXPORT, 0, &exq, sizeof(exq));
+	cl_close(&c);
+	macnvd_vk_reap_exports(g_vk);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -1866,6 +1979,7 @@ int main(void)
 	test_vm_faulted_wait_any_and_all();
 	test_vm_faulted_rechecks_satisfied();
 	test_vm_faulted_check_is_throttled();
+	test_bo_export_import();
 
 	macnvd_vk_destroy(g_vk);
 	g_peer_alive = false;

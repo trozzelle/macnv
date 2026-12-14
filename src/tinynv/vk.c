@@ -442,6 +442,7 @@ int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk
   if (!bo) return VK_ERR(TINYNV_ERR_OOM, "out of memory for tinynv_vk_bo_t");
   bo->gpu = g;
   bo->size = sz;
+  bo->refs = 1;
 
   size_t cap = 16;
   bo->ranges = calloc(cap, sizeof(*bo->ranges));
@@ -485,8 +486,28 @@ int tinynv_vk_bo_alloc(tinynv_gpu_t *g, uint64_t size, uint64_t align, tinynv_vk
   return TINYNV_OK;
 }
 
+/* The BO's memory is given up for good: counted as leaked, and the device wedged. */
+static void vk_bo_count_leak(tinynv_vk_bo_t *bo) {
+  tinynv_mm_t *mm = &bo->gpu->mm;
+  mm->wedged = 1;
+  mm->leaked_bytes += bo->size;
+  mm->leaked_n++;
+}
+
+int tinynv_vk_bo_ref(tinynv_vk_bo_t *bo) {
+  if (!bo || !bo->refs) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan BO");
+  if (bo->leaked) return VK_ERR(TINYNV_ERR_DRIVER, "cannot reference a leaked Vulkan BO");
+  if (bo->refs == UINT32_MAX) return VK_ERR(TINYNV_ERR_OOM, "Vulkan BO reference count overflow");
+  bo->refs++;
+  return TINYNV_OK;
+}
+
 int tinynv_vk_bo_free(tinynv_vk_bo_t *bo) {
-  if (!bo) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan BO");
+  if (!bo || !bo->refs) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan BO");
+  if (bo->refs > 1) {
+    bo->refs--;
+    return TINYNV_OK;
+  }
   if (bo->map_count)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan BO is still mapped by %u VM range(s); unmap it first",
                   bo->map_count);
@@ -501,17 +522,25 @@ int tinynv_vk_bo_free(tinynv_vk_bo_t *bo) {
   return TINYNV_OK;
 }
 
-/* The BO's memory is given up for good: counted as leaked, and the device wedged. */
-static void vk_bo_count_leak(tinynv_vk_bo_t *bo) {
-  tinynv_mm_t *mm = &bo->gpu->mm;
-  mm->wedged = 1;
-  mm->leaked_bytes += bo->size;
-  mm->leaked_n++;
+void tinynv_vk_bo_forget(tinynv_vk_bo_t *bo) {
+  if (!bo || !bo->refs) return;
+  if (!bo->leaked) {
+    bo->leaked = 1;
+    bo->gpu->mm.leaked_bytes += bo->size;
+    bo->gpu->mm.leaked_n++;
+  }
+  if (--bo->refs == 0 && bo->map_count == 0) {
+    free(bo->ranges);
+    free(bo);
+  }
 }
 
 void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo) {
   if (!bo) return;
-  vk_bo_count_leak(bo);
+  if (!bo->leaked) {
+    bo->leaked = 1;
+    vk_bo_count_leak(bo);
+  }
   free(bo->ranges);
   free(bo);
 }
@@ -661,12 +690,18 @@ static tinynv_vk_bind_t *vk_bind_first(tinynv_vk_bind_t *n, uint64_t va, uint64_
   return succ && succ->va < end ? succ : NULL;
 }
 
-/* Free a whole tree, dropping (release) or keeping the mapping counts it holds on its BOs. */
+/* Free a whole tree; when release is 0 the VM's page tables could not be torn down, so each mapped BO is permanently
+ * marked leaked (its physical pages are never returned) before dropping this dead VM's binding count. */
 static void vk_binds_free(tinynv_vk_bind_t *n, int release) {
   while (n) {
     tinynv_vk_bind_t *right = n->kid[1];
     vk_binds_free(n->kid[0], release);
-    if (release) n->bo->map_count--;
+    if (!release && !n->bo->leaked) {
+      n->bo->leaked = 1;
+      n->bo->gpu->mm.leaked_bytes += n->bo->size;
+      n->bo->gpu->mm.leaked_n++;
+    }
+    n->bo->map_count--;
     free(n);
     n = right;
   }

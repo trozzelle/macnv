@@ -1559,6 +1559,110 @@ static void test_vk_call_slab(void)
 	CHECK(count_open_fds() == before);
 }
 
+static void test_vk_raw_fds(void)
+{
+	int sv[2];
+	int pipe_fds[2];
+	int before = count_open_fds();
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pipe_fds) == 0);
+	const char token[] = "MCNVFD01";
+	CHECK(send(pipe_fds[0], token, 8, 0) == 8);
+
+	/* 1. Send/recv MACNV_FLAG_HAS_FDS with 0-byte payload (export reply shape). */
+	struct macnv_msg_hdr sh = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = MACNV_OP_VK_BO_EXPORT,
+		.flags = MACNV_FLAG_HAS_FDS,
+		.req_id = 41,
+		.payload_len = 0,
+	};
+	CHECK(macnv_wire_send(sv[0], &sh, NULL, &pipe_fds[1], 1) == 0);
+
+	struct macnv_msg_hdr rh;
+	uint8_t *rp = NULL;
+	int rfd = -1;
+	uint32_t rnfds = 99;
+	CHECK(macnv_wire_recv(sv[1], &rh, &rp, &rfd, &rnfds, 1) == 0);
+	CHECK(rh.op == MACNV_OP_VK_BO_EXPORT);
+	CHECK(rh.flags == MACNV_FLAG_HAS_FDS);
+	CHECK(rh.req_id == 41);
+	CHECK(rh.payload_len == 0);
+	CHECK(rp == NULL);
+	CHECK(rnfds == 1);
+	CHECK(rfd >= 0);
+	char peeked[8] = {0};
+	CHECK(recv(rfd, peeked, sizeof(peeked), MSG_PEEK | MSG_DONTWAIT) ==
+	      (ssize_t)sizeof(peeked));
+	CHECK(memcmp(peeked, token, 8) == 0);
+
+	/* 2. Send/recv MACNV_FLAG_HAS_FDS with 8-byte payload (import request shape). */
+	struct macnv_vk_bo_import_req ireq = {.vm_id = 7, .flags = 0};
+	struct macnv_msg_hdr ih = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = MACNV_OP_VK_BO_IMPORT,
+		.flags = MACNV_FLAG_HAS_FDS,
+		.req_id = 42,
+		.payload_len = sizeof(ireq),
+	};
+	CHECK(macnv_wire_send(sv[0], &ih, &ireq, &rfd, 1) == 0);
+	close(rfd);
+	rfd = -1;
+	CHECK(macnv_wire_recv(sv[1], &rh, &rp, &rfd, &rnfds, 1) == 0);
+	CHECK(rh.op == MACNV_OP_VK_BO_IMPORT);
+	CHECK(rh.flags == MACNV_FLAG_HAS_FDS);
+	CHECK(rh.payload_len == sizeof(ireq));
+	CHECK(rnfds == 1);
+	CHECK(rp != NULL);
+	if (rp) {
+		struct macnv_vk_bo_import_req got;
+		memcpy(&got, rp, sizeof(got));
+		CHECK(got.vm_id == 7);
+		CHECK(got.flags == 0);
+	}
+	free(rp);
+	close(rfd);
+
+	/* 3. Validation: mutual exclusion and nfds/flag mismatches. */
+	sh.flags = MACNV_FLAG_HAS_FDS | MACNV_FLAG_HAS_SLAB_FDS;
+	CHECK(macnv_wire_send(sv[0], &sh, NULL, &pipe_fds[1], 1) == -MACNV_LX_EINVAL);
+	sh.flags = MACNV_FLAG_HAS_FDS;
+	CHECK(macnv_wire_send(sv[0], &sh, NULL, NULL, 0) == -MACNV_LX_EINVAL);
+	sh.flags = 0;
+	CHECK(macnv_wire_send(sv[0], &sh, NULL, &pipe_fds[1], 1) == -MACNV_LX_EINVAL);
+
+	/* 4. macnv_wire_call rejects MACNV_FLAG_HAS_FDS in flags or on reply without leaking fd. */
+	uint8_t *call_resp = NULL;
+	uint32_t call_len = 0;
+	int32_t st = 0;
+	CHECK(macnv_wire_call(sv[0], MACNV_OP_VK_BO_EXPORT, MACNV_FLAG_HAS_FDS, 76, NULL, 0,
+	                      &call_resp, &call_len, &st) == -MACNV_LX_EINVAL);
+	struct macnv_msg_hdr bad_reply = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = MACNV_OP_VK_BO_EXPORT,
+		.flags = MACNV_FLAG_HAS_FDS,
+		.req_id = 77,
+		.payload_len = 0,
+	};
+	CHECK(macnv_wire_send(sv[1], &bad_reply, NULL, &pipe_fds[1], 1) == 0);
+	CHECK(macnv_wire_call(sv[0], MACNV_OP_VK_BO_EXPORT, 0, 77, NULL, 0, &call_resp, &call_len,
+	                      &st) == -MACNV_LX_EPROTO);
+	CHECK(call_resp == NULL);
+	/* Drain the sent request from sv[1]. */
+	CHECK(macnv_wire_recv(sv[1], &rh, &rp, NULL, NULL, 0) == 0);
+	free(rp);
+
+	close(pipe_fds[0]);
+	close(pipe_fds[1]);
+	close(sv[0]);
+	close(sv[1]);
+	CHECK(count_open_fds() == before);
+}
+
 static void test_version_match(void)
 {
 	char msg[192];
@@ -1623,6 +1727,7 @@ int main(void)
 	test_vk_exec();
 	test_vk_sync_wait();
 	test_vk_call_slab();
+	test_vk_raw_fds();
 
 	if (g_fail) {
 		fprintf(stderr, "test_macnv_wire: FAIL (%d check(s))\n", g_fail);

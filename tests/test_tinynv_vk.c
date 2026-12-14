@@ -1496,7 +1496,7 @@ static void test_hung_chan_close_keeps_lock_free(void)
 		fprintf(stderr, "hung close took %.2f s; a read waited up to %.2f s\n", took,
 		        r.worst);
 	CHECK(r.reads > 100 && r.worst < 0.5);
-	CHECK(took >= 1.9 && took < 3.5);     /* one drain, not two */
+	CHECK(took >= 1.9 && took < 3.5);            /* one drain, not two */
 	CHECK(vm->leaked_chan_slots == (1ull << 5)); /* not freed by GSP-RM: kept */
 
 	/* the test's own cleanup */
@@ -1840,6 +1840,68 @@ static void test_binds_record_matches_model(void)
 	mock_gpu_fini(&m);
 }
 
+/* Shared VRAM BO refcounting and leak-safe forget across two VMs. */
+static void test_vram_bo_ref_and_forget(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 3, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+
+	tinynv_vk_vm_t *vm1 = fake_vm(&m);
+	tinynv_vk_vm_t *vm2 = fake_vm(&m);
+	tinynv_vk_bo_t *bo = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo) == TINYNV_OK);
+	const uint64_t paddr = bo->ranges[0].paddr;
+	CHECK(bo->refs == 1);
+	CHECK(tinynv_vk_vram_ref(bo) == TINYNV_OK);
+	CHECK(bo->refs == 2);
+	CHECK(tinynv_vk_vm_map_bo(vm1, 32ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_map_bo(vm2, 48ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_OK);
+	CHECK(bo->map_count == 2);
+
+	/* Dropping one ref while mapped keeps BO and backing memory alive. */
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_OK);
+	CHECK(bo->refs == 1 && bo->map_count == 2);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, paddr) != 0);
+	/* Last ref still cannot be freed while mapped. */
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_close(vm1) == TINYNV_OK);
+	CHECK(bo->map_count == 1);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_INVALID);
+	CHECK(tinynv_vk_vm_close(vm2) == TINYNV_OK);
+	CHECK(bo->map_count == 0);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_OK);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, paddr) == 0);
+
+	/* Wedged VM1 abandons a shared BO while VM2 still holds a mapping and ref. */
+	vm1 = fake_vm(&m);
+	vm2 = fake_vm(&m);
+	bo = NULL;
+	CHECK(tinynv_vk_bo_alloc(m.g, 0x10000ull, 0, &bo) == TINYNV_OK);
+	const uint64_t leaked_paddr = bo->ranges[0].paddr;
+	CHECK(tinynv_vk_vram_ref(bo) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_map_bo(vm1, 32ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_map_bo(vm2, 48ull << 20, 0x10000ull, bo, 0, 6) == TINYNV_OK);
+	const uint64_t before_leaked = mm->leaked_bytes;
+	tinynv_dma_t sem1 = vm1->sem_dma, fence1 = vm1->fence_dma;
+	m.hw.stall = 1;
+	CHECK(tinynv_vk_vm_destroy(vm1) == TINYNV_ERR_DRIVER);
+	m.hw.stall = 0;
+	CHECK(bo->leaked == 1 && bo->map_count == 1 && bo->refs == 2);
+	CHECK(mm->leaked_bytes >= before_leaked + 0x10000ull);
+	CHECK(tinynv_vk_vram_ref(bo) == TINYNV_ERR_DRIVER);
+	tinynv_vk_vram_forget(bo);
+	CHECK(bo->refs == 1 && bo->map_count == 1);
+	/* VM2 closes cleanly and frees the last handle; physical VRAM stays leaked. */
+	CHECK(tinynv_vk_vm_destroy(vm2) == TINYNV_OK);
+	CHECK(bo->map_count == 0);
+	CHECK(tinynv_vk_vram_free(bo) == TINYNV_ERR_DRIVER);
+	CHECK(tinynv_tlsf_block_size(mm->pa.alloc, leaked_paddr) != 0);
+	mock_dma_free(&m.pci, &sem1);
+	mock_dma_free(&m.pci, &fence1);
+	mock_gpu_fini(&m);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -1880,6 +1942,7 @@ int main(void)
 	test_leaked_vm_after_failed_invalidate();
 	test_vm_create_failure_quarantine();
 	test_binds_record_matches_model();
+	test_vram_bo_ref_and_forget();
 	printf("test_tinynv_vk: PASS\n");
 	return 0;
 }

@@ -329,7 +329,9 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
 
 tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t, uint64_t size, uint64_t align,
                                     tinynv_vk_bo_handle_t *out);
+tinynv_status_t tinynv_vk_vram_ref(tinynv_vk_bo_handle_t bo);
 tinynv_status_t tinynv_vk_vram_free(tinynv_vk_bo_handle_t bo);
+void tinynv_vk_vram_forget(tinynv_vk_bo_handle_t bo);
 
 tinynv_status_t tinynv_vk_vm_map_bo(tinynv_vk_vm_handle_t vm, uint64_t va, uint64_t size,
                                    tinynv_vk_bo_handle_t bo, uint64_t bo_offset, uint8_t pte_kind);

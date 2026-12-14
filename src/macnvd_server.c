@@ -438,7 +438,8 @@ static void drop_peer(struct macnvd_server *srv, uint32_t idx)
 
 static bool is_vk_op(uint16_t op)
 {
-	return op >= MACNV_OP_VK_INFO && op <= MACNV_OP_VK_TIMESTAMP;
+	return (op >= MACNV_OP_VK_INFO && op <= MACNV_OP_VK_TIMESTAMP) ||
+	       op == MACNV_OP_VK_BO_EXPORT || op == MACNV_OP_VK_BO_IMPORT;
 }
 
 static void handle_telemetry(struct macnvd_server *srv, int peer_fd,
@@ -537,7 +538,7 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 	uint32_t resume_before = MACNVD_MAX_CLIENTS;
 
 	for (;;) {
-		struct pollfd pfds[MACNVD_MAX_CLIENTS + 4u];
+		struct pollfd pfds[MACNVD_MAX_CLIENTS + 5u];
 		nfds_t nfds = 0;
 
 		int listen_idx = (int)nfds;
@@ -571,6 +572,16 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 		if (watch_fd >= 0) {
 			watch_idx = (int)nfds;
 			pfds[nfds].fd = watch_fd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+
+		int export_idx = -1;
+		int export_fd = (!busy_info && srv->vk) ? macnvd_vk_export_watch_fd(srv->vk) : -1;
+		if (export_fd >= 0) {
+			export_idx = (int)nfds;
+			pfds[nfds].fd = export_fd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			nfds++;
@@ -628,6 +639,9 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 			}
 		}
 
+		if (export_idx >= 0 && (pfds[export_idx].revents & POLLIN))
+			macnvd_vk_reap_exports(srv->vk);
+
 		/* Accept new clients */
 		if (pfds[listen_idx].revents & POLLIN) {
 			int cfd = accept(srv->listen_fd, NULL, NULL);
@@ -671,17 +685,32 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 
 			struct macnv_msg_hdr hdr;
 			uint8_t *payload = NULL;
-			int rrc = macnv_wire_recv(peer->fd, &hdr, &payload, NULL, NULL, 0);
+			int in_fd = -1;
+			uint32_t in_nfds = 0;
+			int rrc = macnv_wire_recv(peer->fd, &hdr, &payload, &in_fd, &in_nfds, 1u);
 			if (rrc != 0) {
 				drop_peer(srv, pidx);
 				continue;
 			}
 
-			if (hdr.op == MACNV_OP_TELEMETRY && !(hdr.flags & MACNV_FLAG_NOREPLY)) {
+			if (srv->vk && is_vk_op(hdr.op)) {
+				macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client, &peer->vk,
+				                    &hdr, payload, in_fd);
+			} else if (in_nfds > 0) {
+				close(in_fd);
+				if (!(hdr.flags & MACNV_FLAG_NOREPLY)) {
+					struct macnv_msg_hdr rep = {
+						.magic = MACNV_WIRE_MAGIC,
+						.version = MACNV_WIRE_VERSION,
+						.op = hdr.op,
+						.req_id = hdr.req_id,
+						.status = -MACNV_LX_EINVAL,
+					};
+					(void)macnv_wire_send(peer->fd, &rep, NULL, NULL, 0);
+				}
+			} else if (hdr.op == MACNV_OP_TELEMETRY &&
+			           !(hdr.flags & MACNV_FLAG_NOREPLY)) {
 				handle_telemetry(srv, peer->fd, &hdr);
-			} else if (srv->vk && is_vk_op(hdr.op)) {
-				macnvd_vk_handle(srv->vk, peer->fd, &peer->client, &peer->vk, &hdr,
-				                 payload);
 			} else if (srv->vk && cuda_may_wait(hdr.op)) {
 				busy_info = macnvd_vk_snapshot(srv->vk);
 				resume_before = pidx ? pidx : MACNVD_MAX_CLIENTS;

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
+#define MVK_SLAB_BYTES (64u << 20)
 #include "macnv/wire.h"
 #include "macnvd_server.h"
 #include "macnvd_vk_mock.h"
+#include <fcntl.h>
 #include <assert.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
@@ -366,6 +368,335 @@ static int busy_cuda(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
+{
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	struct macnvd_cuda_device *cuda;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	struct macnvd_vk_device *vk;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	int failed = 0;
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkEnumerateDeviceExtensionProperties enum_exts =
+		(PFN_vkEnumerateDeviceExtensionProperties)gipa(
+			instance, "vkEnumerateDeviceExtensionProperties");
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			instance, "vkGetPhysicalDeviceMemoryProperties");
+	PFN_vkGetPhysicalDeviceExternalBufferProperties get_ext_buf =
+		(PFN_vkGetPhysicalDeviceExternalBufferProperties)gipa(
+			instance, "vkGetPhysicalDeviceExternalBufferProperties");
+	PFN_vkGetPhysicalDeviceImageFormatProperties2 get_img_fmt2 =
+		(PFN_vkGetPhysicalDeviceImageFormatProperties2)gipa(
+			instance, "vkGetPhysicalDeviceImageFormatProperties2");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	/* 1. Check device extensions: OPAQUE_FD on, DMA_BUF off. */
+	uint32_t ext_count = 0;
+	assert(enum_exts(pdev, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0);
+	VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
+	assert(exts != NULL);
+	assert(enum_exts(pdev, NULL, &ext_count, exts) == VK_SUCCESS);
+	int has_ext_mem_fd = 0, has_dma_buf = 0;
+	for (uint32_t i = 0; i < ext_count; i++) {
+		if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0)
+			has_ext_mem_fd = 1;
+		if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ==
+		    0)
+			has_dma_buf = 1;
+	}
+	free(exts);
+	if (!has_ext_mem_fd || has_dma_buf) {
+		fprintf(stderr, "Unexpected external memory extensions: fd=%d dma_buf=%d\n",
+		        has_ext_mem_fd, has_dma_buf);
+		failed = 1;
+	}
+
+	/* 2. Check external buffer and image format properties. */
+	VkPhysicalDeviceExternalBufferInfo ebi = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkExternalBufferProperties ebp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+	get_ext_buf(pdev, &ebi, &ebp);
+	const VkExternalMemoryFeatureFlags want_feat = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+	                                               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+	if ((ebp.externalMemoryProperties.externalMemoryFeatures & want_feat) != want_feat ||
+	    ebp.externalMemoryProperties.compatibleHandleTypes !=
+	            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+		fprintf(stderr, "Unexpected OPAQUE_FD buffer props: feat=%#x compat=%#x\n",
+		        ebp.externalMemoryProperties.externalMemoryFeatures,
+		        ebp.externalMemoryProperties.compatibleHandleTypes);
+		failed = 1;
+	}
+	ebi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	memset(&ebp, 0, sizeof(ebp));
+	ebp.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+	get_ext_buf(pdev, &ebi, &ebp);
+	if (ebp.externalMemoryProperties.externalMemoryFeatures != 0) {
+		fprintf(stderr, "DMA_BUF buffer unexpectedly supported: %#x\n",
+		        ebp.externalMemoryProperties.externalMemoryFeatures);
+		failed = 1;
+	}
+
+	for (int t = 0; t < 2; t++) {
+		VkPhysicalDeviceExternalImageFormatInfo eifi = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		};
+		VkPhysicalDeviceImageFormatInfo2 ifi = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+			.pNext = &eifi,
+			.format = VK_FORMAT_R8G8B8A8_UNORM,
+			.type = VK_IMAGE_TYPE_2D,
+			.tiling = t == 0 ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
+			.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		};
+		VkExternalImageFormatProperties eifp = {
+			.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+		};
+		VkImageFormatProperties2 ifp = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+			.pNext = &eifp,
+		};
+		VkResult r = get_img_fmt2(pdev, &ifi, &ifp);
+		if (r != VK_SUCCESS ||
+		    (eifp.externalMemoryProperties.externalMemoryFeatures & want_feat) !=
+		            want_feat ||
+		    eifp.externalMemoryProperties.compatibleHandleTypes !=
+		            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+			fprintf(stderr, "Image OPAQUE_FD query failed (tiling=%d r=%d feat=%#x)\n",
+			        t, r, eifp.externalMemoryProperties.externalMemoryFeatures);
+			failed = 1;
+		}
+		eifi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+		if (get_img_fmt2(pdev, &ifi, &ifp) != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+			fprintf(stderr, "Image DMA_BUF query unexpectedly succeeded (tiling=%d)\n",
+			        t);
+			failed = 1;
+		}
+	}
+
+	/* 3. Create two logical devices (exporter A, importer B) with VK_KHR_external_memory_fd. */
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const char *dev_exts[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+		.enabledExtensionCount = 1,
+		.ppEnabledExtensionNames = dev_exts,
+	};
+	VkDevice dev_a = VK_NULL_HANDLE, dev_b = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev_a) == VK_SUCCESS);
+	assert(create_dev(pdev, &dci, NULL, &dev_b) == VK_SUCCESS);
+
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev_a, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev_a, "vkFreeMemory");
+	PFN_vkGetMemoryFdKHR get_mem_fd = (PFN_vkGetMemoryFdKHR)gdpa(dev_a, "vkGetMemoryFdKHR");
+	PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props =
+		(PFN_vkGetMemoryFdPropertiesKHR)gdpa(dev_a, "vkGetMemoryFdPropertiesKHR");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev_a, "vkDestroyDevice");
+	assert(alloc_mem && free_mem && get_mem_fd && get_mem_fd_props && destroy_dev);
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(pdev, &mp);
+	uint32_t vram_type = UINT32_MAX, gart_type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+		if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+		    !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && vram_type == UINT32_MAX)
+			vram_type = i;
+		if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && gart_type == UINT32_MAX)
+			gart_type = i;
+	}
+	assert(vram_type != UINT32_MAX && gart_type != UINT32_MAX);
+
+	/* 4. Reject GART export and DMA_BUF export at vkAllocateMemory. */
+	VkExportMemoryAllocateInfo bad_exp = {
+		.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkMemoryAllocateInfo bad_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &bad_exp,
+		.allocationSize = 65536,
+		.memoryTypeIndex = gart_type,
+	};
+	VkDeviceMemory tmp_mem = VK_NULL_HANDLE;
+	if (alloc_mem(dev_a, &bad_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE) {
+		fprintf(stderr, "GART OPAQUE_FD export unexpectedly succeeded\n");
+		failed = 1;
+	}
+	bad_exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	bad_ai.memoryTypeIndex = vram_type;
+	if (alloc_mem(dev_a, &bad_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE) {
+		fprintf(stderr, "VRAM DMA_BUF export unexpectedly succeeded\n");
+		failed = 1;
+	}
+
+	/* 5. Allocate exportable VRAM on dev_a and export OPAQUE_FD. */
+	VkExportMemoryAllocateInfo exp_ai = {
+		.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkMemoryAllocateInfo ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &exp_ai,
+		.allocationSize = 65536,
+		.memoryTypeIndex = vram_type,
+	};
+	VkDeviceMemory mem_a = VK_NULL_HANDLE;
+	assert(alloc_mem(dev_a, &ai, NULL, &mem_a) == VK_SUCCESS);
+
+	int fd1 = -1;
+	VkMemoryGetFdInfoKHR gfi = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+		.memory = mem_a,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	assert(get_mem_fd(dev_a, &gfi, &fd1) == VK_SUCCESS && fd1 >= 0);
+
+	/* DMA_BUF export and GetMemoryFdPropertiesKHR are rejected cleanly. */
+	int bad_fd = -1;
+	gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	if (get_mem_fd(dev_a, &gfi, &bad_fd) != VK_ERROR_FEATURE_NOT_PRESENT)
+		failed = 1;
+	VkMemoryFdPropertiesKHR fdp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+	if (get_mem_fd_props(dev_b, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, fd1, &fdp) !=
+	    VK_ERROR_INVALID_EXTERNAL_HANDLE)
+		failed = 1;
+	if (get_mem_fd_props(dev_b, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd1, &fdp) !=
+	    VK_ERROR_INVALID_EXTERNAL_HANDLE)
+		failed = 1;
+
+	/* 6. Failed imports on dev_b must not close fd1 or lose dev_b. */
+	VkImportMemoryFdInfoKHR im_info = {
+		.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		.fd = fd1,
+	};
+	VkMemoryAllocateInfo im_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &im_info,
+		.allocationSize = 65536,
+		.memoryTypeIndex = gart_type,
+	};
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE ||
+	    fcntl(fd1, F_GETFD) < 0) {
+		fprintf(stderr, "Host-visible import check failed\n");
+		failed = 1;
+	}
+	im_ai.memoryTypeIndex = vram_type;
+	im_ai.allocationSize = 131072;
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE ||
+	    fcntl(fd1, F_GETFD) < 0) {
+		fprintf(stderr, "Oversized import check failed\n");
+		failed = 1;
+	}
+	im_ai.allocationSize = 65536;
+	im_info.fd = -1;
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE)
+		failed = 1;
+	int bogus[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, bogus) == 0);
+	assert(send(bogus[0], "BOGUS", 5, 0) == 5);
+	im_info.fd = bogus[1];
+	if (alloc_mem(dev_b, &im_ai, NULL, &tmp_mem) != VK_ERROR_INVALID_EXTERNAL_HANDLE ||
+	    fcntl(bogus[1], F_GETFD) < 0)
+		failed = 1;
+	close(bogus[0]);
+	close(bogus[1]);
+
+	/* 7. Import into dev_b (takes ownership of fd1), destroy exporter dev_a first, re-export. */
+	int fd1_dup = dup(fd1);
+	assert(fd1_dup >= 0);
+	im_info.fd = fd1;
+	VkDeviceMemory mem_b = VK_NULL_HANDLE;
+	assert(alloc_mem(dev_b, &im_ai, NULL, &mem_b) == VK_SUCCESS);
+	if (fcntl(fd1, F_GETFD) != -1 || errno != EBADF) {
+		fprintf(stderr, "Successful import did not close fd1\n");
+		failed = 1;
+	}
+
+	free_mem(dev_a, mem_a, NULL);
+	destroy_dev(dev_a, NULL);
+
+	int fd2 = -1;
+	gfi.memory = mem_b;
+	gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	assert(get_mem_fd(dev_b, &gfi, &fd2) == VK_SUCCESS && fd2 >= 0);
+	close(fd2);
+
+	im_info.fd = fd1_dup;
+	VkDeviceMemory mem_b2 = VK_NULL_HANDLE;
+	assert(alloc_mem(dev_b, &im_ai, NULL, &mem_b2) == VK_SUCCESS);
+	if (fcntl(fd1_dup, F_GETFD) != -1 || errno != EBADF)
+		failed = 1;
+
+	free_mem(dev_b, mem_b2, NULL);
+	free_mem(dev_b, mem_b, NULL);
+	destroy_dev(dev_b, NULL);
+	destroy_inst(instance, NULL);
+
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after external memory test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	printf("VK_KHR_external_memory_fd offline end-to-end: %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -379,7 +710,8 @@ int main(int argc, char **argv)
 		(PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
 	int failed = !gipa || fork_mapping() || check_surface_extensions(gipa) ||
 	             probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
-	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa);
+	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
+	             test_external_memory_fd(gipa);
 	dlclose(handle);
 	return failed;
 }

@@ -24,10 +24,15 @@
 
 #include "macnvd_cuda.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifndef MACNV_VERSION
 #define MACNV_VERSION "0.1.0-dev"
@@ -37,6 +42,7 @@
 #define VK_MAX_RANGES_PER_VM (1u << 18)
 /* How long a destroyed channel's work may take to retire before the channel is closed anyway. */
 #define VK_CHAN_DRAIN_NS 2000000000ull
+#define VK_EXPORT_TOKEN_MAGIC 0x4D434E5645585031ull /* "MCNVEXP1" */
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -167,6 +173,25 @@ struct macnvd_vk_client {
 	uint32_t nxjobs;
 };
 
+/* Sealed token stored in the socketpair buffer of an exported OPAQUE_FD (read via MSG_PEEK). */
+struct vk_export_token {
+	uint64_t magic;
+	uint64_t nonce[2];
+	uint64_t export_id;
+	uint64_t secret[2];
+};
+
+/* One live exported VRAM BO handle; guard_fd is watched via kqueue for EV_EOF when all peer fds
+ * close. Owns one driver-level VRAM BO reference (released via ops->vram_free on reap/destroy). */
+struct vk_export {
+	struct vk_export *next;
+	uint64_t id;
+	uint64_t secret[2];
+	int guard_fd;
+	void *drv;
+	uint64_t size;
+};
+
 struct macnvd_vk_device {
 	const struct macnvd_vk_ops *ops;
 	struct macnvd_cuda_device *cuda;
@@ -177,6 +202,12 @@ struct macnvd_vk_device {
 	struct macnvd_vk_client *retiring; /* disconnected, with channels still retiring */
 	/* pending waits, queued binds and execs, and closing channels, over every client */
 	uint32_t npending;
+	/* exported OPAQUE_FD handles watched via kqueue */
+	int export_kq;
+	uint64_t export_nonce[2];
+	uint64_t next_export_id;
+	struct vk_export *exports;
+	uint32_t nexports;
 	struct macnvd_vk_sem_op sem_waits[MACNV_VK_MAX_SYNC_OPS];
 	struct macnvd_vk_sem_op sem_signals[MACNV_VK_MAX_SYNC_OPS];
 	struct vk_sync *exec_syncs[2u * MACNV_VK_MAX_SYNC_OPS];
@@ -191,6 +222,7 @@ struct vk_req {
 	const struct macnv_msg_hdr *hdr;
 	const uint8_t *in;
 	uint32_t in_len;
+	int in_fd;
 	union {
 		struct macnv_vk_info_resp info;
 		struct macnv_vk_dev_create_resp dev;
@@ -201,11 +233,13 @@ struct vk_req {
 		struct macnv_vk_timestamp_resp ts;
 	} out;
 	uint32_t out_len;
-	/* A reply that may carry a slab's fd, and what to undo if that reply cannot be sent. */
+	int out_fd;
+	/* A reply that may carry a slab's fd or an exported BO fd, and what to undo on send failure. */
 	const struct macnvd_vk_mem *slab;
 	struct macnvd_vk_mem gart;
 	struct vk_vm *new_vm;
 	struct vk_bo *new_bo;
+	struct vk_export *new_export;
 	bool deferred; /* answered later by macnvd_vk_tick(): no reply now */
 	bool schedule; /* queued work may now be due */
 };
@@ -1181,7 +1215,11 @@ static void client_finish(struct macnvd_vk_client *c);
 
 void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns)
 {
-	if (!vk || vk->npending == 0)
+	if (!vk)
+		return;
+	if (vk->nexports > 0)
+		macnvd_vk_reap_exports(vk);
+	if (vk->npending == 0)
 		return;
 	for (struct macnvd_vk_client *c = vk->clients; c; c = c->next) {
 		/* a bind's signals can make the next one due */
@@ -1449,6 +1487,255 @@ static int op_bo_free(struct vk_req *r)
 	if (bo->map_count || bo->bind_refs)
 		return -MACNV_LX_EBUSY;
 	return bo_release(r->c, bo);
+}
+
+/* ------------------------------------------------------------------------- */
+/* External memory OPAQUE_FD export / import                                 */
+/* ------------------------------------------------------------------------- */
+
+static bool consttime_eq_u64x2(const uint64_t a[2], const uint64_t b[2])
+{
+	return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
+}
+
+static void export_unlink_and_free(struct macnvd_vk_device *vk, struct vk_export *target)
+{
+	for (struct vk_export **pp = &vk->exports; *pp; pp = &(*pp)->next) {
+		if (*pp != target)
+			continue;
+		*pp = target->next;
+		vk->nexports--;
+		if (target->guard_fd >= 0)
+			close(target->guard_fd);
+		(void)vk->ops->vram_free(vk->ops->ctx, target->drv);
+		free(target);
+		return;
+	}
+}
+
+int macnvd_vk_export_watch_fd(const struct macnvd_vk_device *vk)
+{
+	return vk ? vk->export_kq : -1;
+}
+
+void macnvd_vk_reap_exports(struct macnvd_vk_device *vk)
+{
+	if (!vk || vk->export_kq < 0 || vk->nexports == 0)
+		return;
+	struct kevent evs[64];
+	const struct timespec zero = {.tv_sec = 0, .tv_nsec = 0};
+	for (;;) {
+		int n = kevent(vk->export_kq, NULL, 0, evs, (int)(sizeof(evs) / sizeof(evs[0])),
+		               &zero);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		if (n == 0)
+			return;
+		for (int i = 0; i < n; i++) {
+			struct vk_export *exp = (struct vk_export *)evs[i].udata;
+			/* Confirm exp is still in the live list (guard against duplicate events). */
+			bool found = false;
+			for (struct vk_export *it = vk->exports; it; it = it->next) {
+				if (it == exp) {
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				continue;
+			bool dead = (evs[i].flags & EV_EOF) != 0;
+			if (!dead) {
+				/* Drain any unexpected bytes written by the peer to re-arm EV_CLEAR. */
+				uint8_t junk[256];
+				for (int iter = 0; iter < 16; iter++) {
+					ssize_t rn = recv(exp->guard_fd, junk, sizeof(junk),
+					                  MSG_DONTWAIT);
+					if (rn == 0) {
+						dead = true;
+						break;
+					}
+					if (rn < 0) {
+						if (errno == EINTR)
+							continue;
+						if (errno != EAGAIN && errno != EWOULDBLOCK)
+							dead = true;
+						break;
+					}
+				}
+			}
+			if (dead)
+				export_unlink_and_free(vk, exp);
+		}
+	}
+}
+
+static int set_fd_cloexec_nonblock(int fd)
+{
+	int fl = fcntl(fd, F_GETFL);
+	if (fl < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)
+		return -MACNV_LX_EIO;
+	return 0;
+}
+
+static int op_bo_export(struct vk_req *r)
+{
+	struct macnv_vk_id_req q;
+	struct vk_bo *bo;
+	int rc;
+
+	if ((rc = load_exact(r, &q, sizeof(q))) != 0)
+		return rc;
+	if (q.reserved != 0 || !(bo = idmap_get(&r->c->bos, q.id)))
+		return -MACNV_LX_EINVAL;
+	if (bo->gart)
+		return -MACNV_LX_EOPNOTSUPP;
+	if (bo->reachable)
+		return -MACNV_LX_EIO;
+	if (r->vk->nexports >= MACNV_VK_MAX_EXPORTS)
+		macnvd_vk_reap_exports(r->vk);
+	if (r->vk->nexports >= MACNV_VK_MAX_EXPORTS)
+		return -MACNV_LX_ENOSPC;
+	if (r->vk->next_export_id == 0)
+		return -MACNV_LX_ENOSPC;
+
+	rc = r->ops->vram_ref(r->ops->ctx, bo->drv);
+	if (rc != 0)
+		return rc;
+
+	int sv[2] = {-1, -1};
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+		int err = errno;
+		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
+		return (err == EMFILE || err == ENFILE) ? -MACNV_LX_EMFILE : -MACNV_LX_ENOMEM;
+	}
+	if (set_fd_cloexec_nonblock(sv[0]) != 0 || set_fd_cloexec_nonblock(sv[1]) != 0) {
+		close(sv[0]);
+		close(sv[1]);
+		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
+		return -MACNV_LX_EIO;
+	}
+
+	struct vk_export *exp = calloc(1, sizeof(*exp));
+	if (!exp) {
+		close(sv[0]);
+		close(sv[1]);
+		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
+		return -MACNV_LX_ENOMEM;
+	}
+	exp->id = r->vk->next_export_id++;
+	arc4random_buf(exp->secret, sizeof(exp->secret));
+	exp->guard_fd = sv[0];
+	exp->drv = bo->drv;
+	exp->size = bo->size;
+
+	struct vk_export_token tok;
+	memset(&tok, 0, sizeof(tok));
+	tok.magic = VK_EXPORT_TOKEN_MAGIC;
+	memcpy(tok.nonce, r->vk->export_nonce, sizeof(tok.nonce));
+	tok.export_id = exp->id;
+	memcpy(tok.secret, exp->secret, sizeof(tok.secret));
+
+	ssize_t wn;
+	do {
+		wn = send(sv[0], &tok, sizeof(tok), 0);
+	} while (wn < 0 && errno == EINTR);
+	if (wn != (ssize_t)sizeof(tok)) {
+		close(sv[0]);
+		close(sv[1]);
+		free(exp);
+		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
+		return -MACNV_LX_EIO;
+	}
+
+	struct kevent kev;
+	EV_SET(&kev, sv[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, exp);
+	if (kevent(r->vk->export_kq, &kev, 1, NULL, 0, NULL) != 0) {
+		close(sv[0]);
+		close(sv[1]);
+		free(exp);
+		(void)r->ops->vram_free(r->ops->ctx, bo->drv);
+		return -MACNV_LX_EIO;
+	}
+
+	exp->next = r->vk->exports;
+	r->vk->exports = exp;
+	r->vk->nexports++;
+	r->out_fd = sv[1];
+	r->out_len = 0;
+	r->new_export = exp;
+	return 0;
+}
+
+static int op_bo_import(struct vk_req *r)
+{
+	struct macnv_vk_bo_import_req q;
+	struct macnvd_vk_client *c = r->c;
+	struct vk_vm *v;
+	int rc;
+
+	if (r->in_fd < 0)
+		return -MACNV_LX_EINVAL;
+	if ((rc = load_exact(r, &q, sizeof(q))) != 0)
+		return rc;
+	if (q.flags != 0 || !(v = find_vm(c, q.vm_id)))
+		return -MACNV_LX_EINVAL;
+
+	macnvd_vk_reap_exports(r->vk);
+
+	struct vk_export_token tok;
+	ssize_t rn;
+	do {
+		rn = recv(r->in_fd, &tok, sizeof(tok), MSG_PEEK | MSG_DONTWAIT);
+	} while (rn < 0 && errno == EINTR);
+	if (rn != (ssize_t)sizeof(tok) || tok.magic != VK_EXPORT_TOKEN_MAGIC ||
+	    !consttime_eq_u64x2(tok.nonce, r->vk->export_nonce))
+		return -MACNV_LX_EINVAL;
+
+	struct vk_export *exp = NULL;
+	for (struct vk_export *it = r->vk->exports; it; it = it->next) {
+		if (it->id == tok.export_id) {
+			if (consttime_eq_u64x2(it->secret, tok.secret))
+				exp = it;
+			break;
+		}
+	}
+	if (!exp)
+		return -MACNV_LX_EINVAL;
+
+	if (c->bos.n >= MACNV_VK_MAX_BOS)
+		return -MACNV_LX_ENOSPC;
+	if ((rc = idmap_reserve(&c->bos)) != 0)
+		return rc;
+	struct vk_bo *bo = calloc(1, sizeof(*bo));
+	if (!bo)
+		return -MACNV_LX_ENOMEM;
+	if ((rc = new_id(c, &bo->id)) != 0) {
+		free(bo);
+		return rc;
+	}
+	if ((rc = r->ops->vram_ref(r->ops->ctx, exp->drv)) != 0) {
+		free(bo);
+		return rc;
+	}
+	bo->vm = v;
+	bo->gart = false;
+	bo->drv = exp->drv;
+	bo->size = exp->size;
+	idmap_insert(&c->bos, bo->id, bo);
+	v->nbos++;
+
+	struct macnv_vk_bo_alloc_resp *o = &r->out.bo;
+	o->bo_id = bo->id;
+	o->slab_id = MACNV_VK_NO_SLAB;
+	o->actual_size = bo->size;
+	o->slab_offset = 0;
+	o->slab_total_size = 0;
+	r->out_len = sizeof(*o);
+	r->new_bo = bo;
+	return 0;
 }
 
 static int op_vm_bind(struct vk_req *r)
@@ -1726,6 +2013,10 @@ static int dispatch(struct vk_req *r)
 		return op_bo_alloc(r);
 	case MACNV_OP_VK_BO_FREE:
 		return op_bo_free(r);
+	case MACNV_OP_VK_BO_EXPORT:
+		return op_bo_export(r);
+	case MACNV_OP_VK_BO_IMPORT:
+		return op_bo_import(r);
 	case MACNV_OP_VK_VM_BIND:
 		return op_vm_bind(r);
 	case MACNV_OP_VK_CHAN_CREATE:
@@ -1767,10 +2058,10 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 	*out = NULL;
 	if (!ops || !cuda || !ops->get_info || !ops->timestamp || !ops->vm_create ||
 	    !ops->vm_destroy || !ops->sem_alloc || !ops->sem_free || !ops->sem_read ||
-	    !ops->sem_write || !ops->vram_alloc || !ops->vram_free || !ops->vram_forget ||
-	    !ops->gart_alloc || !ops->gart_free || !ops->gart_forget || !ops->map_vram ||
-	    !ops->map_gart || !ops->map_sparse || !ops->unmap || !ops->chan_create ||
-	    !ops->chan_destroy || !ops->chan_idle || !ops->submit)
+	    !ops->sem_write || !ops->vram_alloc || !ops->vram_ref || !ops->vram_free ||
+	    !ops->vram_forget || !ops->gart_alloc || !ops->gart_free || !ops->gart_forget ||
+	    !ops->map_vram || !ops->map_gart || !ops->map_sparse || !ops->unmap ||
+	    !ops->chan_create || !ops->chan_destroy || !ops->chan_idle || !ops->submit)
 		return -MACNV_LX_EINVAL;
 	memset(&info, 0, sizeof(info));
 	if ((rc = ops->get_info(ops->ctx, 0, &info)) != 0)
@@ -1778,9 +2069,15 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 	if (info.va_start >= info.va_end)
 		return -MACNV_LX_EIO;
 	stamp_vk_daemon_version(&info);
+	int kq = kqueue();
+	if (kq < 0)
+		return (errno == EMFILE || errno == ENFILE) ? -MACNV_LX_EMFILE : -MACNV_LX_ENOMEM;
+	(void)fcntl(kq, F_SETFD, FD_CLOEXEC);
 	vk = calloc(1, sizeof(*vk));
-	if (!vk)
+	if (!vk) {
+		close(kq);
 		return -MACNV_LX_ENOMEM;
+	}
 	vk->ops = ops;
 	vk->cuda = cuda;
 	vk->snapshot = info;
@@ -1789,6 +2086,9 @@ int macnvd_vk_create(const struct macnvd_vk_ops *ops, struct macnvd_cuda_device 
 	vk->sem_va = info.sem_va;
 	/* Blackwell (0xce97) switched to generic depth/stencil mappings. */
 	vk->depth_kinds = info.class_3d >= 0xc597 && info.class_3d < 0xce97;
+	vk->export_kq = kq;
+	arc4random_buf(vk->export_nonce, sizeof(vk->export_nonce));
+	vk->next_export_id = 1;
 	*out = vk;
 	return 0;
 }
@@ -1807,6 +2107,12 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk)
 			(void)chan_release(c, c->nchans - 1u);
 		client_unlink(c);
 		client_finish(c);
+	}
+	while (vk->exports)
+		export_unlink_and_free(vk, vk->exports);
+	if (vk->export_kq >= 0) {
+		close(vk->export_kq);
+		vk->export_kq = -1;
 	}
 	free(vk);
 }
@@ -1881,24 +2187,43 @@ void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_cli
                       struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
                       const uint8_t *payload)
 {
+	macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, hdr, payload, -1);
+}
+
+void macnvd_vk_handle_fd(struct macnvd_vk_device *vk, int peer_fd, struct macnv_client **cuda_slot,
+                         struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
+                         const uint8_t *payload, int in_fd)
+{
 	struct vk_req r;
 	int32_t status;
 
-	if (!vk || !cuda_slot || !slot || !hdr)
+	if (!vk || !cuda_slot || !slot || !hdr) {
+		if (in_fd >= 0)
+			close(in_fd);
 		return;
+	}
 	const bool noreply = (hdr->flags & MACNV_FLAG_NOREPLY) != 0;
 	if (!*slot) {
 		int rc = client_new(vk, cuda_slot, peer_fd, slot);
 
 		if (rc != 0) {
+			if (in_fd >= 0)
+				close(in_fd);
 			if (!noreply)
 				(void)send_reply(peer_fd, hdr, 0, rc, NULL, 0, NULL, 0);
 			return;
 		}
 	}
 	/* Only VK_EXEC is fire-and-forget: anything else would lose the state its reply carries. */
-	if (noreply && hdr->op != MACNV_OP_VK_EXEC) {
+	if (noreply && (hdr->op != MACNV_OP_VK_EXEC || in_fd >= 0)) {
+		if (in_fd >= 0)
+			close(in_fd);
 		latch(*slot, -MACNV_LX_EINVAL);
+		return;
+	}
+	if (in_fd >= 0 && hdr->op != MACNV_OP_VK_BO_IMPORT) {
+		close(in_fd);
+		(void)send_reply(peer_fd, hdr, 0, -MACNV_LX_EINVAL, NULL, 0, NULL, 0);
 		return;
 	}
 
@@ -1909,12 +2234,29 @@ void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_cli
 	r.hdr = hdr;
 	r.in = payload;
 	r.in_len = hdr->payload_len;
+	r.in_fd = in_fd;
+	r.out_fd = -1;
 	status = dispatch(&r);
+	if (r.in_fd >= 0) {
+		close(r.in_fd);
+		r.in_fd = -1;
+	}
 
 	if (noreply) {
+		if (r.out_fd >= 0)
+			close(r.out_fd);
 		latch(r.c, status);
 	} else if (!r.deferred) {
-		if (status != 0 || !r.slab) {
+		if (status == 0 && r.out_fd >= 0) {
+			int sfd = r.out_fd;
+			int src =
+				send_reply(peer_fd, hdr, MACNV_FLAG_HAS_FDS, 0, NULL, 0, &sfd, 1u);
+			close(sfd);
+			if (src != 0 && r.new_export)
+				export_unlink_and_free(vk, r.new_export);
+		} else if (status != 0 || !r.slab) {
+			if (r.out_fd >= 0)
+				close(r.out_fd);
 			(void)send_reply(peer_fd, hdr, 0, status, &r.out, r.out_len, NULL, 0);
 		} else if (send_with_slab(&r, peer_fd) != 0) {
 			/* the client never learnt the new object: take it back */

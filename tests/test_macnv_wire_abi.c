@@ -60,6 +60,7 @@
 	T(struct macnv_vk_id_resp, 8, 4)                                                           \
 	T(struct macnv_vk_bo_alloc_req, 24, 8)                                                     \
 	T(struct macnv_vk_bo_alloc_resp, 32, 8)                                                    \
+	T(struct macnv_vk_bo_import_req, 8, 4)                                                     \
 	T(struct macnv_vk_vm_bind_req, 16, 4)                                                      \
 	T(struct macnv_vk_bind_op, 40, 8)                                                          \
 	T(struct macnv_vk_sync_op, 16, 8)                                                          \
@@ -124,6 +125,8 @@
 	F(struct macnv_vk_bo_alloc_resp, actual_size, 8)                                           \
 	F(struct macnv_vk_bo_alloc_resp, slab_offset, 16)                                          \
 	F(struct macnv_vk_bo_alloc_resp, slab_total_size, 24)                                      \
+	F(struct macnv_vk_bo_import_req, vm_id, 0)                                                 \
+	F(struct macnv_vk_bo_import_req, flags, 4)                                                 \
 	F(struct macnv_vk_bind_op, op, 0)                                                          \
 	F(struct macnv_vk_bind_op, bo_id, 4)                                                       \
 	F(struct macnv_vk_bind_op, va, 8)                                                          \
