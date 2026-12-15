@@ -2444,6 +2444,30 @@ index 2a671c4..04d3420 100644
 +                                 marker);
 +   }
  }
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index 7733d91..00d0c64 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1360,6 +1360,19 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
+       }
+    }
+ 
++   /* Mirrored Upload GART is pitch-only in [128, 160) GiB and cannot host
++    * optimal, tiled, or sparse images; canonical HOST_CACHED GART and VRAM
++    * satisfy all VkImage memoryTypeBits requirements without twin VRAM waste.
++    */
++   if (pdev->nvkmd->kmd_info.has_mirror_sync) {
++      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++         if (pdev->mem_types[i].propertyFlags ==
++             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++            memory_types &= ~BITFIELD_BIT(i);
++      }
++   }
++
+    uint64_t size_B = 0;
+    uint32_t align_B = 0;
+    if (image->disjoint) {
 diff --git a/src/nouveau/vulkan/nvk_mem_stream.c b/src/nouveau/vulkan/nvk_mem_stream.c
 index 54d2df6..3ff3ab0 100644
 --- a/src/nouveau/vulkan/nvk_mem_stream.c
@@ -5282,10 +5306,10 @@ index 0000000..4dd82c9
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..433186f
+index 0000000..de319b8
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,653 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -5309,7 +5333,7 @@ index 0000000..433186f
 +};
 +
 +static void
-+destroy_chunk(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++retire_chunk_locked(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
 +{
 +   assert(c->users == 0);
 +   if (c->mirrored) {
@@ -5331,10 +5355,22 @@ index 0000000..433186f
 +   }
 +   list_del(&c->link);
 +   util_vma_heap_finish(&c->heap);
++}
++
++static void
++destroy_chunk_unlocked(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++{
 +   if (c->va)
 +      nvkmd_va_free(c->va);
 +   macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
 +   free(c);
++}
++
++static void
++destroy_chunk(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++{
++   retire_chunk_locked(dev, c);
++   destroy_chunk_unlocked(dev, c);
 +}
 +
 +void
@@ -5396,16 +5432,24 @@ index 0000000..433186f
 +   if (!pins || count == 0)
 +      return;
 +   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
++   struct list_head dead_list;
++   list_inithead(&dead_list);
 +   simple_mtx_lock(&dev->pool_mutex);
 +   for (uint32_t i = 0; i < count; i++) {
 +      struct macnv_chunk *c = pins[i];
 +      if (!c)
 +         continue;
 +      assert(c->users > 0);
-+      if (--c->users == 0)
-+         destroy_chunk(dev, c);
++      if (--c->users == 0) {
++         retire_chunk_locked(dev, c);
++         list_addtail(&c->link, &dead_list);
++      }
 +   }
 +   simple_mtx_unlock(&dev->pool_mutex);
++   list_for_each_entry_safe(struct macnv_chunk, c, &dead_list, link) {
++      list_del(&c->link);
++      destroy_chunk_unlocked(dev, c);
++   }
 +}
 +
 +
@@ -5725,15 +5769,20 @@ index 0000000..433186f
 +   if (base->va)
 +      nvkmd_va_free(base->va);
 +   if (mem->chunk) {
-+      simple_mtx_lock(&dev->pool_mutex);
 +      struct macnv_chunk *c = mem->chunk;
++      struct macnv_chunk *dead = NULL;
++      simple_mtx_lock(&dev->pool_mutex);
 +      struct list_head *list = c->uncached ? &dev->uncached_chunks :
 +                               (c->mirrored ? &dev->mirrored_chunks : &dev->chunks);
 +      const uint64_t def_size = c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE;
 +      util_vma_heap_free(&c->heap, CHUNK_BASE + mem->offset, base->size_B);
-+      if (--c->users == 0 && (c->size > def_size || !list_is_singular(list)))
-+         destroy_chunk(dev, c);
++      if (--c->users == 0 && (c->size > def_size || !list_is_singular(list))) {
++         retire_chunk_locked(dev, c);
++         dead = c;
++      }
 +      simple_mtx_unlock(&dev->pool_mutex);
++      if (dead)
++         destroy_chunk_unlocked(dev, dead);
 +   } else if (mem->bo_id) {
 +      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, mem->bo_id);
 +   }

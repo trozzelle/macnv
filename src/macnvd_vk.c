@@ -1902,18 +1902,24 @@ static int job_queue(struct macnvd_vk_client *c, struct vk_vm *v,
 	return 0;
 }
 
-/* Unlink the VM's oldest queued bind and drop its references; the caller frees it. */
-static struct vk_job *job_pop(struct macnvd_vk_client *c, struct vk_vm *v)
+/* Unlink a queued bind from VM v and drop its references; the caller frees it. */
+static struct vk_job *job_unlink(struct macnvd_vk_client *c, struct vk_vm *v, struct vk_job **pp,
+                                 struct vk_job *prev)
 {
-	struct vk_job *j = v->head;
+	struct vk_job *j = *pp;
 
 	job_refs(c, j, -1);
-	v->head = j->next;
-	if (!v->head)
-		v->tail = NULL;
+	*pp = j->next;
+	if (v->tail == j)
+		v->tail = prev;
 	c->njobs--;
 	c->vk->npending--;
 	return j;
+}
+
+static struct vk_job *job_pop(struct macnvd_vk_client *c, struct vk_vm *v)
+{
+	return job_unlink(c, v, &v->head, NULL);
 }
 
 static bool rt_has_busy_mirror(const struct vk_range *n, uint64_t va, uint64_t end)
@@ -1965,29 +1971,111 @@ static bool bind_mirror_busy(const struct macnvd_vk_client *c, struct vk_vm *v,
 	return false;
 }
 
-static bool job_ready(const struct macnvd_vk_client *c, struct vk_vm *v, const struct vk_job *j)
+static bool job_waits_ready(const struct macnvd_vk_client *c, const struct vk_job *j)
 {
 	for (uint32_t i = 0; i < j->nwaits; i++) {
 		if (!sync_reached(c->vk, idmap_get(&c->syncs, j->waits[i].sync_id),
 		                  j->waits[i].value))
 			return false;
 	}
-	return !bind_mirror_busy(c, v, j->ops, j->nops);
+	return true;
 }
 
-/* Run every queued bind whose waits are reached, oldest first per VM. Returns whether any ran. */
-static bool run_jobs(struct macnvd_vk_client *c)
+static bool sync_ops_share_id(const struct macnv_vk_sync_op *a, uint32_t na,
+                              const struct macnv_vk_sync_op *b, uint32_t nb)
+{
+	for (uint32_t i = 0; i < na; i++) {
+		for (uint32_t j = 0; j < nb; j++) {
+			if (a[i].sync_id == b[j].sync_id)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool bind_jobs_conflict(const struct vk_job *a, const struct macnv_vk_bind_op *b_ops,
+                               uint32_t b_nops, const struct macnv_vk_sync_op *b_waits,
+                               uint32_t b_nwaits, const struct macnv_vk_sync_op *b_sigs,
+                               uint32_t b_nsigs)
+{
+	for (uint32_t i = 0; i < a->nops; i++) {
+		const struct macnv_vk_bind_op *oa = &a->ops[i];
+		if (oa->range == 0)
+			continue;
+		for (uint32_t j = 0; j < b_nops; j++) {
+			const struct macnv_vk_bind_op *ob = &b_ops[j];
+			if (ob->range == 0)
+				continue;
+			if (range_overlaps(oa->va, oa->range, ob->va, ob->va + ob->range))
+				return true;
+		}
+	}
+	return sync_ops_share_id(a->signals, a->nsignals, b_waits, b_nwaits) ||
+	       sync_ops_share_id(a->signals, a->nsignals, b_sigs, b_nsigs) ||
+	       sync_ops_share_id(a->waits, a->nwaits, b_sigs, b_nsigs);
+}
+
+static bool bind_conflicts_prefix(const struct vk_job *head, const struct vk_job *stop,
+                                  const struct macnv_vk_bind_op *ops, uint32_t nops,
+                                  const struct macnv_vk_sync_op *waits, uint32_t nwaits,
+                                  const struct macnv_vk_sync_op *sigs, uint32_t nsigs)
+{
+	for (const struct vk_job *p = head; p != stop; p = p->next) {
+		if (bind_jobs_conflict(p, ops, nops, waits, nwaits, sigs, nsigs))
+			return true;
+	}
+	return false;
+}
+
+static bool bind_blocked_by_queue(const struct macnvd_vk_client *c, const struct vk_vm *v,
+                                  const struct macnv_vk_bind_op *ops, uint32_t nops,
+                                  const struct macnv_vk_sync_op *waits, uint32_t nwaits,
+                                  const struct macnv_vk_sync_op *sigs, uint32_t nsigs)
+{
+	for (const struct vk_job *j = v->head; j; j = j->next) {
+		if (!job_waits_ready(c, j))
+			return true;
+		if (bind_jobs_conflict(j, ops, nops, waits, nwaits, sigs, nsigs))
+			return true;
+	}
+	return false;
+}
+
+/* Run queued binds whose waits are reached, oldest first per VM. Jobs deferred solely because of
+ * in-flight mirror DMAs do not head-of-line block independent non-conflicting binds, and fail
+ * with -EIO once the VM faults. Returns whether any job completed. */
+static bool run_jobs(struct macnvd_vk_client *c, uint64_t now_ns)
 {
 	struct macnvd_vk_device *vk = c->vk;
 	bool ran = false;
 
 	for (uint32_t i = 0; i < c->nvms; i++) {
 		struct vk_vm *v = c->vms[i];
+		struct vk_job **pp = &v->head;
+		struct vk_job *prev = NULL;
 
-		while (v->head && job_ready(c, v, v->head)) {
-			struct vk_job *j = v->head;
-			const int rc = bind_run(c, v, j->ops, j->nops, j->signals, j->nsignals);
-
+		while (*pp) {
+			struct vk_job *j = *pp;
+			if (!job_waits_ready(c, j))
+				break;
+			bool mirror_busy = bind_mirror_busy(c, v, j->ops, j->nops);
+			if (mirror_busy) {
+				if (!vm_is_faulted(vk, v, now_ns, true)) {
+					prev = j;
+					pp = &j->next;
+					continue;
+				}
+				mirror_busy = bind_mirror_busy(c, v, j->ops, j->nops);
+			}
+			if (bind_conflicts_prefix(v->head, j, j->ops, j->nops, j->waits, j->nwaits,
+			                          j->signals, j->nsignals)) {
+				prev = j;
+				pp = &j->next;
+				continue;
+			}
+			const int rc = mirror_busy ? -MACNV_LX_EIO
+			                           : bind_run(c, v, j->ops, j->nops, j->signals,
+			                                      j->nsignals);
 			if (rc != 0) {
 				for (uint32_t k = 0; k < j->nsignals; k++)
 					vk->failed_syncs[k] =
@@ -1996,7 +2084,7 @@ static bool run_jobs(struct macnvd_vk_client *c)
 			}
 			if (j->reply)
 				deferred_reply(c, MACNV_OP_VK_VM_BIND, j->req_id, rc);
-			free(job_pop(c, v));
+			free(job_unlink(c, v, pp, prev));
 			ran = true;
 		}
 	}
@@ -2411,12 +2499,11 @@ static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
 	const struct macnvd_vk_ops *ops = c->vk->ops;
 	struct vk_chan *ch = c->chans[idx];
 	(void)chan_refresh_mirror_pins(c->vk, ch);
-	const bool still_busy = ch->mirror_inflight && !ops->chan_idle(ops->ctx, ch->drv);
 	/* consumed either way; one GSP-RM would not free keeps its VM from being torn down */
 	int rc = ops->chan_destroy(ops->ctx, ch->drv);
 
 	chan_clear_mb(ch);
-	chan_unpin_mirror_bos_from(ch, 0u, still_busy || rc != 0);
+	chan_unpin_mirror_bos_from(ch, 0u, rc != 0);
 	free(ch->mirror_pin_bos);
 	ch->mirror_pin_bos = NULL;
 	ch->cap_mirror_pin_bos = 0;
@@ -2481,10 +2568,10 @@ void macnvd_vk_tick(struct macnvd_vk_device *vk, uint64_t now_ns)
 		return;
 	for (struct macnvd_vk_client *c = vk->clients; c; c = c->next) {
 		/* a bind's signals can make the next one due */
-		while (c->njobs && run_jobs(c))
+		while (c->njobs && run_jobs(c, now_ns))
 			;
 		chans_tick(c, now_ns);
-		while (c->njobs && run_jobs(c))
+		while (c->njobs && run_jobs(c, now_ns))
 			;
 		answer_waits(c, now_ns);
 	}
@@ -2510,8 +2597,17 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 				return 0;
 		}
 		for (uint32_t i = 0; i < c->nvms; i++) {
-			if (c->vms[i]->head && job_ready(c, c->vms[i], c->vms[i]->head))
-				return 0;
+			struct vk_vm *v = c->vms[i];
+			for (const struct vk_job *j = v->head; j; j = j->next) {
+				if (!job_waits_ready(c, j))
+					break;
+				if (bind_mirror_busy(c, v, j->ops, j->nops) &&
+				    !vm_is_faulted(vk, v, now, false))
+					continue;
+				if (!bind_conflicts_prefix(v->head, j, j->ops, j->nops, j->waits,
+				                           j->nwaits, j->signals, j->nsignals))
+					return 0;
+			}
 		}
 	}
 	/* waits and binds not yet due, queued execs, channels draining: polled */
@@ -3108,8 +3204,19 @@ static int op_vm_bind(struct vk_req *r)
 		return -MACNV_LX_EINVAL;
 	if ((rc = bind_check(r, v, &b)) != 0)
 		return rc;
-	if (b.hdr.nwaits == 0 && !v->head && !bind_mirror_busy(r->c, v, b.ops, b.hdr.nops))
-		return bind_run(r->c, v, b.ops, b.hdr.nops, b.signals, b.hdr.nsignals);
+	if (b.hdr.nwaits == 0 && !bind_blocked_by_queue(r->c, v, b.ops, b.hdr.nops, b.waits,
+	                                                b.hdr.nwaits, b.signals, b.hdr.nsignals)) {
+		if (!bind_mirror_busy(r->c, v, b.ops, b.hdr.nops))
+			return bind_run(r->c, v, b.ops, b.hdr.nops, b.signals, b.hdr.nsignals);
+		if (vm_is_faulted(r->vk, v, macnvd_vk_now_ns(), true) &&
+		    bind_mirror_busy(r->c, v, b.ops, b.hdr.nops)) {
+			for (uint32_t k = 0; k < b.hdr.nsignals; k++)
+				r->vk->failed_syncs[k] = find_sync(r->c, b.signals[k].sync_id, v);
+			report_failure(r->c, r->vk->failed_syncs, b.hdr.nsignals, true,
+			               -MACNV_LX_EIO);
+			return -MACNV_LX_EIO;
+		}
+	}
 	/* one without waits queued behind another is answered once its ops ran */
 	const bool reply = b.hdr.nwaits == 0;
 	if ((rc = job_queue(r->c, v, &b, r->hdr->req_id, reply)) != 0)

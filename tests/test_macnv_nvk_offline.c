@@ -3017,6 +3017,100 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		destroy_buf(dev, ibuf, NULL);
 	}
 
+	/* Fix 4b: VkImage memory requirements must exclude mirrored Type 1 (Upload GART)
+	 * across optimal, linear, sparse, HOST_TRANSFER_BIT, and D32_SFLOAT_S8_UINT images
+	 * while preserving valid non-mirrored memory types (including HOST_VISIBLE Type 2
+	 * for VK_IMAGE_USAGE_HOST_TRANSFER_BIT). */
+	PFN_vkCreateImage create_img = (PFN_vkCreateImage)gdpa(dev, "vkCreateImage");
+	PFN_vkDestroyImage destroy_img = (PFN_vkDestroyImage)gdpa(dev, "vkDestroyImage");
+	PFN_vkBindImageMemory bind_img = (PFN_vkBindImageMemory)gdpa(dev, "vkBindImageMemory");
+	PFN_vkGetImageMemoryRequirements get_img_reqs =
+		(PFN_vkGetImageMemoryRequirements)gdpa(dev, "vkGetImageMemoryRequirements");
+	PFN_vkGetDeviceImageMemoryRequirements get_dev_img_reqs =
+		(PFN_vkGetDeviceImageMemoryRequirements)gdpa(dev,
+	                                                     "vkGetDeviceImageMemoryRequirements");
+	assert(create_img && destroy_img && bind_img && get_img_reqs && get_dev_img_reqs);
+	const struct {
+		const char *label;
+		VkImageCreateFlags flags;
+		VkFormat format;
+		VkImageTiling tiling;
+		VkImageUsageFlags usage;
+		uint32_t want_bits;
+		bool bind_test;
+	} img_cases[] = {
+		{"optimal", 0, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+	         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+	         (1u << 0) | (1u << 2), true},
+		{"linear", 0, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_LINEAR,
+	         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+	         (1u << 0) | (1u << 2), false},
+		{"sparse-optimal", VK_IMAGE_CREATE_SPARSE_BINDING_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+	         VK_IMAGE_TILING_OPTIMAL,
+	         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+	         (1u << 0) | (1u << 2), false},
+		{"sparse-linear", VK_IMAGE_CREATE_SPARSE_BINDING_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+	         VK_IMAGE_TILING_LINEAR,
+	         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+	         (1u << 0) | (1u << 2), false},
+		{"host-transfer-optimal", 0, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+	         VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, (1u << 2), true},
+		{"d32-s8-optimal", 0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_TILING_OPTIMAL,
+	         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, (1u << 0) | (1u << 2), true},
+	};
+	for (size_t ii = 0; ii < sizeof(img_cases) / sizeof(img_cases[0]); ii++) {
+		const VkImageCreateInfo ici = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.flags = img_cases[ii].flags,
+			.imageType = VK_IMAGE_TYPE_2D,
+			.format = img_cases[ii].format,
+			.extent = {64, 64, 1},
+			.mipLevels = 1,
+			.arrayLayers = 1,
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.tiling = img_cases[ii].tiling,
+			.usage = img_cases[ii].usage,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		};
+		VkImage img = VK_NULL_HANDLE;
+		assert(create_img(dev, &ici, NULL, &img) == VK_SUCCESS);
+		VkMemoryRequirements ireq = {0};
+		get_img_reqs(dev, img, &ireq);
+		const VkDeviceImageMemoryRequirements dimi = {
+			.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+			.pCreateInfo = &ici,
+		};
+		VkMemoryRequirements2 direq2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+		get_dev_img_reqs(dev, &dimi, &direq2);
+		if ((ireq.memoryTypeBits & (1u << 1)) != 0 ||
+		    (direq2.memoryRequirements.memoryTypeBits & (1u << 1)) != 0 ||
+		    ireq.memoryTypeBits != img_cases[ii].want_bits ||
+		    direq2.memoryRequirements.memoryTypeBits != img_cases[ii].want_bits) {
+			fprintf(stderr,
+			        "Image %s memoryTypeBits mismatch: img=%#x dev=%#x want=%#x\n",
+			        img_cases[ii].label, ireq.memoryTypeBits,
+			        direq2.memoryRequirements.memoryTypeBits, img_cases[ii].want_bits);
+			failed = 1;
+		}
+		if (img_cases[ii].bind_test && ireq.memoryTypeBits != 0) {
+			const uint32_t mt = (uint32_t)__builtin_ctz(ireq.memoryTypeBits);
+			const VkMemoryAllocateInfo iai = {
+				.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+				.allocationSize = ireq.size,
+				.memoryTypeIndex = mt,
+			};
+			VkDeviceMemory imem = VK_NULL_HANDLE;
+			assert(alloc_mem(dev, &iai, NULL, &imem) == VK_SUCCESS);
+			if (bind_img(dev, img, imem, 0) != VK_SUCCESS) {
+				fprintf(stderr, "vkBindImageMemory failed for %s (mt=%u)\n",
+				        img_cases[ii].label, mt);
+				failed = 1;
+			}
+			free_mem(dev, imem, NULL);
+		}
+		destroy_img(dev, img, NULL);
+	}
+
 	/* 5. Creating a STORAGE_TEXEL_BUFFER view in mirrored Upload GART marks
 	 * dev->has_mirrored_storage_texel_buf so descriptor-using shader submits arm
 	 * MIRROR_DRAIN on the next submit while descriptor-less submits stay unaffected. */

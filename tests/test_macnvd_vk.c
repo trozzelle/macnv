@@ -2697,6 +2697,211 @@ static void test_mirror_vram_headroom_floor(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+/* High 2a: A faulted channel holding mirror BO pins must not hang VK_VM_BIND(UNMAP)
+ * indefinitely (both already-queued unmaps and newly-arriving unmaps fail with -EIO). */
+static void test_mirror_faulted_vm_bind_does_not_hang(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_3D | MACNV_VK_ENGINE_COPY);
+	const uint32_t gate = sync_new(&a, vm, 0);
+
+	struct macnv_vk_bo_alloc_resp br1 = {0}, br2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 65536, &br1, NULL),
+	         0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 65536, &br2, NULL),
+	         0);
+	uint8_t *h1 = g_mvk.slabs[br1.slab_id].base + br1.slab_offset;
+	uint8_t *h2 = g_mvk.slabs[br2.slab_id].base + br2.slab_offset;
+	h1[0] = 0x11;
+	h2[0] = 0x22;
+
+	const uint64_t mva1 = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	const uint64_t mva2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+	struct macnv_vk_bind_op mop1 = op_map(br1.bo_id, mva1, 65536, 0, MACNV_VK_PTE_KIND_PITCH);
+	struct macnv_vk_bind_op mop2 = op_map(br2.bo_id, mva2, 65536, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop1, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(vm_bind(&a, vm, &mop2, 1, NULL, 0, NULL, 0), 0);
+
+	/* Submit a MIRROR_SYNC exec gated on an unsignaled sync, pinning both mirrored BOs. */
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	struct macnv_vk_sync_op gw = {.sync_id = gate, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, &gw, 1, NULL, 0), 0);
+	struct mvk_chan *mch = g_mvk.subs[g_mvk.nsubs - 1].ch;
+
+	/* Queue an UNMAP on mva1 before the fault: deferred while ch has mirror DMAs in flight. */
+	g_mvk.nlog = 0;
+	struct macnv_vk_bind_op uop1 = op_plain(MACNV_VK_BIND_UNMAP, mva1, 65536);
+	const uint32_t unmap1_req = bind_send(&a, vm, &uop1, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	/* Fault ch and tick past VK_FAULT_RECHECK_NS: queued UNMAP fails cleanly with -EIO
+	 * without unmapping the faulted channel's pages. */
+	mch->faulted = true;
+	const int asked = g_mvk.vm_faulted_calls;
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	CHECK_EQ(g_mvk.vm_faulted_calls, asked);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
+	CHECK_EQ(cl_recv(&a, unmap1_req, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	CHECK_EQ(mvk_find("unmap", mva1), -1);
+
+	/* A newly-arriving UNMAP on mva2 on the already-faulted VM fails immediately with -EIO. */
+	struct macnv_vk_bind_op uop2 = op_plain(MACNV_VK_BIND_UNMAP, mva2, 65536);
+	CHECK_EQ(vm_bind(&a, vm, &uop2, 1, NULL, 0, NULL, 0), -MACNV_LX_EIO);
+	CHECK_EQ(mvk_find("unmap", mva2), -1);
+
+	/* Channel destroy succeeds and clean teardown reclaims everything without leaks. */
+	const int fg = g_mvk.forgotten_gart, fv = g_mvk.forgotten_vram;
+	struct macnv_vk_id_req dq = {.id = ch};
+	const uint32_t dreq = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &dq, sizeof(dq));
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 4u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, dreq, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(vm_bind(&a, vm, &uop1, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(vm_bind(&a, vm, &uop2, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br1.bo_id), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br2.bo_id), 0);
+	CHECK_EQ(g_mvk.forgotten_gart, fg);
+	CHECK_EQ(g_mvk.forgotten_vram, fv);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* High 2b: A mirror-busy VK_VM_BIND(UNMAP) queued at v->head must NOT head-of-line block
+ * independent non-mirror VK_VM_BIND operations (including sparse binds that signal a sync
+ * needed to unblock the channel holding the mirror pin). */
+static void test_mirror_bind_no_head_of_line_blocking(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_3D | MACNV_VK_ENGINE_COPY);
+	const uint32_t gate = sync_new(&a, vm, 0);
+	const uint32_t s2 = sync_new(&a, vm, 0);
+
+	struct macnv_vk_bo_alloc_resp br = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 65536, &br, NULL),
+	         0);
+	uint8_t *host = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	host[0] = 0x55;
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, mva, 65536, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	/* ch pins br while blocked on gate. */
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	struct macnv_vk_sync_op gw = {.sync_id = gate, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, &gw, 1, NULL, 0), 0);
+
+	/* Queue mirror-busy UNMAP at v->head. */
+	g_mvk.nlog = 0;
+	struct macnv_vk_bind_op uop = op_plain(MACNV_VK_BIND_UNMAP, mva, 65536);
+	const uint32_t unmap_req = bind_send(&a, vm, &uop, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	/* Queue a wait-gated non-mirror sparse bind behind v->head, then satisfy its wait
+	 * while v->head is STILL mirror-busy: run_jobs() must skip v->head and execute it. */
+	struct macnv_vk_bind_op sp_queued = op_plain(MACNV_VK_BIND_MAP_SPARSE, VA(64), 0x1000);
+	struct macnv_vk_sync_op w2 = {.sync_id = s2, .value = 1};
+	CHECK_EQ(vm_bind(&a, vm, &sp_queued, 1, &w2, 1, NULL, 0), 0);
+	CHECK_EQ(sync_signal(&a, s2, 1), 0);
+	CHECK(mvk_find("map_sparse", VA(64)) >= 0);
+
+	/* An immediate non-mirror sparse bind signaling gate must ALSO run without blocking
+	 * behind the mirror-busy UNMAP, unblocking ch so the mirror UNMAP can retire. */
+	struct macnv_vk_bind_op sp_sig = op_plain(MACNV_VK_BIND_MAP_SPARSE, VA(32), 0x1000);
+	struct macnv_vk_sync_op sig_gate = {.sync_id = gate, .value = 1};
+	CHECK_EQ(vm_bind(&a, vm, &sp_sig, 1, NULL, 0, &sig_gate, 1), 0);
+	CHECK(mvk_find("map_sparse", VA(32)) >= 0);
+	CHECK_EQ(sync_query(&a, gate), 1u);
+
+	/* Now retire ch -> unpins br -> deferred UNMAP completes -> BO_FREE succeeds. */
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, unmap_req, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
+	CHECK(mvk_find("unmap", mva) >= 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br.bo_id), 0);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* Medium 1: Destroying a still-busy channel whose ops->chan_destroy succeeds (rc == 0) must
+ * unpin its mirrored BOs with reachable=false so DART slab slices and twin VRAM are reclaimed
+ * rather than leaked via gart_forget/vram_forget. */
+static void test_mirror_chan_destroy_busy_no_leak(void)
+{
+	/* Case A: chan_destroy returns 0 while channel still has mirror work in flight. */
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_3D | MACNV_VK_ENGINE_COPY);
+	const uint32_t never = sync_new(&a, vm, 0);
+
+	struct macnv_vk_bo_alloc_resp br = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 65536, &br, NULL),
+	         0);
+	uint8_t *host = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	host[0] = 0x33;
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, mva, 65536, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	struct macnv_vk_sync_op wn = {.sync_id = never, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, &wn, 1, NULL, 0), 0);
+
+	const int fg_before = g_mvk.forgotten_gart;
+	const int fv_before = g_mvk.forgotten_vram;
+	struct macnv_vk_id_req dq = {.id = ch};
+	const uint64_t t0 = macnvd_vk_now_ns();
+	const uint32_t dreq = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &dq, sizeof(dq));
+	macnvd_vk_tick(g_vk, t0 + 3u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, dreq, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+
+	struct macnv_vk_bind_op uop = op_plain(MACNV_VK_BIND_UNMAP, mva, 65536);
+	CHECK_EQ(vm_bind(&a, vm, &uop, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br.bo_id), 0);
+	CHECK_EQ(g_mvk.live_gart, 0);
+	CHECK_EQ(g_mvk.live_vram, 0);
+	CHECK_EQ(g_mvk.forgotten_gart, fg_before);
+	CHECK_EQ(g_mvk.forgotten_vram, fv_before);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+
+	/* Case B: chan_destroy fails (rc != 0) -> mirrored BO is safely forgotten, not freed. */
+	cl_open(&a);
+	const uint32_t vm2 = dev_create(&a, NULL, NULL);
+	const uint32_t ch2 = chan_new(&a, vm2, MACNV_VK_ENGINE_3D | MACNV_VK_ENGINE_COPY);
+	const uint32_t never2 = sync_new(&a, vm2, 0);
+	struct macnv_vk_bo_alloc_resp br2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm2, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 65536, &br2, NULL),
+	         0);
+	(g_mvk.slabs[br2.slab_id].base + br2.slab_offset)[0] = 0x44;
+	struct macnv_vk_bind_op mop2 = op_map(br2.bo_id, mva, 65536, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm2, &mop2, 1, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_sync_op wn2 = {.sync_id = never2, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch2, &p_sync, 1, &wn2, 1, NULL, 0), 0);
+
+	struct macnv_vk_id_req dq2 = {.id = ch2};
+	const uint32_t dreq2 = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &dq2, sizeof(dq2));
+	g_mvk.fail_chan_destroy = -MACNV_LX_EIO;
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 3u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, dreq2, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	CHECK_EQ(vm_bind(&a, vm2, &uop, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br2.bo_id), 0);
+	CHECK_EQ(g_mvk.forgotten_gart, fg_before + 1);
+	CHECK_EQ(g_mvk.forgotten_vram, fv_before + 1);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -2747,6 +2952,9 @@ int main(void)
 	test_hash_page_4k_collision_regression();
 	test_mirror_multichannel_drain_and_bo_lifetime();
 	test_mirror_vram_headroom_floor();
+	test_mirror_faulted_vm_bind_does_not_hang();
+	test_mirror_bind_no_head_of_line_blocking();
+	test_mirror_chan_destroy_busy_no_leak();
 
 	macnvd_vk_destroy(g_vk);
 

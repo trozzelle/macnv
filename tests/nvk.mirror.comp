@@ -50,11 +50,9 @@ void main()
         /* Gate 2/5: strided 4 KiB page readonly SSBO read (1 word per page). */
         out_words[i] = ro_words[i * 1024u];
     } else if (pc.mode == 2u) {
-        /* Gate 3: writable SSBO & BDA atomics + stores on mirrored Upload GART. */
-        atomicAdd(rw_words[0], 1u);
+        /* Gate 3b: pure writable SSBO & BDA stores (no global_atomic*) on mirrored Upload GART. */
         rw_words[1u + i] = i ^ 0xa5a50000u;
         RwRef rw = RwRef(pc.bda_rw);
-        atomicAdd(rw.w[0], 3u);
         rw.w[1u + i] = i ^ 0x5a5a0000u;
     } else if (pc.mode == 3u) {
         /* Gate 4: BDA readonly read aliasing a GPU-written mirrored Upload GART buffer. */

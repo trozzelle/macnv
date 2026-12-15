@@ -13,6 +13,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer RwF
     float f[];
 };
 
+layout(set = 0, binding = 2, std430) buffer RwSsbo {
+    uint rw_words[];
+};
+
 layout(push_constant) uniform Push {
     uint mode;
     uint count;
@@ -27,6 +31,14 @@ void main()
         return;
 
     RwRef rw = RwRef(pc.bda_rw);
+    if (pc.mode == 2u) {
+        /* Gate 3: writable SSBO & BDA atomics + stores on mirrored Upload GART. */
+        atomicAdd(rw_words[0], 1u);
+        rw_words[1u + i] = i ^ 0xa5a50000u;
+        atomicAdd(rw.w[0], 3u);
+        rw.w[1u + i] = i ^ 0x5a5a0000u;
+        return;
+    }
     if (pc.mode == 1u) {
         /* Mixed non-commuting integer atomics (atomicAdd + atomicMax on same word) and
          * non-associative float atomicAdd (fadd): canonical-only + CE-resync path. */
