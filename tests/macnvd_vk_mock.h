@@ -93,6 +93,9 @@ struct mvk {
 	 * answers: the GPU making progress while the driver is asked */
 	int vm_faulted_calls;
 	void (*vm_faulted_hook)(struct mvk_vm *vm);
+	uint64_t vram_total_override;
+	uint64_t vram_free_override;
+	bool has_vram_free_override;
 };
 
 static struct mvk g_mvk;
@@ -196,7 +199,10 @@ static int mvk_get_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *
 	out->sm_version = 0x806;
 	out->max_push = 1020;
 	out->sem_slots = MVK_SEM_SLOTS;
-	out->vram_total_bytes = 24ull << 30;
+	out->vram_total_bytes =
+		g_mvk.vram_total_override ? g_mvk.vram_total_override : (24ull << 30);
+	out->vram_free_bytes =
+		g_mvk.has_vram_free_override ? g_mvk.vram_free_override : out->vram_total_bytes;
 	out->va_start = 4ull << 20;
 	out->va_end = 1ull << 39;
 	out->sem_va = 1ull << 39;

@@ -1406,8 +1406,12 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
     memset(ch->mirror_dma.va, 0, ch->mirror_dma.size);
     ch->mirror_va = ch->fifo_va + 0x40000ull;
     if ((rc = vk_map_dma_at(ch->vm, ch->mirror_va, &ch->mirror_dma))) {
+      /* Tear down partial page-table entries before freeing DMA; if MMU invalidate
+       * is not confirmed, leak the DMA backing so GPU-reachable pages are never freed. */
+      if (vk_unmap_or_leak(ch->vm, ch->mirror_va, (uint64_t)ch->mirror_dma.npages * VK_PAGE,
+                           ch->mirror_dma.size))
+        g->dev.pci->dma_free(g->dev.pci, &ch->mirror_dma);
       ch->mirror_va = 0;
-      g->dev.pci->dma_free(g->dev.pci, &ch->mirror_dma);
       memset(&ch->mirror_dma, 0, sizeof(ch->mirror_dma));
       return rc;
     }

@@ -63,5 +63,8 @@ void main()
     } else if (pc.mode == 4u) {
         /* Gate 6: UNIFORM_TEXEL_BUFFER read (verifies L1 texture data + TIC inval). */
         out_words[i] = texelFetch(utb, int(i)).r;
+    } else if (pc.mode == 5u) {
+        /* Gate 3b / Gate 4: contiguous readonly SSBO read (mirrored +64 GiB alias). */
+        out_words[i] = ro_words[i];
     }
 }

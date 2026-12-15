@@ -1322,14 +1322,21 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
 		.pNext = &bda_feat,
 		.synchronization2 = VK_TRUE};
+	VkPhysicalDeviceShaderAtomicFloatFeaturesEXT float_atom_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+		.pNext = &sync2_feat,
+		.shaderBufferFloat32AtomicAdd = VK_TRUE};
 	VkPhysicalDeviceTimelineSemaphoreFeatures tl_feat = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-		.pNext = &sync2_feat,
+		.pNext = &float_atom_feat,
 		.timelineSemaphore = VK_TRUE};
+	const char *atomic_float_ext = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
 	VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
 	                          .pNext = &tl_feat,
 	                          .queueCreateInfoCount = 1,
-	                          .pQueueCreateInfos = &qci};
+	                          .pQueueCreateInfos = &qci,
+	                          .enabledExtensionCount = 1,
+	                          .ppEnabledExtensionNames = &atomic_float_ext};
 	VkDevice dev = VK_NULL_HANDLE;
 	CHECK(vkCreateDevice(t->physical, &dci, NULL, &dev));
 	VkQueue q = VK_NULL_HANDLE;
@@ -1361,6 +1368,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	                                         upload_want, upload_forbid, true);
 	struct buffer bda_buf = make_typed_buffer(dev, &t->memory, 4096,
 	                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
 	                                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 	                                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 	                                          upload_want, upload_forbid, true);
@@ -1440,22 +1448,25 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
 
 	VkDescriptorPoolSize pool_sizes[3] = {
-		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1},
-		{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3},
+		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2},
+		{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 5},
 		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .descriptorCount = 1},
 	};
 	VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	                                   .maxSets = 1,
+	                                   .maxSets = 2,
 	                                   .poolSizeCount = 3,
 	                                   .pPoolSizes = pool_sizes};
 	VkDescriptorPool dp = VK_NULL_HANDLE;
 	CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &dp));
+	VkDescriptorSetLayout dsl_pair[2] = {dsl, dsl};
 	VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 	                                    .descriptorPool = dp,
-	                                    .descriptorSetCount = 1,
-	                                    .pSetLayouts = &dsl};
-	VkDescriptorSet dset = VK_NULL_HANDLE;
-	CHECK(vkAllocateDescriptorSets(dev, &dsai, &dset));
+	                                    .descriptorSetCount = 2,
+	                                    .pSetLayouts = dsl_pair};
+	VkDescriptorSet dsets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
+	VkDescriptorSet dset = dsets[0];
+	VkDescriptorSet dset_aba = dsets[1];
 
 	VkDescriptorBufferInfo dbi_ubo = {.buffer = ubo_buf.handle, .range = 4096};
 	VkDescriptorBufferInfo dbi_ro = {.buffer = ro_buf.handle,
@@ -1495,6 +1506,29 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	         .pBufferInfo = &dbi_out},
 	};
 	vkUpdateDescriptorSets(dev, 5, writes, 0, NULL);
+
+	VkDescriptorBufferInfo dbi_bda_alias = {.buffer = bda_buf.handle, .range = 4096};
+	VkWriteDescriptorSet aba_writes[3] = {
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = dset_aba,
+	         .dstBinding = 0,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .pBufferInfo = &dbi_bda_alias},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = dset_aba,
+	         .dstBinding = 1,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .pBufferInfo = &dbi_bda_alias},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = dset_aba,
+	         .dstBinding = 4,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .pBufferInfo = &dbi_out},
+	};
+	vkUpdateDescriptorSets(dev, 3, aba_writes, 0, NULL);
 
 	VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
 	                           .offset = 0,
@@ -1815,21 +1849,54 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
 	if (out_map[0] != 0xfeedfaceu || ubo_map[0] != 0xfeedfaceu)
 		FAIL("Gate 2c sibling-CB copy mismatch: out=%#x ubo=%#x", out_map[0], ubo_map[0]);
-	puts("[PASS] mirror Gate 2: GPU transfer + cmpxchg/xchg + sibling primary CBs (intra + "
-	     "pipelined + ABA)");
+	/* Mixed atomicAdd + atomicMax + float atomicAdd (fadd) on mirrored GART: canonical-only
+	 * execution + CE resync must keep canonical GART and +64 GiB UBO mirror bit-identical. */
+	memset(ubo_map, 0, 16);
+	memset(out_map, 0, 16);
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_b, fence)); /* re-sync +64 GiB to 0 */
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	struct mirror_push_constants pc_mixed = {.mode = 1, .count = 64, .bda_rw = ubo_addr};
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_mixed),
+	                   &pc_mixed);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (ubo_map[0] < 163u || out_map[0] != ubo_map[0] || ubo_map[1] == 0u ||
+	    out_map[1] != ubo_map[1])
+		FAIL("Gate 2c mixed atomicAdd+atomicMax+fadd mismatch: ubo={%u,%#x} out={%u,%#x}",
+		     ubo_map[0], ubo_map[1], out_map[0], out_map[1]);
+
+	puts("[PASS] mirror Gate 2: GPU transfer + mixed/CAS/fadd atomics + sibling primary CBs "
+	     "(intra + pipelined + ABA)");
 
 	/* --- Gate 3 & Gate 4: Writable SSBO/BDA atomics + stores on Type 1 -> CPU & BDA RO read --- */
 	memset(rw_map, 0, 4096);
 	memset(bda_map, 0, 4096);
 	memset(out_map, 0, 4096);
-	/* First establish a baseline shadow_hash of all-zero bda_buf via mode=3 (BDA RO read)
-	 * so post-Gate-3 zeroing exercises genuine shader-write hash-ABA via the GPU write flag. */
+	/* First establish a baseline shadow_hash of all-zero bda_buf via mirrored RoSsbo (mode=5)
+	 * and UBO (mode=0) descriptor aliases so post-Gate-3 zeroing exercises genuine shader-write
+	 * hash-ABA mirror repair via the GPU write flag. */
 	CHECK(vkResetCommandBuffer(cbs[0], 0));
 	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
 	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset_aba, 0,
 	                        NULL);
-	struct mirror_push_constants pc3_pre = {.mode = 3, .count = 65, .bda_ro = bda_addr};
+	struct mirror_push_constants pc3_pre = {.mode = 5, .count = 65};
 	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3_pre),
 	                   &pc3_pre);
 	vkCmdDispatch(cbs[0], 2, 1, 1);
@@ -1892,26 +1959,37 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	}
 
 	/* Gate 3b: CPU restores pre-Gate-3 zeros in bda_map (shader-write hash-ABA). The GPU
-	 * write-flag VA must arm MIRROR_DRAIN on the next submit so mode=3 sees 0, not 192. */
+	 * write-flag VA must arm MIRROR_DRAIN on the next submit so reading bda_buf through the
+	 * mirrored RoSsbo (mode=5) and UBO (mode=0) descriptor aliases sees 0, not stale VRAM. */
 	memset(bda_map, 0, 4096);
 	memset(out_map, 0xff, 65u * sizeof(uint32_t));
 	CHECK(vkResetCommandBuffer(cbs[0], 0));
 	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
 	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset_aba, 0,
 	                        NULL);
 	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3_pre),
 	                   &pc3_pre);
 	vkCmdDispatch(cbs[0], 2, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	vkCmdCopyBuffer(cbs[0], out_buf.handle, out_buf.handle, 1, &cp_save);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
 	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 	CHECK(vkEndCommandBuffer(cbs[0]));
 	CHECK(vkResetFences(dev, 1, &fence));
 	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
 	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
-	for (uint32_t i = 0; i < 65u; i++) {
+	for (uint32_t i = 0; i < 4u; i++) {
 		if (out_map[i] != 0u)
-			FAIL("Gate 3b shader-write ABA mismatch idx %u: got %#x, want 0", i,
+			FAIL("Gate 3b UBO alias ABA mismatch idx %u: got %#x, want 0", i,
+			     out_map[i]);
+	}
+	for (uint32_t i = 4u; i < 65u; i++) {
+		if (out_map[i] != 0u)
+			FAIL("Gate 3b RoSsbo alias ABA mismatch idx %u: got %#x, want 0", i,
 			     out_map[i]);
 	}
 	puts("[PASS] mirror Gates 3 & 4: writable SSBO/BDA atomics+stores, ABA & BDA RO aliasing");

@@ -229,6 +229,8 @@ static int entered[2];
 static atomic_uint info_calls;
 static atomic_uint free_gib = 18;
 static atomic_uint gart_free_mib = 1024;
+static atomic_uint sm_override = 0;
+static atomic_uint vram_total_gib_override = 0;
 
 static int gpu_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *info)
 {
@@ -236,6 +238,12 @@ static int gpu_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *info
 	mvk_get_info(ctx, peer_pid, info);
 	info->chipset = 0x172;
 	info->max_warps_per_sm = 48;
+	const uint32_t sm_ov = atomic_load(&sm_override);
+	if (sm_ov != 0)
+		info->sm_version = sm_ov;
+	const uint32_t tot_ov = atomic_load(&vram_total_gib_override);
+	if (tot_ov != 0)
+		info->vram_total_bytes = (uint64_t)tot_ov << 30;
 	info->vram_free_bytes = (uint64_t)atomic_load(&free_gib) << 30;
 	info->gart_free_bytes = (uint64_t)atomic_load(&gart_free_mib) << 20;
 	return 0;
@@ -2951,11 +2959,63 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		failed = 1;
 	}
 
-	/* Consume pending mirror_dirty_from_gpu set by synced_mirror before testing clean vs
-	 * STORAGE_TEXEL_BUFFER descriptor submits. */
+	/* Consume pending mirror_dirty_gen set by synced_mirror, then verify a second clean
+	 * read-only submit does NOT re-arm MIRROR_DRAIN (monotonic generation tracking). */
 	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
 	assert(queue_submit(q, 1, &si_base, fence) == VK_SUCCESS);
 	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_push0_flags, 0);
+	assert(queue_submit(q, 1, &si_base, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	if (atomic_load(&last_exec_push0_flags) & MACNV_VK_PUSH_MIRROR_DRAIN) {
+		fprintf(stderr, "Read-only submit unexpectedly re-armed MIRROR_DRAIN\n");
+		failed = 1;
+	}
+
+	/* Fix 4: Sparse & capture-replay buffers must NOT advertise Type 1 (mirrored UPLOAD)
+	 * memory, because they reserve VAs outside [128, 160) GiB. */
+	PFN_vkGetBufferMemoryRequirements get_buf_reqs =
+		(PFN_vkGetBufferMemoryRequirements)gdpa(dev, "vkGetBufferMemoryRequirements");
+	PFN_vkGetDeviceBufferMemoryRequirements get_dev_buf_reqs =
+		(PFN_vkGetDeviceBufferMemoryRequirements)gdpa(
+			dev, "vkGetDeviceBufferMemoryRequirements");
+	assert(get_buf_reqs && get_dev_buf_reqs);
+	const VkBufferCreateFlags incompat_flags[3] = {
+		VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+		VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+		VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT,
+	};
+	for (size_t fi = 0; fi < 3; fi++) {
+		const VkBufferCreateInfo ibci = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.flags = incompat_flags[fi],
+			.size = 65536,
+			.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+		                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		};
+		VkBuffer ibuf = VK_NULL_HANDLE;
+		assert(create_buf(dev, &ibci, NULL, &ibuf) == VK_SUCCESS);
+		VkMemoryRequirements breq = {0};
+		get_buf_reqs(dev, ibuf, &breq);
+		const VkDeviceBufferMemoryRequirements dbmi = {
+			.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+			.pCreateInfo = &ibci,
+		};
+		VkMemoryRequirements2 dreq2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+		get_dev_buf_reqs(dev, &dbmi, &dreq2);
+		if ((breq.memoryTypeBits & (1u << 1)) != 0 ||
+		    (dreq2.memoryRequirements.memoryTypeBits & (1u << 1)) != 0 ||
+		    (breq.memoryTypeBits & ((1u << 0) | (1u << 2))) != ((1u << 0) | (1u << 2))) {
+			fprintf(stderr,
+			        "Sparse/replay buffer (flags=%#x) advertised mirrored Type 1: "
+			        "buf=%#x dev=%#x\n",
+			        incompat_flags[fi], breq.memoryTypeBits,
+			        dreq2.memoryRequirements.memoryTypeBits);
+			failed = 1;
+		}
+		destroy_buf(dev, ibuf, NULL);
+	}
 
 	/* 5. Creating a STORAGE_TEXEL_BUFFER view in mirrored Upload GART marks
 	 * dev->has_mirrored_storage_texel_buf so descriptor-using shader submits arm
@@ -2975,8 +3035,31 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		(PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
 	PFN_vkCmdBindDescriptorSets cmd_bind_ds =
 		(PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
+	PFN_vkUpdateDescriptorSets update_ds =
+		(PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
 	assert(create_bv && destroy_bv && create_dsl && destroy_dsl && create_dp && destroy_dp &&
-	       alloc_ds && cmd_bind_ds);
+	       alloc_ds && cmd_bind_ds && update_ds);
+
+	/* Fix 5: Creating a STORAGE_TEXEL_BUFFER view on canonical (unmirrored Type 2) memory
+	 * must NOT permanently latch dev->has_mirrored_storage_texel_buf. */
+	const VkBufferCreateInfo canon_stb_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 4096,
+		.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+	};
+	VkBuffer canon_stb_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &canon_stb_bci, NULL, &canon_stb_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, canon_stb_buf, t2_mem, 0) == VK_SUCCESS);
+	const VkBufferViewCreateInfo canon_bvci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+		.buffer = canon_stb_buf,
+		.format = VK_FORMAT_R32_UINT,
+		.offset = 0,
+		.range = 4096,
+	};
+	VkBufferView canon_bv = VK_NULL_HANDLE;
+	assert(create_bv(dev, &canon_bvci, NULL, &canon_bv) == VK_SUCCESS);
 
 	const VkBufferCreateInfo stb_bci = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -2995,7 +3078,6 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		.range = 4096,
 	};
 	VkBufferView stb_bv = VK_NULL_HANDLE;
-	assert(create_bv(dev, &stb_bvci, NULL, &stb_bv) == VK_SUCCESS);
 
 	const VkDescriptorSetLayoutBinding stb_bind = {
 		.binding = 0,
@@ -3060,7 +3142,27 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	cmd_dispatch(cb_desc, 1, 1, 1);
 	assert(end_cb(cb_desc) == VK_SUCCESS);
 
-	/* Descriptor-less shader submit after mirrored STORAGE_TEXEL_BUFFER creation: no DRAIN. */
+	/* Descriptor-using submit after ONLY canonical STORAGE_TEXEL_BUFFER creation: no DRAIN! */
+	const VkSubmitInfo si_desc = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                              .commandBufferCount = 1,
+	                              .pCommandBuffers = &cb_desc};
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si_desc, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_push0_flags, 0);
+	assert(queue_submit(q, 1, &si_sh, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	if (atomic_load(&last_exec_push0_flags) & MACNV_VK_PUSH_MIRROR_DRAIN) {
+		fprintf(stderr, "Canonical STORAGE_TEXEL_BUFFER latched mirrored drain!\n");
+		failed = 1;
+	}
+	destroy_bv(dev, canon_bv, NULL);
+	destroy_buf(dev, canon_stb_buf, NULL);
+
+	/* Create the mirrored STORAGE_TEXEL_BUFFER view only after the canonical check. */
+	assert(create_bv(dev, &stb_bvci, NULL, &stb_bv) == VK_SUCCESS);
+
 	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
 	atomic_store(&last_exec_push0_flags, 0);
 	assert(queue_submit(q, 1, &si_sh, fence) == VK_SUCCESS);
@@ -3070,11 +3172,8 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		failed = 1;
 	}
 
-	/* Descriptor-using shader submit arms mirror_dirty_from_gpu -> next shader submit drains. */
+	/* Descriptor-using shader submit arms mirror_dirty_gen -> next shader submit drains. */
 	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
-	const VkSubmitInfo si_desc = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-	                              .commandBufferCount = 1,
-	                              .pCommandBuffers = &cb_desc};
 	assert(queue_submit(q, 1, &si_desc, fence) == VK_SUCCESS);
 	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
 
@@ -3303,6 +3402,240 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	destroy_bv(dev, stb_bv, NULL);
 	destroy_buf(dev, stb_buf, NULL);
 
+	/* Fix 2: All global_atomic* operations (including atomicAdd) use canonical-only +
+	 * has_non_comm_atomic_shader (emitting end-of-submit predicated CE mirror sync and arming
+	 * MIRROR_DRAIN on the next submit), while plain global stores keep teeing without it. */
+	static const uint32_t atom_comp_spv[] = {
+		0x07230203u, 0x00010000u, 0x0008000bu, 0x00000014u, 0x00000000u, 0x00020011u,
+		0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+		0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0005000fu, 0x00000005u,
+		0x00000004u, 0x6e69616du, 0x00000000u, 0x00060010u, 0x00000004u, 0x00000011u,
+		0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001ccu,
+		0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u,
+		0x00667542u, 0x00040006u, 0x00000008u, 0x00000000u, 0x00000077u, 0x00030005u,
+		0x0000000au, 0x00000000u, 0x00040047u, 0x00000007u, 0x00000006u, 0x00000004u,
+		0x00030047u, 0x00000008u, 0x00000003u, 0x00050048u, 0x00000008u, 0x00000000u,
+		0x00000023u, 0x00000000u, 0x00040047u, 0x0000000au, 0x00000021u, 0x00000000u,
+		0x00040047u, 0x0000000au, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000013u,
+		0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+		0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x0003001du,
+		0x00000007u, 0x00000006u, 0x0003001eu, 0x00000008u, 0x00000007u, 0x00040020u,
+		0x00000009u, 0x00000002u, 0x00000008u, 0x0004003bu, 0x00000009u, 0x0000000au,
+		0x00000002u, 0x00040015u, 0x0000000bu, 0x00000020u, 0x00000001u, 0x0004002bu,
+		0x0000000bu, 0x0000000cu, 0x00000000u, 0x00040020u, 0x0000000du, 0x00000002u,
+		0x00000006u, 0x0004002bu, 0x00000006u, 0x0000000fu, 0x00000001u, 0x0004002bu,
+		0x00000006u, 0x00000010u, 0x00000000u, 0x00040017u, 0x00000012u, 0x00000006u,
+		0x00000003u, 0x0006002cu, 0x00000012u, 0x00000013u, 0x0000000fu, 0x0000000fu,
+		0x0000000fu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+		0x000200f8u, 0x00000005u, 0x00060041u, 0x0000000du, 0x0000000eu, 0x0000000au,
+		0x0000000cu, 0x0000000cu, 0x000700eau, 0x00000006u, 0x00000011u, 0x0000000eu,
+		0x0000000fu, 0x00000010u, 0x0000000fu, 0x000100fdu, 0x00010038u,
+	};
+	static const uint32_t store_comp_spv[] = {
+		0x07230203u, 0x00010000u, 0x0008000bu, 0x00000013u, 0x00000000u, 0x00020011u,
+		0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+		0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0005000fu, 0x00000005u,
+		0x00000004u, 0x6e69616du, 0x00000000u, 0x00060010u, 0x00000004u, 0x00000011u,
+		0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001ccu,
+		0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u,
+		0x00667542u, 0x00040006u, 0x00000008u, 0x00000000u, 0x00000077u, 0x00030005u,
+		0x0000000au, 0x00000000u, 0x00040047u, 0x00000007u, 0x00000006u, 0x00000004u,
+		0x00030047u, 0x00000008u, 0x00000003u, 0x00050048u, 0x00000008u, 0x00000000u,
+		0x00000023u, 0x00000000u, 0x00040047u, 0x0000000au, 0x00000021u, 0x00000000u,
+		0x00040047u, 0x0000000au, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000012u,
+		0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+		0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x0003001du,
+		0x00000007u, 0x00000006u, 0x0003001eu, 0x00000008u, 0x00000007u, 0x00040020u,
+		0x00000009u, 0x00000002u, 0x00000008u, 0x0004003bu, 0x00000009u, 0x0000000au,
+		0x00000002u, 0x00040015u, 0x0000000bu, 0x00000020u, 0x00000001u, 0x0004002bu,
+		0x0000000bu, 0x0000000cu, 0x00000000u, 0x0004002bu, 0x00000006u, 0x0000000du,
+		0x0000002au, 0x00040020u, 0x0000000eu, 0x00000002u, 0x00000006u, 0x00040017u,
+		0x00000010u, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000011u,
+		0x00000001u, 0x0006002cu, 0x00000010u, 0x00000012u, 0x00000011u, 0x00000011u,
+		0x00000011u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+		0x000200f8u, 0x00000005u, 0x00060041u, 0x0000000eu, 0x0000000fu, 0x0000000au,
+		0x0000000cu, 0x0000000cu, 0x0003003eu, 0x0000000fu, 0x0000000du, 0x000100fdu,
+		0x00010038u,
+	};
+	const VkBufferCreateInfo ssbo_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 4096,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+	};
+	VkBuffer ssbo_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &ssbo_bci, NULL, &ssbo_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, ssbo_buf, t2_mem, 0) == VK_SUCCESS);
+
+	const VkDescriptorSetLayoutBinding ssbo_bind = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	const VkDescriptorSetLayoutCreateInfo ssbo_dslci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindings = &ssbo_bind,
+	};
+	VkDescriptorSetLayout ssbo_dsl = VK_NULL_HANDLE;
+	assert(create_dsl(dev, &ssbo_dslci, NULL, &ssbo_dsl) == VK_SUCCESS);
+	const VkDescriptorPoolSize ssbo_dps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                                       .descriptorCount = 1};
+	const VkDescriptorPoolCreateInfo ssbo_dpci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets = 1,
+		.poolSizeCount = 1,
+		.pPoolSizes = &ssbo_dps,
+	};
+	VkDescriptorPool ssbo_dp = VK_NULL_HANDLE;
+	assert(create_dp(dev, &ssbo_dpci, NULL, &ssbo_dp) == VK_SUCCESS);
+	const VkDescriptorSetAllocateInfo ssbo_dsai = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = ssbo_dp,
+		.descriptorSetCount = 1,
+		.pSetLayouts = &ssbo_dsl,
+	};
+	VkDescriptorSet ssbo_ds = VK_NULL_HANDLE;
+	assert(alloc_ds(dev, &ssbo_dsai, &ssbo_ds) == VK_SUCCESS);
+	const VkDescriptorBufferInfo ssbo_dbi = {.buffer = ssbo_buf, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet ssbo_w = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = ssbo_ds,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.pBufferInfo = &ssbo_dbi,
+	};
+	update_ds(dev, 1, &ssbo_w, 0, NULL);
+	const VkPipelineLayoutCreateInfo ssbo_plci = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = 1,
+		.pSetLayouts = &ssbo_dsl,
+	};
+	VkPipelineLayout ssbo_pl = VK_NULL_HANDLE;
+	assert(create_pl(dev, &ssbo_plci, NULL, &ssbo_pl) == VK_SUCCESS);
+
+	VkShaderModule atom_sm = VK_NULL_HANDLE, store_sm = VK_NULL_HANDLE;
+	const VkShaderModuleCreateInfo atom_smci = {
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = sizeof(atom_comp_spv),
+		.pCode = atom_comp_spv,
+	};
+	const VkShaderModuleCreateInfo store_smci = {
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = sizeof(store_comp_spv),
+		.pCode = store_comp_spv,
+	};
+	assert(create_sm(dev, &atom_smci, NULL, &atom_sm) == VK_SUCCESS);
+	assert(create_sm(dev, &store_smci, NULL, &store_sm) == VK_SUCCESS);
+	VkPipeline atom_pipe = VK_NULL_HANDLE, store_pipe = VK_NULL_HANDLE;
+	const VkComputePipelineCreateInfo atom_pci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = atom_sm,
+	                  .pName = "main"},
+		.layout = ssbo_pl,
+	};
+	const VkComputePipelineCreateInfo store_pci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = store_sm,
+	                  .pName = "main"},
+		.layout = ssbo_pl,
+	};
+	assert(create_cp_pipe(dev, VK_NULL_HANDLE, 1, &atom_pci, NULL, &atom_pipe) == VK_SUCCESS);
+	assert(create_cp_pipe(dev, VK_NULL_HANDLE, 1, &store_pci, NULL, &store_pipe) == VK_SUCCESS);
+
+	VkCommandBuffer rw_cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	assert(alloc_cb(dev, &cbai, rw_cbs) == VK_SUCCESS);
+	assert(begin_cb(rw_cbs[0], &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(rw_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, store_pipe);
+	cmd_bind_ds(rw_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, ssbo_pl, 0, 1, &ssbo_ds, 0, NULL);
+	cmd_dispatch(rw_cbs[0], 1, 1, 1);
+	assert(end_cb(rw_cbs[0]) == VK_SUCCESS);
+
+	assert(begin_cb(rw_cbs[1], &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(rw_cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, atom_pipe);
+	cmd_bind_ds(rw_cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, ssbo_pl, 0, 1, &ssbo_ds, 0, NULL);
+	cmd_dispatch(rw_cbs[1], 1, 1, 1);
+	assert(end_cb(rw_cbs[1]) == VK_SUCCESS);
+
+	/* Consume any pending drain first, then run plain store_global shader (no extra CE push). */
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si_sh, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_npushes, 0);
+	const VkSubmitInfo si_store = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                               .commandBufferCount = 1,
+	                               .pCommandBuffers = &rw_cbs[0]};
+	assert(queue_submit(q, 1, &si_store, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t store_npushes = atomic_load(&last_exec_npushes);
+
+	/* Run atomicAdd shader -> has_non_comm_atomic_shader emits end-of-submit CE resync push
+	 * and bumps mirror_dirty_gen so the next shader submit receives MIRROR_DRAIN. */
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_npushes, 0);
+	const VkSubmitInfo si_atom = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                              .commandBufferCount = 1,
+	                              .pCommandBuffers = &rw_cbs[1]};
+	assert(queue_submit(q, 1, &si_atom, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t atom_npushes = atomic_load(&last_exec_npushes);
+	if (atom_npushes <= store_npushes) {
+		fprintf(stderr, "atomicAdd shader did not emit predicated CE resync (%u <= %u)\n",
+		        atom_npushes, store_npushes);
+		failed = 1;
+	}
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_push0_flags, 0);
+	assert(queue_submit(q, 1, &si_sh, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	if (!(atomic_load(&last_exec_push0_flags) & MACNV_VK_PUSH_MIRROR_DRAIN)) {
+		fprintf(stderr, "atomicAdd shader did not arm MIRROR_DRAIN on next submit\n");
+		failed = 1;
+	}
+
+	destroy_pipe(dev, atom_pipe, NULL);
+	destroy_pipe(dev, store_pipe, NULL);
+	destroy_sm(dev, atom_sm, NULL);
+	destroy_sm(dev, store_sm, NULL);
+	destroy_pl(dev, ssbo_pl, NULL);
+	destroy_dp(dev, ssbo_dp, NULL);
+	destroy_dsl(dev, ssbo_dsl, NULL);
+	destroy_buf(dev, ssbo_buf, NULL);
+
+	/* Fix 7b: When free VRAM is below the daemon's headroom reserve (24 GiB / 8 = 3 GiB),
+	 * Type 1 allocation falls back cleanly to unmirrored [160, 192) GiB GART. */
+	atomic_store(&free_gib, 1);
+	const int vram_before_oom_fb = g_mvk.live_vram;
+	const VkMemoryAllocateInfo fb_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &bda_fl,
+		.allocationSize = 20ull << 20,
+		.memoryTypeIndex = 1,
+	};
+	VkDeviceMemory fb_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &fb_ai, NULL, &fb_mem) == VK_SUCCESS);
+	VkBuffer fb_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &bci, NULL, &fb_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, fb_buf, fb_mem, 0) == VK_SUCCESS);
+	bdai.buffer = fb_buf;
+	const VkDeviceAddress fb_va = get_bda(dev, &bdai);
+	if (g_mvk.live_vram != vram_before_oom_fb || fb_va < MACNV_VK_MIRROR_VA_END ||
+	    fb_va >= MACNV_VK_MIRROR_VA_START + MACNV_VK_MIRROR_VA_OFFSET) {
+		fprintf(stderr, "VRAM headroom fallback mismatch: vram=%d->%d fb_va=%#llx\n",
+		        vram_before_oom_fb, g_mvk.live_vram, (unsigned long long)fb_va);
+		failed = 1;
+	}
+	destroy_buf(dev, fb_buf, NULL);
+	free_mem(dev, fb_mem, NULL);
+	atomic_store(&free_gib, 18);
+
 	unmap_mem(dev, t1_mem);
 	destroy_fence(dev, fence, NULL);
 	destroy_cp(dev, cp, NULL);
@@ -3407,8 +3740,10 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	return failed;
 }
 
-/* Verify NVK_MACNV_MIRROR=0 opt-out in an isolated forked child. */
-static int test_mirrored_gart_opt_out(const char *icd_path)
+/* Verify NVK_MACNV_MIRROR env + sm_86 >= 12 GiB default gating in an isolated forked child. */
+static int test_mirrored_gart_gating_case(const char *icd_path, const char *env_val,
+                                          uint32_t sm_ver, uint32_t vram_gib, uint32_t want_types,
+                                          const char *label)
 {
 	const char *path = getenv("MACNV_SOCKET");
 	if (!path)
@@ -3419,11 +3754,18 @@ static int test_mirrored_gart_opt_out(const char *icd_path)
 	if (child > 0) {
 		int failed = child_failed(child);
 		(void)unlink(path);
-		printf("NVK_MACNV_MIRROR=0 opt-out offline: %s\n", failed ? "FAIL" : "PASS");
+		printf("%s offline: %s\n", label, failed ? "FAIL" : "PASS");
 		return failed;
 	}
 
-	setenv("NVK_MACNV_MIRROR", "0", 1);
+	if (env_val)
+		setenv("NVK_MACNV_MIRROR", env_val, 1);
+	else
+		unsetenv("NVK_MACNV_MIRROR");
+	atomic_store(&sm_override, sm_ver);
+	atomic_store(&vram_total_gib_override, vram_gib);
+	atomic_store(&free_gib, vram_gib > 2u ? vram_gib - 2u : vram_gib);
+
 	void *handle = dlopen(icd_path, RTLD_NOW | RTLD_LOCAL);
 	if (!handle)
 		_exit(1);
@@ -3475,8 +3817,8 @@ static int test_mirrored_gart_opt_out(const char *icd_path)
 	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
 	VkPhysicalDeviceMemoryProperties mp;
 	get_mem_props(pdev, &mp);
-	if (mp.memoryTypeCount != 2u) {
-		fprintf(stderr, "NVK_MACNV_MIRROR=0 expected 2 memory types, got %u\n",
+	if (mp.memoryTypeCount != want_types) {
+		fprintf(stderr, "%s expected %u memory types, got %u\n", label, want_types,
 		        mp.memoryTypeCount);
 		failed = 1;
 	}
@@ -3492,6 +3834,18 @@ static int test_mirrored_gart_opt_out(const char *icd_path)
 	mvk_fini();
 	dlclose(handle);
 	_exit(failed);
+}
+
+static int test_mirrored_gart_opt_out(const char *icd_path)
+{
+	return test_mirrored_gart_gating_case(icd_path, "0", 0x806, 24u, 2u,
+	                                      "NVK_MACNV_MIRROR=0") ||
+	       test_mirrored_gart_gating_case(icd_path, NULL, 0x809, 24u, 2u,
+	                                      "sm_89 default-off") ||
+	       test_mirrored_gart_gating_case(icd_path, NULL, 0x806, 8u, 2u,
+	                                      "sm_86 8 GiB default-off") ||
+	       test_mirrored_gart_gating_case(icd_path, "1", 0x809, 8u, 3u,
+	                                      "NVK_MACNV_MIRROR=1 override");
 }
 
 int main(int argc, char **argv)
