@@ -1751,47 +1751,45 @@ int tinynv_gsp_encode_pcie_link_speed(const char *ls, uint32_t *val_out) {
   return 1;
 }
 
+static void set_gen4_hold_policy(tinynv_pcie_policy_t *out) {
+  out->hold_gen4 = 1;
+  out->send_power_control = 1;
+  out->power_control = 0x3u; // ENABLE_TRUE | OVERRIDE_RM_TRUE | ASPM_ENABLE_FALSE
+  out->send_aslm_cfg = 1;
+  out->aslm_cfg = 0u;
+  out->no_gen_switch = 1;
+  out->set_hasd = 1;
+}
+
 void tinynv_gsp_select_pcie_link_policy(unsigned open_gen, int fmc_boot, int retry_fallback,
                                         const char *env_ls, tinynv_pcie_policy_t *out) {
   if (!out) return;
   memset(out, 0, sizeof(*out));
-  int is_auto = !env_ls || !*env_ls || !strcmp(env_ls, "auto");
-  if (is_auto) {
-    if (fmc_boot) return; // Blackwell chain-of-trust leaves link policy unchanged
-    if (!retry_fallback && open_gen >= 4) {
-      out->hold_gen4 = 1;
-      out->send_power_control = 1;
-      out->power_control = 0x3u; // ENABLE_TRUE | OVERRIDE_RM_TRUE | ASPM_ENABLE_FALSE
-      out->send_aslm_cfg = 1;
-      out->aslm_cfg = 0u;
-      out->no_gen_switch = 1;
-      out->set_hasd = 1;
+  if (env_ls && *env_ls) {
+    if (!strcmp(env_ls, "off")) return;
+    if (!strcmp(env_ls, "gen4_hold") || !strcmp(env_ls, "gen4-hold")) {
+      set_gen4_hold_policy(out);
       return;
     }
-    // Card opened below Gen4 (or a Gen4-hold attempt failed): cap at Gen3 so GSP-RM never
-    // attempts an upward Gen1/Gen3 -> Gen4 retrain over a Thunderbolt bridge.
-    out->send_rm_link_speed = 1;
-    out->rm_link_speed = 0x800000a0u; // LOCK_AT_LOAD | ALLOW_GEN4_DISABLE | ALLOW_GEN5_DISABLE
-    out->send_power_control = 1;
-    out->power_control = 0x3u;
+    uint32_t v = 0;
+    if (strcmp(env_ls, "auto") && tinynv_gsp_encode_pcie_link_speed(env_ls, &v)) {
+      out->send_rm_link_speed = 1;
+      out->rm_link_speed = v;
+      return;
+    }
+    // Unrecognized values fall through to the auto policy.
+  }
+  if (fmc_boot) return; // Blackwell chain-of-trust leaves link policy unchanged
+  if (!retry_fallback && open_gen >= 4) {
+    set_gen4_hold_policy(out);
     return;
   }
-  if (!strcmp(env_ls, "gen4_hold")) {
-    out->hold_gen4 = 1;
-    out->send_power_control = 1;
-    out->power_control = 0x3u;
-    out->send_aslm_cfg = 1;
-    out->aslm_cfg = 0u;
-    out->no_gen_switch = 1;
-    out->set_hasd = 1;
-    return;
-  }
-  if (!strcmp(env_ls, "off")) return;
-  uint32_t v = 0;
-  if (tinynv_gsp_encode_pcie_link_speed(env_ls, &v)) {
-    out->send_rm_link_speed = 1;
-    out->rm_link_speed = v;
-  }
+  // Card opened below Gen4 (or a Gen4-hold attempt failed): cap at Gen3 so GSP-RM never
+  // attempts an upward Gen1/Gen3 -> Gen4 retrain over a Thunderbolt bridge.
+  out->send_rm_link_speed = 1;
+  out->rm_link_speed = 0x800000a0u; // LOCK_AT_LOAD | ALLOW_GEN4_DISABLE | ALLOW_GEN5_DISABLE
+  out->send_power_control = 1;
+  out->power_control = 0x3u;
 }
 
 static int parse_u32_env(const char *s, uint32_t *out) {
@@ -1896,7 +1894,8 @@ static int rpc_set_registry_table(tinynv_gpu_t *g) {
   // named one disabled, and bit 31, LOCK_AT_LOAD, so the firmware keeps the link where it found it instead of
   // retraining it during its init - which on this enclosure is the moment the configuration is cleared. Live cards
   // only, and only when asked: the recorded boot sends exactly two entries.
-  struct { const char *name; uint32_t value; } extra[4];
+  typedef struct { const char *name; uint32_t value; } reg_extra_t;
+  reg_extra_t extra[4];
   size_t n_extra = 0;
   // ON BY DEFAULT on a live vbios-path card since 2026-09-21: the first boot of the day on a 16 GT/s link that did not
   // lose its configuration was the one with the link locked, and the loss had always come 1.5 s into init - where the
@@ -1909,6 +1908,19 @@ static int rpc_set_registry_table(tinynv_gpu_t *g) {
   // RMPcieLinkSpeed at Gen3 (0x800000a0) with ASPM disabled so GSP-RM never attempts an upward Gen1/Gen3 -> Gen4 retrain.
   if (g->dev.pci->live) {
     const char *env_ls = getenv("TINYNV_PCIE_LINK_SPEED");
+    const char *ls_label = "auto->gen3";
+    if (env_ls && *env_ls) {
+      uint32_t dummy = 0;
+      if (!strcmp(env_ls, "auto")) {
+        ls_label = "auto->gen3";
+      } else if (!strcmp(env_ls, "off") || !strcmp(env_ls, "gen4_hold") ||
+                 !strcmp(env_ls, "gen4-hold") || tinynv_gsp_encode_pcie_link_speed(env_ls, &dummy)) {
+        ls_label = env_ls;
+      } else {
+        fprintf(stderr, "tinynv: registry table: ignoring unrecognized TINYNV_PCIE_LINK_SPEED='%s', using auto\n",
+                env_ls);
+      }
+    }
     tinynv_pcie_policy_t pol;
     tinynv_gsp_select_pcie_link_policy(g->dev.open_link_gen, g->dev.fmc_boot, g->dev.gen4_hold_fallback,
                                        env_ls, &pol);
@@ -1916,37 +1928,38 @@ static int rpc_set_registry_table(tinynv_gpu_t *g) {
       extra[n_extra].name = "RMPcieLinkSpeed";
       extra[n_extra++].value = pol.rm_link_speed;
       fprintf(stderr, "tinynv: registry table: RMPcieLinkSpeed=%#x (%s%s)\n", pol.rm_link_speed,
-              (env_ls && *env_ls) ? env_ls : "auto->gen3",
-              (pol.rm_link_speed & (1u << 31)) ? ", locked at load" : ", unlocked");
+              ls_label, (pol.rm_link_speed & (1u << 31)) ? ", locked at load" : ", unlocked");
     } else if (pol.hold_gen4) {
       fprintf(stderr, "tinynv: registry table: gen4-hold active (open_gen=%u, no RMPcieLinkSpeed cap)\n",
               g->dev.open_link_gen);
     }
-    const char *ppc = getenv("TINYNV_PCIE_POWER_CONTROL");
-    if (ppc && *ppc) {
-      uint32_t pv = 0;
-      if (strcmp(ppc, "off") && parse_u32_env(ppc, &pv) && n_extra < 4) {
-        extra[n_extra].name = "PCIEPowerControl";
-        extra[n_extra++].value = pv;
-        fprintf(stderr, "tinynv: registry table: PCIEPowerControl=%#x\n", pv);
+    struct { const char *env_name; const char *reg_name; int pol_send; uint32_t pol_val; } reg_overrides[] = {
+      {"TINYNV_PCIE_POWER_CONTROL", "PCIEPowerControl", pol.send_power_control, pol.power_control},
+      {"TINYNV_ASLM_CFG", "AslmCfg", pol.send_aslm_cfg, pol.aslm_cfg},
+    };
+    for (size_t oi = 0; oi < sizeof(reg_overrides) / sizeof(*reg_overrides); oi++) {
+      const char *ov = getenv(reg_overrides[oi].env_name);
+      int use_default = !ov || !*ov;
+      if (!use_default) {
+        if (!strcmp(ov, "off")) continue;
+        uint32_t parsed = 0;
+        if (parse_u32_env(ov, &parsed)) {
+          if (n_extra < 4) {
+            extra[n_extra].name = reg_overrides[oi].reg_name;
+            extra[n_extra++].value = parsed;
+            fprintf(stderr, "tinynv: registry table: %s=%#x\n", reg_overrides[oi].reg_name, parsed);
+          }
+          continue;
+        }
+        fprintf(stderr, "tinynv: registry table: ignoring invalid %s='%s', using policy default\n",
+                reg_overrides[oi].env_name, ov);
+        use_default = 1;
       }
-    } else if (pol.send_power_control && n_extra < 4) {
-      extra[n_extra].name = "PCIEPowerControl";
-      extra[n_extra++].value = pol.power_control;
-      fprintf(stderr, "tinynv: registry table: PCIEPowerControl=%#x\n", pol.power_control);
-    }
-    const char *aslm = getenv("TINYNV_ASLM_CFG");
-    if (aslm && *aslm) {
-      uint32_t av = 0;
-      if (strcmp(aslm, "off") && parse_u32_env(aslm, &av) && n_extra < 4) {
-        extra[n_extra].name = "AslmCfg";
-        extra[n_extra++].value = av;
-        fprintf(stderr, "tinynv: registry table: AslmCfg=%#x\n", av);
+      if (use_default && reg_overrides[oi].pol_send && n_extra < 4) {
+        extra[n_extra].name = reg_overrides[oi].reg_name;
+        extra[n_extra++].value = reg_overrides[oi].pol_val;
+        fprintf(stderr, "tinynv: registry table: %s=%#x\n", reg_overrides[oi].reg_name, reg_overrides[oi].pol_val);
       }
-    } else if (pol.send_aslm_cfg && n_extra < 4) {
-      extra[n_extra].name = "AslmCfg";
-      extra[n_extra++].value = pol.aslm_cfg;
-      fprintf(stderr, "tinynv: registry table: AslmCfg=%#x\n", pol.aslm_cfg);
     }
   }
   size_t hdr_size = sizeof(tinynv_registry_table_t), entries_size = sizeof(tinynv_registry_entry_t) * (n + n_extra), names_size = 0;

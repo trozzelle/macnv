@@ -263,14 +263,23 @@ int tinynv_dev_early_init(tinynv_dev_t *d, tinynv_pci_t *pci) {
     d->gen4_hold_active = pol.hold_gen4;
     int want_hasd = pol.set_hasd;
     const char *hasd = getenv("TINYNV_LINK_HASD");
-    if (hasd && !strcmp(hasd, "1")) want_hasd = 1;
-    else if (hasd && !strcmp(hasd, "0")) want_hasd = 0;
-    if (want_hasd && d->pcie_cap) {
+    int explicit_hasd_off = (hasd && !strcmp(hasd, "0"));
+    int explicit_hasd_on = (hasd && !strcmp(hasd, "1"));
+    if (explicit_hasd_on) want_hasd = 1;
+    else if (explicit_hasd_off) want_hasd = 0;
+    if (d->pcie_cap && want_hasd) {
       uint32_t lc2 = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
       if (lc2 != 0xffffffffu && lc2 != 0xffffu && !(lc2 & 0x20u)) {
         pci->cfg_write(pci, d->pcie_cap + 0x30, 2, (lc2 & 0xffffu) | 0x20u);
         uint32_t lc2_after = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
         fprintf(stderr, "tinynv: link control 2 HASD write: %#x -> %#x\n", lc2, lc2_after);
+      }
+    } else if (d->pcie_cap && !want_hasd && (!d->fmc_boot || explicit_hasd_off)) {
+      uint32_t lc2 = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
+      if (lc2 != 0xffffffffu && lc2 != 0xffffu && (lc2 & 0x20u)) {
+        pci->cfg_write(pci, d->pcie_cap + 0x30, 2, (lc2 & 0xffffu) & ~0x20u);
+        uint32_t lc2_after = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
+        fprintf(stderr, "tinynv: link control 2 HASD clear: %#x -> %#x\n", lc2, lc2_after);
       }
     }
     uint32_t lc2_now = d->pcie_cap ? pci->cfg_read(pci, d->pcie_cap + 0x30, 2) : 0;
