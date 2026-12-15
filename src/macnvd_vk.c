@@ -114,6 +114,7 @@ struct vk_xjob {
 
 struct vk_chan {
 	uint32_t id;
+	uint32_t engines;
 	struct vk_vm *vm;
 	void *drv;
 	struct vk_xjob *head, *tail; /* queued execs, in arrival order */
@@ -793,6 +794,38 @@ static void mirrors_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 static void mirrors_add(struct vk_vm *v, uint64_t va, uint64_t size, struct vk_bo *bo,
                         uint64_t bo_offset)
 {
+	uint32_t merge_prev = UINT32_MAX;
+	uint32_t merge_next = UINT32_MAX;
+	const uint64_t end = va + size;
+	const uint64_t bo_end = bo_offset + size;
+
+	for (uint32_t i = 0; i < v->nmirrors; i++) {
+		const struct vk_mirror_map *m = &v->mirrors[i];
+		if (m->bo != bo)
+			continue;
+		if (m->va + m->size == va && m->bo_offset + m->size == bo_offset)
+			merge_prev = i;
+		else if (m->va == end && m->bo_offset == bo_end)
+			merge_next = i;
+	}
+	if (merge_prev != UINT32_MAX && merge_next != UINT32_MAX) {
+		struct vk_mirror_map *prev = &v->mirrors[merge_prev];
+		const struct vk_mirror_map *next = &v->mirrors[merge_next];
+		prev->size += size + next->size;
+		v->mirrors[merge_next] = v->mirrors[--v->nmirrors];
+		return;
+	}
+	if (merge_prev != UINT32_MAX) {
+		v->mirrors[merge_prev].size += size;
+		return;
+	}
+	if (merge_next != UINT32_MAX) {
+		struct vk_mirror_map *next = &v->mirrors[merge_next];
+		next->va = va;
+		next->bo_offset = bo_offset;
+		next->size += size;
+		return;
+	}
 	v->mirrors[v->nmirrors++] = (struct vk_mirror_map){
 		.va = va,
 		.size = size,
@@ -870,11 +903,14 @@ static int mirror_runs_ensure(struct macnvd_vk_device *vk, uint32_t need)
 {
 	if (need <= vk->mirror_runs_cap)
 		return 0;
-	uint32_t ncap = vk->mirror_runs_cap ? vk->mirror_runs_cap * 2u : 64u;
-	while (ncap < need)
+	uint32_t ncap = vk->mirror_runs_cap ? vk->mirror_runs_cap : 64u;
+	while (ncap < need) {
+		if (ncap > UINT32_MAX / 2u) {
+			ncap = need;
+			break;
+		}
 		ncap *= 2u;
-	if (ncap > VK_MIRROR_MAX_RUNS)
-		ncap = VK_MIRROR_MAX_RUNS;
+	}
 	struct macnvd_vk_mirror_copy *runs = realloc(vk->mirror_runs, (size_t)ncap * sizeof(*runs));
 	if (!runs)
 		return -MACNV_LX_ENOMEM;
@@ -890,10 +926,12 @@ static int mirror_runs_ensure(struct macnvd_vk_device *vk, uint32_t need)
 
 static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct vk_bo *bo,
                             uint64_t bo_offset, uint64_t va, uint32_t size_bytes,
-                            size_t pending_page_base)
+                            size_t pending_page_base, uint32_t max_runs)
 {
-	if (*nruns >= VK_MIRROR_MAX_RUNS)
+	if (max_runs != 0 && *nruns >= max_runs)
 		return -MACNV_LX_ENOSPC;
+	if (*nruns == UINT32_MAX)
+		return -MACNV_LX_ENOMEM;
 	int rc = mirror_runs_ensure(vk, *nruns + 1u);
 	if (rc != 0)
 		return rc;
@@ -914,7 +952,7 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 }
 
 static int collect_whole_mirrors(struct macnvd_vk_device *vk, const struct vk_mirror_map *maps,
-                                 uint32_t nmirrors, bool hashes_ready, uint32_t *nruns_out)
+                                 uint32_t nmirrors, uint32_t *nruns_out)
 {
 	uint32_t nruns = 0;
 	size_t total_pages = 0;
@@ -929,19 +967,17 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, const struct vk_mi
 	for (uint32_t i = 0; i < nmirrors; i++) {
 		const struct vk_mirror_map *m = &maps[i];
 		const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
-		if (!hashes_ready) {
-			const uint8_t *cpu = (const uint8_t *)m->bo->cpu + m->bo_offset;
-			struct vk_page_hash *dst = vk->mirror_pending_hashes + page_base;
-			for (size_t p = 0; p < npages; p++)
-				dst[p] = hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
-		}
+		const uint8_t *cpu = (const uint8_t *)m->bo->cpu + m->bo_offset;
+		struct vk_page_hash *dst = vk->mirror_pending_hashes + page_base;
+		for (size_t p = 0; p < npages; p++)
+			dst[p] = hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
 		for (uint64_t off = 0; off < m->size;) {
 			uint64_t rem = m->size - off;
 			uint32_t chunk = rem > VK_MIRROR_MAX_COPY_BYTES ? VK_MIRROR_MAX_COPY_BYTES
 			                                                : (uint32_t)rem;
 			rc = mirror_runs_push(vk, &nruns, m->bo, m->bo_offset + off, m->va + off,
 			                      chunk,
-			                      page_base + (size_t)(off / MACNV_VK_PAGE_BYTES));
+			                      page_base + (size_t)(off / MACNV_VK_PAGE_BYTES), 0u);
 			if (rc != 0)
 				return rc;
 			off += chunk;
@@ -962,7 +998,7 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 		return 0;
 	}
 	if (force_all)
-		return collect_whole_mirrors(vk, maps, nmirrors, false, nruns_out);
+		return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
 
 	uint32_t nruns = 0;
 	size_t total_pages = 0;
@@ -1081,13 +1117,13 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 							m->va + run_off, run_len,
 							sl->page_base +
 								(size_t)(run_off /
-						                         MACNV_VK_PAGE_BYTES));
+						                         MACNV_VK_PAGE_BYTES),
+							VK_MIRROR_MAX_RUNS);
 						if (rc == -MACNV_LX_ENOSPC) {
 							if (slices != stack_slices)
 								free(slices);
 							return collect_whole_mirrors(
-								vk, maps, nmirrors, false,
-								nruns_out);
+								vk, maps, nmirrors, nruns_out);
 						}
 						if (rc != 0) {
 							if (slices != stack_slices)
@@ -1115,12 +1151,13 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 								m->va + run_off, run_len,
 								sl->page_base +
 									(size_t)(run_off /
-							                         MACNV_VK_PAGE_BYTES));
+							                         MACNV_VK_PAGE_BYTES),
+								VK_MIRROR_MAX_RUNS);
 							if (rc == -MACNV_LX_ENOSPC) {
 								if (slices != stack_slices)
 									free(slices);
 								return collect_whole_mirrors(
-									vk, maps, nmirrors, false,
+									vk, maps, nmirrors,
 									nruns_out);
 							}
 							if (rc != 0) {
@@ -1138,12 +1175,12 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 				rc = mirror_runs_push(
 					vk, &nruns, m->bo, m->bo_offset + run_off, m->va + run_off,
 					run_len,
-					sl->page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES));
+					sl->page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
+					VK_MIRROR_MAX_RUNS);
 				if (rc == -MACNV_LX_ENOSPC) {
 					if (slices != stack_slices)
 						free(slices);
-					return collect_whole_mirrors(vk, maps, nmirrors, false,
-					                             nruns_out);
+					return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
 				}
 				if (rc != 0) {
 					if (slices != stack_slices)
@@ -1184,11 +1221,11 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 							vk, &nruns, m->bo, m->bo_offset + run_off,
 							m->va + run_off, run_len,
 							page_base + (size_t)(run_off /
-						                             MACNV_VK_PAGE_BYTES));
+						                             MACNV_VK_PAGE_BYTES),
+							VK_MIRROR_MAX_RUNS);
 						if (rc == -MACNV_LX_ENOSPC)
 							return collect_whole_mirrors(
-								vk, maps, nmirrors, false,
-								nruns_out);
+								vk, maps, nmirrors, nruns_out);
 						if (rc != 0)
 							return rc;
 					}
@@ -1199,10 +1236,10 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 				rc = mirror_runs_push(
 					vk, &nruns, m->bo, m->bo_offset + run_off, m->va + run_off,
 					run_len,
-					page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES));
+					page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
+					VK_MIRROR_MAX_RUNS);
 				if (rc == -MACNV_LX_ENOSPC)
-					return collect_whole_mirrors(vk, maps, nmirrors, false,
-					                             nruns_out);
+					return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
 				if (rc != 0)
 					return rc;
 				run_len = 0;
@@ -1211,9 +1248,10 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 		if (run_len > 0) {
 			rc = mirror_runs_push(vk, &nruns, m->bo, m->bo_offset + run_off,
 			                      m->va + run_off, run_len,
-			                      page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES));
+			                      page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
+			                      VK_MIRROR_MAX_RUNS);
 			if (rc == -MACNV_LX_ENOSPC)
-				return collect_whole_mirrors(vk, maps, nmirrors, false, nruns_out);
+				return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
 			if (rc != 0)
 				return rc;
 		}
@@ -1223,10 +1261,10 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 	return 0;
 }
 
-static void commit_mirror_runs(const struct macnvd_vk_device *vk, uint32_t nruns)
+static void commit_mirror_runs(const struct macnvd_vk_device *vk, uint32_t start, uint32_t count)
 {
-	for (uint32_t i = 0; i < nruns; i++) {
-		const struct vk_mirror_commit *cm = &vk->mirror_commits[i];
+	for (uint32_t i = 0; i < count; i++) {
+		const struct vk_mirror_commit *cm = &vk->mirror_commits[start + i];
 		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(cm->bo->page_hashes + dst_page,
@@ -1489,11 +1527,10 @@ static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct ma
 			                   op->range, bo->mirror_drv, op->bo_offset, op->pte_kind);
 			if (rc != 0) {
 				int urc = ops->unmap(ops->ctx, v->drv, op->va, op->range);
-				if (urc != 0 || rc != -MACNV_LX_EINVAL) {
-					/* Conservative: keep bo recorded mapped if either table may
-					 * still reference its GART or mirror VRAM pages. */
+				ranges_remove(v, op->va, op->range);
+				mirrors_remove(v, op->va, op->range);
+				if (urc != 0)
 					ranges_add(v, op->va, op->range, bo);
-				}
 				return rc;
 			}
 		}
@@ -1805,7 +1842,7 @@ static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
 
 /* Submit one exec on ch, running transactional 128-bit page-hash mirror sync when requested.
  * Never mutates bo->page_hashes unless the driver accepts the submit (rc == 0). */
-static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch,
+static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t now_ns,
                        const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
                        const struct macnv_vk_push *pushes, uint32_t npushes,
                        const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
@@ -1828,6 +1865,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch,
 	}
 	if (want_drain)
 		want_sync = true;
+	if (want_sync && (ch->engines & MACNV_VK_ENGINE_COPY) == 0)
+		return -MACNV_LX_EINVAL;
 
 	/* Strip MACNV_VK_PUSH_MIRROR_RANGE pseudo-pushes before forwarding hardware pushes. */
 	struct macnv_vk_push stack_hw[128];
@@ -1874,7 +1913,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch,
 		 * cannot suffer a hash ABA mismatch. */
 		if (!ops->chan_idle(ops->ctx, ch->drv)) {
 			free(hw_alloc);
-			return -MACNV_LX_EAGAIN;
+			return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
+			                                               : -MACNV_LX_EAGAIN;
 		}
 		for (uint32_t i = 0; i < nwaits; i++) {
 			uint64_t cur = 0;
@@ -1885,7 +1925,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch,
 			}
 			if (cur < waits[i].value) {
 				free(hw_alloc);
-				return -MACNV_LX_EAGAIN;
+				return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
+				                                               : -MACNV_LX_EAGAIN;
 			}
 		}
 	}
@@ -1932,24 +1973,34 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch,
 		return rc;
 	}
 
-	rc = ops->submit_mirrors(ops->ctx, ch->drv, waits, nwaits, vk->mirror_runs, nruns,
-	                         hw_pushes, nhw, signals, nsignals);
-	free(hw_alloc);
-	if (rc == 0) {
-		commit_mirror_runs(vk, nruns);
+	for (uint32_t off = 0; off < nruns;) {
+		const uint32_t rem = nruns - off;
+		const uint32_t batch = rem > VK_MIRROR_MAX_RUNS ? VK_MIRROR_MAX_RUNS : rem;
+		const bool is_first = off == 0;
+		const bool is_last = off + batch == nruns;
+
+		rc = ops->submit_mirrors(ops->ctx, ch->drv, is_first ? waits : NULL,
+		                         is_first ? nwaits : 0, vk->mirror_runs + off, batch,
+		                         is_last ? hw_pushes : NULL, is_last ? nhw : 0,
+		                         is_last ? signals : NULL, is_last ? nsignals : 0);
+		if (rc != 0)
+			break;
+		commit_mirror_runs(vk, off, batch);
 		ch->mirror_inflight = true;
+		off += batch;
 	}
+	free(hw_alloc);
 	return rc;
 }
 
 /* Submit the channel's queued execs, in order, while its ring has room. */
-static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
+static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t now_ns)
 {
 	while (ch->head) {
 		struct vk_xjob *j = ch->head;
 		/* A replying exec took its latch on arrival. Later errors belong to later RPCs. */
-		const int32_t rc = submit_exec(c, ch, j->waits, j->nwaits, j->pushes, j->npushes,
-		                               j->signals, j->nsignals);
+		const int32_t rc = submit_exec(c, ch, now_ns, j->waits, j->nwaits, j->pushes,
+		                               j->npushes, j->signals, j->nsignals);
 		if (rc == -MACNV_LX_EAGAIN)
 			return;
 		j = xjob_pop(c, ch);
@@ -2010,7 +2061,7 @@ static void chans_tick(struct macnvd_vk_client *c, uint64_t now_ns)
 		struct vk_chan *ch = c->chans[i];
 
 		if (ch->head)
-			chan_run_execs(c, ch);
+			chan_run_execs(c, ch, now_ns);
 		if (!ch->closing)
 			continue;
 		if (now_ns < ch->deadline_ns && (ch->head || !ops->chan_idle(ops->ctx, ch->drv)))
@@ -2271,7 +2322,8 @@ static int op_bo_alloc(struct vk_req *r)
 		                        macnvd_cuda_client_peer_pid(c->cc), q.size, &mem);
 		if (rc == 0 &&
 		    (mem.slab_id >= MACNV_MAX_WIRE_SLABS || mem.shm_fd < 0 || mem.size < q.size ||
-		     mem.slab_total_size == 0 || (bo->mirrored && !mem.cpu))) {
+		     mem.slab_total_size == 0 ||
+		     (bo->mirrored && (!mem.cpu || (mem.size % MACNV_VK_PAGE_BYTES) != 0)))) {
 			(void)r->ops->gart_free(r->ops->ctx, mem.drv);
 			rc = -MACNV_LX_EIO;
 		}
@@ -2685,6 +2737,7 @@ static int op_chan_create(struct vk_req *r)
 		return rc;
 	}
 	ch->vm = v;
+	ch->engines = q.engine_mask;
 	v->nchans++;
 	c->chans[c->nchans++] = ch;
 	r->out.id.id = ch->id;
@@ -2738,8 +2791,8 @@ static int op_exec(struct vk_req *r)
 	/* behind execs already queued on the channel, or when its ring has no room: queued */
 	rc = -MACNV_LX_EAGAIN;
 	if (!ch->head)
-		rc = submit_exec(c, ch, vk->sem_waits, nw, x.pushes, x.hdr.npushes, vk->sem_signals,
-		                 x.hdr.nsignals);
+		rc = submit_exec(c, ch, macnvd_vk_now_ns(), vk->sem_waits, nw, x.pushes,
+		                 x.hdr.npushes, vk->sem_signals, x.hdr.nsignals);
 	if (rc == -MACNV_LX_EAGAIN) {
 		rc = xjob_queue(r, ch, &x, reply);
 		r->deferred = reply && rc == 0;

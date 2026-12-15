@@ -2140,6 +2140,51 @@ static void test_gart_l2_cache_and_uncached(void)
 	mock_gpu_fini(&m3);
 }
 
+/* vk_emit_mirror_copies must drain the final NV90B5 DMA with SET_REFERENCE (pre-Hopper) or
+ * NVC86F_WFI (Hopper+/Blackwell) before issuing NO_WFI cache invalidations on compute/3D. */
+static void test_mirror_copies_wfi_tail(void)
+{
+	const tinynv_vk_mirror_copy_t copy = {
+		.src_va = (128ull << 30),
+		.dst_va = (192ull << 30),
+		.size_bytes = 4096u,
+	};
+
+	/* 1. Pre-Hopper (Ampere/Ada 0xc56f): uses NVC56F_SET_REFERENCE (0x50) on subc 4. */
+	mock_gpu_t ma;
+	mock_gpu_init(&ma, 2, 1);
+	ma.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+	tinynv_vk_vm_t *vma = fake_vm(&ma);
+	tinynv_vk_chan_t *cha = fake_chan(&ma, vma, 0);
+	cha->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_mirrors_nowait(cha, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_OK);
+	CHECK(cha->mirror_pos == 31u);
+	const uint32_t *mwa = (const uint32_t *)cha->mirror_dma.va;
+	CHECK(mwa[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(mwa[12] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(cha) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vma) == TINYNV_OK);
+	mock_gpu_fini(&ma);
+
+	/* 2. Blackwell (0xc96f >= 0xc86f): uses NVC86F_WFI (0x78) on subc 4. */
+	mock_gpu_t mb;
+	mock_gpu_init(&mb, 3, 1);
+	mb.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;
+	tinynv_vk_vm_t *vmb = fake_vm(&mb);
+	tinynv_vk_chan_t *chb = fake_chan(&mb, vmb, 0);
+	chb->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_mirrors_nowait(chb, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_OK);
+	CHECK(chb->mirror_pos == 31u);
+	const uint32_t *mwb = (const uint32_t *)chb->mirror_dma.va;
+	CHECK(mwb[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC86F_WFI >> 2)));
+	CHECK(mwb[12] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(chb) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vmb) == TINYNV_OK);
+	mock_gpu_fini(&mb);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -2183,6 +2228,7 @@ int main(void)
 	test_vram_bo_ref_and_forget();
 	test_submit_bar1_batching_and_gpget_cache();
 	test_gart_l2_cache_and_uncached();
+	test_mirror_copies_wfi_tail();
 	printf("test_tinynv_vk: PASS\n");
 
 	return 0;

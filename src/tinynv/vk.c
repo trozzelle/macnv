@@ -6,6 +6,7 @@
 #include "dev.h"
 #include "gsp.h"
 #include "internal.h"
+#include "nv_regs.h"
 #include "nv_structs.h"
 #include "submit.h"
 
@@ -1298,11 +1299,17 @@ static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t
     if (tinynv_cmd_method(&cb, 4, 0x0300u, &launch, 1)) return TINYNV_ERR_DRIVER;
   }
 
-  /* Invalidate SM SKED, shader (I$/K$/G$), texture data, TIC header, and TSC sampler caches.
-   * Switching from subc 4 (NV90B5) to subc 1/0 implicitly waits for the final NON_PIPELINED + FLUSH DMA. */
+  /* Drain the final NV90B5 DMA before issuing NO_WFI engine cache invalidations.
+   * Pre-Hopper GPFIFO channels do not implement NVC86F_WFI and use SET_REFERENCE;
+   * Hopper+ (0xc86f+) requires an explicit WFI before NO_WFI cache invalidations. */
+  const uint32_t zero = 0u;
+  const uint32_t sh_inval = 0x1011u; /* INSTRUCTION | GLOBAL_DATA | CONSTANT */
+  const uint32_t wfi_mthd =
+      ch->vm->gpu->dev.class_gpfifo >= 0xc86fu ? NVC86F_WFI : NVC56F_SET_REFERENCE;
+  if (tinynv_cmd_method(&cb, 4, wfi_mthd, &zero, 1)) return TINYNV_ERR_DRIVER;
+
+  /* Invalidate SM SKED, shader (I$/K$/G$), texture data, TIC header, and TSC sampler caches. */
   if (ch->engines & TINYNV_VK_ENGINE_COMPUTE) {
-    const uint32_t zero = 0u;
-    const uint32_t sh_inval = 0x1011u; /* INSTRUCTION | GLOBAL_DATA | CONSTANT */
     if (tinynv_cmd_method(&cb, 1, 0x0298u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVB1C0_INVALIDATE_SKED_CACHES */
     if (tinynv_cmd_method(&cb, 1, 0x1698u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA0C0_INVALIDATE_SHADER_CACHES_NO_WFI */
     if (tinynv_cmd_method(&cb, 1, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
@@ -1310,8 +1317,6 @@ static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t
     if (tinynv_cmd_method(&cb, 1, 0x1424u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_SAMPLER_CACHE_NO_WFI */
   }
   if (ch->engines & TINYNV_VK_ENGINE_3D) {
-    const uint32_t zero = 0u;
-    const uint32_t sh_inval = 0x1011u;
     if (tinynv_cmd_method(&cb, 0, 0x0da4u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA097_INVALIDATE_SHADER_CACHES_NO_WFI */
     if (tinynv_cmd_method(&cb, 0, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
     if (tinynv_cmd_method(&cb, 0, 0x1428u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI */

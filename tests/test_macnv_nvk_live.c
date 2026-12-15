@@ -1703,6 +1703,28 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	memset(rw_map, 0, 4096);
 	memset(bda_map, 0, 4096);
 	memset(out_map, 0, 4096);
+	/* First establish a baseline shadow_hash of all-zero bda_buf via mode=3 (BDA RO read)
+	 * so post-Gate-3 zeroing exercises genuine shader-write hash-ABA via the GPU write flag. */
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	struct mirror_push_constants pc3_pre = {.mode = 3, .count = 65, .bda_ro = bda_addr};
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3_pre),
+	                   &pc3_pre);
+	vkCmdDispatch(cbs[0], 2, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	for (uint32_t i = 0; i < 65u; i++) {
+		if (out_map[i] != 0u)
+			FAIL("Gate 3 pre-ABA zero check idx %u: got %#x, want 0", i, out_map[i]);
+	}
+
 	CHECK(vkResetCommandBuffer(cbs[0], 0));
 	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
 	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -1749,7 +1771,31 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 			FAIL("Gate 4 BDA RO store alias mismatch at %u: got %#x, want %#x", i,
 			     out_map[1 + i], i ^ 0x5a5a0000u);
 	}
-	puts("[PASS] mirror Gates 3 & 4: writable SSBO/BDA atomics+stores & BDA RO aliasing");
+
+	/* Gate 3b: CPU restores pre-Gate-3 zeros in bda_map (shader-write hash-ABA). The GPU
+	 * write-flag VA must arm MIRROR_DRAIN on the next submit so mode=3 sees 0, not 192. */
+	memset(bda_map, 0, 4096);
+	memset(out_map, 0xff, 65u * sizeof(uint32_t));
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3_pre),
+	                   &pc3_pre);
+	vkCmdDispatch(cbs[0], 2, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	for (uint32_t i = 0; i < 65u; i++) {
+		if (out_map[i] != 0u)
+			FAIL("Gate 3b shader-write ABA mismatch idx %u: got %#x, want 0", i,
+			     out_map[i]);
+	}
+	puts("[PASS] mirror Gates 3 & 4: writable SSBO/BDA atomics+stores, ABA & BDA RO aliasing");
 
 	/* --- Gate 5: > 1,024 disjoint 4 KiB dirty runs in one submit (1,500 even pages) --- */
 	memset(ro_map, 0, (size_t)gate5_pages * 4096u);
