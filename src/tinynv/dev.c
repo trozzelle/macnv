@@ -5,6 +5,7 @@
 // Ampere (GA10x) boots its falcon from the VBIOS, Blackwell (GB20x) through the FSP chain of trust, and they differ in
 // MMU version too. Everything here is register access plus config space, so it works over any of the PCI backends.
 #include "dev.h"
+#include "gsp.h"
 #include "internal.h"
 #include <stdlib.h>
 #include "nv_regs.h"
@@ -230,19 +231,14 @@ int tinynv_dev_early_init(tinynv_dev_t *d, tinynv_pci_t *pci) {
       if (id == 0x10) { d->pcie_cap = cap; break; }
       cap = pci->cfg_read(pci, cap + 1, 1) & 0xfc;
     }
-    unsigned gen = 0, width = 0;
-    tinynv_dev_link(d, &gen, &width);
-    // TINYNV_LINK_TARGET=<gen> writes the endpoint's target link speed (Link Control 2, bits 3:0), which bounds the
-    // speed the next retrain settles at - the retrain itself is the upstream port's, or the firmware's, to start.
+    tinynv_dev_link(d, &d->open_link_gen, &d->open_link_width);
+    // TINYNV_LINK_TARGET=<gen> writes the endpoint's target link speed (Link Control 2, bits 3:0).
     const char *t = getenv("TINYNV_LINK_TARGET");
     if (t && *t && d->pcie_cap) {
       uint32_t lc2 = pci->cfg_read(pci, d->pcie_cap + 0x30, 2), want = (uint32_t)atoi(t) & 0xf;
       pci->cfg_write(pci, d->pcie_cap + 0x30, 2, (lc2 & ~0xfu) | want);
       fprintf(stderr, "tinynv: link control 2 target speed set to gen%u (was gen%u)\n", want, lc2 & 0xf);
     }
-    fprintf(stderr, "tinynv: pcie link x%u at gen%u (%s), target gen%u\n", width, gen,
-            gen == 1 ? "2.5 GT/s" : gen == 2 ? "5 GT/s" : gen == 3 ? "8 GT/s" : gen == 4 ? "16 GT/s" : gen == 5 ? "32 GT/s" : "?",
-            d->pcie_cap ? pci->cfg_read(pci, d->pcie_cap + 0x30, 2) & 0xf : 0);
   }
 
   uint32_t boot42 = tinynv_rd32(d, NV_PMC_BOOT_42);
@@ -259,6 +255,31 @@ int tinynv_dev_early_init(tinynv_dev_t *d, tinynv_pci_t *pci) {
   // Blackwell and later boot the falcon through the FSP chain of trust and use the third MMU generation
   d->fmc_boot = d->architecture >= 0x1a;
   d->mmu_ver = d->fmc_boot ? 3 : 2;
+
+  if (pci->live) {
+    tinynv_pcie_policy_t pol;
+    tinynv_gsp_select_pcie_link_policy(d->open_link_gen, d->fmc_boot, 0,
+                                       getenv("TINYNV_PCIE_LINK_SPEED"), &pol);
+    d->gen4_hold_active = pol.hold_gen4;
+    int want_hasd = pol.set_hasd;
+    const char *hasd = getenv("TINYNV_LINK_HASD");
+    if (hasd && !strcmp(hasd, "1")) want_hasd = 1;
+    else if (hasd && !strcmp(hasd, "0")) want_hasd = 0;
+    if (want_hasd && d->pcie_cap) {
+      uint32_t lc2 = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
+      if (lc2 != 0xffffffffu && lc2 != 0xffffu && !(lc2 & 0x20u)) {
+        pci->cfg_write(pci, d->pcie_cap + 0x30, 2, (lc2 & 0xffffu) | 0x20u);
+        uint32_t lc2_after = pci->cfg_read(pci, d->pcie_cap + 0x30, 2);
+        fprintf(stderr, "tinynv: link control 2 HASD write: %#x -> %#x\n", lc2, lc2_after);
+      }
+    }
+    uint32_t lc2_now = d->pcie_cap ? pci->cfg_read(pci, d->pcie_cap + 0x30, 2) : 0;
+    uint32_t ls2_now = d->pcie_cap ? pci->cfg_read(pci, d->pcie_cap + 0x32, 2) : 0;
+    unsigned gen = d->open_link_gen, width = d->open_link_width;
+    fprintf(stderr, "tinynv: pcie link x%u at gen%u (%s), target gen%u (lc2=%#x ls2=%#x%s)\n", width, gen,
+            gen == 1 ? "2.5 GT/s" : gen == 2 ? "5 GT/s" : gen == 3 ? "8 GT/s" : gen == 4 ? "16 GT/s" : gen == 5 ? "32 GT/s" : "?",
+            lc2_now & 0xf, lc2_now, ls2_now, pol.hold_gen4 ? ", gen4-hold" : "");
+  }
 
   // The channel, 3D, compute, 2D, I2M and copy classes the engines answer to.
   tinynv_dev_select_classes(d);

@@ -9,6 +9,7 @@
 #include "gpu.h"
 #include "internal.h"
 #include "nv_regs.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1716,13 +1717,122 @@ static uint64_t bdf_as_int(const char *name) {
 
 // What GSP-RM is told about the machine around it: where its own windows are, what it is on the bus, and how much of the
 // address space the driver will hand out.
+int tinynv_gsp_encode_pcie_link_speed(const char *ls, uint32_t *val_out) {
+  if (!ls || !*ls || !strcmp(ls, "off") || !val_out) return 0;
+  if (!strcmp(ls, "lock")) {
+    *val_out = 1u << 31; // LOCK_AT_LOAD
+    return 1;
+  }
+  int lock = 1;
+  int explicit_enable = 0;
+  int gen = 0;
+  if (!strcmp(ls, "gen4_unlocked")) {
+    gen = 4; lock = 0; explicit_enable = 1;
+  } else if (!strcmp(ls, "gen4_default")) {
+    gen = 4; lock = 1; explicit_enable = 0;
+  } else if (!strncmp(ls, "gen", 3) && ls[3] >= '1' && ls[3] <= '5' && ls[4] == '\0') {
+    gen = ls[3] - '0';
+    explicit_enable = gen >= 4;
+  } else {
+    return 0;
+  }
+  uint32_t v = lock ? (1u << 31) : 0u;
+  if (explicit_enable) {
+    if (gen >= 2) v |= 1u << 0; // ALLOW_GEN2_ENABLE
+    if (gen >= 3) v |= 1u << 2; // ALLOW_GEN3_ENABLE
+    if (gen >= 4) v |= 1u << 4; // ALLOW_GEN4_ENABLE
+    if (gen >= 5) v |= 1u << 6; // ALLOW_GEN5_ENABLE
+  }
+  if (gen < 2) v |= 2u << 0; // ALLOW_GEN2_DISABLE
+  if (gen < 3) v |= 2u << 2; // ALLOW_GEN3_DISABLE
+  if (gen < 4) v |= 2u << 4; // ALLOW_GEN4_DISABLE
+  if (gen < 5) v |= 2u << 6; // ALLOW_GEN5_DISABLE
+  *val_out = v;
+  return 1;
+}
+
+void tinynv_gsp_select_pcie_link_policy(unsigned open_gen, int fmc_boot, int retry_fallback,
+                                        const char *env_ls, tinynv_pcie_policy_t *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  int is_auto = !env_ls || !*env_ls || !strcmp(env_ls, "auto");
+  if (is_auto) {
+    if (fmc_boot) return; // Blackwell chain-of-trust leaves link policy unchanged
+    if (!retry_fallback && open_gen >= 4) {
+      out->hold_gen4 = 1;
+      out->send_power_control = 1;
+      out->power_control = 0x3u; // ENABLE_TRUE | OVERRIDE_RM_TRUE | ASPM_ENABLE_FALSE
+      out->send_aslm_cfg = 1;
+      out->aslm_cfg = 0u;
+      out->no_gen_switch = 1;
+      out->set_hasd = 1;
+      return;
+    }
+    // Card opened below Gen4 (or a Gen4-hold attempt failed): cap at Gen3 so GSP-RM never
+    // attempts an upward Gen1/Gen3 -> Gen4 retrain over a Thunderbolt bridge.
+    out->send_rm_link_speed = 1;
+    out->rm_link_speed = 0x800000a0u; // LOCK_AT_LOAD | ALLOW_GEN4_DISABLE | ALLOW_GEN5_DISABLE
+    out->send_power_control = 1;
+    out->power_control = 0x3u;
+    return;
+  }
+  if (!strcmp(env_ls, "gen4_hold")) {
+    out->hold_gen4 = 1;
+    out->send_power_control = 1;
+    out->power_control = 0x3u;
+    out->send_aslm_cfg = 1;
+    out->aslm_cfg = 0u;
+    out->no_gen_switch = 1;
+    out->set_hasd = 1;
+    return;
+  }
+  if (!strcmp(env_ls, "off")) return;
+  uint32_t v = 0;
+  if (tinynv_gsp_encode_pcie_link_speed(env_ls, &v)) {
+    out->send_rm_link_speed = 1;
+    out->rm_link_speed = v;
+  }
+}
+
+static int parse_u32_env(const char *s, uint32_t *out) {
+  if (!s || s[0] < '0' || s[0] > '9' || !out) return 0;
+  char *end = NULL;
+  errno = 0;
+  unsigned long v = strtoul(s, &end, 0);
+  if (errno != 0 || end == s || *end != '\0' || v > 0xfffffffful) return 0;
+  *out = (uint32_t)v;
+  return 1;
+}
+
+uint64_t tinynv_pci_cfg_bar_bus_addr(tinynv_pci_t *pci, int bar) {
+  if (!pci || !pci->cfg_read || bar < 0 || bar > 5) return 0;
+  uint32_t off = 0x10u + 4u * (uint32_t)bar;
+  uint32_t lo = pci->cfg_read(pci, off, 4);
+  if (lo == 0xffffffffu || (lo & 1u)) return 0; // unreadable or I/O BAR
+  uint32_t bar_type = lo & 0x6u;
+  if (bar_type == 0x6u) return 0; // reserved BAR type
+  uint64_t addr = (uint64_t)(lo & ~0xfu);
+  if (bar_type == 0x4u) {
+    if (bar >= 5) return 0;
+    uint32_t hi = pci->cfg_read(pci, off + 4u, 4);
+    if (hi == 0xffffffffu) return 0;
+    addr |= (uint64_t)hi << 32;
+  }
+  return addr;
+}
+
 static int rpc_set_gsp_system_info(tinynv_gpu_t *g) {
   tinynv_pci_t *pci = g->dev.pci;
   tinynv_gsp_system_info_t info;
   memset(&info, 0, sizeof(info));
-  if (pci->bar_info(pci, 0, &info.gpuPhysAddr, NULL) || pci->bar_info(pci, 1, &info.gpuPhysFbAddr, NULL) ||
-      pci->bar_info(pci, 3, &info.gpuPhysInstAddr, NULL))
-    return -1;
+  if (pci->live) {
+    info.gpuPhysAddr = tinynv_pci_cfg_bar_bus_addr(pci, 0);
+    info.gpuPhysFbAddr = tinynv_pci_cfg_bar_bus_addr(pci, 1);
+    info.gpuPhysInstAddr = tinynv_pci_cfg_bar_bus_addr(pci, 3);
+  }
+  if (!info.gpuPhysAddr && pci->bar_info(pci, 0, &info.gpuPhysAddr, NULL)) return -1;
+  if (!info.gpuPhysFbAddr && pci->bar_info(pci, 1, &info.gpuPhysFbAddr, NULL)) return -1;
+  if (!info.gpuPhysInstAddr && pci->bar_info(pci, 3, &info.gpuPhysInstAddr, NULL)) return -1;
   // where the config space is mirrored into the register window; the chain-of-trust chips moved it
   info.pciConfigMirrorBase = g->dev.fmc_boot ? 0x92000 : 0x88000;
   info.pciConfigMirrorSize = 0x1000;
@@ -1732,6 +1842,36 @@ static int rpc_set_gsp_system_info(tinynv_gpu_t *g) {
   info.PCISubDeviceID = pci->cfg_read(pci, 0x2c, 4); // subsystem vendor and device together
   info.PCIRevisionID = pci->cfg_read(pci, 0x08, 1);
   info.maxUserVa = 0x7ffffffff000ull;
+  if (pci->live) {
+    tinynv_pcie_policy_t pol;
+    tinynv_gsp_select_pcie_link_policy(g->dev.open_link_gen, g->dev.fmc_boot, g->dev.gen4_hold_fallback,
+                                       getenv("TINYNV_PCIE_LINK_SPEED"), &pol);
+    g->dev.gen4_hold_active = pol.hold_gen4;
+    const char *minimal = getenv("TINYNV_GSP_SYSINFO_MINIMAL");
+    if ((!g->dev.fmc_boot || pol.hold_gen4) && (!minimal || strcmp(minimal, "1"))) {
+      uint32_t bar0_cfg = pci->cfg_read(pci, 0x10, 4);
+      uint32_t dev_cap = g->dev.pcie_cap ? pci->cfg_read(pci, g->dev.pcie_cap + 0x04, 4) : 0;
+      uint32_t link_cap = g->dev.pcie_cap ? pci->cfg_read(pci, g->dev.pcie_cap + 0x0c, 4) : 0;
+      info.clPdbProperties = TINYNV_CL_PDB_PCIE_CONFIG_ACCESSIBLE | TINYNV_CL_PDB_ASPM_L0S_DISABLED |
+                             TINYNV_CL_PDB_ASPM_L1_DISABLED | TINYNV_CL_PDB_PCIE_SKIP_MCFG_READ;
+      int want_no_gen_switch = pol.no_gen_switch;
+      const char *nogs = getenv("TINYNV_CHIPSET_NO_GEN_SWITCH");
+      if (nogs && !strcmp(nogs, "1")) want_no_gen_switch = 1;
+      else if (nogs && !strcmp(nogs, "0")) want_no_gen_switch = 0;
+      if (want_no_gen_switch)
+        info.clPdbProperties |= TINYNV_CL_PDB_PCIE_GEN1_GEN2_SWITCH_CHIPSET_DISABLED |
+                                TINYNV_CL_PDB_PCIE_GEN1_GEN2_SWITCH_CHIPSET_DISABLED_GEFORCE;
+      info.bGpuBehindBridge = 1;
+      if (dev_cap != 0xffffffffu) info.bFlrSupported = (dev_cap >> 28) & 1u;
+      info.b64bBar0Supported = ((bar0_cfg & 0x6u) == 0x4u) ? 1u : 0u;
+      info.bUpstreamL0sUnsupported = 1;
+      info.bUpstreamL1Unsupported = 1;
+      if (link_cap != 0xffffffffu) info.pcieLinkCap = link_cap;
+      info.hostPageSize = 4096;
+      const char *pt = getenv("TINYNV_PASSTHRU");
+      if (pt && !strcmp(pt, "0")) info.bIsPassthru = 0;
+    }
+  }
   return rpc_send(g, TINYNV_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, &info, sizeof(info));
 }
 
@@ -1756,48 +1896,62 @@ static int rpc_set_registry_table(tinynv_gpu_t *g) {
   // named one disabled, and bit 31, LOCK_AT_LOAD, so the firmware keeps the link where it found it instead of
   // retraining it during its init - which on this enclosure is the moment the configuration is cleared. Live cards
   // only, and only when asked: the recorded boot sends exactly two entries.
-  struct { const char *name; uint32_t value; } extra = {NULL, 0};
+  struct { const char *name; uint32_t value; } extra[4];
+  size_t n_extra = 0;
   // ON BY DEFAULT on a live vbios-path card since 2026-09-21: the first boot of the day on a 16 GT/s link that did not
   // lose its configuration was the one with the link locked, and the loss had always come 1.5 s into init - where the
   // firmware, left to itself, drops the link to Gen1 for power. TINYNV_PCIE_LINK_SPEED=off sends the two entries the
   // recording sends and nothing else.
-  // "auto", the default on a live vbios-path card since 2026-09-21 evening: at the instant of every loss of the
-  // card's configuration the link read Gen4, on boots that had opened at Gen1 and on boots that sent LOCK_AT_LOAD
-  // alike - the firmware retrains the link to its maximum about 1.5 s into init, before any lock applies, and this
-  // enclosure clears the endpoint's configuration on that transition. Boots that open at Gen4 never lose, because
-  // there is nothing to retrain to. So, that evening: read the generation the link is on now and forbid every
-  // generation above it. Superseded the same night by the two findings below; auto is now Gen3, always.
-  const char *ls = getenv("TINYNV_PCIE_LINK_SPEED");
-  if (!ls && g->dev.pci->live && !g->dev.fmc_boot) ls = "auto";
-  if (ls && !strcmp(ls, "auto")) {
-    unsigned lgen = 0, lw = 0;
-    tinynv_dev_link(&g->dev, &lgen, &lw);
-    // AND NEVER ABOVE GEN3. On a fresh 16 GT/s enumeration with only Gen5 forbidden, every boot lost its configuration
-    // on every attempt (23 losses in 18 tries, 2026-09-21 15:00) and the loss lines showed the link flapping between
-    // Gen4 and Gen1 the whole time; capped at Gen3 the same card came up first try, three of three, starting from that
-    // same Gen4 link. Gen4 is not a speed this enclosure holds, and a Thunderbolt tunnel carries no more than a Gen3 x4
-    // link's worth of PCIe in any case, so nothing is given up.
-    // AND ALWAYS GEN3, whatever the link is on now (15:20): the link idles down to Gen1 after every unload, and a boot
-    // that asked for Gen3 from that Gen1 link came up first try with the link at 8 GT/s ten seconds in and there for
-    // the rest of the process (sampled from the host every 3 s) - the retrain up to Gen3 is one this enclosure holds,
-    // and the same gate ran in 21 s instead of 37. Only Gen4 was ever the fault. lgen is read for the log line.
-    (void)lgen; (void)lw;
-    ls = "gen3";
+  // "auto" (default on live VBIOS-boot cards): when the card cold-enumerates at Gen4+ (e.g. Thunderbolt 5 / USB4 v2),
+  // preserve that negotiated speed via the Gen4-hold policy (endpoint LnkCtl2 HASD, clPdbProperties NO_GEN_SWITCH,
+  // PCIEPowerControl=0x3, AslmCfg=0, and no RMPcieLinkSpeed cap) so GSP-RM does not downshift or retrain across a
+  // Thunderbolt bridge. When the card opens below Gen4 (or a Gen4-hold boot attempt fails), fall back to capping
+  // RMPcieLinkSpeed at Gen3 (0x800000a0) with ASPM disabled so GSP-RM never attempts an upward Gen1/Gen3 -> Gen4 retrain.
+  if (g->dev.pci->live) {
+    const char *env_ls = getenv("TINYNV_PCIE_LINK_SPEED");
+    tinynv_pcie_policy_t pol;
+    tinynv_gsp_select_pcie_link_policy(g->dev.open_link_gen, g->dev.fmc_boot, g->dev.gen4_hold_fallback,
+                                       env_ls, &pol);
+    if (pol.send_rm_link_speed && n_extra < 4) {
+      extra[n_extra].name = "RMPcieLinkSpeed";
+      extra[n_extra++].value = pol.rm_link_speed;
+      fprintf(stderr, "tinynv: registry table: RMPcieLinkSpeed=%#x (%s%s)\n", pol.rm_link_speed,
+              (env_ls && *env_ls) ? env_ls : "auto->gen3",
+              (pol.rm_link_speed & (1u << 31)) ? ", locked at load" : ", unlocked");
+    } else if (pol.hold_gen4) {
+      fprintf(stderr, "tinynv: registry table: gen4-hold active (open_gen=%u, no RMPcieLinkSpeed cap)\n",
+              g->dev.open_link_gen);
+    }
+    const char *ppc = getenv("TINYNV_PCIE_POWER_CONTROL");
+    if (ppc && *ppc) {
+      uint32_t pv = 0;
+      if (strcmp(ppc, "off") && parse_u32_env(ppc, &pv) && n_extra < 4) {
+        extra[n_extra].name = "PCIEPowerControl";
+        extra[n_extra++].value = pv;
+        fprintf(stderr, "tinynv: registry table: PCIEPowerControl=%#x\n", pv);
+      }
+    } else if (pol.send_power_control && n_extra < 4) {
+      extra[n_extra].name = "PCIEPowerControl";
+      extra[n_extra++].value = pol.power_control;
+      fprintf(stderr, "tinynv: registry table: PCIEPowerControl=%#x\n", pol.power_control);
+    }
+    const char *aslm = getenv("TINYNV_ASLM_CFG");
+    if (aslm && *aslm) {
+      uint32_t av = 0;
+      if (strcmp(aslm, "off") && parse_u32_env(aslm, &av) && n_extra < 4) {
+        extra[n_extra].name = "AslmCfg";
+        extra[n_extra++].value = av;
+        fprintf(stderr, "tinynv: registry table: AslmCfg=%#x\n", av);
+      }
+    } else if (pol.send_aslm_cfg && n_extra < 4) {
+      extra[n_extra].name = "AslmCfg";
+      extra[n_extra++].value = pol.aslm_cfg;
+      fprintf(stderr, "tinynv: registry table: AslmCfg=%#x\n", pol.aslm_cfg);
+    }
   }
-  if (ls && *ls && strcmp(ls, "off") && g->dev.pci->live) {
-    uint32_t v = 1u << 31;                       // LOCK_AT_LOAD
-    int gen = !strncmp(ls, "gen", 3) ? atoi(ls + 3) : 0;
-    if (gen >= 1 && gen < 2) v |= 2u << 0;       // ALLOW_GEN2_DISABLE
-    if (gen >= 1 && gen < 3) v |= 2u << 2;       // ALLOW_GEN3_DISABLE
-    if (gen >= 1 && gen < 4) v |= 2u << 4;       // ALLOW_GEN4_DISABLE
-    if (gen >= 1 && gen < 5) v |= 2u << 6;       // ALLOW_GEN5_DISABLE
-    extra.name = "RMPcieLinkSpeed"; extra.value = v;
-    fprintf(stderr, "tinynv: registry table: RMPcieLinkSpeed=%#x (%s, locked at load)\n", v, ls);
-  }
-  size_t n_extra = extra.name ? 1 : 0;
   size_t hdr_size = sizeof(tinynv_registry_table_t), entries_size = sizeof(tinynv_registry_entry_t) * (n + n_extra), names_size = 0;
   for (size_t i = 0; i < n; i++) names_size += strlen(TABLE[first + i].name) + 1;
-  if (n_extra) names_size += strlen(extra.name) + 1;
+  for (size_t i = 0; i < n_extra; i++) names_size += strlen(extra[i].name) + 1;
 
   size_t total = hdr_size + entries_size + names_size;
   uint8_t *buf = calloc(1, total);
@@ -1816,13 +1970,13 @@ static int rpc_set_registry_table(tinynv_gpu_t *g) {
     memcpy(buf + hdr_size + entries_size + at, TABLE[first + i].name, len);
     at += len;
   }
-  if (n_extra) {
-    size_t len = strlen(extra.name) + 1;
-    e[n].nameOffset = (uint32_t)(hdr_size + entries_size + at);
-    e[n].type = TINYNV_REGISTRY_TYPE_DWORD;
-    e[n].data = extra.value;
-    e[n].length = 4;
-    memcpy(buf + hdr_size + entries_size + at, extra.name, len);
+  for (size_t i = 0; i < n_extra; i++) {
+    size_t len = strlen(extra[i].name) + 1;
+    e[n + i].nameOffset = (uint32_t)(hdr_size + entries_size + at);
+    e[n + i].type = TINYNV_REGISTRY_TYPE_DWORD;
+    e[n + i].data = extra[i].value;
+    e[n + i].length = 4;
+    memcpy(buf + hdr_size + entries_size + at, extra[i].name, len);
     at += len;
   }
   int rc = rpc_send(g, TINYNV_MSG_FUNCTION_SET_REGISTRY, buf, total);

@@ -145,7 +145,24 @@ typedef struct {
   uint64_t wpr_meta_sysmem;
 } tinynv_gsp_t;
 
+// Open-time PCIe link policy selected from the negotiated link generation before GSP-RM boots.
+typedef struct {
+  int hold_gen4;          // 1 when preserving a cold-enumerated Gen4+ link without dynamic switching
+  int send_rm_link_speed; // 1 to emit RMPcieLinkSpeed in the registry table
+  uint32_t rm_link_speed; // RMPcieLinkSpeed DWORD value when send_rm_link_speed != 0
+  int send_power_control; // 1 to emit PCIEPowerControl in the registry table
+  uint32_t power_control; // PCIEPowerControl DWORD value (0x3 = ASPM disabled)
+  int send_aslm_cfg;      // 1 to emit AslmCfg in the registry table
+  uint32_t aslm_cfg;      // AslmCfg DWORD value (0 = disabled)
+  int no_gen_switch;      // 1 to set clPdbProperties NO_GEN_SWITCH bits (14, 15)
+  int set_hasd;           // 1 to set endpoint LnkCtl2 bit 5 (Hardware Autonomous Speed Disable)
+} tinynv_pcie_policy_t;
+
 // Everything GSP-RM needs to exist in memory before the chain of trust can authorise it. No hardware is touched.
+int tinynv_gsp_encode_pcie_link_speed(const char *ls, uint32_t *val_out);
+void tinynv_gsp_select_pcie_link_policy(unsigned open_gen, int fmc_boot, int retry_fallback,
+                                        const char *env_ls, tinynv_pcie_policy_t *out);
+uint64_t tinynv_pci_cfg_bar_bus_addr(tinynv_pci_t *pci, int bar);
 int tinynv_gsp_init_sw(tinynv_gpu_t *g);
 
 // Wait for GSP-RM to come up and say so, then point the two memory windows at it. Rings the doorbell, so this is the

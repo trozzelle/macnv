@@ -20,6 +20,10 @@ typedef struct {
   // running firmware. Taken on a live card only: reading these is six operations the recorded boot never made.
   int cfg_saved;
   uint32_t pcie_cap;         // offset of the PCI Express capability in config space, 0 if not found (live cards only)
+  unsigned open_link_gen;    // negotiated PCIe generation (1..5) observed when the device opened (live cards only)
+  unsigned open_link_width;  // negotiated PCIe lane width observed when the device opened (live cards only)
+  int gen4_hold_active;      // 1 when this boot selected the Gen4-hold policy
+  int gen4_hold_fallback;    // 1 after a failed Gen4-hold boot attempt: fall back to Gen3 cap on retry
   unsigned windows_restored; // how many times this open found its configuration cleared and put it back
   double windows_restored_at; // when the last of those was, so a wait can give up sooner than its full timeout
   uint32_t cfg_cmd, cfg_bars[6];

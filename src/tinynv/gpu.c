@@ -71,6 +71,18 @@ int tinynv_gpu_boot_firmware(tinynv_gpu_t *g) {
     snprintf(why, sizeof why, "%s", tinynv_last_error());
     fprintf(stderr, "tinynv: boot attempt %d did not finish (%s)%s; tearing the firmware down and booting again\n",
             attempt, why, g->dev.windows_restored ? " - the card's configuration had been cleared under it" : "");
+    const char *env_ls = getenv("TINYNV_PCIE_LINK_SPEED");
+    int auto_ls = !env_ls || !*env_ls || !strcmp(env_ls, "auto");
+    if (auto_ls && g->dev.gen4_hold_active && !g->dev.gen4_hold_fallback) {
+      g->dev.gen4_hold_fallback = 1;
+      const char *hasd = getenv("TINYNV_LINK_HASD");
+      if (g->dev.pci->live && g->dev.pcie_cap && (!hasd || strcmp(hasd, "1"))) {
+        uint32_t lc2 = g->dev.pci->cfg_read(g->dev.pci, g->dev.pcie_cap + 0x30, 2);
+        if (lc2 != 0xffffffffu && lc2 != 0xffffu && (lc2 & 0x20u))
+          g->dev.pci->cfg_write(g->dev.pci, g->dev.pcie_cap + 0x30, 2, (lc2 & 0xffffu) & ~0x20u);
+      }
+      fprintf(stderr, "tinynv: gen4-hold boot failed on attempt %d; falling back to gen3 cap on retry\n", attempt);
+    }
     if (unmake_boot(g)) {
       fprintf(stderr, "tinynv: could not undo the failed boot (%s), so there will be no second attempt\n", tinynv_last_error());
       return tinynv_fail("%s", why);
