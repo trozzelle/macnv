@@ -200,9 +200,20 @@ typedef struct {
   uint64_t maxUserVa;
   uint32_t pciConfigMirrorBase, pciConfigMirrorSize;
   uint32_t PCIDeviceID, PCISubDeviceID, PCIRevisionID;
-  uint8_t _hole100[840 - 100];
+  uint32_t pcieAtomicsCplDeviceCapMask;
+  uint8_t oorArch, _pad105[7];
+  uint64_t clPdbProperties;
+  uint32_t Chipset;
+  uint8_t bGpuBehindBridge, bFlrSupported, b64bBar0Supported, bMnocAvailable;
+  uint32_t chipsetL1ssEnable;
+  uint8_t bUpstreamL0sUnsupported, bUpstreamL1Unsupported, bUpstreamL1PorSupported, bUpstreamL1PorMobileOnly;
+  uint8_t bSystemHasMux, upstreamAddressValid;
+  uint8_t _hole138[840 - 138];
   uint8_t bIsPassthru;
-  uint8_t _hole841[928 - 841];
+  uint8_t _hole841[900 - 841];
+  uint32_t pcieLinkCap;
+  uint8_t _hole904[920 - 904];
+  uint64_t hostPageSize;
 } tinynv_gsp_system_info_t;
 TINYNV_SIZE(tinynv_gsp_system_info_t, 928);
 TINYNV_AT(tinynv_gsp_system_info_t, nvDomainBusDeviceFunc, 32);
@@ -210,7 +221,19 @@ TINYNV_AT(tinynv_gsp_system_info_t, maxUserVa, 72);
 TINYNV_AT(tinynv_gsp_system_info_t, pciConfigMirrorBase, 80);
 TINYNV_AT(tinynv_gsp_system_info_t, PCIDeviceID, 88);
 TINYNV_AT(tinynv_gsp_system_info_t, PCIRevisionID, 96);
+TINYNV_AT(tinynv_gsp_system_info_t, clPdbProperties, 112);
+TINYNV_AT(tinynv_gsp_system_info_t, bGpuBehindBridge, 124);
+TINYNV_AT(tinynv_gsp_system_info_t, bUpstreamL0sUnsupported, 132);
 TINYNV_AT(tinynv_gsp_system_info_t, bIsPassthru, 840);
+TINYNV_AT(tinynv_gsp_system_info_t, pcieLinkCap, 900);
+TINYNV_AT(tinynv_gsp_system_info_t, hostPageSize, 920);
+
+#define TINYNV_CL_PDB_PCIE_CONFIG_ACCESSIBLE                          (1ull << 0)
+#define TINYNV_CL_PDB_ASPM_L0S_DISABLED                               (1ull << 8)
+#define TINYNV_CL_PDB_ASPM_L1_DISABLED                                (1ull << 9)
+#define TINYNV_CL_PDB_PCIE_GEN1_GEN2_SWITCH_CHIPSET_DISABLED          (1ull << 14)
+#define TINYNV_CL_PDB_PCIE_GEN1_GEN2_SWITCH_CHIPSET_DISABLED_GEFORCE  (1ull << 15)
+#define TINYNV_CL_PDB_PCIE_SKIP_MCFG_READ                             (1ull << 23)
 
 // The driver's registry, which is how a handful of behaviours are turned on inside GSP-RM.
 #define TINYNV_REGISTRY_TYPE_DWORD 1

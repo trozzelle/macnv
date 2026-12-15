@@ -297,6 +297,12 @@ static int device_boot(tinynv_device_t d) {
   BOOT_STAGE(tinynv_gpu_boot_firmware(&d->gpu));
   BOOT_STAGE(tinynv_gsp_init_objects(&d->gpu) || tinynv_gsp_init_channel(&d->gpu) || tinynv_gsp_init_gr_context(&d->gpu) ||
              tinynv_gsp_open_client(&d->gpu) || tinynv_gsp_init_queues(&d->gpu));
+  if (d->gpu.dev.pci->live) {
+    unsigned lgen = 0, lwidth = 0;
+    tinynv_dev_link(&d->gpu.dev, &lgen, &lwidth);
+    fprintf(stderr, "tinynv: active pcie link x%u at gen%u (%s)\n", lwidth, lgen,
+            lgen == 1 ? "2.5 GT/s" : lgen == 2 ? "5 GT/s" : lgen == 3 ? "8 GT/s" : lgen == 4 ? "16 GT/s" : lgen == 5 ? "32 GT/s" : "?");
+  }
   // Does the memory manager stop below what the firmware owns? The firmware has placed its write-protected region by
   // now, so the two registers describe the firmware THIS open booted and not a resident one from an earlier run
   // (dev.c resets that on arrival, before anything else). The reservation is arithmetic on the sizes we handed over
