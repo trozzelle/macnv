@@ -79,6 +79,11 @@ static int host_errno_to_lx(int rc)
 		return -MACNV_LX_EPERM;
 	case EBUSY:
 		return -MACNV_LX_EBUSY;
+	case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+	case EWOULDBLOCK:
+#endif
+		return -MACNV_LX_EAGAIN;
 	case ENAMETOOLONG:
 		return -MACNV_LX_ENAMETOOLONG;
 	case ETIMEDOUT:
@@ -150,9 +155,10 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	ccfg.page_size = MACNV_SLAB_PAGE_SIZE;
 	ccfg.verbose = true;
 
-	if (macnv_pci_fault_breaker_check(NULL, NULL) != 0) {
+	rc = macnv_pci_fault_breaker_check(NULL, NULL);
+	if (rc != 0) {
 		fprintf(stderr, "[macnvd] %s\n", tinynv_last_error());
-		return host_errno_to_lx(-EAGAIN);
+		return host_errno_to_lx(rc);
 	}
 
 	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &icfg,

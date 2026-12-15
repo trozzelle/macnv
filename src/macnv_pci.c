@@ -6,9 +6,14 @@
  * every request carries the selected device's id instead of device 0. Writes
  * are posted and carry no reply; reads are round trips.
  */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "macnv_pci.h"
 #include "macnv_slab_pool.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -22,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -81,7 +87,47 @@ typedef struct {
 	int slab_err; /* negated errno of the last failed slab mapping, 0 after a success */
 } tg_t;
 
+static _Atomic pid_t active_pid;
+static struct tg_server active_server;
+static char server_record_path[PATH_MAX];
+
 static pid_t poll_child(pid_t pid, int *status);
+
+static void poll_and_record_server_exit(tg_t *tg)
+{
+	if (!tg || tg->transport.server_exited || tg->server.child_pid <= 0)
+		return;
+	int st = 0;
+	pid_t pid = tg->server.child_pid;
+	pid_t rc = poll_child(pid, &st);
+	if (rc != pid)
+		return;
+	tg->transport.server_exited = true;
+	tg->transport.server_exit_status = st;
+	tg->server.child_pid = 0;
+	pid_t expected = pid;
+	(void)atomic_compare_exchange_strong(&active_pid, &expected, 0);
+	if (tg->server.recorded) {
+		(void)unlink(server_record_path);
+		tg->server.recorded = false;
+	}
+	if (tg->server.sock_path[0])
+		(void)unlink(tg->server.sock_path);
+	if (tg->server.sock_dir[0])
+		(void)rmdir(tg->server.sock_dir);
+
+	char suffix[64];
+	if (WIFEXITED(st))
+		snprintf(suffix, sizeof(suffix), " (server exited %d)", WEXITSTATUS(st));
+	else if (WIFSIGNALED(st))
+		snprintf(suffix, sizeof(suffix), " (server killed by signal %d)", WTERMSIG(st));
+	else
+		snprintf(suffix, sizeof(suffix), " (server exited status %#x)", (unsigned)st);
+	size_t cur = strlen(tg->transport.detail);
+	if (cur + 1u < sizeof(tg->transport.detail))
+		snprintf(tg->transport.detail + cur, sizeof(tg->transport.detail) - cur, "%s",
+		         suffix);
+}
 
 static void tg_note_transport_error(tg_t *tg, uint8_t cmd, int err_no, const char *phase,
                                     size_t off, size_t len)
@@ -91,41 +137,14 @@ static void tg_note_transport_error(tg_t *tg, uint8_t cmd, int err_no, const cha
 	tg->transport.failed = true;
 	tg->transport.err_no = err_no;
 	tg->transport.cmd = cmd;
-	if (tg->server.child_pid > 0) {
-		int st = 0;
-		pid_t rc = poll_child(tg->server.child_pid, &st);
-		if (rc == tg->server.child_pid) {
-			tg->transport.server_exited = true;
-			tg->transport.server_exit_status = st;
-			tg->server.child_pid = 0;
-		}
-	}
-	if (tg->transport.server_exited) {
-		if (WIFEXITED(tg->transport.server_exit_status)) {
-			snprintf(tg->transport.detail, sizeof(tg->transport.detail),
-			         "cmd=%u %s (%zu/%zu B): %s (server exited %d)", (unsigned)cmd,
-			         phase, off, len, err_no ? strerror(err_no) : "EOF",
-			         WEXITSTATUS(tg->transport.server_exit_status));
-		} else if (WIFSIGNALED(tg->transport.server_exit_status)) {
-			snprintf(tg->transport.detail, sizeof(tg->transport.detail),
-			         "cmd=%u %s (%zu/%zu B): %s (server killed by signal %d)",
-			         (unsigned)cmd, phase, off, len, err_no ? strerror(err_no) : "EOF",
-			         WTERMSIG(tg->transport.server_exit_status));
-		} else {
-			snprintf(tg->transport.detail, sizeof(tg->transport.detail),
-			         "cmd=%u %s (%zu/%zu B): %s (server exited status %#x)",
-			         (unsigned)cmd, phase, off, len, err_no ? strerror(err_no) : "EOF",
-			         (unsigned)tg->transport.server_exit_status);
-		}
-	} else {
-		snprintf(tg->transport.detail, sizeof(tg->transport.detail),
-		         "cmd=%u %s (%zu/%zu B): %s", (unsigned)cmd, phase, off, len,
-		         err_no ? strerror(err_no) : "EOF");
-	}
+	snprintf(tg->transport.detail, sizeof(tg->transport.detail), "cmd=%u %s (%zu/%zu B): %s",
+	         (unsigned)cmd, phase, off, len, err_no ? strerror(err_no) : "EOF");
+	poll_and_record_server_exit(tg);
 	fprintf(stderr, "macnv: tinygpu transport lost (%s)\n", tg->transport.detail);
 }
 
-static int xfer_all(tg_t *tg, uint8_t cmd, void *buf, size_t len, int sending)
+static int xfer_all_ex(tg_t *tg, uint8_t cmd, void *buf, size_t len, int sending,
+                       bool report_tinynv)
 {
 	for (size_t off = 0; off < len;) {
 		ssize_t n = sending ? send(tg->fd, (char *)buf + off, len - off, MSG_NOSIGNAL)
@@ -135,12 +154,20 @@ static int xfer_all(tg_t *tg, uint8_t cmd, void *buf, size_t len, int sending)
 		if (n <= 0) {
 			int err = (n < 0) ? errno : 0;
 			tg_note_transport_error(tg, cmd, err, sending ? "send" : "recv", off, len);
-			return tinynv_fail("tinygpu: connection closed after %zu of %zu bytes (%s)",
-			                   off, len, err ? strerror(err) : "EOF");
+			if (report_tinynv)
+				(void)tinynv_fail(
+					"tinygpu: connection closed after %zu of %zu bytes (%s)",
+					off, len, err ? strerror(err) : "EOF");
+			return -1;
 		}
 		off += (size_t)n;
 	}
 	return 0;
+}
+
+static int xfer_all(tg_t *tg, uint8_t cmd, void *buf, size_t len, int sending)
+{
+	return xfer_all_ex(tg, cmd, buf, len, sending, true);
 }
 
 static void tg_request(const tg_t *tg, tgpu_req_t *rq, uint8_t cmd, uint32_t bar, uint64_t a0,
@@ -160,23 +187,28 @@ static void tg_request(const tg_t *tg, tgpu_req_t *rq, uint8_t cmd, uint32_t bar
  * A failed reply is followed by resp0 bytes of message. Consume all of it so the stream
  * stays in step; keep up to cap - 1 bytes in msg (NUL-terminated).
  */
-static int tg_take_error(tg_t *tg, uint64_t len, char *msg, size_t cap)
+static int tg_take_error_ex(tg_t *tg, uint8_t cmd, uint64_t len, char *msg, size_t cap,
+                            bool report_tinynv)
 {
 	char drain[256];
 	size_t keep;
 
 	msg[0] = '\0';
-	if (len > MAX_ERROR_LEN)
-		return tinynv_fail("tinygpu: oversized error message (%llu bytes)",
-		                   (unsigned long long)len);
+	if (len > MAX_ERROR_LEN) {
+		tg_note_transport_error(tg, cmd, EPROTO, "oversized-error", 0, (size_t)len);
+		if (report_tinynv)
+			(void)tinynv_fail("tinygpu: oversized error message (%llu bytes)",
+			                  (unsigned long long)len);
+		return -1;
+	}
 	keep = (size_t)len < cap - 1u ? (size_t)len : cap - 1u;
-	if (keep && xfer_all(tg, 0xffu, msg, keep, 0))
+	if (keep && xfer_all_ex(tg, cmd, msg, keep, 0, report_tinynv))
 		return -1;
 	msg[keep] = '\0';
 	for (size_t rem = (size_t)len - keep; rem > 0;) {
 		size_t chunk = rem > sizeof(drain) ? sizeof(drain) : rem;
 
-		if (xfer_all(tg, 0xffu, drain, chunk, 0))
+		if (xfer_all_ex(tg, cmd, drain, chunk, 0, report_tinynv))
 			return -1;
 		rem -= chunk;
 	}
@@ -188,42 +220,47 @@ static int tg_take_error(tg_t *tg, uint64_t len, char *msg, size_t cap)
  * message if it carries one, and the four bytes read. Kept for rd32_recv, which may be
  * asked for it after other requests have gone by.
  */
-static uint32_t tg_take_pending(tg_t *tg)
+static uint32_t tg_take_pending_ex(tg_t *tg, bool report_tinynv)
 {
 	tgpu_resp_t rp;
 	uint32_t v = 0xffffffffu;
 
 	tg->pending = 0;
-	if (xfer_all(tg, CMD_MMIO_READ, &rp, sizeof(rp), 0))
+	if (xfer_all_ex(tg, CMD_MMIO_READ, &rp, sizeof(rp), 0, report_tinynv))
 		return v;
 	if (rp.status != 0) {
 		char msg[256];
 
-		tg_take_error(tg, rp.resp0, msg, sizeof(msg));
+		tg_take_error_ex(tg, CMD_MMIO_READ, rp.resp0, msg, sizeof(msg), report_tinynv);
 		return v;
 	}
-	xfer_all(tg, CMD_MMIO_READ, &v, 4, 0);
+	xfer_all_ex(tg, CMD_MMIO_READ, &v, 4, 0, report_tinynv);
 	return v;
+}
+
+static uint32_t tg_take_pending(tg_t *tg)
+{
+	return tg_take_pending_ex(tg, true);
 }
 
 /*
  * One request, one reply. payload is appended to the request; readout is the bulk data
  * that follows the reply; fd_out receives the descriptor the reply carries, if asked for.
  */
-static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0, uint64_t a1,
-               uint64_t a2, const void *payload, size_t payload_len, void *readout,
-               size_t readout_len, int *fd_out)
+static int rpc_ex(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0, uint64_t a1,
+                  uint64_t a2, const void *payload, size_t payload_len, void *readout,
+                  size_t readout_len, int *fd_out, bool report_tinynv)
 {
 	tgpu_req_t rq;
 
 	if (tg->pending) {
-		tg->pending_val = tg_take_pending(tg);
+		tg->pending_val = tg_take_pending_ex(tg, report_tinynv);
 		tg->pending_done = 1;
 	}
 	tg_request(tg, &rq, cmd, bar, a0, a1, a2);
-	if (xfer_all(tg, cmd, &rq, sizeof(rq), 1))
+	if (xfer_all_ex(tg, cmd, &rq, sizeof(rq), 1, report_tinynv))
 		return -1;
-	if (payload_len && xfer_all(tg, cmd, (void *)payload, payload_len, 1))
+	if (payload_len && xfer_all_ex(tg, cmd, (void *)payload, payload_len, 1, report_tinynv))
 		return -1;
 
 	if (fd_out) { /* the reply carries a descriptor for the shared memory the server created */
@@ -244,19 +281,22 @@ static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0
 		if (n <= 0) {
 			int err = (n < 0) ? errno : 0;
 			tg_note_transport_error(tg, cmd, err, "recvmsg", 0, sizeof(*rp));
-			return tinynv_fail("tinygpu: no reply (%zd bytes)", n);
+			if (report_tinynv)
+				(void)tinynv_fail("tinygpu: no reply (%zd bytes)", n);
+			return -1;
 		}
 		for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
 			if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
 				memcpy(fd_out, CMSG_DATA(c), sizeof(int));
 		if ((size_t)n < sizeof(*rp) &&
-		    xfer_all(tg, cmd, (char *)rp + n, sizeof(*rp) - (size_t)n, 0)) {
+		    xfer_all_ex(tg, cmd, (char *)rp + n, sizeof(*rp) - (size_t)n, 0,
+		                report_tinynv)) {
 			if (*fd_out >= 0)
 				close(*fd_out);
 			*fd_out = -1;
 			return -1;
 		}
-	} else if (xfer_all(tg, cmd, rp, sizeof(*rp), 0)) {
+	} else if (xfer_all_ex(tg, cmd, rp, sizeof(*rp), 0, report_tinynv)) {
 		return -1;
 	}
 
@@ -267,14 +307,24 @@ static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0
 			close(*fd_out);
 			*fd_out = -1;
 		}
-		if (tg_take_error(tg, rp->resp0, msg, sizeof(msg)))
+		if (tg_take_error_ex(tg, cmd, rp->resp0, msg, sizeof(msg), report_tinynv))
 			return -1;
-		return tinynv_fail("tinygpu: command %u failed on device %u: %s", cmd, tg->dev_id,
-		                   msg[0] ? msg : "unknown error");
+		if (report_tinynv)
+			(void)tinynv_fail("tinygpu: command %u failed on device %u: %s", cmd,
+			                  tg->dev_id, msg[0] ? msg : "unknown error");
+		return -1;
 	}
-	if (readout_len && xfer_all(tg, cmd, readout, readout_len, 0))
+	if (readout_len && xfer_all_ex(tg, cmd, readout, readout_len, 0, report_tinynv))
 		return -1;
 	return 0;
+}
+
+static int rpc(tg_t *tg, tgpu_resp_t *rp, uint8_t cmd, uint32_t bar, uint64_t a0, uint64_t a1,
+               uint64_t a2, const void *payload, size_t payload_len, void *readout,
+               size_t readout_len, int *fd_out)
+{
+	return rpc_ex(tg, rp, cmd, bar, a0, a1, a2, payload, payload_len, readout, readout_len,
+	              fd_out, true);
 }
 
 static uint32_t tg_cfg_read(tinynv_pci_t *p, uint32_t off, uint32_t size)
@@ -654,9 +704,6 @@ static void tg_quiesce(tinynv_pci_t *p)
 
 /* libtinynv owns one device. Keep a static copy for fatal signals, independent
  * of the PCI allocation. A positive pid publishes all cleanup paths. */
-static _Atomic pid_t active_pid;
-static struct tg_server active_server;
-static char server_record_path[PATH_MAX];
 
 int macnv_pci_set_server_record_path(const char *path)
 {
@@ -1052,9 +1099,11 @@ struct macnv_slab_pool *macnv_pci_get_client_slab_pool(const tinynv_pci_t *pci)
 
 bool macnv_pci_get_transport_state(const tinynv_pci_t *pci, struct macnv_pci_transport_state *out)
 {
-	const tg_t *tg = tg_of(pci);
+	tg_t *tg = (tg_t *)tg_of(pci);
 	if (!tg || !out)
 		return false;
+	if (tg->transport.failed && !tg->transport.server_exited && tg->server.child_pid > 0)
+		poll_and_record_server_exit(tg);
 	*out = tg->transport;
 	return true;
 }
@@ -1066,8 +1115,10 @@ int macnv_pci_ping(tinynv_pci_t *pci)
 
 	if (!tg)
 		return -EINVAL;
-	if (rpc(tg, &rp, CMD_PING, 0, 0, 0, 0, NULL, 0, NULL, 0, NULL) != 0)
+	if (tg->transport.failed)
 		return -EIO;
+	if (rpc_ex(tg, &rp, CMD_PROBE, 0, 0, 0, 0, NULL, 0, NULL, 0, NULL, false) != 0)
+		return tg->transport.failed ? -EIO : -EPROTO;
 	return 0;
 }
 
@@ -1085,7 +1136,59 @@ static void current_boot_id(char out[64])
 	snprintf(out, 64, "0.0");
 }
 
-static int ensure_parent_dir(const char *path)
+static void sanitize_reason(const char *in, size_t in_len, char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return;
+	size_t ri = 0;
+	if (in) {
+		for (size_t i = 0; i < in_len && in[i] && ri + 1u < out_sz; ++i) {
+			unsigned char ch = (unsigned char)in[i];
+			out[ri++] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : ' ';
+		}
+	}
+	out[ri] = '\0';
+}
+
+static bool is_default_cache_fault_path(const char *path, size_t *home_len_out)
+{
+	const char *home = getenv("HOME");
+	size_t n = home ? strlen(home) : 0;
+	while (n > 1u && home[n - 1u] == '/')
+		n--;
+	if (!n || strncmp(path, home, n) != 0 || strncmp(path + n, "/.cache/macnv/", 14) != 0)
+		return false;
+	if (home_len_out)
+		*home_len_out = n;
+	return true;
+}
+
+static int check_dir_component(const char *dir, bool create, bool strict_perms)
+{
+	if (create && mkdir(dir, 0700) != 0 && errno != EEXIST)
+		return -errno;
+	struct stat st;
+	if (lstat(dir, &st) != 0)
+		return (!create && errno == ENOENT) ? 1 : -errno;
+#ifdef __APPLE__
+	/* macOS /tmp and /var are root-owned OS symlinks to private/{tmp,var}. */
+	if (!strict_perms && S_ISLNK(st.st_mode) && st.st_uid == 0 &&
+	    (strcmp(dir, "/tmp") == 0 || strcmp(dir, "/var") == 0)) {
+		if (stat(dir, &st) != 0)
+			return (!create && errno == ENOENT) ? 1 : -errno;
+		return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+	}
+#endif
+	if (S_ISLNK(st.st_mode))
+		return -ELOOP;
+	if (!S_ISDIR(st.st_mode))
+		return -ENOTDIR;
+	if (strict_perms && (st.st_uid != geteuid() || (st.st_mode & 0022) != 0))
+		return -EACCES;
+	return 0;
+}
+
+static int walk_parent_dirs(const char *path, bool create)
 {
 	char tmp[PATH_MAX];
 	size_t n = strlen(path);
@@ -1096,22 +1199,42 @@ static int ensure_parent_dir(const char *path)
 	if (!slash || slash == tmp)
 		return 0;
 	*slash = '\0';
-	for (char *p = tmp + 1; *p; ++p) {
-		if (*p == '/') {
-			*p = '\0';
-			if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
-				return -errno;
-			*p = '/';
+
+	size_t cache_home_len = 0;
+	bool check_cache = is_default_cache_fault_path(path, &cache_home_len);
+	size_t dot_cache_len = cache_home_len + (sizeof("/.cache") - 1u);
+	size_t macnv_cache_len = cache_home_len + (sizeof("/.cache/macnv") - 1u);
+
+	for (char *p = tmp + 1;; ++p) {
+		if (*p == '/' || *p == '\0') {
+			char saved = *p;
+			if (p > tmp && *(p - 1) != '/') {
+				*p = '\0';
+				size_t cur_len = (size_t)(p - tmp);
+				bool strict_perms = check_cache && (cur_len == dot_cache_len ||
+				                                    cur_len == macnv_cache_len);
+				int rc = check_dir_component(tmp, create, strict_perms);
+				*p = saved;
+				if (rc < 0)
+					return rc;
+				if (rc > 0)
+					return 0; /* !create and component does not exist yet */
+			}
+			if (saved == '\0')
+				break;
 		}
 	}
-	if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
-		return -errno;
-	struct stat st;
-	if (lstat(tmp, &st) != 0)
-		return -errno;
-	if (!S_ISDIR(st.st_mode))
-		return -ENOTDIR;
 	return 0;
+}
+
+static int ensure_parent_dir(const char *path)
+{
+	return walk_parent_dirs(path, true);
+}
+
+static int validate_existing_parent_dirs(const char *path)
+{
+	return walk_parent_dirs(path, false);
 }
 
 int macnv_pci_fault_breaker_default_path(char *out, size_t out_sz)
@@ -1125,7 +1248,11 @@ int macnv_pci_fault_breaker_default_path(char *out, size_t out_sz)
 	}
 	const char *home = getenv("HOME");
 	if (home && home[0]) {
-		int n = snprintf(out, out_sz, "%s/.cache/macnv/tinygpu_faults.state", home);
+		size_t hlen = strlen(home);
+		while (hlen > 1u && home[hlen - 1u] == '/')
+			hlen--;
+		int n = snprintf(out, out_sz, "%.*s/.cache/macnv/tinygpu_faults.state", (int)hlen,
+		                 home);
 		return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
 	}
 	int n = snprintf(out, out_sz, "/tmp/macnv-tinygpu-faults-%u.state", (unsigned)geteuid());
@@ -1143,33 +1270,66 @@ static int read_fault_breaker_count(const char *path, const char *boot_id, uint3
 	if (fd < 0)
 		return (errno == ENOENT) ? 0 : -errno;
 	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-	    st.st_nlink != 1 || st.st_size <= 0 || st.st_size >= 512) {
+	if (fstat(fd, &st) != 0) {
+		int err = errno;
 		close(fd);
-		return 0;
+		return -err;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+	    (st.st_mode & 0022) != 0) {
+		close(fd);
+		return -EPERM;
+	}
+	if (st.st_size <= 0 || st.st_size >= 512) {
+		close(fd);
+		return -EINVAL;
 	}
 	char buf[512];
 	ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+	int read_err = (n < 0) ? errno : 0;
 	close(fd);
-	if (n <= 0)
-		return 0;
+	if (n < 0)
+		return -read_err;
+	if (n != st.st_size || memchr(buf, '\0', (size_t)n) != NULL)
+		return -EINVAL;
 	buf[n] = '\0';
-	char file_boot[64] = {0};
-	unsigned long cnt = 0;
-	int parsed = sscanf(buf, "boot=%63s count=%lu", file_boot, &cnt);
-	if (parsed != 2 || strcmp(file_boot, boot_id) != 0)
+
+	if (strncmp(buf, "boot=", 5) != 0)
+		return -EINVAL;
+	const char *p = buf + 5;
+	size_t boot_len = strcspn(p, " \t\r\n");
+	if (boot_len == 0 || boot_len >= 64)
+		return -EINVAL;
+	char file_boot[64];
+	memcpy(file_boot, p, boot_len);
+	file_boot[boot_len] = '\0';
+	p += boot_len;
+	if (*p != ' ' && *p != '\t')
+		return -EINVAL;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (strncmp(p, "count=", 6) != 0)
+		return -EINVAL;
+	p += 6;
+	if (!isdigit((unsigned char)*p))
+		return -EINVAL;
+	errno = 0;
+	char *end = NULL;
+	unsigned long cnt = strtoul(p, &end, 10);
+	if (errno == ERANGE || cnt > UINT32_MAX || end == p ||
+	    (*end != ' ' && *end != '\t' && *end != '\r' && *end != '\n' && *end != '\0'))
+		return -EINVAL;
+
+	if (strcmp(file_boot, boot_id) != 0)
 		return 0;
 	if (count_out)
-		*count_out = (cnt > UINT32_MAX) ? UINT32_MAX : (uint32_t)cnt;
+		*count_out = (uint32_t)cnt;
 	if (reason_out && reason_sz) {
-		const char *rp = strstr(buf, "reason=");
+		const char *rp = strstr(end, "reason=");
 		if (rp) {
 			rp += 7;
 			size_t len = strcspn(rp, "\r\n");
-			if (len >= reason_sz)
-				len = reason_sz - 1u;
-			memcpy(reason_out, rp, len);
-			reason_out[len] = '\0';
+			sanitize_reason(rp, len, reason_out, reason_sz);
 		}
 	}
 	return 0;
@@ -1178,27 +1338,44 @@ static int read_fault_breaker_count(const char *path, const char *boot_id, uint3
 int macnv_pci_fault_breaker_check(const char *path, uint32_t *count_out)
 {
 	char def_path[PATH_MAX];
+	if (count_out)
+		*count_out = 0;
 	if (!path || !path[0]) {
 		int rc = macnv_pci_fault_breaker_default_path(def_path, sizeof(def_path));
-		if (rc != 0)
-			return 0;
+		if (rc != 0) {
+			(void)tinynv_fail("tinygpu: invalid fault breaker path (%s)",
+			                  strerror(-rc));
+			return rc;
+		}
 		path = def_path;
+	}
+	int rc = validate_existing_parent_dirs(path);
+	if (rc != 0) {
+		(void)tinynv_fail("tinygpu: unsafe fault breaker directory for %s (%s)", path,
+		                  strerror(-rc));
+		return rc;
 	}
 	char boot_id[64];
 	current_boot_id(boot_id);
 	uint32_t cnt = 0;
 	char reason[128] = {0};
-	(void)read_fault_breaker_count(path, boot_id, &cnt, reason, sizeof(reason));
+	rc = read_fault_breaker_count(path, boot_id, &cnt, reason, sizeof(reason));
+	if (rc != 0) {
+		(void)tinynv_fail("tinygpu: cannot read fault breaker %s (%s)", path,
+		                  strerror(-rc));
+		return rc;
+	}
 	if (count_out)
 		*count_out = cnt;
 	const char *ign = getenv("MACNV_IGNORE_FAULT_BREAKER");
 	if (ign && strcmp(ign, "1") == 0)
 		return 0;
 	if (cnt >= MACNV_FAULT_BREAKER_THRESHOLD) {
-		tinynv_fail("tinygpu: fault circuit breaker tripped (%u abnormal exits this boot; "
-		            "last: %s). Reboot macOS to reclaim IOPCIFamily BAR1 address space "
-		            "before reopening raw TinyGPU (or set MACNV_IGNORE_FAULT_BREAKER=1).",
-		            cnt, reason[0] ? reason : "unknown");
+		(void)tinynv_fail(
+			"tinygpu: fault circuit breaker tripped (%u abnormal exits this boot; "
+			"last: %s). Reboot macOS to reclaim IOPCIFamily BAR1 address space "
+			"before reopening raw TinyGPU (or set MACNV_IGNORE_FAULT_BREAKER=1).",
+			cnt, reason[0] ? reason : "unknown");
 		return -EAGAIN;
 	}
 	return 0;
@@ -1216,44 +1393,97 @@ int macnv_pci_fault_breaker_record(const char *path, const char *reason)
 	int rc = ensure_parent_dir(path);
 	if (rc != 0)
 		return rc;
+
+	struct stat pst;
+	if (lstat(path, &pst) == 0) {
+		if (S_ISLNK(pst.st_mode))
+			return -ELOOP;
+		if (!S_ISREG(pst.st_mode) || pst.st_uid != geteuid() || pst.st_nlink != 1 ||
+		    (pst.st_mode & 0022) != 0)
+			return -EPERM;
+	} else if (errno != ENOENT) {
+		return -errno;
+	}
+
+	char lock_path[PATH_MAX];
+	int ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+	if (ln <= 0 || (size_t)ln >= sizeof(lock_path))
+		return -ENAMETOOLONG;
+	int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (lfd < 0)
+		return -errno;
+	struct stat lst;
+	if (fstat(lfd, &lst) != 0) {
+		int err = errno;
+		close(lfd);
+		return -err;
+	}
+	if (!S_ISREG(lst.st_mode) || lst.st_uid != geteuid() || lst.st_nlink != 1 ||
+	    (lst.st_mode & 0022) != 0) {
+		close(lfd);
+		return -EPERM;
+	}
+	while (flock(lfd, LOCK_EX) != 0) {
+		if (errno != EINTR) {
+			int err = errno;
+			close(lfd);
+			return -err;
+		}
+	}
+
 	char boot_id[64];
 	current_boot_id(boot_id);
 	uint32_t cnt = 0;
-	(void)read_fault_breaker_count(path, boot_id, &cnt, NULL, 0);
+	rc = read_fault_breaker_count(path, boot_id, &cnt, NULL, 0);
+	if (rc != 0) {
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
+		return rc;
+	}
 	if (cnt < UINT32_MAX)
 		cnt++;
 
 	char safe_reason[128];
-	size_t ri = 0;
-	if (reason) {
-		for (size_t i = 0; reason[i] && ri + 1 < sizeof(safe_reason); ++i) {
-			unsigned char ch = (unsigned char)reason[i];
-			safe_reason[ri++] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : ' ';
-		}
-	}
-	safe_reason[ri] = '\0';
+	sanitize_reason(reason, reason ? strlen(reason) : 0, safe_reason, sizeof(safe_reason));
 
 	char tmp_path[PATH_MAX];
-	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-	if (tn <= 0 || (size_t)tn >= sizeof(tmp_path))
+	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
 		return -ENAMETOOLONG;
-	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-	if (fd < 0)
-		return -errno;
+	}
+	int fd = mkstemp(tmp_path);
+	if (fd < 0) {
+		int err = errno;
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
+		return -err;
+	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 	char buf[384];
 	int bn = snprintf(buf, sizeof(buf), "boot=%s count=%u reason=%s\n", boot_id, cnt,
 	                  safe_reason[0] ? safe_reason : "abnormal-exit");
-	ssize_t w = (bn > 0 && (size_t)bn < sizeof(buf)) ? write(fd, buf, (size_t)bn) : -1;
+	ssize_t w = -1;
+	int chmod_rc = fchmod(fd, 0600);
+	if (chmod_rc == 0 && bn > 0 && (size_t)bn < sizeof(buf))
+		w = write(fd, buf, (size_t)bn);
 	int close_rc = close(fd);
-	if (w != bn || close_rc != 0) {
+	if (chmod_rc != 0 || w != bn || close_rc != 0) {
 		(void)unlink(tmp_path);
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
 		return -EIO;
 	}
 	if (rename(tmp_path, path) != 0) {
 		int err = errno;
 		(void)unlink(tmp_path);
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
 		return -err;
 	}
+	(void)flock(lfd, LOCK_UN);
+	close(lfd);
 	return 0;
 }
 
@@ -1276,11 +1506,12 @@ static int tg_create_pool(tg_t *tg, const struct macnv_slab_pool_config *cfg,
 	return tg->slab_err != 0 ? tg->slab_err : -ENOMEM;
 }
 
-int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
-                                         const struct macnv_slab_pool_config *internal_cfg,
-                                         const struct macnv_slab_pool_config *client_cfg,
-                                         struct macnv_tinygpu_selected *selected_out,
-                                         tinynv_pci_t *pci_out)
+static int open_tinygpu_fd_with_slabs_and_server(int sock_fd, const char *device_spec,
+                                                 const struct macnv_slab_pool_config *internal_cfg,
+                                                 const struct macnv_slab_pool_config *client_cfg,
+                                                 struct tg_server *server,
+                                                 struct macnv_tinygpu_selected *selected_out,
+                                                 tinynv_pci_t *pci_out)
 {
 	struct macnv_device_selector sel;
 	struct macnv_tinygpu_selected local;
@@ -1308,10 +1539,14 @@ int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
 	}
 	tg->fd = sock_fd;
 	tg->dev_id = selected->dev_id;
+	if (server)
+		tg->server = *server;
 
 	if (internal_cfg) {
 		rc = tg_create_pool(tg, internal_cfg, &tg->internal_pool);
 		if (rc != 0) {
+			if (server)
+				*server = tg->server;
 			free(tg);
 			return rc;
 		}
@@ -1319,6 +1554,8 @@ int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
 	if (client_cfg) {
 		rc = tg_create_pool(tg, client_cfg, &tg->client_pool);
 		if (rc != 0) {
+			if (server)
+				*server = tg->server;
 			macnv_slab_pool_destroy(tg->internal_pool);
 			free(tg);
 			return rc;
@@ -1341,6 +1578,16 @@ int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
 		.close = tg_close,
 	};
 	return 0;
+}
+
+int macnv_pci_open_tinygpu_fd_with_slabs(int sock_fd, const char *device_spec,
+                                         const struct macnv_slab_pool_config *internal_cfg,
+                                         const struct macnv_slab_pool_config *client_cfg,
+                                         struct macnv_tinygpu_selected *selected_out,
+                                         tinynv_pci_t *pci_out)
+{
+	return open_tinygpu_fd_with_slabs_and_server(sock_fd, device_spec, internal_cfg, client_cfg,
+	                                             NULL, selected_out, pci_out);
 }
 
 int macnv_pci_open_tinygpu_fd(int sock_fd, const char *device_spec,
@@ -1395,12 +1642,11 @@ int macnv_pci_open_tinygpu_with_slabs(const char *sock_path, const char *device_
 	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
 
-	rc = macnv_pci_open_tinygpu_fd_with_slabs(fd, device_spec, internal_cfg, client_cfg,
-	                                          selected_out, pci_out);
+	rc = open_tinygpu_fd_with_slabs_and_server(fd, device_spec, internal_cfg, client_cfg,
+	                                           server.child_pid > 0 ? &server : NULL,
+	                                           selected_out, pci_out);
 	if (rc)
 		goto fail;
-	if (server.child_pid > 0)
-		((tg_t *)pci_out->ctx)->server = server;
 	return 0;
 
 fail:

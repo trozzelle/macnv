@@ -5,6 +5,10 @@
  * config reads, boots GSP-RM, reads live device properties + RUSD sensors, and
  * unloads GSP cleanly before exit.
  */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "macnv/wire.h"
 #include "macnv_firmware.h"
 #include "macnv_pci.h"
@@ -29,46 +33,134 @@ static void usage(FILE *out)
 	             "specifies a server to attach to.\n");
 }
 
-static int acquire_gpu_lock(int *fd_out)
-{
-	char path[PATH_MAX];
-	const char *env = getenv(MACNV_LOCK_PATH_ENV);
-	int n;
+#define DEFAULT_LOCK_SUFFIX "/.cache/macnv/macnvd.lock"
 
-	*fd_out = -1;
-	if (env && env[0]) {
-		n = snprintf(path, sizeof(path), "%s", env);
-	} else {
-		const char *home = getenv("HOME");
-		if (home && home[0]) {
-			char dir[PATH_MAX];
-			int dn = snprintf(dir, sizeof(dir), "%s/.cache", home);
-			if (dn > 0 && (size_t)dn < sizeof(dir))
-				(void)mkdir(dir, 0700);
-			dn = snprintf(dir, sizeof(dir), "%s/.cache/macnv", home);
-			if (dn > 0 && (size_t)dn < sizeof(dir))
-				(void)mkdir(dir, 0700);
-			n = snprintf(path, sizeof(path), "%s/.cache/macnv/macnvd.lock", home);
-		} else {
-			n = snprintf(path, sizeof(path), MACNV_LOCK_FALLBACK_FMT,
-			             (unsigned)geteuid());
+static int mkdir_p_parent(const char *path)
+{
+	char tmp[PATH_MAX];
+	size_t n = strlen(path);
+	if (n == 0 || n >= sizeof(tmp))
+		return -ENAMETOOLONG;
+	memcpy(tmp, path, n + 1u);
+	char *slash = strrchr(tmp, '/');
+	if (!slash || slash == tmp)
+		return 0;
+	*slash = '\0';
+
+	for (char *p = tmp + 1; *p; ++p) {
+		if (*p == '/') {
+			*p = '\0';
+			if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+				return -errno;
+			*p = '/';
 		}
 	}
-	if (n <= 0 || (size_t)n >= sizeof(path))
+	if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+		return -errno;
+	return 0;
+}
+
+static int ensure_cache_dir(const char *path)
+{
+	if (mkdir(path, 0700) && errno != EEXIST)
+		return -errno;
+	struct stat st;
+	if (lstat(path, &st))
+		return -errno;
+	if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		errno = EACCES;
+		return -EACCES;
+	}
+	return 0;
+}
+
+static int prepare_lock_dir(const char *path)
+{
+	const char *home = getenv("HOME");
+	size_t n = home ? strlen(home) : 0;
+	if (!n || strncmp(path, home, n) || strcmp(path + n, DEFAULT_LOCK_SUFFIX))
+		return mkdir_p_parent(path);
+
+	char dir[PATH_MAX];
+	if (strlen(path) >= sizeof(dir))
 		return -ENAMETOOLONG;
+	memcpy(dir, path, n);
+	memcpy(dir + n, "/.cache", sizeof("/.cache"));
+	int rc = ensure_cache_dir(dir);
+	if (rc != 0)
+		return rc;
+	memcpy(dir + n, "/.cache/macnv", sizeof("/.cache/macnv"));
+	return ensure_cache_dir(dir);
+}
+
+static int resolve_lock_path(char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return -EINVAL;
+	const char *env = getenv(MACNV_LOCK_PATH_ENV);
+	if (env && env[0]) {
+		int n = snprintf(out, out_sz, "%s", env);
+		return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
+	}
+	const char *home = getenv("HOME");
+	if (home && home[0]) {
+		int n = snprintf(out, out_sz, "%s" DEFAULT_LOCK_SUFFIX, home);
+		return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
+	}
+	int n = snprintf(out, out_sz, MACNV_LOCK_FALLBACK_FMT, (unsigned)geteuid());
+	return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
+}
+
+static int acquire_gpu_lock(const char *path, int *fd_out)
+{
+	if (!path || !path[0] || !fd_out)
+		return -EINVAL;
+	*fd_out = -1;
+
+	int rc = prepare_lock_dir(path);
+	if (rc != 0)
+		return rc;
+
 	int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0)
 		return -errno;
 	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
-	    st.st_uid != geteuid()) {
+	if (fstat(fd, &st) != 0) {
+		int err = errno;
+		close(fd);
+		return -err;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()) {
 		close(fd);
 		return -EPERM;
 	}
+	char pid[32] = {0};
 	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
 		int err = errno;
+		if (err == EWOULDBLOCK || err == EAGAIN) {
+			ssize_t size = pread(fd, pid, sizeof(pid) - 1, 0);
+			size_t digits = strspn(pid, "0123456789");
+			if (size > 1 && digits == (size_t)size - 1 && pid[digits] == '\n')
+				fprintf(stderr, "macnv-probe: GPU lock %s held by PID %.*s\n", path,
+				        (int)digits, pid);
+			close(fd);
+			return -EBUSY;
+		}
 		close(fd);
-		return (err == EWOULDBLOCK || err == EAGAIN) ? -EBUSY : -err;
+		return -err;
+	}
+	int len = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+	if (len <= 0 || (size_t)len >= sizeof(pid) || fchmod(fd, 0600) != 0 ||
+	    ftruncate(fd, 0) != 0) {
+		int err = errno ? errno : EIO;
+		close(fd);
+		return -err;
+	}
+	ssize_t written = write(fd, pid, (size_t)len);
+	if (written != len) {
+		int err = (written < 0 && errno) ? errno : EIO;
+		close(fd);
+		return -err;
 	}
 	*fd_out = fd;
 	return 0;
@@ -76,15 +168,35 @@ static int acquire_gpu_lock(int *fd_out)
 
 static void report_probe_failure(tinynv_pci_t *pci, const char *stage)
 {
+	char saved_err[512];
+	snprintf(saved_err, sizeof(saved_err), "%s", tinynv_last_error());
+
 	struct macnv_pci_transport_state ts;
 	if (macnv_pci_get_transport_state(pci, &ts)) {
 		if (ts.failed) {
 			fprintf(stderr, "macnv-probe: TinyGPU transport failed (%s)\n", ts.detail);
 		} else {
 			int ping_rc = macnv_pci_ping(pci);
-			fprintf(stderr, "macnv-probe: TinyGPU server ping after %s: %s\n", stage,
-			        ping_rc == 0 ? "OK (server alive; hardware/GSP failure)"
-			                     : "FAILED (transport dropped)");
+			struct macnv_pci_transport_state after;
+			bool have_after = macnv_pci_get_transport_state(pci, &after);
+			if ((have_after && after.failed) || ping_rc == -EIO) {
+				fprintf(stderr,
+				        "macnv-probe: TinyGPU server ping after %s: FAILED "
+				        "(transport dropped: %s)\n",
+				        stage,
+				        (have_after && after.detail[0]) ? after.detail
+				                                        : strerror(-ping_rc));
+			} else if (ping_rc == 0) {
+				fprintf(stderr,
+				        "macnv-probe: TinyGPU server ping after %s: OK "
+				        "(server alive; hardware/GSP failure: %s)\n",
+				        stage, saved_err);
+			} else {
+				fprintf(stderr,
+				        "macnv-probe: TinyGPU server ping after %s: server alive "
+				        "(replied with error status; failure: %s)\n",
+				        stage, saved_err);
+			}
 		}
 	}
 	(void)macnv_pci_fault_breaker_record(NULL, stage);
@@ -119,8 +231,14 @@ int main(int argc, char **argv)
 	if (!tg_sock || !tg_sock[0])
 		tg_sock = getenv("TINYNV_SOCKET");
 
+	char lock_path[PATH_MAX];
+	if (resolve_lock_path(lock_path, sizeof(lock_path)) != 0) {
+		fprintf(stderr, "macnv-probe: failed to resolve GPU lock path\n");
+		return 1;
+	}
+
 	int lock_fd = -1;
-	int lock_rc = acquire_gpu_lock(&lock_fd);
+	int lock_rc = acquire_gpu_lock(lock_path, &lock_fd);
 	if (lock_rc == -EBUSY) {
 		fprintf(stderr, "macnv-probe: GPU lock is held (macnvd is already running). "
 		                "Use macnv-stat / macnv doctor, or stop macnvd before running "
@@ -130,6 +248,19 @@ int main(int argc, char **argv)
 	if (lock_rc != 0) {
 		fprintf(stderr, "macnv-probe: cannot acquire GPU lock: %s\n", strerror(-lock_rc));
 		return 1;
+	}
+
+	if (!tg_sock || !tg_sock[0]) {
+		char record[PATH_MAX];
+		int n = snprintf(record, sizeof(record), "%s.tinygpu", lock_path);
+		if (n < 0 || (size_t)n >= sizeof(record) ||
+		    macnv_pci_set_server_record_path(record) != 0) {
+			fprintf(stderr,
+			        "macnv-probe: invalid private TinyGPU server record path\n");
+			close(lock_fd);
+			return 1;
+		}
+		macnv_pci_reap_stale_server(record);
 	}
 
 	if (!force && macnv_pci_fault_breaker_check(NULL, NULL) != 0) {

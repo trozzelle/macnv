@@ -99,7 +99,12 @@ struct macnv_pci_transport_state {
 
 bool macnv_pci_get_transport_state(const tinynv_pci_t *pci, struct macnv_pci_transport_state *out);
 
-/* Sends CMD_PING to verify the TinyGPU server is still responsive. Returns 0 or -EIO/-EINVAL. */
+/*
+ * Sends CMD_PROBE to verify the TinyGPU server is still responsive without
+ * clobbering tinynv_last_error(). Returns 0 on a zero-status reply, -EPROTO
+ * if the server replied cleanly with a non-zero status, -EIO if the transport
+ * has failed or dropped, or -EINVAL on an invalid backend.
+ */
 int macnv_pci_ping(tinynv_pci_t *pci);
 
 /*
