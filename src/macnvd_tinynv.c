@@ -79,6 +79,11 @@ static int host_errno_to_lx(int rc)
 		return -MACNV_LX_EPERM;
 	case EBUSY:
 		return -MACNV_LX_EBUSY;
+	case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+	case EWOULDBLOCK:
+#endif
+		return -MACNV_LX_EAGAIN;
 	case ENAMETOOLONG:
 		return -MACNV_LX_ENAMETOOLONG;
 	case ETIMEDOUT:
@@ -150,6 +155,12 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	ccfg.page_size = MACNV_SLAB_PAGE_SIZE;
 	ccfg.verbose = true;
 
+	rc = macnv_pci_fault_breaker_check(NULL, NULL);
+	if (rc != 0) {
+		fprintf(stderr, "[macnvd] %s\n", tinynv_last_error());
+		return host_errno_to_lx(rc);
+	}
+
 	rc = macnv_pci_open_tinygpu_with_slabs(sock_path, cfg ? cfg->device_spec : NULL, &icfg,
 	                                       &ccfg, &sel, &pci);
 	if (rc != 0) {
@@ -164,6 +175,7 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 	st = tinynv_init_with_pci(&pci);
 	if (st != TINYNV_OK) {
 		fprintf(stderr, "[macnvd] tinynv_init_with_pci failed: %s\n", tinynv_last_error());
+		(void)macnv_pci_fault_breaker_record(NULL, "macnvd-init");
 		g_tnv.client_pool = NULL;
 		if (pci.close)
 			pci.close(&pci);
@@ -195,7 +207,11 @@ static int tnv_init(void *ctx, const struct macnvd_cuda_config *cfg,
 		sigprocmask(SIG_SETMASK, &previous, NULL);
 	}
 	if (st != TINYNV_OK) {
+		struct macnv_pci_transport_state ts;
 		fprintf(stderr, "[macnvd] GPU bring-up failed: %s\n", tinynv_last_error());
+		if (macnv_pci_get_transport_state(&pci, &ts) && ts.failed)
+			fprintf(stderr, "[macnvd] TinyGPU transport failed (%s)\n", ts.detail);
+		(void)macnv_pci_fault_breaker_record(NULL, "macnvd-bringup");
 		tinynv_shutdown();
 		g_tnv.dev = NULL;
 		return status_to_lx(st);

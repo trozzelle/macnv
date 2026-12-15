@@ -33,7 +33,14 @@
 struct mock_tgpu {
 	int fd;
 	uint32_t map_calls;
-	bool fail_map; /* answer CMD_MAP_SYSMEM_FD with a failed reply */
+	uint32_t bar_map_calls[TINYNV_MAX_BARS];
+	uint32_t probe_calls;
+	uint32_t ping_calls;
+	bool fail_map;          /* answer CMD_MAP_SYSMEM_FD with a failed reply */
+	bool hw_ones_cfg;       /* return 0xffffffff with status=0 on offset 0x04 */
+	bool drop_on_cfg_04;    /* close socket on offset 0x04 to simulate server crash */
+	bool probe_fail;        /* reply status=1 on subsequent CMD_PROBE calls */
+	bool oversized_cfg_err; /* reply status=1 with oversized error length on offset 0x04 */
 	int open_fds[16];
 	size_t nopen_fds;
 };
@@ -120,16 +127,49 @@ static void *mock_tgpu_thread(void *arg)
 		memset(&rp, 0, sizeof(rp));
 		switch (rq.cmd) {
 		case CMD_PROBE:
+			m->probe_calls++;
+			if (m->probe_fail && m->probe_calls > 1u) {
+				const char *msg = "probe-denied";
+				rp.status = 1;
+				rp.resp0 = strlen(msg);
+				assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+				assert(xfer_all(m->fd, (void *)(uintptr_t)msg, strlen(msg), 1) ==
+				       0);
+				break;
+			}
 			rp.resp0 = 1;
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
 		case CMD_CFG_READ:
+			if (rq.arg0 == 0x04 && m->drop_on_cfg_04) {
+				close(m->fd);
+				return NULL;
+			}
+			if (rq.arg0 == 0x04 && m->oversized_cfg_err) {
+				rp.status = 1;
+				rp.resp0 = 8192u;
+				assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+				break;
+			}
 			if (rq.arg0 == 0x00)
 				rp.resp0 = 0x220410deu; /* NVIDIA RTX 3090 */
 			else if (rq.arg0 == 0x08)
 				rp.resp0 = 0x030000a1u; /* VGA display controller rev 0xa1 */
+			else if (rq.arg0 == 0x04 && m->hw_ones_cfg)
+				rp.resp0 = 0xffffffffu;
 			else
 				rp.resp0 = 0;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_MAP_BAR:
+			assert(rq.bar < TINYNV_MAX_BARS);
+			m->bar_map_calls[rq.bar]++;
+			rp.resp0 = 0x7000000000ull + (uint64_t)rq.bar * 0x10000000ull;
+			rp.resp1 = (rq.bar == 1u) ? (256ull << 20) : (16ull << 20);
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_PING:
+			m->ping_calls++;
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
 		case CMD_MAP_SYSMEM_FD: {
@@ -190,10 +230,16 @@ static int mock_server(const char *path)
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	assert(fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
 	assert(listen(fd, 1) == 0);
-	struct mock_tgpu mock = {.fd = accept(fd, NULL, NULL), .fail_map = !strcmp(mode, "fail")};
+	struct mock_tgpu mock = {
+		.fd = accept(fd, NULL, NULL),
+		.fail_map = !strcmp(mode, "fail"),
+		.drop_on_cfg_04 = !strcmp(mode, "drop-mid-session"),
+	};
 	assert(mock.fd >= 0);
 	close(fd);
 	mock_tgpu_thread(&mock);
+	if (!strcmp(mode, "drop-mid-session"))
+		_exit(42);
 	/* Disconnect alone must not leave a server running. */
 	for (;;)
 		pause();
@@ -415,6 +461,40 @@ static void test_private_server(const char *exe)
 	test_owner_death(record, sidecar, SIGKILL);
 	test_owner_death(record, sidecar, SIGQUIT);
 #endif
+	/* Mid-session server crash captures server_exited, exit status, and cleans sidecar. */
+	{
+		assert(setenv("MOCK_TGPU_MODE", "drop-mid-session", 1) == 0);
+		tinynv_pci_t crash_pci = {0};
+		assert(macnv_pci_open_tinygpu_with_slabs(NULL, "auto", NULL, NULL, NULL,
+		                                         &crash_pci) == 0);
+		FILE *fp = fopen(record, "r");
+		int pid = 0;
+		char path[128] = {0};
+		assert(fp && fscanf(fp, "%d %127s", &pid, path) == 2 && pid > 0);
+		fclose(fp);
+		assert(unlink(record) == 0);
+
+		assert(crash_pci.cfg_read(&crash_pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		memset(&ts, 0, sizeof(ts));
+		for (int i = 0; i < 100; ++i) {
+			assert(macnv_pci_get_transport_state(&crash_pci, &ts));
+			if (ts.server_exited)
+				break;
+			usleep(5000);
+		}
+		assert(ts.failed);
+		assert(ts.cmd == CMD_CFG_READ);
+		assert(ts.server_exited);
+		assert(WIFEXITED(ts.server_exit_status) &&
+		       WEXITSTATUS(ts.server_exit_status) == 42);
+		assert(strstr(ts.detail, "server exited 42") != NULL);
+		assert(macnv_pci_ping(&crash_pci) == -EIO);
+		assert(access(sidecar, F_OK) == -1 && errno == ENOENT);
+		crash_pci.close(&crash_pci);
+		assert(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+	}
+
 	test_unrelated_pid(tmp, sidecar);
 	test_unsafe_record(tmp, record, sidecar);
 	assert(macnv_pci_set_server_record_path(NULL) == 0);
@@ -567,6 +647,430 @@ static void test_tinynv_host_dma_and_power_validation(void)
 	tinynv_shutdown();
 }
 
+struct accept_mock_ctx {
+	int listen_fd;
+	struct mock_tgpu srv;
+};
+
+static void *accept_mock_thread(void *arg)
+{
+	struct accept_mock_ctx *ctx = (struct accept_mock_ctx *)arg;
+	ctx->srv.fd = accept(ctx->listen_fd, NULL, NULL);
+	assert(ctx->srv.fd >= 0);
+	close(ctx->listen_fd);
+	ctx->listen_fd = -1;
+	return mock_tgpu_thread(&ctx->srv);
+}
+
+static void assert_bar_memoization_on_pci(tinynv_pci_t *pci)
+{
+	for (int i = 0; i < 6; ++i) {
+		uint64_t base = 0, size = 0;
+		assert(pci->bar_info(pci, 0, &base, &size) == 0);
+		assert(base == 0x7000000000ull && size == (16ull << 20));
+		assert(pci->bar_info(pci, 1, &base, &size) == 0);
+		assert(base == 0x7010000000ull && size == (256ull << 20));
+
+		tinynv_mmio_t m0, m1;
+		assert(pci->bar_map(pci, 0, 0, 0, &m0) == 0);
+		assert(m0.size == (16ull << 20));
+		assert(pci->bar_map(pci, 1, 0, 0, &m1) == 0);
+		assert(m1.size == (256ull << 20));
+		pci->bar_unmap(pci, &m0);
+		pci->bar_unmap(pci, &m1);
+	}
+}
+
+static void test_pci_bar_map_memoization(void)
+{
+	/* macnv_pci.c backend */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		struct macnv_tinygpu_selected sel;
+		tinynv_pci_t pci;
+		memset(&sel, 0, sizeof(sel));
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", &sel, &pci) == 0);
+		assert_bar_memoization_on_pci(&pci);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+		assert(srv.bar_map_calls[0] == 1u);
+		assert(srv.bar_map_calls[1] == 1u);
+	}
+
+	/* src/tinynv/pci_tinygpu.c backend */
+	{
+		char dir[] = "/tmp/macnv-tinynv-bar-XXXXXX";
+		assert(mkdtemp(dir) != NULL);
+		char sock_path[PATH_MAX];
+		snprintf(sock_path, sizeof(sock_path), "%s/s", dir);
+
+		struct sockaddr_un addr = {.sun_family = AF_UNIX};
+		assert(strlen(sock_path) < sizeof(addr.sun_path));
+		strcpy(addr.sun_path, sock_path);
+		int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+		assert(listen(lfd, 1) == 0);
+
+		struct accept_mock_ctx ctx;
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.listen_fd = lfd;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, accept_mock_thread, &ctx) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(tinynv_pci_open_tinygpu(sock_path, &pci) == 0);
+		assert_bar_memoization_on_pci(&pci);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+		assert(ctx.srv.bar_map_calls[0] == 1u);
+		assert(ctx.srv.bar_map_calls[1] == 1u);
+		assert(unlink(sock_path) == 0);
+		assert(rmdir(dir) == 0);
+	}
+}
+
+static void test_pci_transport_state_and_ping(void)
+{
+	/* Case 1: live server returning hardware 0xffffffff on CFG_READ keeps transport healthy,
+	 * ping uses CMD_PROBE (not CMD_PING), and preserves tinynv_last_error(). */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.hw_ones_cfg = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.cfg_read(&pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(!ts.failed);
+
+		assert(pci.bar_info(&pci, 99, NULL, NULL) == -1);
+		assert(strstr(tinynv_last_error(), "out of range") != NULL);
+		assert(macnv_pci_ping(&pci) == 0);
+		assert(strstr(tinynv_last_error(), "out of range") != NULL);
+
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+		assert(srv.probe_calls == 2u);
+		assert(srv.ping_calls == 0u);
+	}
+
+	/* Case 2: well-formed non-zero CMD_PROBE reply returns -EPROTO without marking transport failed. */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.probe_fail = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.bar_info(&pci, 99, NULL, NULL) == -1);
+		assert(macnv_pci_ping(&pci) == -EPROTO);
+		assert(strstr(tinynv_last_error(), "out of range") != NULL);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(!ts.failed);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+		assert(srv.probe_calls == 2u);
+	}
+
+	/* Case 3: peer closing socket marks transport failed and fails ping with -EIO without touching socket. */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.drop_on_cfg_04 = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.cfg_read(&pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(ts.failed);
+		assert(ts.cmd == CMD_CFG_READ);
+		assert(macnv_pci_ping(&pci) == -EIO);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+	}
+
+	/* Case 4: oversized error payload marks transport failed with EPROTO. */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.oversized_cfg_err = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.cfg_read(&pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(ts.failed);
+		assert(ts.cmd == CMD_CFG_READ);
+		assert(ts.err_no == EPROTO);
+		assert(strstr(ts.detail, "oversized-error") != NULL);
+		assert(macnv_pci_ping(&pci) == -EIO);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+	}
+}
+
+struct fb_thread_arg {
+	const char *path;
+};
+
+static void *fb_record_worker(void *arg)
+{
+	const struct fb_thread_arg *a = (const struct fb_thread_arg *)arg;
+	for (int i = 0; i < 5; ++i)
+		assert(macnv_pci_fault_breaker_record(a->path, "concurrent-fault") == 0);
+	return NULL;
+}
+
+static void test_pci_fault_breaker(void)
+{
+	char dir[] = "/tmp/macnv-fb-XXXXXX";
+	assert(mkdtemp(dir) != NULL);
+	char state_path[PATH_MAX];
+	char lock_path[PATH_MAX];
+	snprintf(state_path, sizeof(state_path), "%s/faults.state", dir);
+	snprintf(lock_path, sizeof(lock_path), "%s.lock", state_path);
+
+	unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+	uint32_t cnt = 99;
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 0u);
+
+	assert(macnv_pci_fault_breaker_record(state_path, "first-fault") == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 1u);
+
+	assert(macnv_pci_fault_breaker_record(state_path, "bad\x1b[31m\nreason\t2") == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EAGAIN);
+	assert(cnt == 2u);
+	assert(strchr(tinynv_last_error(), '\x1b') == NULL);
+	assert(strchr(tinynv_last_error(), '\t') == NULL);
+	assert(strchr(tinynv_last_error(), '\n') == NULL);
+
+	/* Extract current boot id from the state file to test tamper / parser edge cases. */
+	char boot_id[64] = {0};
+	{
+		FILE *rfp = fopen(state_path, "r");
+		assert(rfp != NULL);
+		assert(fscanf(rfp, "boot=%63s", boot_id) == 1);
+		assert(fclose(rfp) == 0);
+	}
+
+	/* Tampered / non-printable reason on read is sanitized before formatting into tinynv_fail. */
+	{
+		FILE *wfp = fopen(state_path, "w");
+		assert(wfp != NULL);
+		fprintf(wfp, "boot=%s count=2 reason=evil\x1b[31m\x07tag\n", boot_id);
+		assert(fclose(wfp) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EAGAIN);
+		assert(strchr(tinynv_last_error(), '\x1b') == NULL);
+		assert(strchr(tinynv_last_error(), '\x07') == NULL);
+	}
+
+	/* Corrupt / trailing-garbage / overflow count fails closed even with ignore flag set. */
+	assert(setenv("MACNV_IGNORE_FAULT_BREAKER", "1", 1) == 0);
+	{
+		FILE *wfp = fopen(state_path, "w");
+		assert(wfp != NULL);
+		fprintf(wfp, "boot=%s count=0xyz reason=bad\n", boot_id);
+		assert(fclose(wfp) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EINVAL);
+
+		wfp = fopen(state_path, "w");
+		assert(wfp != NULL);
+		fprintf(wfp, "boot=%s count=999999999999999999999999 reason=overflow\n", boot_id);
+		assert(fclose(wfp) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EINVAL);
+	}
+	unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+
+	/* Group-writable and hard-linked files fail closed (even with MACNV_IGNORE_FAULT_BREAKER=1). */
+	{
+		FILE *wfp = fopen(state_path, "w");
+		assert(wfp != NULL);
+		fprintf(wfp, "boot=%s count=2 reason=perm-check\n", boot_id);
+		assert(fclose(wfp) == 0);
+		assert(chmod(state_path, 0620) == 0);
+		assert(setenv("MACNV_IGNORE_FAULT_BREAKER", "1", 1) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EPERM);
+		assert(chmod(state_path, 0600) == 0);
+
+		char hardlink_path[PATH_MAX];
+		snprintf(hardlink_path, sizeof(hardlink_path), "%s/hardlink.state", dir);
+		assert(link(state_path, hardlink_path) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EPERM);
+		assert(unlink(hardlink_path) == 0);
+		unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+	}
+
+	/* Explicit override bypasses a valid trip while still reporting the count. */
+	assert(setenv("MACNV_IGNORE_FAULT_BREAKER", "1", 1) == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 2u);
+	unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+
+	/* Symlink state file and symlink parent directory both fail closed with -ELOOP. */
+	{
+		char sym_state[PATH_MAX];
+		snprintf(sym_state, sizeof(sym_state), "%s/sym.state", dir);
+		assert(symlink(state_path, sym_state) == 0);
+		assert(macnv_pci_fault_breaker_check(sym_state, &cnt) == -ELOOP);
+		assert(macnv_pci_fault_breaker_record(sym_state, "sym-rec") == -ELOOP);
+		assert(unlink(sym_state) == 0);
+
+		char sym_dir[PATH_MAX];
+		char sym_child[PATH_MAX];
+		snprintf(sym_dir, sizeof(sym_dir), "%s/symdir", dir);
+		snprintf(sym_child, sizeof(sym_child), "%s/faults.state", sym_dir);
+		assert(symlink(dir, sym_dir) == 0);
+		assert(macnv_pci_fault_breaker_check(sym_child, &cnt) == -ELOOP);
+		assert(macnv_pci_fault_breaker_record(sym_child, "sym-dir-rec") == -ELOOP);
+		assert(unlink(sym_dir) == 0);
+	}
+
+	/* A stale boot id (after reboot) resets count to 0. */
+	{
+		FILE *fp = fopen(state_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "boot=1.1 count=99 reason=old-boot\n");
+		assert(fclose(fp) == 0);
+		assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+		assert(cnt == 0u);
+	}
+
+	/* Nested directory creation, MACNV_FAULT_BREAKER_PATH, and overlong path fail-closed. */
+	{
+		char nested[PATH_MAX];
+		snprintf(nested, sizeof(nested), "%s/a/b/c/faults.state", dir);
+		assert(setenv("MACNV_FAULT_BREAKER_PATH", nested, 1) == 0);
+		char resolved[PATH_MAX];
+		assert(macnv_pci_fault_breaker_default_path(resolved, sizeof(resolved)) == 0);
+		assert(strcmp(resolved, nested) == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == 0);
+		assert(cnt == 0u);
+		assert(macnv_pci_fault_breaker_record(NULL, "nested-fault") == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == 0);
+		assert(cnt == 1u);
+
+		/* Concurrent writers must serialize without losing increments. */
+		pthread_t workers[4];
+		struct fb_thread_arg arg = {.path = NULL};
+		for (int i = 0; i < 4; ++i)
+			assert(pthread_create(&workers[i], NULL, fb_record_worker, &arg) == 0);
+		for (int i = 0; i < 4; ++i)
+			assert(pthread_join(workers[i], NULL) == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == -EAGAIN);
+		assert(cnt == 21u);
+
+		char nested_lock[PATH_MAX];
+		snprintf(nested_lock, sizeof(nested_lock), "%s.lock", nested);
+		assert(unlink(nested) == 0);
+		assert(unlink(nested_lock) == 0);
+		char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
+		snprintf(p1, sizeof(p1), "%s/a/b/c", dir);
+		snprintf(p2, sizeof(p2), "%s/a/b", dir);
+		snprintf(p3, sizeof(p3), "%s/a", dir);
+		assert(rmdir(p1) == 0 && rmdir(p2) == 0 && rmdir(p3) == 0);
+
+		char overlong[PATH_MAX + 32];
+		memset(overlong, 'x', sizeof(overlong) - 1u);
+		overlong[0] = '/';
+		overlong[sizeof(overlong) - 1u] = '\0';
+		assert(setenv("MACNV_FAULT_BREAKER_PATH", overlong, 1) == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == -ENAMETOOLONG);
+		unsetenv("MACNV_FAULT_BREAKER_PATH");
+	}
+
+	/* Default ~/.cache/macnv directory validation (symlink and group-writable rejection). */
+	{
+		const char *orig_home = getenv("HOME");
+		char saved_home[PATH_MAX];
+		if (orig_home)
+			snprintf(saved_home, sizeof(saved_home), "%s", orig_home);
+
+		char fake_home[PATH_MAX];
+		snprintf(fake_home, sizeof(fake_home), "%s/home", dir);
+		assert(mkdir(fake_home, 0700) == 0);
+		assert(setenv("HOME", fake_home, 1) == 0);
+
+		char cache_dir[PATH_MAX], macnv_dir[PATH_MAX], def_file[PATH_MAX],
+			def_lock[PATH_MAX];
+		snprintf(cache_dir, sizeof(cache_dir), "%s/.cache", fake_home);
+		snprintf(macnv_dir, sizeof(macnv_dir), "%s/.cache/macnv", fake_home);
+		snprintf(def_file, sizeof(def_file), "%s/tinygpu_faults.state", macnv_dir);
+		snprintf(def_lock, sizeof(def_lock), "%s.lock", def_file);
+
+		assert(symlink(dir, cache_dir) == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == -ELOOP);
+		assert(macnv_pci_fault_breaker_record(NULL, "bad-cache") == -ELOOP);
+		assert(unlink(cache_dir) == 0);
+
+		assert(mkdir(cache_dir, 0700) == 0);
+		assert(chmod(cache_dir, 0775) == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == -EACCES);
+		assert(macnv_pci_fault_breaker_record(NULL, "writable-cache") == -EACCES);
+		assert(chmod(cache_dir, 0700) == 0);
+
+		assert(macnv_pci_fault_breaker_record(NULL, "home-cache-ok") == 0);
+		assert(macnv_pci_fault_breaker_check(NULL, &cnt) == 0);
+		assert(cnt == 1u);
+
+		assert(unlink(def_file) == 0);
+		assert(unlink(def_lock) == 0);
+		assert(rmdir(macnv_dir) == 0);
+		assert(rmdir(cache_dir) == 0);
+		assert(rmdir(fake_home) == 0);
+
+		if (orig_home)
+			assert(setenv("HOME", saved_home, 1) == 0);
+		else
+			unsetenv("HOME");
+	}
+
+	assert(unlink(state_path) == 0);
+	assert(unlink(lock_path) == 0);
+	assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "server"))
@@ -575,6 +1079,9 @@ int main(int argc, char **argv)
 	unsetenv("TINYNV_PCI");
 	test_pci_slab_pooling();
 	test_pci_slab_pool_error();
+	test_pci_bar_map_memoization();
+	test_pci_transport_state_and_ping();
+	test_pci_fault_breaker();
 	test_tinynv_host_dma_and_power_validation();
 	test_private_server(argv[0]);
 	printf("test_macnv_pci_slab: PASS\n");

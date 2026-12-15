@@ -83,6 +83,48 @@ void macnv_pci_crash_cleanup_async_safe(void);
 struct macnv_slab_pool *macnv_pci_get_internal_slab_pool(const tinynv_pci_t *pci);
 struct macnv_slab_pool *macnv_pci_get_client_slab_pool(const tinynv_pci_t *pci);
 
+/*
+ * First transport-level error observed on an open TinyGPU socket. Distinguishes
+ * a dropped/crashed TinyGPU server (which synthesizes 0xffffffff/0xff reads)
+ * from a live server returning hardware all-ones on a link drop.
+ */
+struct macnv_pci_transport_state {
+	bool failed;
+	int err_no;             /* errno on send/recv failure, or 0 on clean EOF */
+	uint8_t cmd;            /* TinyGPU CMD_* being processed when transport failed */
+	bool server_exited;     /* private TinyGPU child observed exited via waitpid */
+	int server_exit_status; /* raw waitpid() status when server_exited is true */
+	char detail[256];
+};
+
+bool macnv_pci_get_transport_state(const tinynv_pci_t *pci, struct macnv_pci_transport_state *out);
+
+/*
+ * Sends CMD_PROBE to verify the TinyGPU server is still responsive without
+ * clobbering tinynv_last_error(). Returns 0 on a zero-status reply, -EPROTO
+ * if the server replied cleanly with a non-zero status, -EIO if the transport
+ * has failed or dropped, or -EINVAL on an invalid backend.
+ */
+int macnv_pci_ping(tinynv_pci_t *pci);
+
+/*
+ * Boot-scoped abnormal-exit circuit breaker for raw TinyGPU opens.
+ * Repeated mid-boot failures or link drops within one OS boot can exhaust
+ * IOPCIFamily 256 MiB BAR1 kernel virtual space. Counting failures per
+ * kern.boottime prevents crash loops from triggering a kernel panic.
+ */
+#define MACNV_FAULT_BREAKER_THRESHOLD 2u
+
+/* Returns 0 if opening raw TinyGPU is allowed, or -EAGAIN if tripped for this boot
+ * (unless MACNV_IGNORE_FAULT_BREAKER=1). path=NULL uses ~/.cache/macnv/tinygpu_faults.state. */
+int macnv_pci_fault_breaker_check(const char *path, uint32_t *count_out);
+
+/* Increments the current boot's abnormal-exit counter. */
+int macnv_pci_fault_breaker_record(const char *path, const char *reason);
+
+/* Resolves the default fault-breaker state path (or MACNV_FAULT_BREAKER_PATH override). */
+int macnv_pci_fault_breaker_default_path(char *out, size_t out_sz);
+
 #ifdef __cplusplus
 }
 #endif
