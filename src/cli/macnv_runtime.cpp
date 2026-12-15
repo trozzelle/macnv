@@ -648,6 +648,13 @@ int build_nvk(const InstallPaths &paths, const std::vector<std::string> &options
 			if (rc != 0)
 				return rc;
 		}
+		for (const char *file : {kVulkanDrircMesa, kVulkanDrircNvk}) {
+			if (!is_regular_file(src + file))
+				continue;
+			const int rc = stage_nvk_file(src + file, paths.root + "/" + file, err);
+			if (rc != 0)
+				return rc;
+		}
 	}
 	return 0;
 }
@@ -673,9 +680,15 @@ int update_nvk(const InstallPaths &paths, bool install, const std::vector<std::s
 			return rc;
 		const std::string rel =
 			paths.mode == LayoutMode::Installed ? "" : "build/nvk/install/";
-		records.push_back({"nvk", kNvkVersion, {rel + kVulkanLibrary, rel + kVulkanIcd}});
+		std::vector<std::string> files = {rel + kVulkanLibrary, rel + kVulkanIcd};
+		for (const char *file : {kVulkanDrircMesa, kVulkanDrircNvk}) {
+			if (is_regular_file(vulkan_root(paths) + "/" + file))
+				files.push_back(rel + file);
+		}
+		records.push_back({"nvk", kNvkVersion, std::move(files)});
 	} else {
-		for (const char *file : {kVulkanIcd, kVulkanLibrary}) {
+		for (const char *file :
+		     {kVulkanIcd, kVulkanLibrary, kVulkanDrircNvk, kVulkanDrircMesa}) {
 			const auto path = vulkan_root(paths) + "/" + file;
 			if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
 				const int e = errno;

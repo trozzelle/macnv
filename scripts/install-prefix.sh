@@ -246,6 +246,12 @@ if ((STAGE_NVK)); then
   mkdir -p "$PREFIX/share/vulkan/icd.d"
   stage_exec "$NVK_DIR/$NVK_LIB" "$NVK_LIB"
   stage_file "$NVK_DIR/$NVK_ICD" "$NVK_ICD"
+  if [[ -d "$NVK_DIR/share/drirc.d" ]]; then
+    mkdir -p "$PREFIX/share/drirc.d"
+    for conf in "$NVK_DIR"/share/drirc.d/*.conf; do
+      [[ -f "$conf" ]] && stage_file "$conf" "share/drirc.d/$(basename "$conf")"
+    done
+  fi
 fi
 
 # Opt-in app recipes (never built by the core; replaced wholesale to drop stale files)

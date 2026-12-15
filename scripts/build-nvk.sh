@@ -205,6 +205,9 @@ XEOF
     rm -rf "$prefix"
     mkdir -p "$prefix/lib" "$prefix/share"
     cp -R "$arm_prefix/share/vulkan" "$prefix/share/"
+    if [[ -d "$arm_prefix/share/drirc.d" ]]; then
+        cp -R "$arm_prefix/share/drirc.d" "$prefix/share/"
+    fi
     lipo -create "$arm_prefix/lib/libvulkan_nouveau.dylib" "$x86_prefix/lib/libvulkan_nouveau.dylib" \
         -output "$prefix/lib/libvulkan_nouveau.dylib"
     for name in "${clients[@]}"; do
