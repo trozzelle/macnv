@@ -1966,8 +1966,10 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		struct macnv_vk_push *hw_buf = stack_hw;
 		if (nhw > 128u) {
 			hw_alloc = malloc((size_t)nhw * sizeof(*hw_alloc));
-			if (!hw_alloc)
+			if (!hw_alloc) {
+				chan_clear_mb(ch);
 				return -MACNV_LX_ENOMEM;
+			}
 			hw_buf = hw_alloc;
 		}
 		uint32_t hi = 0;
@@ -2122,10 +2124,12 @@ static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch, uint6
 		if (rc == -MACNV_LX_EAGAIN)
 			return;
 		j = xjob_pop(c, ch);
-		if (rc != 0)
+		if (rc != 0) {
+			chan_clear_mb(ch);
 			xjob_fail(c, j, rc);
-		else if (j->reply)
+		} else if (j->reply) {
 			deferred_reply(c, MACNV_OP_VK_EXEC, j->req_id, 0);
+		}
 		free(j);
 	}
 }

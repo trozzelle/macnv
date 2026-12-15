@@ -2027,6 +2027,97 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	}
 	puts("[PASS] mirror Gate 7: secondary CB reuse & 16 MiB mirrored chunk teardown/reuse");
 
+	/* --- Gate 8: Freeing an unrelated > 16 MiB mirrored buffer before CB submit (pinning) --- */
+	struct buffer tmp_big =
+		make_typed_buffer(dev, &t->memory, 20ull << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	                          upload_want, upload_forbid, false);
+	memset(out_map, 0, 16);
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdFillBuffer(cbs[0], vram_src.handle, 0, 16, 0x1234abcdu);
+	barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	vkCmdCopyBuffer(cbs[0], vram_src.handle, ubo_buf.handle, 1, &cp_ubo);
+	barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	/* Destroy unrelated 20 MiB mirrored buffer BEFORE submitting cbs[0]. */
+	destroy_typed_buffer(dev, tmp_big);
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (out_map[0] != 0x1234abcdu || ubo_map[0] != 0x1234abcdu)
+		FAIL("Gate 8 pinned chunk submit mismatch: out=%#x ubo=%#x", out_map[0],
+		     ubo_map[0]);
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	puts("[PASS] mirror Gate 8: CB mirror chunk pinning across pre-submit free");
+
+	/* --- Gate 9: Primary-to-secondary & secondary-to-secondary vkCmdExecuteCommands sync --- */
+	VkCommandBuffer sec_wr = VK_NULL_HANDLE;
+	CHECK(vkAllocateCommandBuffers(dev, &scbai, &sec_wr));
+	CHECK(vkResetCommandBuffer(sec_cb, 0));
+	CHECK(vkBeginCommandBuffer(sec_cb, &sbi));
+	barrier(sec_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(sec_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(sec_cb, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(sec_cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(sec_cb, 1, 1, 1);
+	CHECK(vkEndCommandBuffer(sec_cb));
+
+	/* 9a: Primary writes mirrored UBO -> vkCmdExecuteCommands(sec_cb with global barrier) */
+	memset(out_map, 0, 16);
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdFillBuffer(cbs[0], vram_src.handle, 0, 16, 0x51525354u);
+	barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	vkCmdCopyBuffer(cbs[0], vram_src.handle, ubo_buf.handle, 1, &cp_ubo);
+	vkCmdExecuteCommands(cbs[0], 1, &sec_cb);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (out_map[0] != 0x51525354u || ubo_map[0] != 0x51525354u)
+		FAIL("Gate 9a primary->secondary mirror sync mismatch: out=%#x ubo=%#x", out_map[0],
+		     ubo_map[0]);
+
+	/* 9b: Secondary writes mirrored UBO -> secondary reads after global barrier */
+	CHECK(vkBeginCommandBuffer(sec_wr, &sbi));
+	vkCmdFillBuffer(sec_wr, vram_src.handle, 0, 16, 0x61626364u);
+	barrier(sec_wr, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	vkCmdCopyBuffer(sec_wr, vram_src.handle, ubo_buf.handle, 1, &cp_ubo);
+	CHECK(vkEndCommandBuffer(sec_wr));
+
+	memset(out_map, 0, 16);
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	VkCommandBuffer sec_pair[2] = {sec_wr, sec_cb};
+	vkCmdExecuteCommands(cbs[0], 2, sec_pair);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (out_map[0] != 0x61626364u || ubo_map[0] != 0x61626364u)
+		FAIL("Gate 9b secondary->secondary mirror sync mismatch: out=%#x ubo=%#x",
+		     out_map[0], ubo_map[0]);
+	vkFreeCommandBuffers(dev, cpool, 1, &sec_wr);
+	puts("[PASS] mirror Gate 9: primary->secondary & secondary->secondary vkCmdExecuteCommands "
+	     "sync");
+
 	vkDestroyEvent(dev, ev_go, NULL);
 	vkDestroyEvent(dev, ev_pre, NULL);
 	vkDestroyFence(dev, fence, NULL);

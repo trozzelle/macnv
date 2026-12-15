@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#define MVK_SLAB_BYTES (64u << 20)
+#define MVK_SLAB_BYTES (128u << 20)
 #include "macnv/wire.h"
 #include "macnvd_server.h"
 #include "macnvd_vk_mock.h"
@@ -3131,6 +3131,168 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		        "Expected sibling primary CB[0]->CB[1] inline mirror sync push (%u <= "
 		        "%u)\n",
 		        sib_dirty_pushes, sib_clean_pushes);
+		failed = 1;
+	}
+
+	/* 7. Mirrored chunk pinning: an unrelated > 16 MiB mirrored chunk collected by
+	 * nvk_cmd_invalidate_deps must remain mapped while the CB is live (even after
+	 * vkDestroyBuffer + vkFreeMemory before submit) and be reclaimed on CB reset.
+	 * Likewise, queue push-stream mirror sync pins must be reclaimed once retired. */
+	PFN_vkResetCommandBuffer reset_cb =
+		(PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
+	PFN_vkQueueWaitIdle queue_wait_idle = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
+	PFN_vkCmdExecuteCommands cmd_exec_cmds =
+		(PFN_vkCmdExecuteCommands)gdpa(dev, "vkCmdExecuteCommands");
+	assert(reset_cb && queue_wait_idle && cmd_exec_cmds);
+
+	/* Reclaim any previous queue mirror pins before taking baseline counts. */
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+	const int vram_before_pin = g_mvk.live_vram;
+	const int gart_before_pin = g_mvk.live_gart;
+
+	const VkBufferCreateInfo pin_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 20ull << 20,
+		.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	};
+	const VkMemoryAllocateInfo pin_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 20ull << 20,
+		.memoryTypeIndex = 1,
+	};
+	VkDeviceMemory pin_mem = VK_NULL_HANDLE;
+	VkBuffer pin_buf = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &pin_ai, NULL, &pin_mem) == VK_SUCCESS);
+	assert(create_buf(dev, &pin_bci, NULL, &pin_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, pin_buf, pin_mem, 0) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_pin + 1 || g_mvk.live_gart != gart_before_pin + 1) {
+		fprintf(stderr,
+		        "Expected 20 MiB mirrored chunk (+1 vram/gart), got %d->%d / %d->%d\n",
+		        vram_before_pin, g_mvk.live_vram, gart_before_pin, g_mvk.live_gart);
+		failed = 1;
+	}
+
+	VkCommandBuffer pin_cb = VK_NULL_HANDLE;
+	assert(alloc_cb(dev, &desc_cbai, &pin_cb) == VK_SUCCESS);
+	assert(begin_cb(pin_cb, &cbbi) == VK_SUCCESS);
+	cmd_update_buf(pin_cb, t1_buf, 0, sizeof(sib_val), &sib_val);
+	cmd_barrier(pin_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+	            1, &gbar, 0, NULL, 0, NULL);
+	assert(end_cb(pin_cb) == VK_SUCCESS);
+
+	/* Free unrelated 20 MiB buffer BEFORE submitting pin_cb: chunk must stay pinned! */
+	destroy_buf(dev, pin_buf, NULL);
+	free_mem(dev, pin_mem, NULL);
+	if (g_mvk.live_vram != vram_before_pin + 1 || g_mvk.live_gart != gart_before_pin + 1) {
+		fprintf(stderr, "Unrelated mirrored chunk unmapped while pinned by CB (%d/%d)\n",
+		        g_mvk.live_vram - vram_before_pin, g_mvk.live_gart - gart_before_pin);
+		failed = 1;
+	}
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	const VkSubmitInfo si_pin = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                             .commandBufferCount = 1,
+	                             .pCommandBuffers = &pin_cb};
+	assert(queue_submit(q, 1, &si_pin, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_pin + 1 || g_mvk.live_gart != gart_before_pin + 1) {
+		fprintf(stderr, "Pinned mirrored chunk released before CB reset (%d/%d)\n",
+		        g_mvk.live_vram - vram_before_pin, g_mvk.live_gart - gart_before_pin);
+		failed = 1;
+	}
+
+	/* Resetting pin_cb must drop the pin and immediately reclaim the 20 MiB chunk. */
+	assert(reset_cb(pin_cb, 0) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_pin || g_mvk.live_gart != gart_before_pin) {
+		fprintf(stderr, "Pinned mirrored chunk leaked after CB reset (%d/%d)\n",
+		        g_mvk.live_vram - vram_before_pin, g_mvk.live_gart - gart_before_pin);
+		failed = 1;
+	}
+
+	/* Queue push-stream mirror sync pin reclamation on retire + vkQueueWaitIdle. */
+	assert(alloc_mem(dev, &pin_ai, NULL, &pin_mem) == VK_SUCCESS);
+	assert(create_buf(dev, &pin_bci, NULL, &pin_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, pin_buf, pin_mem, 0) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si_sib_dirty, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	destroy_buf(dev, pin_buf, NULL);
+	free_mem(dev, pin_mem, NULL);
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_pin || g_mvk.live_gart != gart_before_pin) {
+		fprintf(stderr, "Queue mirror sync pin leaked after queue idle (%d/%d)\n",
+		        g_mvk.live_vram - vram_before_pin, g_mvk.live_gart - gart_before_pin);
+		failed = 1;
+	}
+
+	/* 8. Primary-to-secondary and secondary-to-secondary mirror sync in vkCmdExecuteCommands. */
+	VkCommandBuffer sec_cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	const VkCommandBufferAllocateInfo sec_cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+		.commandBufferCount = 2,
+	};
+	assert(alloc_cb(dev, &sec_cbai, sec_cbs) == VK_SUCCESS);
+	const VkCommandBufferInheritanceInfo sec_inh = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+	};
+	const VkCommandBufferBeginInfo sec_bi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+		.pInheritanceInfo = &sec_inh,
+	};
+	assert(begin_cb(sec_cbs[0], &sec_bi) == VK_SUCCESS);
+	cmd_update_buf(sec_cbs[0], t1_buf, 0, sizeof(sib_val), &sib_val);
+	assert(end_cb(sec_cbs[0]) == VK_SUCCESS);
+	assert(begin_cb(sec_cbs[1], &sec_bi) == VK_SUCCESS);
+	cmd_barrier(sec_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &gbar, 0, NULL, 0, NULL);
+	cmd_bind_pipe(sec_cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_dispatch(sec_cbs[1], 1, 1, 1);
+	assert(end_cb(sec_cbs[1]) == VK_SUCCESS);
+
+	VkCommandBuffer exec_cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	assert(alloc_cb(dev, &cbai, exec_cbs) == VK_SUCCESS);
+	/* Control: primary writes unmirrored t2_buf -> vkCmdExecuteCommands(sec_cbs[1]) */
+	assert(begin_cb(exec_cbs[0], &cbbi) == VK_SUCCESS);
+	cmd_update_buf(exec_cbs[0], t2_buf, 0, sizeof(sib_val), &sib_val);
+	cmd_exec_cmds(exec_cbs[0], 1, &sec_cbs[1]);
+	assert(end_cb(exec_cbs[0]) == VK_SUCCESS);
+	/* Primary-to-secondary: primary writes mirrored t1_buf -> vkCmdExecuteCommands(sec_cbs[1]) */
+	assert(begin_cb(exec_cbs[1], &cbbi) == VK_SUCCESS);
+	cmd_update_buf(exec_cbs[1], t1_buf, 0, sizeof(sib_val), &sib_val);
+	cmd_exec_cmds(exec_cbs[1], 1, &sec_cbs[1]);
+	assert(end_cb(exec_cbs[1]) == VK_SUCCESS);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	const VkSubmitInfo si_p2s_clean = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                                   .commandBufferCount = 1,
+	                                   .pCommandBuffers = &exec_cbs[0]};
+	assert(queue_submit(q, 1, &si_p2s_clean, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t p2s_clean_pushes = atomic_load(&last_exec_npushes);
+	const uint32_t p2s_clean_bytes = atomic_load(&last_exec_last_push_bytes);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	const VkSubmitInfo si_p2s_dirty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                                   .commandBufferCount = 1,
+	                                   .pCommandBuffers = &exec_cbs[1]};
+	assert(queue_submit(q, 1, &si_p2s_dirty, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	/* Secondary-to-secondary: sec_cbs[0] (writes t1_buf) -> sec_cbs[1] (barrier + dispatch) */
+	assert(reset_cb(exec_cbs[0], 0) == VK_SUCCESS);
+	assert(begin_cb(exec_cbs[0], &cbbi) == VK_SUCCESS);
+	cmd_exec_cmds(exec_cbs[0], 2, sec_cbs);
+	assert(end_cb(exec_cbs[0]) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si_p2s_clean, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t s2s_dirty_pushes = atomic_load(&last_exec_npushes);
+	if (s2s_dirty_pushes <= p2s_clean_pushes + 1u || p2s_clean_bytes == 0) {
+		fprintf(stderr,
+		        "Expected secondary-to-secondary inline mirror sync push (%u <= %u + 1)\n",
+		        s2s_dirty_pushes, p2s_clean_pushes);
 		failed = 1;
 	}
 
