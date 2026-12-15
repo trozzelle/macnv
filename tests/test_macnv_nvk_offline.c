@@ -385,6 +385,18 @@ static atomic_uint last_exec_push1_flags;
 static atomic_uint last_exec_push2_flags;
 static atomic_uint last_exec_nsignals;
 static atomic_uint last_exec_bad_push_va;
+static atomic_uint fault_next_mirror_submit;
+static atomic_bool pause_gpu_retire;
+
+static bool mvk_chan_idle_fault_aware(void *ctx, void *p)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (g_mvk.gpu_auto && !atomic_load(&pause_gpu_retire) && !ch->faulted)
+		mvk_gpu_retire();
+	return ch->inflight == 0;
+}
 
 static int mvk_submit_mirrors_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
                                            uint32_t nwaits,
@@ -410,10 +422,30 @@ static int mvk_submit_mirrors_retire_after(void *ctx, void *p, const struct macn
 	}
 	int rc = mvk_submit_mirrors(ctx, p, waits, nwaits, mirrors, nmirrors, pushes, npushes,
 	                            signals, nsignals);
-	if (rc == 0)
-		mvk_gpu_retire();
+	if (rc == 0) {
+		if (nmirrors > 0 && atomic_exchange(&fault_next_mirror_submit, 0u)) {
+			((struct mvk_chan *)p)->faulted = true;
+			atomic_store(&pause_gpu_retire, true);
+		} else if (!atomic_load(&pause_gpu_retire)) {
+			mvk_gpu_retire();
+		}
+	}
 	return rc;
 }
+
+/* Minimal NOP compute shader (layout(local_size_x=1) in; void main() {}) for shader CBs. */
+static const uint32_t nop_comp_spv[] = {
+	0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000au, 0x00000000u, 0x00020011u, 0x00000001u,
+	0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+	0x00000000u, 0x00000001u, 0x0005000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+	0x00060010u, 0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u,
+	0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040047u,
+	0x00000009u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+	0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000007u,
+	0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000008u, 0x00000001u, 0x0006002cu,
+	0x00000007u, 0x00000009u, 0x00000008u, 0x00000008u, 0x00000008u, 0x00050036u, 0x00000002u,
+	0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x000100fdu, 0x00010038u,
+};
 
 static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
                                    uint32_t nwaits, const struct macnv_vk_push *pushes,
@@ -2748,21 +2780,6 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	}
 	free_mem(dev, t1_wsi_mem, NULL);
 
-	/* Minimal NOP compute shader (layout(local_size_x=1) in; void main() {}) for shader CBs. */
-	static const uint32_t nop_comp_spv[] = {
-		0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000au, 0x00000000u, 0x00020011u,
-		0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
-		0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0005000fu, 0x00000005u,
-		0x00000004u, 0x6e69616du, 0x00000000u, 0x00060010u, 0x00000004u, 0x00000011u,
-		0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u,
-		0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040047u, 0x00000009u,
-		0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
-		0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u,
-		0x00000007u, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000008u,
-		0x00000001u, 0x0006002cu, 0x00000007u, 0x00000009u, 0x00000008u, 0x00000008u,
-		0x00000008u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
-		0x000200f8u, 0x00000005u, 0x000100fdu, 0x00010038u,
-	};
 	PFN_vkCreateShaderModule create_sm =
 		(PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
 	PFN_vkDestroyShaderModule destroy_sm =
@@ -3942,6 +3959,298 @@ static int test_mirrored_gart_opt_out(const char *icd_path)
 	                                      "NVK_MACNV_MIRROR=1 override");
 }
 
+/* Verify mirrored chunk cleanup when a GPU channel faults while holding a daemon mirror pin:
+ *  Case 1: vkFreeMemory on a >16 MiB mirrored chunk before vkDestroyDevice hits -EIO on
+ *          UNMAP; the chunk is deferred and reclaimed cleanly during vkDestroyDevice.
+ *  Case 2: nvk_queue_destroy destroys exec_ctx (MACNV_OP_VK_CHAN_DESTROY) before reclaiming
+ *          queue->mirror_pins so pinned mirrored chunks unmap and free cleanly.
+ * Both run with VkInstance kept alive and assert zero leaked BOs/VMs immediately after
+ * vkDestroyDevice. */
+static int run_faulted_mirror_device_case(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+                                          VkPhysicalDevice pdev, bool queue_pin_case)
+{
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+	PFN_vkMapMemory map_mem = (PFN_vkMapMemory)gdpa(dev, "vkMapMemory");
+	PFN_vkUnmapMemory unmap_mem = (PFN_vkUnmapMemory)gdpa(dev, "vkUnmapMemory");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev, "vkDestroyBuffer");
+	PFN_vkBindBufferMemory bind_buf = (PFN_vkBindBufferMemory)gdpa(dev, "vkBindBufferMemory");
+	PFN_vkCreateShaderModule create_sm =
+		(PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
+	PFN_vkDestroyShaderModule destroy_sm =
+		(PFN_vkDestroyShaderModule)gdpa(dev, "vkDestroyShaderModule");
+	PFN_vkCreatePipelineLayout create_pl =
+		(PFN_vkCreatePipelineLayout)gdpa(dev, "vkCreatePipelineLayout");
+	PFN_vkDestroyPipelineLayout destroy_pl =
+		(PFN_vkDestroyPipelineLayout)gdpa(dev, "vkDestroyPipelineLayout");
+	PFN_vkCreateComputePipelines create_cp_pipe =
+		(PFN_vkCreateComputePipelines)gdpa(dev, "vkCreateComputePipelines");
+	PFN_vkDestroyPipeline destroy_pipe = (PFN_vkDestroyPipeline)gdpa(dev, "vkDestroyPipeline");
+	PFN_vkCreateCommandPool create_cp =
+		(PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
+	PFN_vkDestroyCommandPool destroy_cp =
+		(PFN_vkDestroyCommandPool)gdpa(dev, "vkDestroyCommandPool");
+	PFN_vkAllocateCommandBuffers alloc_cb =
+		(PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+	PFN_vkBeginCommandBuffer begin_cb =
+		(PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
+	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+	PFN_vkCmdBindPipeline cmd_bind_pipe = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
+	PFN_vkCmdDispatchIndirect cmd_dispatch_indirect =
+		(PFN_vkCmdDispatchIndirect)gdpa(dev, "vkCmdDispatchIndirect");
+	PFN_vkCmdUpdateBuffer cmd_update_buf =
+		(PFN_vkCmdUpdateBuffer)gdpa(dev, "vkCmdUpdateBuffer");
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkCreateFence create_fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+	PFN_vkDestroyFence destroy_fence = (PFN_vkDestroyFence)gdpa(dev, "vkDestroyFence");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkWaitForFences wait_fences = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+
+	int failed = 0;
+	const VkDeviceSize big_size = 20ull << 20;
+	const VkMemoryAllocateInfo big_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = big_size,
+		.memoryTypeIndex = 1,
+	};
+	const int vram_before_big = g_mvk.live_vram;
+	const int gart_before_big = g_mvk.live_gart;
+	VkDeviceMemory big_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &big_ai, NULL, &big_mem) == VK_SUCCESS);
+	if (g_mvk.live_vram != vram_before_big + 1 || g_mvk.live_gart != gart_before_big + 1) {
+		fprintf(stderr,
+		        "Expected 20 MiB mirrored chunk (+1 vram/gart), got %d->%d / %d->%d\n",
+		        vram_before_big, g_mvk.live_vram, gart_before_big, g_mvk.live_gart);
+		failed = 1;
+	}
+
+	const VkBufferCreateInfo big_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = big_size,
+		.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	};
+	VkBuffer big_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &big_bci, NULL, &big_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, big_buf, big_mem, 0) == VK_SUCCESS);
+
+	void *big_map = NULL;
+	assert(map_mem(dev, big_mem, 0, 4096, 0, &big_map) == VK_SUCCESS);
+	((uint32_t *)big_map)[0] = 1u;
+	((uint32_t *)big_map)[1] = 1u;
+	((uint32_t *)big_map)[2] = 1u;
+	unmap_mem(dev, big_mem);
+
+	VkDeviceMemory small_mem = VK_NULL_HANDLE;
+	VkBuffer small_buf = VK_NULL_HANDLE;
+	if (queue_pin_case) {
+		const VkMemoryAllocateInfo small_ai = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+			.allocationSize = 65536,
+			.memoryTypeIndex = 1,
+		};
+		assert(alloc_mem(dev, &small_ai, NULL, &small_mem) == VK_SUCCESS);
+		const VkBufferCreateInfo small_bci = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.size = 65536,
+			.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		};
+		assert(create_buf(dev, &small_bci, NULL, &small_buf) == VK_SUCCESS);
+		assert(bind_buf(dev, small_buf, small_mem, 0) == VK_SUCCESS);
+	}
+
+	VkShaderModule sm = VK_NULL_HANDLE;
+	const VkShaderModuleCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+	                                       .codeSize = sizeof(nop_comp_spv),
+	                                       .pCode = nop_comp_spv};
+	assert(create_sm(dev, &smci, NULL, &sm) == VK_SUCCESS);
+	VkPipelineLayout pl = VK_NULL_HANDLE;
+	const VkPipelineLayoutCreateInfo plci = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	assert(create_pl(dev, &plci, NULL, &pl) == VK_SUCCESS);
+	VkPipeline comp_pipe = VK_NULL_HANDLE;
+	const VkComputePipelineCreateInfo pipe_ci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = sm,
+	                  .pName = "main"},
+		.layout = pl,
+	};
+	assert(create_cp_pipe(dev, VK_NULL_HANDLE, 1, &pipe_ci, NULL, &comp_pipe) == VK_SUCCESS);
+
+	const VkCommandPoolCreateInfo cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		.queueFamilyIndex = 0,
+	};
+	VkCommandPool cp = VK_NULL_HANDLE;
+	assert(create_cp(dev, &cpci, NULL, &cp) == VK_SUCCESS);
+	VkCommandBuffer cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	const VkCommandBufferAllocateInfo cbai = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = cp,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = queue_pin_case ? 2u : 1u,
+	};
+	assert(alloc_cb(dev, &cbai, cbs) == VK_SUCCESS);
+	const VkCommandBufferBeginInfo cbbi = {.sType =
+	                                               VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	if (queue_pin_case) {
+		uint32_t upd[4] = {1, 2, 3, 4};
+		assert(begin_cb(cbs[0], &cbbi) == VK_SUCCESS);
+		cmd_update_buf(cbs[0], small_buf, 0, sizeof(upd), upd);
+		assert(end_cb(cbs[0]) == VK_SUCCESS);
+	}
+	VkCommandBuffer shader_cb = queue_pin_case ? cbs[1] : cbs[0];
+	assert(begin_cb(shader_cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(shader_cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_dispatch_indirect(shader_cb, big_buf, 0);
+	assert(end_cb(shader_cb) == VK_SUCCESS);
+
+	VkQueue q = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &q);
+	VkFence fence = VK_NULL_HANDLE;
+	const VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	assert(create_fence(dev, &fci, NULL, &fence) == VK_SUCCESS);
+
+	atomic_store(&pause_gpu_retire, false);
+	atomic_store(&fault_next_mirror_submit, 1u);
+	const VkSubmitInfo si = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = queue_pin_case ? 2u : 1u,
+		.pCommandBuffers = cbs,
+	};
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	const VkResult wres = wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull);
+	if (wres != VK_ERROR_DEVICE_LOST) {
+		fprintf(stderr, "Faulted channel wait expected VK_ERROR_DEVICE_LOST, got %d\n",
+		        wres);
+		failed = 1;
+	}
+
+	/* Free the >16 MiB allocation before vkDestroyDevice while the faulted channel still
+	 * holds mirror_refs > 0. In Case 1 this triggers destroy_chunk_unlocked -> -EIO ->
+	 * deferred_chunks; in Case 2 the chunk remains pinned on queue->mirror_pins until
+	 * nvk_queue_destroy tears down exec_ctx. */
+	const int vram_before_free = g_mvk.live_vram;
+	const int gart_before_free = g_mvk.live_gart;
+	destroy_buf(dev, big_buf, NULL);
+	free_mem(dev, big_mem, NULL);
+	if (g_mvk.live_vram != vram_before_free || g_mvk.live_gart != gart_before_free) {
+		fprintf(stderr,
+		        "Mirrored chunk freed prematurely while channel holds mirror_refs "
+		        "(vram=%d->%d gart=%d->%d)\n",
+		        vram_before_free, g_mvk.live_vram, gart_before_free, g_mvk.live_gart);
+		failed = 1;
+	}
+	if (queue_pin_case) {
+		destroy_buf(dev, small_buf, NULL);
+		free_mem(dev, small_mem, NULL);
+	}
+
+	destroy_fence(dev, fence, NULL);
+	destroy_cp(dev, cp, NULL);
+	destroy_pipe(dev, comp_pipe, NULL);
+	destroy_pl(dev, pl, NULL);
+	destroy_sm(dev, sm, NULL);
+	destroy_dev(dev, NULL);
+	atomic_store(&pause_gpu_retire, false);
+
+	/* VkInstance is still alive; MACNV_OP_VK_DEV_DESTROY must have succeeded with zero
+	 * leaked BOs, channels, syncs, or VMs. */
+	if (mvk_live_total() != 0 || g_mvk.kept_sem_pages != 0 || g_mvk.order_violations != 0) {
+		fprintf(stderr,
+		        "Leaked resources after vkDestroyDevice (queue_pin=%d): total=%d "
+		        "(vm=%d vram=%d gart=%d ch=%d sem=%d kept=%d ord=%d)\n",
+		        queue_pin_case, mvk_live_total(), g_mvk.live_vms, g_mvk.live_vram,
+		        g_mvk.live_gart, g_mvk.live_chans, g_mvk.live_sems, g_mvk.kept_sem_pages,
+		        g_mvk.order_violations);
+		failed = 1;
+	}
+	return failed;
+}
+
+static int test_faulted_channel_mirrored_chunk_cleanup(PFN_vkGetInstanceProcAddr gipa)
+{
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	atomic_store(&pause_gpu_retire, false);
+	atomic_store(&fault_next_mirror_submit, 0u);
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.chan_idle = mvk_chan_idle_fault_aware;
+	vk_ops.submit = mvk_submit_retire_after;
+	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	int failed = run_faulted_mirror_device_case(gipa, instance, pdev, false) ||
+	             run_faulted_mirror_device_case(gipa, instance, pdev, true);
+
+	destroy_inst(instance, NULL);
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	mvk_fini();
+	printf("Faulted channel mirrored chunk cleanup offline: %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -3963,7 +4272,8 @@ int main(int argc, char **argv)
 	             test_noreply_exec_device_loss(gipa) ||
 	             test_vram_descriptors_and_uncached_events(gipa) ||
 	             test_vram_pushbuf_huge_va_wsi_and_drirc(gipa) ||
-	             test_mirrored_gart_split_heaps_and_flags(gipa);
+	             test_mirrored_gart_split_heaps_and_flags(gipa) ||
+	             test_faulted_channel_mirrored_chunk_cleanup(gipa);
 	dlclose(handle);
 	return failed;
 }

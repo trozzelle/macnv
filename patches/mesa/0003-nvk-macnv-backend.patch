@@ -2870,7 +2870,7 @@ index af6f89f..f49dc12 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..a3708df 100644
+index 4061705..8dabcd5 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -3410,7 +3410,7 @@ index 4061705..a3708df 100644
  
     if (submit->command_buffer_count > 0) {
        nvk_descriptor_table_flush_map(dev, &dev->images);
-@@ -244,10 +746,121 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,9 +746,120 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -3423,9 +3423,9 @@ index 4061705..a3708df 100644
 +   bool submit_full_scan = false;
 +   uint64_t submit_slot_mask = 0;
 +   uint64_t submit_block_masks[NVKMD_MIRROR_MAX_SLOTS];
-+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-+      struct nvk_cmd_buffer *cmd =
-+         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+       struct nvk_cmd_buffer *cmd =
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
 +      if (cmd->has_shader_work)
 +         submit_has_shader_work = true;
 +      if (cmd->writes_mirrored_gart)
@@ -3509,10 +3509,10 @@ index 4061705..a3708df 100644
 +
 +   bool prev_cb_wrote_mirrored = false;
 +   bool prev_cb_had_non_comm = false;
-    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-       struct nvk_cmd_buffer *cmd =
-          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
- 
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct nvk_cmd_buffer *cmd =
++         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
++
 +      if (prev_cb_wrote_mirrored && has_mirrored_mem &&
 +          (cmd->has_shader_work || cmd->has_global_gpu_write_barrier)) {
 +         result = nvk_queue_submit_mirror_sync(queue, false);
@@ -3528,10 +3528,9 @@ index 4061705..a3708df 100644
 +            goto fail;
 +         prev_cb_had_non_comm = false;
 +      }
-+
+ 
        const uint32_t max_execs =
           util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
-       STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
 @@ -261,8 +874,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
@@ -3547,7 +3546,7 @@ index 4061705..a3708df 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -272,16 +890,96 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,17 +890,97 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
  
        if (result != VK_SUCCESS)
           goto fail;
@@ -3557,19 +3556,19 @@ index 4061705..a3708df 100644
 +         prev_cb_wrote_mirrored = true;
 +      if (cmd->has_non_comm_atomic_shader)
 +         prev_cb_had_non_comm = true;
-+   }
-+
-+   if (prev_cb_had_non_comm && has_mirrored_mem &&
-+       dev->mirror_gpu_write_flag != NULL) {
-+      result = nvk_queue_submit_mirror_sync(queue, true);
-+      if (result != VK_SUCCESS)
-+         goto fail;
     }
  
 -   result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
 -                             submit->signal_count, submit->signals);
 -   if (result != VK_SUCCESS)
 -      goto fail;
++   if (prev_cb_had_non_comm && has_mirrored_mem &&
++       dev->mirror_gpu_write_flag != NULL) {
++      result = nvk_queue_submit_mirror_sync(queue, true);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
 +   if (queue->push_stream.needs_flush) {
 +      if (queue->push_stream.next_time_point == UINT64_MAX)
 +         abort();
@@ -3621,9 +3620,9 @@ index 4061705..a3708df 100644
 +      if (submit_has_non_comm)
 +         __atomic_add_fetch(&dev->mirror_non_comm_gen, 1u, __ATOMIC_RELEASE);
 +   }
-+   return result;
-+}
-+
+    return result;
+ }
+ 
 +#ifdef __APPLE__
 +VKAPI_ATTR VkResult VKAPI_CALL
 +nvk_QueueWaitIdle(VkQueue _queue)
@@ -3642,12 +3641,13 @@ index 4061705..a3708df 100644
 +   result = nvkmd_ctx_sync(queue->bind_ctx, &vk->base);
 +   if (result == VK_ERROR_DEVICE_LOST)
 +      return vk_queue_set_lost(vk, "Bind context sync failed");
-    return result;
- }
++   return result;
++}
 +#endif
- 
++
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
+                  struct vk_queue_submit *submit)
 @@ -416,6 +1114,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_alloc;
  
@@ -3656,31 +3656,42 @@ index 4061705..a3708df 100644
  
     queue->engines =
        nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
-@@ -454,6 +1153,7 @@ nvk_queue_create(struct nvk_device *dev,
- 
- fail_push_stream:
-    nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
-+   nvk_queue_reclaim_mirror_pins(queue, true);
-    nvk_mem_stream_finish(dev, &queue->push_stream);
- fail_bind_ctx:
-    if (queue->bind_ctx != NULL)
-@@ -465,6 +1165,7 @@ fail_exec_ctx:
+@@ -465,6 +1164,8 @@ fail_exec_ctx:
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
  fail_init:
++   nvk_queue_reclaim_mirror_pins(queue, true);
 +   util_dynarray_fini(&queue->mirror_pins);
     nvk_queue_state_finish(dev, &queue->state);
     vk_queue_finish(&queue->vk);
  fail_alloc:
-@@ -477,6 +1178,8 @@ void
+@@ -477,16 +1178,22 @@ void
  nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
++   if (queue->bind_ctx != NULL) {
++      nvkmd_ctx_destroy(queue->bind_ctx);
++      queue->bind_ctx = NULL;
++   }
++   if (queue->exec_ctx != NULL) {
++      nvkmd_ctx_destroy(queue->exec_ctx);
++      queue->exec_ctx = NULL;
++   }
 +   nvk_queue_reclaim_mirror_pins(queue, true);
 +   util_dynarray_fini(&queue->mirror_pins);
     nvk_mem_stream_finish(dev, &queue->push_stream);
     if (queue->draw_cb0 != NULL) {
        nvk_upload_queue_sync(dev, &dev->upload);
+       nvkmd_mem_unref(queue->draw_cb0);
+    }
+    nvk_queue_state_finish(dev, &queue->state);
+-   if (queue->bind_ctx != NULL)
+-      nvkmd_ctx_destroy(queue->bind_ctx);
+-   if (queue->exec_ctx != NULL)
+-      nvkmd_ctx_destroy(queue->exec_ctx);
+    vk_queue_finish(&queue->vk);
+    vk_free(&dev->vk.alloc, queue);
+ }
 diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
 index 1e72efc..0f066f6 100644
 --- a/src/nouveau/vulkan/nvk_queue.h
@@ -4202,10 +4213,10 @@ index 0e8c8df..976fb0e 100644
  #endif /* NVK_UPLOAD_QUEUE_H */
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
-index 0000000..c9779cf
+index 0000000..f7d5842
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,147 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -4264,7 +4275,7 @@ index 0000000..c9779cf
 +
 +   simple_mtx_t heap_mutex, pool_mutex;
 +   struct util_vma_heap heap, mirror_gart_heap, gart_heap, replay_heap;
-+   struct list_head chunks, uncached_chunks, mirrored_chunks;
++   struct list_head chunks, uncached_chunks, mirrored_chunks, deferred_chunks;
 +   uint32_t mirrored_chunk_count;
 +   struct {
 +      uint32_t seq;       /* even = stable, odd = updating */
@@ -4320,7 +4331,10 @@ index 0000000..c9779cf
 +VkResult macnv_track_alias(const struct nvkmd_ctx_bind *, struct macnv_alias **,
 +                            uint64_t serial);
 +void macnv_release_aliases(struct macnv_alias **, uint64_t completed);
++bool nvkmd_macnv_va_unmap_and_free(struct nvkmd_va *);
++void nvkmd_macnv_va_free_host(struct nvkmd_va *);
 +void macnv_pool_finish(struct nvkmd_macnv_dev *);
++
 +bool nvkmd_macnv_has_mirrored_mem(struct nvkmd_dev *);
 +uint32_t nvkmd_macnv_collect_mirrored_ranges(struct nvkmd_dev *, uint64_t *,
 +                                             uint64_t *, void **, uint32_t);
@@ -4875,10 +4889,10 @@ index 0000000..46c36cb
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
-index 0000000..4dd82c9
+index 0000000..04e3003
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,427 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -5236,8 +5250,10 @@ index 0000000..4dd82c9
 +   list_inithead(&dev->chunks);
 +   list_inithead(&dev->uncached_chunks);
 +   list_inithead(&dev->mirrored_chunks);
++   list_inithead(&dev->deferred_chunks);
 +
 +   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++
 +   simple_mtx_init(&dev->heap_mutex, mtx_plain);
 +   simple_mtx_init(&dev->pool_mutex, mtx_plain);
 +   /* Split client VA space so mirrored Upload GART [128, 160) GiB has an
@@ -5306,10 +5322,10 @@ index 0000000..4dd82c9
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..de319b8
+index 0000000..0c14b70
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,727 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -5357,31 +5373,105 @@ index 0000000..de319b8
 +   util_vma_heap_finish(&c->heap);
 +}
 +
-+static void
-+destroy_chunk_unlocked(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++/* Unmap c->va and free c->bo_id. Returns true if c was freed (or the
++ * transport connection is lost so host state was released), or false if the
++ * daemon rejected unmap/free while a channel holds a mirror pin and c must be
++ * deferred until device teardown.
++ */
++static bool
++try_destroy_chunk_io(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
 +{
-+   if (c->va)
-+      nvkmd_va_free(c->va);
-+   macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
++   if (c->va) {
++      if (!nvkmd_macnv_va_unmap_and_free(c->va)) {
++         if (!macnv_connection_lost(dev->conn))
++            return false;
++         nvkmd_macnv_va_free_host(c->va);
++         c->va = NULL;
++         free(c);
++         return true;
++      }
++      c->va = NULL;
++   }
++   if (c->bo_id) {
++      if (macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id) != VK_SUCCESS) {
++         if (!macnv_connection_lost(dev->conn))
++            return false;
++      }
++      c->bo_id = 0;
++   }
 +   free(c);
++   return true;
 +}
 +
 +static void
-+destroy_chunk(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++destroy_chunk_unlocked(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++{
++   if (!try_destroy_chunk_io(dev, c)) {
++      simple_mtx_lock(&dev->pool_mutex);
++      list_addtail(&c->link, &dev->deferred_chunks);
++      simple_mtx_unlock(&dev->pool_mutex);
++   }
++}
++
++static void
++destroy_chunk_locked(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
 +{
 +   retire_chunk_locked(dev, c);
-+   destroy_chunk_unlocked(dev, c);
++   if (!try_destroy_chunk_io(dev, c))
++      list_addtail(&c->link, &dev->deferred_chunks);
++}
++
++static void
++destroy_chunk_final(struct nvkmd_macnv_dev *dev, struct macnv_chunk *c)
++{
++   if (c->va) {
++      if (!nvkmd_macnv_va_unmap_and_free(c->va))
++         nvkmd_macnv_va_free_host(c->va);
++      c->va = NULL;
++   }
++   if (c->bo_id) {
++      (void)macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
++      c->bo_id = 0;
++   }
++   free(c);
 +}
 +
 +void
 +macnv_pool_finish(struct nvkmd_macnv_dev *dev)
 +{
-+   list_for_each_entry_safe(struct macnv_chunk, c, &dev->chunks, link)
-+      destroy_chunk(dev, c);
-+   list_for_each_entry_safe(struct macnv_chunk, c, &dev->uncached_chunks, link)
-+      destroy_chunk(dev, c);
-+   list_for_each_entry_safe(struct macnv_chunk, c, &dev->mirrored_chunks, link)
-+      destroy_chunk(dev, c);
++   struct list_head dead;
++   list_inithead(&dead);
++   simple_mtx_lock(&dev->pool_mutex);
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->chunks, link) {
++      retire_chunk_locked(dev, c);
++      list_addtail(&c->link, &dead);
++   }
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->uncached_chunks, link) {
++      retire_chunk_locked(dev, c);
++      list_addtail(&c->link, &dead);
++   }
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->mirrored_chunks, link) {
++      retire_chunk_locked(dev, c);
++      list_addtail(&c->link, &dead);
++   }
++   simple_mtx_unlock(&dev->pool_mutex);
++
++   list_for_each_entry_safe(struct macnv_chunk, c, &dead, link) {
++      list_del(&c->link);
++      destroy_chunk_unlocked(dev, c);
++   }
++
++   struct list_head deferred;
++   list_inithead(&deferred);
++   simple_mtx_lock(&dev->pool_mutex);
++   list_splicetail(&dev->deferred_chunks, &deferred);
++   list_inithead(&dev->deferred_chunks);
++   simple_mtx_unlock(&dev->pool_mutex);
++
++   list_for_each_entry_safe(struct macnv_chunk, c, &deferred, link) {
++      list_del(&c->link);
++      destroy_chunk_final(dev, c);
++   }
 +}
 +
 +bool
@@ -5755,7 +5845,7 @@ index 0000000..de319b8
 +   }
 +   list_add(&c->link, list);
 +   if (!suballoc(c, mem, align)) {
-+      destroy_chunk(dev, c);
++      destroy_chunk_locked(dev, c);
 +      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   }
 +   return VK_SUCCESS;
@@ -6542,10 +6632,10 @@ index 0000000..8bc6af6
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
 new file mode 100644
-index 0000000..9002676
+index 0000000..79f06ce
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_va.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,339 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -6730,17 +6820,36 @@ index 0000000..9002676
 +   simple_mtx_unlock(&dev->heap_mutex);
 +}
 +
-+static void
-+free_va(struct nvkmd_va *va)
++static const struct nvkmd_va_ops ops;
++
++void
++nvkmd_macnv_va_free_host(struct nvkmd_va *va)
 +{
-+   struct macnv_vk_bind_op op = {
-+      .op = MACNV_VK_BIND_UNMAP, .va = va->addr, .range = va->size_B,
-+   };
-+   if (submit(va, op) == VK_SUCCESS)
-+      release_va(va);
++   assert(va->ops == &ops);
 +   struct macnv_va *m = container_of(va, struct macnv_va, base);
 +   macnv_release_aliases(&m->aliases, UINT64_MAX);
 +   free(m);
++}
++
++bool
++nvkmd_macnv_va_unmap_and_free(struct nvkmd_va *va)
++{
++   assert(va->ops == &ops);
++   struct macnv_vk_bind_op op = {
++      .op = MACNV_VK_BIND_UNMAP, .va = va->addr, .range = va->size_B,
++   };
++   if (submit(va, op) != VK_SUCCESS)
++      return false;
++   release_va(va);
++   nvkmd_macnv_va_free_host(va);
++   return true;
++}
++
++static void
++free_va(struct nvkmd_va *va)
++{
++   if (!nvkmd_macnv_va_unmap_and_free(va))
++      nvkmd_macnv_va_free_host(va);
 +}
 +
 +static const struct nvkmd_va_ops ops = {
