@@ -652,6 +652,16 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_BO_GART (1u << 1) /* host memory in a client-mappable slab */
 #define MACNV_VK_BO_GART_UNCACHED                                                                  \
 	(1u << 2) /* GART modifier: map uncached (VOL=1), e.g. PBDMA events */
+#define MACNV_VK_BO_GART_MIRRORED                                                                  \
+	(1u << 3) /* GART modifier: 1:1 VRAM mirror at va + MACNV_VK_MIRROR_VA_OFFSET */
+
+/* Reserved VA sub-range for mirrored Upload GART ([128, 160) GiB -> [192, 224) GiB VRAM). */
+#define MACNV_VK_MIRROR_VA_START (128ull << 30)
+#define MACNV_VK_MIRROR_VA_END (160ull << 30)
+#define MACNV_VK_MIRROR_VA_OFFSET (64ull << 30)
+
+/* VK_INFO capability flags */
+#define MACNV_VK_CAP_MIRROR_SYNC (1u << 0) /* daemon supports GART_MIRRORED & PUSH_MIRROR_SYNC */
 
 /* VK_VM_BIND op kinds */
 #define MACNV_VK_BIND_MAP 1u        /* map [bo_offset, bo_offset + range) of bo_id at va */
@@ -677,6 +687,9 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 
 /* VK_EXEC push flags */
 #define MACNV_VK_PUSH_NO_PREFETCH (1u << 0)
+#define MACNV_VK_PUSH_MIRROR_SYNC (1u << 1)  /* sync mirrored Upload GART before pushes */
+#define MACNV_VK_PUSH_MIRROR_DRAIN (1u << 2) /* wait channel idle before scanning mirrors */
+#define MACNV_VK_PUSH_MIRROR_RANGE (1u << 3) /* pseudo-push: [va, va+size_bytes) scan scope */
 
 /* VK_SYNC_WAIT flags: without WAIT_ANY every entry must be reached */
 #define MACNV_VK_WAIT_ANY (1u << 0)
@@ -702,7 +715,8 @@ struct macnv_vk_info_resp {
 	uint32_t sm_version; /* e.g. 0x806 for sm_86 */
 	uint32_t max_push;   /* pushes one VK_EXEC may carry on this device */
 	uint32_t sem_slots;  /* semaphore slots per VM */
-	uint32_t reserved1[2];
+	uint32_t caps;       /* MACNV_VK_CAP_* */
+	uint32_t reserved1;
 	uint64_t vram_total_bytes;
 	uint64_t vram_free_bytes;
 	uint64_t va_start; /* the client's range of every VM: [va_start, va_end) */

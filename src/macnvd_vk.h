@@ -53,11 +53,20 @@ struct macnv_client;
 /* Host memory exported to one client: a slice of a slab whose fd the client may map. */
 struct macnvd_vk_mem {
 	void *drv;                /* driver handle, consumed by gart_free / gart_forget */
+	void *cpu; /* daemon CPU pointer to the slice (optional; required for mirrored GART) */
 	uint32_t slab_id;         /* < MACNV_MAX_WIRE_SLABS */
 	int shm_fd;               /* the slab's fd, owned by the driver */
 	uint64_t slab_total_size; /* bytes */
 	uint64_t slab_offset;     /* the slice's offset in the slab */
 	uint64_t size;            /* the slice's bytes */
+};
+
+/* One dirty-page GART->VRAM copy emitted before a channel's client pushbuffers. */
+struct macnvd_vk_mirror_copy {
+	uint64_t src_va;
+	uint64_t dst_va;
+	uint32_t size_bytes;
+	uint32_t reserved;
 };
 
 /* A semaphore wait or signal on one slot of a VM's semaphore page. */
@@ -128,6 +137,13 @@ struct macnvd_vk_ops {
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
 	              const struct macnv_vk_push *pushes, uint32_t npushes,
 	              const struct macnvd_vk_sem_op *signals, uint32_t nsignals);
+	/* Optional: like submit, prepending nmirrors GART->VRAM copies and SM cache invalidations
+	 * before pushes in the same channel submission. Presence advertises MACNV_VK_CAP_MIRROR_SYNC. */
+	int (*submit_mirrors)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
+	                      uint32_t nwaits, const struct macnvd_vk_mirror_copy *mirrors,
+	                      uint32_t nmirrors, const struct macnv_vk_push *pushes,
+	                      uint32_t npushes, const struct macnvd_vk_sem_op *signals,
+	                      uint32_t nsignals);
 	/* Optional: returns true if any channel in vm with unretired work, or one already reported
 	 * faulted, has entered a hardware fault state so unsatisfied waits on that VM fail
 	 * immediately with -MACNV_LX_EIO instead of hanging. Idle channels without a previously

@@ -1878,6 +1878,22 @@ tinynv_status_t tinynv_vk_submit_nowait(tinynv_vk_chan_handle_t chan, const tiny
   return vk_submit(chan, waits, nwaits, pushes, npushes, signals, nsignals, 1);
 }
 
+tinynv_status_t tinynv_vk_submit_mirrors_nowait(tinynv_vk_chan_handle_t chan,
+                                               const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
+                                               const tinynv_vk_mirror_copy_t *mirrors,
+                                               uint32_t nmirrors, const tinynv_vk_push_t *pushes,
+                                               uint32_t npushes, const tinynv_vk_sem_op_t *signals,
+                                               uint32_t nsignals) {
+  if (!chan) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = vk_chan_closing(chan);
+  if (!rc)
+    rc = tinynv_vk_chan_submit_mirrors_internal(chan, waits, nwaits, mirrors, nmirrors, pushes, npushes, signals,
+                                                nsignals, 1, vk_relax, NULL);
+  pthread_mutex_unlock(&g_lock);
+  return (tinynv_status_t)rc;
+}
+
 tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms) {
   if (!chan) return TINYNV_ERR_INVALID;
   pthread_mutex_lock(&g_lock);

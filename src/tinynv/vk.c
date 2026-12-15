@@ -1182,7 +1182,8 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_tsg, ch->rm_ctxshare);
   (void)tinynv_gsp_rm_free_as(g, cl, vm->rm_device, ch->rm_tsg);
   if (ch->rm_channel && !channel_gone) {
-    uint64_t kept = VK_FIFO_BYTES + VK_MTHDBUF_BYTES + 2u * VK_PAGE + (ch->scratch_dma.va ? ch->scratch_dma.size : 0);
+    uint64_t kept = VK_FIFO_BYTES + VK_MTHDBUF_BYTES + 2u * VK_PAGE + (ch->scratch_dma.va ? ch->scratch_dma.size : 0) +
+                    (ch->mirror_dma.va ? ch->mirror_dma.size : 0);
     for (int i = 0; i < 3; i++)
       if (ch->grctx_paddr[i] != TINYNV_BAD_ADDR) kept += ch->grctx_size[i];
     g->mm.leaked_bytes += kept;
@@ -1205,6 +1206,10 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
     if (ch->grctx_va[i] && !vk_unmap_or_leak(vm, ch->grctx_va[i], ch->grctx_size[i], ch->grctx_size[i])) continue;
     tinynv_mm_pfree(&g->mm, ch->grctx_paddr[i]);
   }
+  if (ch->mirror_dma.va &&
+      (!ch->mirror_va || vk_unmap_or_leak(vm, ch->mirror_va, (uint64_t)ch->mirror_dma.npages * VK_PAGE,
+                                          ch->mirror_dma.size)))
+    g->dev.pci->dma_free(g->dev.pci, &ch->mirror_dma);
   if (ch->scratch_dma.va &&
       (!ch->scratch_va || vk_unmap_or_leak(vm, ch->scratch_va, (uint64_t)ch->scratch_dma.npages * VK_PAGE,
                                            ch->scratch_dma.size)))
@@ -1271,19 +1276,74 @@ static uint32_t vk_ring_used_cached(const tinynv_vk_chan_t *ch) {
   return gpput >= gpget ? gpput - gpget : ch->entries - gpget + gpput;
 }
 
-int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
-                                   const tinynv_vk_push_t *pushes, uint32_t npushes,
-                                   const tinynv_vk_sem_op_t *signals, uint32_t nsignals, int nowait,
-                                   tinynv_vk_relax_fn relax, void *arg) {
+#define VK_MIRROR_DMA_BYTES (256u * 1024u)
+#define VK_MIRROR_COPY_DW   11u
+#define VK_MIRROR_TAIL_DW   20u
+
+static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t cap_dw,
+                                 const tinynv_vk_mirror_copy_t *mirrors, uint32_t nmirrors,
+                                 uint32_t *out_dw) {
+  tinynv_cmdbuf_t cb = {.words = words, .n = 0, .cap = cap_dw};
+
+  for (uint32_t i = 0; i < nmirrors; i++) {
+    const uint64_t src = mirrors[i].src_va;
+    const uint64_t dst = mirrors[i].dst_va;
+    const uint32_t sz = mirrors[i].size_bytes;
+    const uint32_t params[8] = {
+        (uint32_t)(src >> 32), (uint32_t)src, (uint32_t)(dst >> 32), (uint32_t)dst, sz, sz, sz, 1u,
+    };
+    if (tinynv_cmd_method(&cb, 4, 0x0400u, params, 8)) return TINYNV_ERR_DRIVER;
+    /* NV90B5_LAUNCH_DMA: PITCH src/dst; PIPELINED for intermediate copies, NON_PIPELINED + FLUSH_ENABLE on last. */
+    const uint32_t launch = (i + 1u == nmirrors) ? 0x186u : 0x181u;
+    if (tinynv_cmd_method(&cb, 4, 0x0300u, &launch, 1)) return TINYNV_ERR_DRIVER;
+  }
+
+  /* Invalidate SM SKED, shader (I$/K$/G$), texture data, TIC header, and TSC sampler caches.
+   * Switching from subc 4 (NV90B5) to subc 1/0 implicitly waits for the final NON_PIPELINED + FLUSH DMA. */
+  if (ch->engines & TINYNV_VK_ENGINE_COMPUTE) {
+    const uint32_t zero = 0u;
+    const uint32_t sh_inval = 0x1011u; /* INSTRUCTION | GLOBAL_DATA | CONSTANT */
+    if (tinynv_cmd_method(&cb, 1, 0x0298u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVB1C0_INVALIDATE_SKED_CACHES */
+    if (tinynv_cmd_method(&cb, 1, 0x1698u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA0C0_INVALIDATE_SHADER_CACHES_NO_WFI */
+    if (tinynv_cmd_method(&cb, 1, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
+    if (tinynv_cmd_method(&cb, 1, 0x0244u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI */
+    if (tinynv_cmd_method(&cb, 1, 0x1424u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_SAMPLER_CACHE_NO_WFI */
+  }
+  if (ch->engines & TINYNV_VK_ENGINE_3D) {
+    const uint32_t zero = 0u;
+    const uint32_t sh_inval = 0x1011u;
+    if (tinynv_cmd_method(&cb, 0, 0x0da4u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA097_INVALIDATE_SHADER_CACHES_NO_WFI */
+    if (tinynv_cmd_method(&cb, 0, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
+    if (tinynv_cmd_method(&cb, 0, 0x1428u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI */
+    if (tinynv_cmd_method(&cb, 0, 0x1424u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_SAMPLER_CACHE_NO_WFI */
+  }
+  *out_dw = cb.n;
+  return TINYNV_OK;
+}
+
+int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
+                                           const tinynv_vk_mirror_copy_t *mirrors, uint32_t nmirrors,
+                                           const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                           const tinynv_vk_sem_op_t *signals, uint32_t nsignals, int nowait,
+                                           tinynv_vk_relax_fn relax, void *arg) {
   if (!ch) return VK_ERR(TINYNV_ERR_INVALID, "invalid channel for Vulkan submit");
-  if ((nwaits && !waits) || (npushes && !pushes) || (nsignals && !signals))
+  if ((nwaits && !waits) || (nmirrors && !mirrors) || (npushes && !pushes) || (nsignals && !signals))
     return VK_ERR(TINYNV_ERR_INVALID, "NULL array passed with non-zero count to Vulkan submit");
+  if (nmirrors && !(ch->engines & TINYNV_VK_ENGINE_COPY))
+    return VK_ERR(TINYNV_ERR_INVALID, "mirror copies requested on channel without copy engine");
 
   int rc;
   for (uint32_t i = 0; i < nwaits; i++)
     if ((rc = tinynv_vk_vm_sem_check(ch->vm, waits[i].sem_slot))) return rc;
   for (uint32_t i = 0; i < nsignals; i++)
     if ((rc = tinynv_vk_vm_sem_check(ch->vm, signals[i].sem_slot))) return rc;
+  for (uint32_t i = 0; i < nmirrors; i++) {
+    if (!mirrors[i].size_bytes || mirrors[i].src_va < TINYNV_VK_VA_START || mirrors[i].dst_va < TINYNV_VK_VA_START ||
+        mirrors[i].src_va > TINYNV_VK_VA_END || mirrors[i].dst_va > TINYNV_VK_VA_END ||
+        mirrors[i].size_bytes > TINYNV_VK_VA_END - mirrors[i].src_va ||
+        mirrors[i].size_bytes > TINYNV_VK_VA_END - mirrors[i].dst_va)
+      return VK_ERR(TINYNV_ERR_INVALID, "invalid mirror copy %u", i);
+  }
   for (uint32_t i = 0; i < npushes; i++) {
     uint64_t va = pushes[i].va;
     uint32_t sz = pushes[i].size_bytes;
@@ -1295,16 +1355,25 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
                     (unsigned long long)va, sz);
   }
 
-  const int l2_sync = vk_gart_l2_cached(ch->vm->gpu) && npushes > 0;
+  const int l2_sync = vk_gart_l2_cached(ch->vm->gpu) && (npushes > 0 || nmirrors > 0);
   const int has_preamble = (nwaits > 0) || l2_sync;
+  const int has_mirrors = nmirrors > 0;
 
   if (npushes >= ch->entries)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit push count %u exceeds ring capacity %u", npushes,
                   ch->entries);
-  uint32_t need_entries = (has_preamble ? 1u : 0u) + npushes + 1u;
+  uint32_t need_entries = (has_preamble ? 1u : 0u) + (has_mirrors ? 1u : 0u) + npushes + 1u;
   if (need_entries >= ch->entries)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit needs %u GPFIFO entries (ring holds %u)", need_entries,
                   ch->entries);
+
+  const uint32_t mirror_cap_dw = VK_MIRROR_DMA_BYTES / 4u;
+  uint32_t mirror_dw = 0;
+  if (has_mirrors) {
+    if (nmirrors > (mirror_cap_dw - VK_MIRROR_TAIL_DW) / VK_MIRROR_COPY_DW)
+      return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit mirror copy count %u exceeds mirror DMA buffer", nmirrors);
+    mirror_dw = nmirrors * VK_MIRROR_COPY_DW + VK_MIRROR_TAIL_DW;
+  }
 
   /* Wait + signal scratch dwords are reserved together so a single submit never wraps mid-way. */
   const uint32_t cap_dw = TINYNV_VK_SCRATCH_BYTES / 4u;
@@ -1325,19 +1394,34 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
 
   tinynv_gpu_t *g = ch->vm->gpu;
 
-  /* Room in the ring and at the scratch buffer's write position. Check cached GPGET and scratch_pos first (no BAR1
-   * reads on the hot path). When either looks full: if the channel's trailing fence already retired, every entry and
-   * scratch batch has been consumed so both reset with zero BAR1 traffic; otherwise refresh GPGET once from BAR1 and,
-   * if still full, check the error notifier before returning NOT_READY or waiting so a stopped channel fails fast. */
-  while (vk_ring_used_cached(ch) + need_entries >= ch->entries || ch->scratch_pos + wait_dw + sig_dw > cap_dw) {
+  /* Lazily allocate and map the channel's mirror DMA pushbuffer on first mirror sync. */
+  if (has_mirrors && !ch->mirror_dma.va) {
+    if (g->dev.pci->dma_alloc(g->dev.pci, VK_MIRROR_DMA_BYTES, &ch->mirror_dma))
+      return TINYNV_ERR_OOM;
+    memset(ch->mirror_dma.va, 0, ch->mirror_dma.size);
+    ch->mirror_va = ch->fifo_va + 0x40000ull;
+    if ((rc = vk_map_dma_at(ch->vm, ch->mirror_va, &ch->mirror_dma))) {
+      ch->mirror_va = 0;
+      g->dev.pci->dma_free(g->dev.pci, &ch->mirror_dma);
+      memset(&ch->mirror_dma, 0, sizeof(ch->mirror_dma));
+      return rc;
+    }
+    ch->mirror_pos = 0;
+  }
+
+  /* Room in the ring, scratch buffer, and mirror DMA buffer. */
+  while (vk_ring_used_cached(ch) + need_entries >= ch->entries || ch->scratch_pos + wait_dw + sig_dw > cap_dw ||
+         (has_mirrors && ch->mirror_pos + mirror_dw > mirror_cap_dw)) {
     if (vk_fence_retired(ch, ch->fence_seq)) {
       ch->gpget_cached = (uint32_t)(ch->put % ch->entries);
       ch->scratch_pos = 0;
+      ch->mirror_pos = 0;
       break;
     }
     if (vk_ring_used_cached(ch) + need_entries >= ch->entries) {
       ch->gpget_cached = nv_rd32(&g->dev.vram, ch->gpget_paddr) % ch->entries;
-      if (vk_ring_used_cached(ch) + need_entries < ch->entries && ch->scratch_pos + wait_dw + sig_dw <= cap_dw)
+      if (vk_ring_used_cached(ch) + need_entries < ch->entries && ch->scratch_pos + wait_dw + sig_dw <= cap_dw &&
+          (!has_mirrors || ch->mirror_pos + mirror_dw <= mirror_cap_dw))
         break;
     }
     if (vk_chan_faulted(ch, 0))
@@ -1362,10 +1446,21 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
     entries_buf[nent++] = tinynv_ring_entry_flags(scratch_va, cb.n, 0);
   }
 
+  /* 1b. Daemon-emitted GART->VRAM mirror sync DMAs + SM cache invalidations. Set no_prefetch when l2_sync is active
+   * so PBDMA waits for L2_SYSMEM_INVALIDATE before NV90B5 reads cached GART pages. */
+  if (has_mirrors) {
+    uint32_t *mcpu = ((uint32_t *)ch->mirror_dma.va) + ch->mirror_pos;
+    uint64_t mva = ch->mirror_va + (uint64_t)ch->mirror_pos * 4ull;
+    uint32_t actual_dw = 0;
+    if ((rc = vk_emit_mirror_copies(ch, mcpu, mirror_dw, mirrors, nmirrors, &actual_dw))) return rc;
+    ch->mirror_pos += actual_dw;
+    entries_buf[nent++] = tinynv_ring_entry_flags(mva, actual_dw, l2_sync ? 1 : 0);
+  }
+
   /* 2. Client pushbuffers directly as GPFIFO entries. Force SYNC_WAIT on pushes[0] when l2_sync is active so
    * PBDMA does not prefetch cached pushbuffer bytes before L2_SYSMEM_INVALIDATE retires. */
   for (uint32_t i = 0; i < npushes; i++) {
-    int no_prefetch = ((pushes[i].flags & TINYNV_VK_PUSH_NO_PREFETCH) != 0) || (l2_sync && i == 0);
+    int no_prefetch = ((pushes[i].flags & TINYNV_VK_PUSH_NO_PREFETCH) != 0) || (l2_sync && !has_mirrors && i == 0);
     entries_buf[nent++] = tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u, no_prefetch);
   }
 
@@ -1399,4 +1494,12 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_
   tinynv_wr32(&g->dev, TINYNV_DOORBELL, ch->token);
   ch->fence_seq = next_seq;
   return TINYNV_OK;
+}
+
+int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *ch, const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
+                                   const tinynv_vk_push_t *pushes, uint32_t npushes,
+                                   const tinynv_vk_sem_op_t *signals, uint32_t nsignals, int nowait,
+                                   tinynv_vk_relax_fn relax, void *arg) {
+  return tinynv_vk_chan_submit_mirrors_internal(ch, waits, nwaits, NULL, 0, pushes, npushes, signals, nsignals,
+                                               nowait, relax, arg);
 }

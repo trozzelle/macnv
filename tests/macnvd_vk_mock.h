@@ -77,6 +77,11 @@ struct mvk {
 	uint32_t last_nwaits, last_npushes, last_nsignals;
 	struct macnvd_vk_sem_op last_waits[4], last_signals[4];
 	struct macnv_vk_push last_pushes[4];
+	uint32_t last_nmirrors;
+	uint32_t total_mirror_submits;
+	uint32_t total_mirror_copies;
+	uint64_t total_mirror_bytes;
+	struct macnvd_vk_mirror_copy last_mirrors[64];
 	/* the GPU: work submitted and not yet retired, in submission order */
 	struct mvk_sub subs[MVK_SUBS];
 	int nsubs;
@@ -161,6 +166,7 @@ static int mvk_carve(uint32_t slab, uint64_t size, struct macnvd_vk_mem *out)
 	if (sz > MVK_SLAB_BYTES - s->next)
 		return -MACNV_LX_ENOMEM;
 	memset(out, 0, sizeof(*out));
+	out->cpu = s->base + s->next;
 	out->slab_id = slab;
 	out->shm_fd = s->fd;
 	out->slab_total_size = MVK_SLAB_BYTES;
@@ -624,6 +630,28 @@ static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, 
 	return 0;
 }
 
+static int mvk_submit_mirrors(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
+                              uint32_t nwaits, const struct macnvd_vk_mirror_copy *mirrors,
+                              uint32_t nmirrors, const struct macnv_vk_push *pushes,
+                              uint32_t npushes, const struct macnvd_vk_sem_op *signals,
+                              uint32_t nsignals)
+{
+	int rc = mvk_submit(ctx, p, waits, nwaits, pushes, npushes, signals, nsignals);
+	if (rc != 0)
+		return rc;
+	g_mvk.last_nmirrors = nmirrors;
+	if (nmirrors > 0) {
+		g_mvk.total_mirror_submits++;
+		g_mvk.total_mirror_copies += nmirrors;
+		for (uint32_t i = 0; i < nmirrors; i++) {
+			g_mvk.total_mirror_bytes += mirrors[i].size_bytes;
+			if (i < 64u)
+				g_mvk.last_mirrors[i] = mirrors[i];
+		}
+	}
+	return 0;
+}
+
 static const struct macnvd_vk_ops g_mvk_ops = {
 	.ctx = &g_mvk,
 	.get_info = mvk_get_info,
@@ -649,6 +677,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.chan_destroy = mvk_chan_destroy,
 	.chan_idle = mvk_chan_idle,
 	.submit = mvk_submit,
+	.submit_mirrors = mvk_submit_mirrors,
 	.vm_faulted = mvk_vm_faulted,
 };
 

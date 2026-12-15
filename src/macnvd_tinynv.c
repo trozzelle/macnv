@@ -837,6 +837,14 @@ MACNV_STATIC_ASSERT(MACNV_VK_ENGINE_COPY == TINYNV_VK_ENGINE_COPY &&
                     "wire and libtinynv engine bits must agree");
 MACNV_STATIC_ASSERT(MACNV_VK_PUSH_NO_PREFETCH == TINYNV_VK_PUSH_NO_PREFETCH,
                     "wire and libtinynv push flags must agree");
+MACNV_STATIC_ASSERT(sizeof(struct macnvd_vk_mirror_copy) == sizeof(tinynv_vk_mirror_copy_t) &&
+                            offsetof(struct macnvd_vk_mirror_copy, src_va) ==
+                                    offsetof(tinynv_vk_mirror_copy_t, src_va) &&
+                            offsetof(struct macnvd_vk_mirror_copy, dst_va) ==
+                                    offsetof(tinynv_vk_mirror_copy_t, dst_va) &&
+                            offsetof(struct macnvd_vk_mirror_copy, size_bytes) ==
+                                    offsetof(tinynv_vk_mirror_copy_t, size_bytes),
+                    "macnvd and libtinynv mirror copy structs must match");
 
 /* A VM and the client-pool slice its semaphore page lives in. */
 struct tnv_vk_vm {
@@ -909,6 +917,7 @@ static int tnv_vk_get_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_res
 	out->sm_version = vi.sm_version;
 	out->max_push = vi.max_push;
 	out->sem_slots = vi.sem_slots;
+	out->caps = MACNV_VK_CAP_MIRROR_SYNC;
 	out->vram_total_bytes = vi.vram_total_bytes;
 	out->vram_free_bytes = vi.vram_free_bytes;
 	out->va_start = vi.va_start;
@@ -1116,6 +1125,7 @@ static int tnv_vk_gart_alloc(void *ctx, uint64_t owner_id, int32_t peer_pid, uin
 	rec->size = (uint64_t)info.alloc_size;
 	memset(out, 0, sizeof(*out));
 	out->drv = rec;
+	out->cpu = rec->cpu;
 	out->slab_id = info.slab_id;
 	out->shm_fd = info.shm_fd;
 	out->slab_total_size = (uint64_t)info.slab_total_size;
@@ -1227,9 +1237,11 @@ static bool tnv_vk_vm_faulted(void *ctx, void *vm)
 	return tinynv_vk_vm_faulted(((struct tnv_vk_vm *)vm)->vm) != 0;
 }
 
-static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
-                         uint32_t nwaits, const struct macnv_vk_push *pushes, uint32_t npushes,
-                         const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
+static int tnv_vk_submit_mirrors(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
+                                 uint32_t nwaits, const struct macnvd_vk_mirror_copy *mirrors,
+                                 uint32_t nmirrors, const struct macnv_vk_push *pushes,
+                                 uint32_t npushes, const struct macnvd_vk_sem_op *signals,
+                                 uint32_t nsignals)
 {
 	tinynv_status_t st;
 
@@ -1244,15 +1256,31 @@ static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *w
 		g_vk_submit.signals[i] = (tinynv_vk_sem_op_t){.sem_slot = signals[i].slot,
 		                                              .value = signals[i].value};
 	for (uint32_t i = 0; i < npushes; i++)
-		g_vk_submit.pushes[i] = (tinynv_vk_push_t){.va = pushes[i].va,
-		                                           .size_bytes = pushes[i].size_bytes,
-		                                           .flags = pushes[i].flags};
-	st = tinynv_vk_submit_nowait((tinynv_vk_chan_handle_t)chan, g_vk_submit.waits, nwaits,
-	                             g_vk_submit.pushes, npushes, g_vk_submit.signals, nsignals);
+		g_vk_submit.pushes[i] =
+			(tinynv_vk_push_t){.va = pushes[i].va,
+		                           .size_bytes = pushes[i].size_bytes,
+		                           .flags = pushes[i].flags & MACNV_VK_PUSH_NO_PREFETCH};
+	if (nmirrors > 0)
+		st = tinynv_vk_submit_mirrors_nowait(
+			(tinynv_vk_chan_handle_t)chan, g_vk_submit.waits, nwaits,
+			(const tinynv_vk_mirror_copy_t *)mirrors, nmirrors, g_vk_submit.pushes,
+			npushes, g_vk_submit.signals, nsignals);
+	else
+		st = tinynv_vk_submit_nowait((tinynv_vk_chan_handle_t)chan, g_vk_submit.waits,
+		                             nwaits, g_vk_submit.pushes, npushes,
+		                             g_vk_submit.signals, nsignals);
 	/* no room on the ring yet is not a failure: the caller queues the exec */
 	if (st != TINYNV_OK && st != TINYNV_ERR_NOT_READY)
 		fprintf(stderr, "[macnvd] Vulkan submit failed: %s\n", tinynv_last_error());
 	return status_to_lx(st);
+}
+
+static int tnv_vk_submit(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
+                         uint32_t nwaits, const struct macnv_vk_push *pushes, uint32_t npushes,
+                         const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
+{
+	return tnv_vk_submit_mirrors(ctx, chan, waits, nwaits, NULL, 0, pushes, npushes, signals,
+	                             nsignals);
 }
 
 static const struct macnvd_vk_ops g_tinynv_vk_ops = {
@@ -1280,6 +1308,7 @@ static const struct macnvd_vk_ops g_tinynv_vk_ops = {
 	.chan_destroy = tnv_vk_chan_destroy,
 	.chan_idle = tnv_vk_chan_idle,
 	.submit = tnv_vk_submit,
+	.submit_mirrors = tnv_vk_submit_mirrors,
 	.vm_faulted = tnv_vk_vm_faulted,
 };
 
