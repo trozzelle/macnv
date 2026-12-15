@@ -33,7 +33,11 @@
 struct mock_tgpu {
 	int fd;
 	uint32_t map_calls;
-	bool fail_map; /* answer CMD_MAP_SYSMEM_FD with a failed reply */
+	uint32_t bar_map_calls[TINYNV_MAX_BARS];
+	uint32_t ping_calls;
+	bool fail_map;       /* answer CMD_MAP_SYSMEM_FD with a failed reply */
+	bool hw_ones_cfg;    /* return 0xffffffff with status=0 on offset 0x04 */
+	bool drop_on_cfg_04; /* close socket on offset 0x04 to simulate server crash */
 	int open_fds[16];
 	size_t nopen_fds;
 };
@@ -124,12 +128,29 @@ static void *mock_tgpu_thread(void *arg)
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
 		case CMD_CFG_READ:
+			if (rq.arg0 == 0x04 && m->drop_on_cfg_04) {
+				close(m->fd);
+				return NULL;
+			}
 			if (rq.arg0 == 0x00)
 				rp.resp0 = 0x220410deu; /* NVIDIA RTX 3090 */
 			else if (rq.arg0 == 0x08)
 				rp.resp0 = 0x030000a1u; /* VGA display controller rev 0xa1 */
+			else if (rq.arg0 == 0x04 && m->hw_ones_cfg)
+				rp.resp0 = 0xffffffffu;
 			else
 				rp.resp0 = 0;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_MAP_BAR:
+			assert(rq.bar < TINYNV_MAX_BARS);
+			m->bar_map_calls[rq.bar]++;
+			rp.resp0 = 0x7000000000ull + (uint64_t)rq.bar * 0x10000000ull;
+			rp.resp1 = (rq.bar == 1u) ? (256ull << 20) : (16ull << 20);
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			break;
+		case CMD_PING:
+			m->ping_calls++;
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
 		case CMD_MAP_SYSMEM_FD: {
@@ -567,6 +588,134 @@ static void test_tinynv_host_dma_and_power_validation(void)
 	tinynv_shutdown();
 }
 
+static void test_pci_bar_map_memoization(void)
+{
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+	struct mock_tgpu srv;
+	memset(&srv, 0, sizeof(srv));
+	srv.fd = sv[1];
+	pthread_t tid;
+	assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+	struct macnv_tinygpu_selected sel;
+	tinynv_pci_t pci;
+	memset(&sel, 0, sizeof(sel));
+	memset(&pci, 0, sizeof(pci));
+	assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", &sel, &pci) == 0);
+
+	for (int i = 0; i < 6; ++i) {
+		uint64_t base = 0, size = 0;
+		assert(pci.bar_info(&pci, 0, &base, &size) == 0);
+		assert(base == 0x7000000000ull && size == (16ull << 20));
+		assert(pci.bar_info(&pci, 1, &base, &size) == 0);
+		assert(base == 0x7010000000ull && size == (256ull << 20));
+
+		tinynv_mmio_t m0, m1;
+		assert(pci.bar_map(&pci, 0, 0, 0, &m0) == 0);
+		assert(m0.size == (16ull << 20));
+		assert(pci.bar_map(&pci, 1, 0, 0, &m1) == 0);
+		assert(m1.size == (256ull << 20));
+		pci.bar_unmap(&pci, &m0);
+		pci.bar_unmap(&pci, &m1);
+	}
+
+	pci.close(&pci);
+	assert(pthread_join(tid, NULL) == 0);
+	assert(srv.bar_map_calls[0] == 1u);
+	assert(srv.bar_map_calls[1] == 1u);
+}
+
+static void test_pci_transport_state_and_ping(void)
+{
+	/* Case 1: live server returning hardware 0xffffffff on CFG_READ keeps transport healthy. */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.hw_ones_cfg = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.cfg_read(&pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(!ts.failed);
+		assert(macnv_pci_ping(&pci) == 0);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+		assert(srv.ping_calls == 1u);
+	}
+
+	/* Case 2: peer closing socket marks transport failed and fails CMD_PING. */
+	{
+		int sv[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+		struct mock_tgpu srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.fd = sv[1];
+		srv.drop_on_cfg_04 = true;
+		pthread_t tid;
+		assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+		tinynv_pci_t pci;
+		memset(&pci, 0, sizeof(pci));
+		assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", NULL, &pci) == 0);
+		assert(pci.cfg_read(&pci, 0x04, 2) == 0xffffffffu);
+		struct macnv_pci_transport_state ts;
+		assert(macnv_pci_get_transport_state(&pci, &ts));
+		assert(ts.failed);
+		assert(ts.cmd == CMD_CFG_READ);
+		assert(macnv_pci_ping(&pci) == -EIO);
+		pci.close(&pci);
+		assert(pthread_join(tid, NULL) == 0);
+	}
+}
+
+static void test_pci_fault_breaker(void)
+{
+	char dir[] = "/tmp/macnv-fb-XXXXXX";
+	assert(mkdtemp(dir) != NULL);
+	char state_path[PATH_MAX];
+	snprintf(state_path, sizeof(state_path), "%s/faults.state", dir);
+
+	unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+	uint32_t cnt = 99;
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 0u);
+
+	assert(macnv_pci_fault_breaker_record(state_path, "first-fault") == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 1u);
+
+	assert(macnv_pci_fault_breaker_record(state_path, "second-fault") == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == -EAGAIN);
+	assert(cnt == 2u);
+
+	/* Explicit override bypasses trip while still reporting the count. */
+	assert(setenv("MACNV_IGNORE_FAULT_BREAKER", "1", 1) == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 2u);
+	unsetenv("MACNV_IGNORE_FAULT_BREAKER");
+
+	/* A stale boot id (after reboot) resets count to 0. */
+	FILE *fp = fopen(state_path, "w");
+	assert(fp != NULL);
+	fprintf(fp, "boot=1.1 count=99 reason=old-boot\n");
+	assert(fclose(fp) == 0);
+	assert(macnv_pci_fault_breaker_check(state_path, &cnt) == 0);
+	assert(cnt == 0u);
+
+	assert(unlink(state_path) == 0);
+	assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "server"))
@@ -575,6 +724,9 @@ int main(int argc, char **argv)
 	unsetenv("TINYNV_PCI");
 	test_pci_slab_pooling();
 	test_pci_slab_pool_error();
+	test_pci_bar_map_memoization();
+	test_pci_transport_state_and_ping();
+	test_pci_fault_breaker();
 	test_tinynv_host_dma_and_power_validation();
 	test_private_server(argv[0]);
 	printf("test_macnv_pci_slab: PASS\n");

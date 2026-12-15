@@ -35,6 +35,8 @@ typedef struct {
   uint32_t pending_val;
   int ndma;
   struct { void *va; size_t size; } dma[MAX_DMA];
+  int bar_mapped[TINYNV_MAX_BARS];
+  uint64_t bar_base[TINYNV_MAX_BARS];
   uint64_t bar_size[TINYNV_MAX_BARS];
 } tg_t;
 
@@ -108,10 +110,14 @@ static int tg_bar_info(tinynv_pci_t *p, int bar, uint64_t *base, uint64_t *size)
   tg_t *tg = p->ctx;
   resp_t rp;
   if (bar < 0 || bar >= TINYNV_MAX_BARS) return tinynv_fail("tinygpu: bar %d out of range", bar);
-  if (rpc(tg, &rp, CMD_MAP_BAR, (uint32_t)bar, 0, 0, 0, NULL, 0, NULL, 0, NULL)) return -1;
-  tg->bar_size[bar] = rp.resp1;
-  if (base) *base = rp.resp0; // the server's own mapping address, not a bus address
-  if (size) *size = rp.resp1;
+  if (!tg->bar_mapped[bar]) {
+    if (rpc(tg, &rp, CMD_MAP_BAR, (uint32_t)bar, 0, 0, 0, NULL, 0, NULL, 0, NULL)) return -1;
+    tg->bar_base[bar] = rp.resp0; // the server's own mapping address, not a bus address
+    tg->bar_size[bar] = rp.resp1;
+    tg->bar_mapped[bar] = 1;
+  }
+  if (base) *base = tg->bar_base[bar];
+  if (size) *size = tg->bar_size[bar];
   return 0;
 }
 
