@@ -3088,6 +3088,52 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		failed = 1;
 	}
 
+	/* 6. Sibling primary CB[0] (writes mirrored GART) + CB[1] (global VkMemoryBarrier with no
+	 * pBufferMemoryBarriers) in ONE vkQueueSubmit must emit an inline CE mirror sync push
+	 * between CB[0] and CB[1]. Compare against CB_clean (writes unmirrored t2_buf) + CB[1]. */
+	VkCommandBuffer sib_cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	assert(alloc_cb(dev, &cbai, sib_cbs) == VK_SUCCESS);
+	assert(begin_cb(sib_cbs[0], &cbbi) == VK_SUCCESS);
+	const uint32_t sib_val = 0x13572468u;
+	cmd_update_buf(sib_cbs[0], t2_buf, 0, sizeof(sib_val), &sib_val);
+	assert(end_cb(sib_cbs[0]) == VK_SUCCESS);
+	assert(begin_cb(sib_cbs[1], &cbbi) == VK_SUCCESS);
+	const VkMemoryBarrier gbar = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	};
+	cmd_barrier(sib_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &gbar, 0, NULL, 0, NULL);
+	assert(end_cb(sib_cbs[1]) == VK_SUCCESS);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	VkCommandBuffer sib_clean[2] = {sib_cbs[0], sib_cbs[1]};
+	const VkSubmitInfo si_sib_clean = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                                   .commandBufferCount = 2,
+	                                   .pCommandBuffers = sib_clean};
+	atomic_store(&last_exec_npushes, 0);
+	assert(queue_submit(q, 1, &si_sib_clean, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t sib_clean_pushes = atomic_load(&last_exec_npushes);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	VkCommandBuffer sib_dirty[2] = {cbs[0], sib_cbs[1]};
+	const VkSubmitInfo si_sib_dirty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                                   .commandBufferCount = 2,
+	                                   .pCommandBuffers = sib_dirty};
+	atomic_store(&last_exec_npushes, 0);
+	assert(queue_submit(q, 1, &si_sib_dirty, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint32_t sib_dirty_pushes = atomic_load(&last_exec_npushes);
+	if (sib_dirty_pushes <= sib_clean_pushes) {
+		fprintf(stderr,
+		        "Expected sibling primary CB[0]->CB[1] inline mirror sync push (%u <= "
+		        "%u)\n",
+		        sib_dirty_pushes, sib_clean_pushes);
+		failed = 1;
+	}
+
 	destroy_pipe(dev, stb_pipe, NULL);
 	destroy_pl(dev, stb_pl, NULL);
 	destroy_dp(dev, stb_dp, NULL);

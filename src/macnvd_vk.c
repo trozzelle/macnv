@@ -118,10 +118,17 @@ struct vk_chan {
 	struct vk_vm *vm;
 	void *drv;
 	struct vk_xjob *head, *tail; /* queued execs, in arrival order */
-	bool mirror_inflight; /* channel has emitted mirror copies that may not have retired */
-	bool closing;                /* destroyed: closed by macnvd_vk_tick() once it may be */
-	uint32_t destroy_req_id;     /* the VK_CHAN_DESTROY to answer then */
-	uint64_t deadline_ns;        /* closed then even if its work has not retired */
+	/* Persistent multi-batch mirror progress owned by the active/head submission. */
+	struct macnvd_vk_mirror_copy *mb_runs;
+	struct vk_mirror_commit *mb_commits;
+	struct vk_page_hash *mb_hashes;
+	uint32_t mb_nruns;
+	uint32_t mb_off;
+	bool mb_waits_sent;
+	bool mirror_inflight;    /* channel has emitted mirror copies that may not have retired */
+	bool closing;            /* destroyed: closed by macnvd_vk_tick() once it may be */
+	uint32_t destroy_req_id; /* the VK_CHAN_DESTROY to answer then */
+	uint64_t deadline_ns;    /* closed then even if its work has not retired */
 };
 
 /* One mapped mirrored Upload GART range in [128, 160) GiB, paired with VRAM at +64 GiB. */
@@ -134,10 +141,11 @@ struct vk_mirror_map {
 
 /* Pending page-hash update committed only after submit_mirrors succeeds. */
 struct vk_mirror_commit {
+	uint32_t bo_id;
 	struct vk_bo *bo;
 	uint64_t bo_offset;
 	uint32_t size_bytes;
-	size_t pending_page_base; /* offset into vk->mirror_pending_hashes */
+	size_t pending_page_base; /* offset into vk->mirror_pending_hashes or ch->mb_hashes */
 };
 
 /*
@@ -473,6 +481,13 @@ static struct vk_sync *find_sync(const struct macnvd_vk_client *c, uint32_t id, 
 	struct vk_sync *s = idmap_get(&c->syncs, id);
 
 	return (s && (!vm || s->vm == vm)) ? s : NULL;
+}
+
+static struct vk_bo *find_bo(const struct macnvd_vk_client *c, uint32_t id, struct vk_vm *vm)
+{
+	struct vk_bo *bo = idmap_get(&c->bos, id);
+
+	return (bo && (!vm || bo->vm == vm)) ? bo : NULL;
 }
 
 /* Whether a sync's slot has reached value; a slot that cannot be read never has. */
@@ -942,6 +957,7 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 		.reserved = 0,
 	};
 	vk->mirror_commits[*nruns] = (struct vk_mirror_commit){
+		.bo_id = bo->id,
 		.bo = bo,
 		.bo_offset = bo_offset,
 		.size_bytes = size_bytes,
@@ -1270,6 +1286,74 @@ static void commit_mirror_runs(const struct macnvd_vk_device *vk, uint32_t start
 		memcpy(cm->bo->page_hashes + dst_page,
 		       vk->mirror_pending_hashes + cm->pending_page_base,
 		       npages * sizeof(*cm->bo->page_hashes));
+	}
+}
+
+static void chan_clear_mb(struct vk_chan *ch)
+{
+	free(ch->mb_runs);
+	free(ch->mb_commits);
+	free(ch->mb_hashes);
+	ch->mb_runs = NULL;
+	ch->mb_commits = NULL;
+	ch->mb_hashes = NULL;
+	ch->mb_nruns = 0;
+	ch->mb_off = 0;
+	ch->mb_waits_sent = false;
+}
+
+static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, uint32_t nruns)
+{
+	size_t total_pages = 0;
+	for (uint32_t i = 0; i < nruns; i++)
+		total_pages += (size_t)(vk->mirror_commits[i].size_bytes / MACNV_VK_PAGE_BYTES);
+
+	struct macnvd_vk_mirror_copy *runs = malloc((size_t)nruns * sizeof(*runs));
+	struct vk_mirror_commit *commits = malloc((size_t)nruns * sizeof(*commits));
+	struct vk_page_hash *hashes = total_pages ? malloc(total_pages * sizeof(*hashes)) : NULL;
+	if (!runs || !commits || (total_pages && !hashes)) {
+		free(runs);
+		free(commits);
+		free(hashes);
+		return -MACNV_LX_ENOMEM;
+	}
+	memcpy(runs, vk->mirror_runs, (size_t)nruns * sizeof(*runs));
+	size_t packed = 0;
+	for (uint32_t i = 0; i < nruns; i++) {
+		const struct vk_mirror_commit *src = &vk->mirror_commits[i];
+		const size_t npages = (size_t)(src->size_bytes / MACNV_VK_PAGE_BYTES);
+		commits[i] = *src;
+		commits[i].bo = NULL; /* resolve via find_bo(c, cm->bo_id, ch->vm) on commit */
+		commits[i].pending_page_base = packed;
+		if (npages) {
+			memcpy(hashes + packed, vk->mirror_pending_hashes + src->pending_page_base,
+			       npages * sizeof(*hashes));
+			packed += npages;
+		}
+	}
+	ch->mb_runs = runs;
+	ch->mb_commits = commits;
+	ch->mb_hashes = hashes;
+	ch->mb_nruns = nruns;
+	ch->mb_off = 0;
+	ch->mb_waits_sent = false;
+	return 0;
+}
+
+static void commit_mb_runs(const struct macnvd_vk_client *c, const struct vk_chan *ch,
+                           uint32_t start, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
+		struct vk_bo *bo = find_bo(c, cm->bo_id, ch->vm);
+		if (!bo || !bo->mirrored || !bo->page_hashes)
+			continue;
+		if (cm->bo_offset > bo->size || cm->size_bytes > bo->size - cm->bo_offset)
+			continue;
+		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
+		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
+		memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
+		       npages * sizeof(*bo->page_hashes));
 	}
 }
 
@@ -1900,97 +1984,131 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		hw_pushes = hw_buf;
 	}
 
-	if (!want_sync || !ops->submit_mirrors || ch->vm->nmirrors == 0) {
-		int rc0 = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw, signals,
-		                      nsignals);
-		free(hw_alloc);
-		return rc0;
-	}
-
-	if (want_drain) {
-		/* Drain in-flight GPU writes on this channel and any explicit wait dependencies
-		 * before scanning host GART, so GPU writes to mirrored GART are visible to CPU and
-		 * cannot suffer a hash ABA mismatch. */
-		if (!ops->chan_idle(ops->ctx, ch->drv)) {
+	if (ch->mb_nruns == 0) {
+		if (!want_sync || !ops->submit_mirrors || ch->vm->nmirrors == 0) {
+			int rc0 = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw,
+			                      signals, nsignals);
 			free(hw_alloc);
-			return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
-			                                               : -MACNV_LX_EAGAIN;
+			return rc0;
 		}
-		for (uint32_t i = 0; i < nwaits; i++) {
-			uint64_t cur = 0;
-			int src = ops->sem_read(ops->ctx, ch->vm->drv, waits[i].slot, &cur);
-			if (src != 0) {
-				free(hw_alloc);
-				return src;
-			}
-			if (cur < waits[i].value) {
+
+		if (want_drain) {
+			/* Drain in-flight GPU writes on this channel and any explicit wait
+			 * dependencies before scanning host GART, so GPU writes to mirrored GART
+			 * are visible to CPU and cannot suffer a hash ABA mismatch. */
+			if (!ops->chan_idle(ops->ctx, ch->drv)) {
 				free(hw_alloc);
 				return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
 				                                               : -MACNV_LX_EAGAIN;
 			}
+			for (uint32_t i = 0; i < nwaits; i++) {
+				uint64_t cur = 0;
+				int src = ops->sem_read(ops->ctx, ch->vm->drv, waits[i].slot, &cur);
+				if (src != 0) {
+					free(hw_alloc);
+					return src;
+				}
+				if (cur < waits[i].value) {
+					free(hw_alloc);
+					return vm_is_faulted(vk, ch->vm, now_ns, true)
+					               ? -MACNV_LX_EIO
+					               : -MACNV_LX_EAGAIN;
+				}
+			}
+		}
+
+		/* If another channel on this VM still has unretired mirror DMAs in flight,
+		 * force-copy mapped mirrored ranges onto ch too so ch cannot observe stale VRAM
+		 * without deadlocking cross-channel semaphore dependencies. */
+		bool other_mirror_busy = false;
+		for (uint32_t i = 0; i < c->nchans; i++) {
+			struct vk_chan *och = c->chans[i];
+			if (och->vm != ch->vm || och == ch || !och->mirror_inflight)
+				continue;
+			if (ops->chan_idle(ops->ctx, och->drv))
+				och->mirror_inflight = false;
+			else
+				other_mirror_busy = true;
+		}
+
+		const struct vk_mirror_map *scan_maps = ch->vm->mirrors;
+		uint32_t scan_n = ch->vm->nmirrors;
+		struct vk_mirror_map sub_maps[128];
+
+		if (!want_drain && !other_mirror_busy && nreq_ranges > 0 && !ranges_overflow) {
+			uint32_t nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
+			                                        sub_maps, 128u);
+			if (nsub != UINT32_MAX) {
+				scan_maps = sub_maps;
+				scan_n = nsub;
+			}
+		}
+
+		uint32_t nruns = 0;
+		int rc = collect_mirror_runs(vk, scan_maps, scan_n, want_drain || other_mirror_busy,
+		                             &nruns);
+		if (rc != 0) {
+			free(hw_alloc);
+			return rc;
+		}
+
+		if (nruns == 0) {
+			rc = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw, signals,
+			                 nsignals);
+			free(hw_alloc);
+			return rc;
+		}
+
+		if (nruns <= VK_MIRROR_MAX_RUNS) {
+			rc = ops->submit_mirrors(ops->ctx, ch->drv, waits, nwaits, vk->mirror_runs,
+			                         nruns, hw_pushes, nhw, signals, nsignals);
+			if (rc == 0) {
+				commit_mirror_runs(vk, 0, nruns);
+				ch->mirror_inflight = true;
+			}
+			free(hw_alloc);
+			return rc;
+		}
+
+		rc = chan_stash_mb(ch, vk, nruns);
+		if (rc != 0) {
+			free(hw_alloc);
+			return rc;
 		}
 	}
 
-	/* If another channel on this VM still has unretired mirror DMAs in flight, force-copy
-	 * mapped mirrored ranges onto ch too so ch cannot observe stale VRAM without deadlocking
-	 * cross-channel semaphore dependencies. */
-	bool other_mirror_busy = false;
-	for (uint32_t i = 0; i < c->nchans; i++) {
-		struct vk_chan *och = c->chans[i];
-		if (och->vm != ch->vm || och == ch || !och->mirror_inflight)
-			continue;
-		if (ops->chan_idle(ops->ctx, och->drv))
-			och->mirror_inflight = false;
-		else
-			other_mirror_busy = true;
-	}
+	while (ch->mb_off < ch->mb_nruns) {
+		const uint32_t rem = ch->mb_nruns - ch->mb_off;
+		const uint32_t chunk = rem > VK_MIRROR_MAX_RUNS ? VK_MIRROR_MAX_RUNS : rem;
+		const bool is_first = !ch->mb_waits_sent;
+		const bool is_last = ch->mb_off + chunk == ch->mb_nruns;
 
-	const struct vk_mirror_map *scan_maps = ch->vm->mirrors;
-	uint32_t scan_n = ch->vm->nmirrors;
-	struct vk_mirror_map sub_maps[128];
-
-	if (!want_drain && !other_mirror_busy && nreq_ranges > 0 && !ranges_overflow) {
-		uint32_t nsub =
-			intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges, sub_maps, 128u);
-		if (nsub != UINT32_MAX) {
-			scan_maps = sub_maps;
-			scan_n = nsub;
+		int rc = ops->submit_mirrors(ops->ctx, ch->drv, is_first ? waits : NULL,
+		                             is_first ? nwaits : 0, ch->mb_runs + ch->mb_off, chunk,
+		                             is_last ? hw_pushes : NULL, is_last ? nhw : 0,
+		                             is_last ? signals : NULL, is_last ? nsignals : 0);
+		if (rc == -MACNV_LX_EAGAIN) {
+			if (vm_is_faulted(vk, ch->vm, now_ns, true)) {
+				chan_clear_mb(ch);
+				free(hw_alloc);
+				return -MACNV_LX_EIO;
+			}
+			free(hw_alloc);
+			return -MACNV_LX_EAGAIN;
 		}
-	}
-
-	uint32_t nruns = 0;
-	int rc =
-		collect_mirror_runs(vk, scan_maps, scan_n, want_drain || other_mirror_busy, &nruns);
-	if (rc != 0) {
-		free(hw_alloc);
-		return rc;
-	}
-
-	if (nruns == 0) {
-		rc = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw, signals,
-		                 nsignals);
-		free(hw_alloc);
-		return rc;
-	}
-
-	for (uint32_t off = 0; off < nruns;) {
-		const uint32_t rem = nruns - off;
-		const uint32_t batch = rem > VK_MIRROR_MAX_RUNS ? VK_MIRROR_MAX_RUNS : rem;
-		const bool is_first = off == 0;
-		const bool is_last = off + batch == nruns;
-
-		rc = ops->submit_mirrors(ops->ctx, ch->drv, is_first ? waits : NULL,
-		                         is_first ? nwaits : 0, vk->mirror_runs + off, batch,
-		                         is_last ? hw_pushes : NULL, is_last ? nhw : 0,
-		                         is_last ? signals : NULL, is_last ? nsignals : 0);
-		if (rc != 0)
-			break;
-		commit_mirror_runs(vk, off, batch);
+		if (rc != 0) {
+			chan_clear_mb(ch);
+			free(hw_alloc);
+			return rc;
+		}
+		commit_mb_runs(c, ch, ch->mb_off, chunk);
+		ch->mb_off += chunk;
+		ch->mb_waits_sent = true;
 		ch->mirror_inflight = true;
-		off += batch;
 	}
+	chan_clear_mb(ch);
 	free(hw_alloc);
-	return rc;
+	return 0;
 }
 
 /* Submit the channel's queued execs, in order, while its ring has room. */
@@ -2015,6 +2133,7 @@ static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch, uint6
 /* Drop the channel's queued execs unsubmitted. */
 static void chan_cancel_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
 {
+	chan_clear_mb(ch);
 	while (ch->head) {
 		struct vk_xjob *j = xjob_pop(c, ch);
 
@@ -2042,6 +2161,7 @@ static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
 	/* consumed either way; one GSP-RM would not free keeps its VM from being torn down */
 	int rc = ops->chan_destroy(ops->ctx, ch->drv);
 
+	chan_clear_mb(ch);
 	if (ch->closing)
 		c->vk->npending--;
 	ch->vm->nchans--;
@@ -2795,6 +2915,8 @@ static int op_exec(struct vk_req *r)
 		                 x.hdr.npushes, vk->sem_signals, x.hdr.nsignals);
 	if (rc == -MACNV_LX_EAGAIN) {
 		rc = xjob_queue(r, ch, &x, reply);
+		if (rc != 0 && !ch->head)
+			chan_clear_mb(ch);
 		r->deferred = reply && rc == 0;
 	}
 	if (rc != 0)

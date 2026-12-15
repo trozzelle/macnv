@@ -2407,6 +2407,99 @@ static void test_mirror_overmap_rollback_and_fault_drain(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_mirror_multibatch_eagain_no_livelock(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t wait_sync = sync_new(&a, vm, 1);
+	const uint32_t sig_sync = sync_new(&a, vm, 0);
+
+	/* Map 6,500 non-adjacent 4 KiB slices (BO offset stride 4 KiB, VA stride 8 KiB) so
+	 * mirrors_add cannot coalesce them -> 6,500 runs (> 5,955 tinynv mirror DMA capacity). */
+	const uint32_t nfrag = 6500u;
+	struct macnv_vk_bo_alloc_resp frag = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED,
+	                  (uint64_t)nfrag * 4096u, &frag, NULL),
+	         0);
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (8ull << 20);
+	struct macnv_vk_bind_op fops[256];
+	for (uint32_t base_i = 0; base_i < nfrag; base_i += 256u) {
+		const uint32_t batch = nfrag - base_i > 256u ? 256u : nfrag - base_i;
+		for (uint32_t j = 0; j < batch; j++) {
+			const uint32_t idx = base_i + j;
+			fops[j] = op_map(frag.bo_id, mva + (uint64_t)idx * 8192u, 4096u,
+			                 (uint64_t)idx * 4096u, MACNV_VK_PTE_KIND_PITCH);
+		}
+		CHECK_EQ(vm_bind(&a, vm, fops, batch, NULL, 0, NULL, 0), 0);
+	}
+
+	/* Cap the channel ring to 1 in-flight submission so chunk 1 hits -EAGAIN after chunk 0. */
+	g_mvk.ring_cap = 1;
+	struct macnv_vk_push p_drain = {
+		.va = VA(16),
+		.size_bytes = 64,
+		.flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN,
+	};
+	struct macnv_vk_sync_op w = {.sync_id = wait_sync, .value = 1};
+	struct macnv_vk_sync_op s = {.sync_id = sig_sync, .value = 1};
+	const uint32_t sub_before = g_mvk.total_mirror_submits;
+	const uint64_t copies_before = g_mvk.total_mirror_copies;
+	const uint64_t bytes_before = g_mvk.total_mirror_bytes;
+
+	const uint32_t req = exec_send(&a, 0, ch, &p_drain, 1, &w, 1, &s, 1);
+	/* Chunk 0 (4,096 runs) landed with waits only; chunk 1 deferred on -EAGAIN. */
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.total_mirror_submits, sub_before + 1u);
+	CHECK_EQ(g_mvk.last_nmirrors, 4096u);
+	CHECK_EQ(g_mvk.last_nwaits, 1u);
+	CHECK_EQ(g_mvk.last_npushes, 0u);
+	CHECK_EQ(g_mvk.last_nsignals, 0u);
+
+	/* Ticking before chunk 0 retires must NOT re-submit chunk 0 or livelock. */
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.total_mirror_submits, sub_before + 1u);
+
+	/* Retiring chunk 0 lets chunk 1 (2,404 runs) complete with pushes + signals only. */
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.total_mirror_submits, sub_before + 2u);
+	CHECK_EQ(g_mvk.total_mirror_copies, copies_before + nfrag);
+	CHECK_EQ(g_mvk.total_mirror_bytes, bytes_before + (uint64_t)nfrag * 4096u);
+	CHECK_EQ(g_mvk.last_nmirrors, nfrag - 4096u);
+	CHECK_EQ(g_mvk.last_nwaits, 0u);
+	CHECK_EQ(g_mvk.last_npushes, 1u);
+	CHECK_EQ(g_mvk.last_nsignals, 1u);
+	mvk_gpu_retire();
+	CHECK_EQ(sync_query(&a, sig_sync), 1u);
+
+	/* Follow-up clean MIRROR_SYNC sees committed hashes and emits 0 copies. */
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	const uint32_t sub_clean = g_mvk.total_mirror_submits;
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.total_mirror_submits, sub_clean);
+	mvk_gpu_retire();
+
+	/* Fault mid-multi-batch aborts cleanly with -EIO and frees stashed mb_* state. */
+	const uint32_t fault_req = exec_send(&a, 0, ch, &p_drain, 1, &w, 1, &s, 1);
+	CHECK(!readable(&a));
+	CHECK(g_mvk.nsubs > 0);
+	struct mvk_chan *mch = g_mvk.subs[g_mvk.nsubs - 1].ch;
+	mch->faulted = true;
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 1000000000ull);
+	CHECK_EQ(cl_recv(&a, fault_req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	mch->faulted = false;
+	g_mvk.ring_cap = 0;
+	mvk_gpu_retire();
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -2453,6 +2546,7 @@ int main(void)
 	test_gart_uncached_flag();
 	test_gart_mirrored_and_neon_diff();
 	test_mirror_overmap_rollback_and_fault_drain();
+	test_mirror_multibatch_eagain_no_livelock();
 
 	macnvd_vk_destroy(g_vk);
 

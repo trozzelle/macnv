@@ -193,7 +193,7 @@ $(BUILD_DIR)/test_macnv_nvk_offline: tests/test_macnv_nvk_offline.c $(LIBWIRE) $
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $(NVK_TEST_SERVER) $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lmacnv_wire -lpthread -o $@
 
-$(BUILD_DIR)/test_macnv_nvk_live: tests/test_macnv_nvk_live.c $(LIBCUDA) $(LIBWIRE) $(addprefix $(BUILD_DIR)/nvk.,comp.spv vert.spv frag.spv mirror.comp.spv)
+$(BUILD_DIR)/test_macnv_nvk_live: tests/test_macnv_nvk_live.c $(LIBCUDA) $(LIBWIRE) $(addprefix $(BUILD_DIR)/nvk.,comp.spv vert.spv frag.spv mirror.comp.spv mirror_cas.comp.spv)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_STRICT) $(BIN_RPATH) $< $$(pkg-config --cflags --libs vulkan) -L$(BUILD_DIR) -lcuda -lmacnv_wire -lpthread -o $@
 

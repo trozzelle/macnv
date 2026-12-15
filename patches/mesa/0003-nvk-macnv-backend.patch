@@ -27,7 +27,7 @@ index a056acb..2b7420a 100644
  
     if (nvk_use_edb_buffer_views(pdev)) {
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index d9509d5..bee7103 100644
+index d9509d5..21102fc 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -22,6 +22,7 @@
@@ -54,13 +54,15 @@ index d9509d5..bee7103 100644
     cmd->copy_memory_indirect_temps = UTIL_DYNARRAY_INIT;
  
     cmd->prev_subc = ffs(nvk_cmd_buffer_subchannel_mask(cmd)) - 1;
-@@ -130,7 +133,13 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+@@ -130,7 +133,15 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
     cmd->cond_render_mem = NULL;
  
     util_dynarray_clear(&cmd->pushes);
 +   util_dynarray_clear(&cmd->vram_copies);
     util_dynarray_clear(&cmd->copy_memory_indirect_temps);
 +   cmd->writes_mirrored_gart = false;
++   cmd->has_non_comm_atomic_shader = false;
++   cmd->has_global_gpu_write_barrier = false;
 +   cmd->has_shader_work = false;
 +   cmd->uses_descriptors = false;
 +   cmd->mirror_full_scan = false;
@@ -68,7 +70,7 @@ index d9509d5..bee7103 100644
  
     memset(&cmd->state, 0, sizeof(cmd->state));
  }
-@@ -184,22 +193,40 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
+@@ -184,22 +195,40 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
     return VK_SUCCESS;
  }
  
@@ -118,7 +120,7 @@ index d9509d5..bee7103 100644
     }
  
     cmd->push.start = cmd->push.end;
-@@ -245,6 +272,20 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
+@@ -245,6 +274,20 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
     util_dynarray_append(&cmd->pushes, push);
  }
  
@@ -139,7 +141,7 @@ index d9509d5..bee7103 100644
  VkResult
  nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
                              uint32_t size, uint32_t alignment,
-@@ -259,10 +300,14 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
+@@ -259,10 +302,14 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
  
     assert(offset <= NVK_CMD_MEM_SIZE);
     if (cmd->upload_mem != NULL && size <= NVK_CMD_MEM_SIZE - offset) {
@@ -155,7 +157,7 @@ index d9509d5..bee7103 100644
  
        return VK_SUCCESS;
     }
-@@ -272,8 +317,13 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
+@@ -272,8 +319,13 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
     if (unlikely(result != VK_SUCCESS))
        return result;
  
@@ -170,7 +172,7 @@ index d9509d5..bee7103 100644
  
     /* Pick whichever of the current upload BO and the new BO will have more
      * room left to be the BO for the next upload.  If our upload size is
-@@ -386,12 +436,81 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
+@@ -386,12 +438,81 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
        nvkmd_mem_sync_map_to_gpu(mem->mem, 0, mem->mem->size_B);
  }
  
@@ -252,12 +254,14 @@ index d9509d5..bee7103 100644
  
     /* We only need to flush the memory objects we own because, if there are
      * secondaries, they will have been flushed in their EndCommandBuffer()
-@@ -432,6 +551,22 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -432,6 +553,24 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
         * do with it is reset it.  vkResetCommandPool() has similar language.
         */
        util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
 +      util_dynarray_append_dynarray(&cmd->vram_copies, &other->vram_copies);
 +      cmd->writes_mirrored_gart |= other->writes_mirrored_gart;
++      cmd->has_non_comm_atomic_shader |= other->has_non_comm_atomic_shader;
++      cmd->has_global_gpu_write_barrier |= other->has_global_gpu_write_barrier;
 +      cmd->has_shader_work |= other->has_shader_work;
 +      cmd->uses_descriptors |= other->uses_descriptors;
 +      cmd->mirror_full_scan |= other->mirror_full_scan;
@@ -275,7 +279,7 @@ index d9509d5..bee7103 100644
  
        cmd->prev_subc = nvk_cmd_buffer_last_subchannel(other);
     }
-@@ -550,13 +685,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
+@@ -550,13 +689,73 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
     return barriers;
  }
  
@@ -351,7 +355,7 @@ index d9509d5..bee7103 100644
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     enum nvkmd_engines engines =
        nvk_queue_engines_from_queue_flags(queue_flags);
-@@ -663,36 +858,15 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -663,36 +862,15 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        }
     }
  
@@ -392,7 +396,7 @@ index d9509d5..bee7103 100644
  {
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-@@ -702,6 +876,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -702,6 +880,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     for (uint32_t d = 0; d < dep_count; d++) {
        const VkDependencyInfo *dep = &deps[d];
  
@@ -406,7 +410,7 @@ index d9509d5..bee7103 100644
        for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
           const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
           barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-@@ -741,18 +922,166 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -741,18 +926,222 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
     if (!(engines & NVKMD_ENGINE_COMPUTE))
        barriers &= ~NVK_BARRIER_INVALIDATE_QMD_DATA;
  
@@ -420,11 +424,13 @@ index d9509d5..bee7103 100644
 +    * barriers (e.g. global_atomic -> UBO/readonly-SSBO/VB/IB/indirect).
 +    */
 +   bool synced_mirror = false;
++   bool synced_unconditional = false;
 +   if (pdev->nvkmd->kmd_info.has_mirror_sync) {
 +      const bool has_texel_write =
 +         __atomic_load_n(&dev->has_mirrored_storage_texel_buf,
 +                         __ATOMIC_ACQUIRE) != 0;
 +      bool sync_all_mirrored = false;
++      bool sync_all_mirrored_pred = false;
 +
 +      for (uint32_t d = 0; d < dep_count; d++) {
 +         const VkDependencyInfo *dep = &deps[d];
@@ -435,6 +441,15 @@ index d9509d5..bee7103 100644
 +                 (bar->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT))) {
 +               sync_all_mirrored = true;
 +            }
++            if (bar->srcAccessMask &
++                (VK_ACCESS_2_TRANSFER_WRITE_BIT |
++                 VK_ACCESS_2_SHADER_WRITE_BIT |
++                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++                 VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
++                 VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
++                 VK_ACCESS_2_MEMORY_WRITE_BIT)) {
++               cmd->has_global_gpu_write_barrier = true;
++            }
 +            if ((bar->srcAccessMask &
 +                 (VK_ACCESS_2_TRANSFER_WRITE_BIT |
 +                  VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
@@ -443,12 +458,15 @@ index d9509d5..bee7103 100644
 +                cmd->writes_mirrored_gart) {
 +               sync_all_mirrored = true;
 +            }
-+            if ((bar->srcAccessMask &
-+                 (VK_ACCESS_2_SHADER_WRITE_BIT |
-+                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-+                  VK_ACCESS_2_MEMORY_WRITE_BIT)) &&
-+                (cmd->writes_mirrored_gart || has_texel_write)) {
-+               sync_all_mirrored = true;
++            if (bar->srcAccessMask &
++                (VK_ACCESS_2_SHADER_WRITE_BIT |
++                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++                 VK_ACCESS_2_MEMORY_WRITE_BIT)) {
++               if (cmd->writes_mirrored_gart || has_texel_write)
++                  sync_all_mirrored = true;
++               else if (cmd->has_non_comm_atomic_shader &&
++                        dev->mirror_gpu_write_flag != NULL)
++                  sync_all_mirrored_pred = true;
 +            }
 +         }
 +         for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
@@ -477,11 +495,13 @@ index d9509d5..bee7103 100644
 +            if (range > 0) {
 +               nvk_cmd_mirror_sync_range(cmd, addr, range);
 +               synced_mirror = true;
++               synced_unconditional = true;
 +            }
 +         }
 +      }
 +
-+      if (sync_all_mirrored && dev->nvkmd->ops->collect_mirrored_ranges) {
++      if ((sync_all_mirrored || sync_all_mirrored_pred) &&
++          dev->nvkmd->ops->collect_mirrored_ranges) {
 +         uint64_t stack_addrs[64], stack_sizes[64];
 +         uint64_t *addrs = stack_addrs;
 +         uint64_t *sizes = stack_sizes;
@@ -507,9 +527,48 @@ index d9509d5..bee7103 100644
 +            n = dev->nvkmd->ops->collect_mirrored_ranges(
 +               dev->nvkmd, addrs, sizes, cap);
 +         }
-+         for (uint32_t i = 0; i < n; i++) {
-+            nvk_cmd_mirror_sync_range(cmd, addrs[i], sizes[i]);
-+            synced_mirror = true;
++         if (n > 0) {
++            const bool predicated = !sync_all_mirrored;
++            if (predicated) {
++               struct nv_push *rp = nvk_cmd_buffer_push(cmd, 6);
++               if (pdev->info.cls_eng3d >= HOPPER_A)
++                  __push_immd(rp, SUBC_NV90B5, NVC86F_WFI, 0);
++               else
++                  __push_immd(rp, SUBC_NV90B5, NV906F_SET_REFERENCE, 0);
++               P_MTHD(rp, NV90B5, SET_RENDER_ENABLE_A);
++               P_NV90B5_SET_RENDER_ENABLE_A(rp, NVK_MIRROR_NON_COMM_FLAG_VA >> 32);
++               P_NV90B5_SET_RENDER_ENABLE_B(rp, NVK_MIRROR_NON_COMM_FLAG_VA & 0xffffffffu);
++               P_NV90B5_SET_RENDER_ENABLE_C(rp, MODE_RENDER_IF_NOT_EQUAL);
++            }
++            for (uint32_t i = 0; i < n; i++) {
++               nvk_cmd_mirror_sync_range(cmd, addrs[i], sizes[i]);
++               synced_mirror = true;
++               if (!predicated)
++                  synced_unconditional = true;
++            }
++            if (predicated) {
++               const uint64_t zero_src = NVK_MIRROR_NON_COMM_FLAG_VA + 16ull;
++               const uint64_t flag_dst = NVK_MIRROR_NON_COMM_FLAG_VA;
++               struct nv_push *rp = nvk_cmd_buffer_push(cmd, 13);
++               P_MTHD(rp, NV90B5, OFFSET_IN_UPPER);
++               P_NV90B5_OFFSET_IN_UPPER(rp, zero_src >> 32);
++               P_NV90B5_OFFSET_IN_LOWER(rp, zero_src & 0xffffffffu);
++               P_NV90B5_OFFSET_OUT_UPPER(rp, flag_dst >> 32);
++               P_NV90B5_OFFSET_OUT_LOWER(rp, flag_dst & 0xffffffffu);
++               P_NV90B5_PITCH_IN(rp, 4);
++               P_NV90B5_PITCH_OUT(rp, 4);
++               P_NV90B5_LINE_LENGTH_IN(rp, 4);
++               P_NV90B5_LINE_COUNT(rp, 1);
++               P_IMMD(rp, NV90B5, LAUNCH_DMA, {
++                  .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
++                  .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
++                  .flush_enable = FLUSH_ENABLE_TRUE,
++                  .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
++                  .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++               });
++               P_MTHD(rp, NV90B5, SET_RENDER_ENABLE_C);
++               P_NV90B5_SET_RENDER_ENABLE_C(rp, MODE_TRUE);
++            }
 +         }
 +         if (addrs != stack_addrs) {
 +            free(addrs);
@@ -518,7 +577,8 @@ index d9509d5..bee7103 100644
 +      }
 +
 +      if (synced_mirror) {
-+         cmd->writes_mirrored_gart = true;
++         if (synced_unconditional)
++            cmd->writes_mirrored_gart = true;
 +         struct nv_push *mp = nvk_cmd_buffer_push(cmd, 12);
 +         if (pdev->info.cls_eng3d >= HOPPER_A)
 +            __push_immd(mp, SUBC_NV90B5, NVC86F_WFI, 0);
@@ -576,7 +636,7 @@ index d9509d5..bee7103 100644
              P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
                 .lines = LINES_ALL,
              });
-@@ -763,11 +1092,12 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -763,11 +1152,12 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
            * invalidate everything.  Even doing a full WFI before hand isn't
            * sufficient.
            */
@@ -591,7 +651,7 @@ index d9509d5..bee7103 100644
              P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE, {
                 .lines = LINES_ALL,
              });
-@@ -781,12 +1111,19 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -781,12 +1171,19 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
  
     if (barriers & (NVK_BARRIER_INVALIDATE_SHADER_DATA |
                     NVK_BARRIER_INVALIDATE_CONSTANT)) {
@@ -613,7 +673,7 @@ index d9509d5..bee7103 100644
           P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
              .global_data = (barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA) != 0,
              .constant = (barriers & NVK_BARRIER_INVALIDATE_CONSTANT) != 0,
-@@ -821,7 +1158,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+@@ -821,7 +1218,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
        } else {
           __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
  
@@ -622,7 +682,7 @@ index d9509d5..bee7103 100644
              P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0);
        }
     }
-@@ -858,7 +1195,7 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+@@ -858,7 +1255,7 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
  
     nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
     nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
@@ -631,7 +691,7 @@ index d9509d5..bee7103 100644
  }
  
  void
-@@ -1048,6 +1385,7 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
+@@ -1048,6 +1445,7 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
                                const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -639,7 +699,7 @@ index d9509d5..bee7103 100644
  
     if (pBindDescriptorSetsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors,
-@@ -1067,8 +1405,12 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
+@@ -1067,8 +1465,12 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
  
@@ -654,7 +714,7 @@ index d9509d5..bee7103 100644
  }
  
  static void
-@@ -1114,6 +1456,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
+@@ -1114,6 +1516,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
                                        const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -662,7 +722,7 @@ index d9509d5..bee7103 100644
  
     if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors,
-@@ -1148,6 +1491,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
+@@ -1148,6 +1551,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
      const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -670,7 +730,7 @@ index d9509d5..bee7103 100644
  
     if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
-@@ -1235,6 +1579,7 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
+@@ -1235,6 +1639,7 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
                               const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -678,7 +738,7 @@ index d9509d5..bee7103 100644
  
     if (pPushDescriptorSetInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_push_descriptor_set(cmd, &cmd->state.gfx.descriptors,
-@@ -1382,6 +1727,7 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
+@@ -1382,6 +1787,7 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
     const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetWithTemplateInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -687,7 +747,7 @@ index d9509d5..bee7103 100644
     VK_FROM_HANDLE(vk_descriptor_update_template, template,
                    pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
-index e844b0f..1f0f667 100644
+index e844b0f..0e1db1a 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.h
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
 @@ -226,12 +226,20 @@ struct nvk_compute_state {
@@ -711,7 +771,7 @@ index e844b0f..1f0f667 100644
  struct nvk_cmd_buffer {
     struct vk_command_buffer vk;
  
-@@ -270,6 +278,17 @@ struct nvk_cmd_buffer {
+@@ -270,6 +278,19 @@ struct nvk_cmd_buffer {
      */
     struct util_dynarray pushes;
  
@@ -720,6 +780,8 @@ index e844b0f..1f0f667 100644
 +
 +   /** Set when this command buffer writes to mirrored Upload GART [128, 160) GiB */
 +   bool writes_mirrored_gart;
++   bool has_non_comm_atomic_shader;
++   bool has_global_gpu_write_barrier;
 +   bool has_shader_work;
 +   bool uses_descriptors;
 +   bool mirror_full_scan;
@@ -729,7 +791,7 @@ index e844b0f..1f0f667 100644
     uint8_t prev_subc;
  };
  
-@@ -411,9 +430,33 @@ void nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+@@ -411,9 +432,33 @@ void nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
                              const VkDependencyInfo *dep,
                              bool wait);
  
@@ -764,7 +826,7 @@ index e844b0f..1f0f667 100644
  
  void
  nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
-@@ -469,6 +512,9 @@ void nvk_cmd_copy_buffer_to_image_ce(struct nvk_cmd_buffer *cmd,
+@@ -469,6 +514,9 @@ void nvk_cmd_copy_buffer_to_image_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo);
  void nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
                                       const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo);
@@ -952,18 +1014,21 @@ index 9fe8111..9e64236 100644
     }
  }
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-index 4c596b7..472e48f 100644
+index 4c596b7..c1d8197 100644
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-@@ -142,6 +142,7 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
+@@ -142,6 +142,10 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
                          uint32_t base_workgroup[3],
                          uint32_t global_size[3])
  {
 +   cmd->has_shader_work = true;
++   if (cmd->state.cs.shader != NULL &&
++       cmd->state.cs.shader->has_non_commutative_atomic)
++      cmd->has_non_comm_atomic_shader = true;
     struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
  
     nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
-@@ -219,9 +220,10 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+@@ -219,9 +223,10 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
              ba.size = align(ba.size, min_cbuf_alignment);
              ba.size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
  
@@ -975,8 +1040,12 @@ index 4c596b7..472e48f 100644
                 .size = ba.size,
              };
           }
-@@ -375,6 +377,8 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+@@ -373,8 +378,12 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
+    if (shader != NULL) {
+       nvk_device_ensure_slm(dev, shader->info.slm_size,
                                   shader->info.crs_size);
++      if (shader->has_non_commutative_atomic)
++         cmd->has_non_comm_atomic_shader = true;
     }
  
 +   cmd->has_shader_work = true;
@@ -984,7 +1053,7 @@ index 4c596b7..472e48f 100644
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
  
     /* Internal shaders don't want conditional rendering */
-@@ -577,7 +581,8 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -577,7 +586,8 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
@@ -995,7 +1064,7 @@ index 4c596b7..472e48f 100644
     /* We set these through the MME */
     uint32_t base_workgroup[3] = { 0, 0, 0 };
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 362d8c5..db17a0b 100644
+index 362d8c5..9c4e339 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -4342,10 +4342,12 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
@@ -1013,15 +1082,20 @@ index 362d8c5..db17a0b 100644
              }
  
              P_IMMD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
-@@ -4393,6 +4395,7 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+@@ -4393,6 +4395,12 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
  static void
  nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
  {
 +   cmd->has_shader_work = true;
++   for (uint32_t stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.shaders); stage++) {
++      const struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
++      if (shader != NULL && shader->has_non_commutative_atomic)
++         cmd->has_non_comm_atomic_shader = true;
++   }
     nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
     nvk_cmd_flush_gfx_dynamic_state(cmd);
     nvk_cmd_flush_gfx_shaders(cmd);
-@@ -4490,11 +4493,13 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+@@ -4490,11 +4498,13 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
     const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
@@ -1037,7 +1111,7 @@ index 362d8c5..db17a0b 100644
     assert(addr_range.size <= UINT32_MAX);
     P_INLINE_DATA(p, addr_range.size);
     P_INLINE_DATA(p, pInfo->indexType);
-@@ -4612,11 +4617,13 @@ nvk_cmd_bind_vertex_buffer(struct nvk_cmd_buffer *cmd, uint32_t vb_idx,
+@@ -4612,11 +4622,13 @@ nvk_cmd_bind_vertex_buffer(struct nvk_cmd_buffer *cmd, uint32_t vb_idx,
     if (vb_idx == 0)
        cmd->state.gfx.vb0 = addr_range;
  
@@ -1053,7 +1127,7 @@ index 362d8c5..db17a0b 100644
     assert(addr_range.size <= UINT32_MAX);
     P_INLINE_DATA(p, addr_range.size);
  }
-@@ -5178,7 +5185,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5178,7 +5190,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT));
@@ -1063,7 +1137,7 @@ index 362d8c5..db17a0b 100644
        P_INLINE_DATA(p, draw_addr >> 32);
        P_INLINE_DATA(p, draw_addr);
        P_INLINE_DATA(p, pInfo->drawCount);
-@@ -5188,7 +5196,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5188,7 +5201,8 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
        const uint32_t max_draws_per_push =
           MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
  
@@ -1073,7 +1147,7 @@ index 362d8c5..db17a0b 100644
        uint32_t draw_count = pInfo->drawCount;
        while (draw_count) {
           const uint32_t count = MIN2(draw_count, max_draws_per_push);
-@@ -5286,7 +5295,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5286,7 +5300,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT));
@@ -1083,7 +1157,7 @@ index 362d8c5..db17a0b 100644
        P_INLINE_DATA(p, draw_addr >> 32);
        P_INLINE_DATA(p, draw_addr);
        P_INLINE_DATA(p, pInfo->drawCount);
-@@ -5296,7 +5306,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+@@ -5296,7 +5311,8 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
        const uint32_t max_draws_per_push =
           MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
  
@@ -1093,7 +1167,7 @@ index 362d8c5..db17a0b 100644
        uint32_t draw_count = pInfo->drawCount;
        while (draw_count) {
           const uint32_t count = MIN2(draw_count, max_draws_per_push);
-@@ -5369,10 +5380,12 @@ nvk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+@@ -5369,10 +5385,12 @@ nvk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT_COUNT));
@@ -1108,7 +1182,7 @@ index 362d8c5..db17a0b 100644
     P_INLINE_DATA(p, draw_count_addr >> 32);
     P_INLINE_DATA(p, draw_count_addr);
     P_INLINE_DATA(p, pInfo->maxDrawCount);
-@@ -5424,10 +5437,12 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+@@ -5424,10 +5442,12 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT_COUNT));
@@ -1123,7 +1197,7 @@ index 362d8c5..db17a0b 100644
     P_INLINE_DATA(p, draw_count_addr >> 32);
     P_INLINE_DATA(p, draw_count_addr);
     P_INLINE_DATA(p, pInfo->maxDrawCount);
-@@ -5534,7 +5549,9 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
+@@ -5534,7 +5554,9 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
  
     nvk_cmd_flush_gfx_state(cmd);
  
@@ -1134,7 +1208,7 @@ index 362d8c5..db17a0b 100644
     if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
        P_IMMD(p, NV9097, SET_DRAW_AUTO_START, counterOffset);
-@@ -5749,7 +5766,9 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+@@ -5749,7 +5771,9 @@ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH_INDIRECT));
@@ -1145,7 +1219,7 @@ index 362d8c5..db17a0b 100644
     P_INLINE_DATA(p, draw_addr >> 32);
     P_INLINE_DATA(p, draw_addr);
     P_INLINE_DATA(p, pInfo->drawCount);
-@@ -5800,10 +5819,14 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+@@ -5800,10 +5824,14 @@ nvk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
  
     struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
     P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH_INDIRECT_COUNT));
@@ -1162,7 +1236,7 @@ index 362d8c5..db17a0b 100644
     P_INLINE_DATA(p, draw_count_addr >> 32);
     P_INLINE_DATA(p, draw_count_addr);
     P_INLINE_DATA(p, pInfo->maxDrawCount);
-@@ -5823,6 +5846,9 @@ nvk_CmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
+@@ -5823,6 +5851,9 @@ nvk_CmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
        uint32_t idx = firstBinding + i;
        const VkDeviceAddressRangeKHR addr_range = pBindingInfos[i].addressRange;
        assert(addr_range.size <= UINT32_MAX);
@@ -1172,7 +1246,7 @@ index 362d8c5..db17a0b 100644
  
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
  
-@@ -5883,7 +5909,9 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
+@@ -5883,7 +5914,9 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
  
        // index of counter range corresponts to index of transform buffer
        uint32_t cr_idx = firstCounterRange + i;
@@ -1183,7 +1257,7 @@ index 362d8c5..db17a0b 100644
  
        if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
           struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
-@@ -5921,6 +5949,8 @@ nvk_CmdEndTransformFeedback2EXT(VkCommandBuffer commandBuffer,
+@@ -5921,6 +5954,8 @@ nvk_CmdEndTransformFeedback2EXT(VkCommandBuffer commandBuffer,
        // index of counter range corresponts to index of transform buffer
        uint32_t cr_idx = firstCounterRange + i;
        uint64_t cr_addr = pCounterInfos[i].addressRange.address;
@@ -1192,7 +1266,7 @@ index 362d8c5..db17a0b 100644
  
        P_MTHD(p, NV9097, SET_REPORT_SEMAPHORE_A);
        P_NV9097_SET_REPORT_SEMAPHORE_A(p, cr_addr >> 32);
-@@ -5940,7 +5970,10 @@ static void
+@@ -5940,7 +5975,10 @@ static void
  nvk_cmd_begin_cond_render_copy_engine(struct nvk_cmd_buffer *cmd,
                                        const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
  {
@@ -1204,7 +1278,7 @@ index 362d8c5..db17a0b 100644
     bool inverted = pConditionalRenderingBegin->flags &
        VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
  
-@@ -6045,7 +6078,10 @@ nvk_cmd_begin_cond_render_mme(struct nvk_cmd_buffer *cmd,
+@@ -6045,7 +6083,10 @@ nvk_cmd_begin_cond_render_mme(struct nvk_cmd_buffer *cmd,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
@@ -1217,7 +1291,7 @@ index 362d8c5..db17a0b 100644
        VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_indirect.c b/src/nouveau/vulkan/nvk_cmd_indirect.c
-index 7aca0c2..942947d 100644
+index 7aca0c2..53a06d6 100644
 --- a/src/nouveau/vulkan/nvk_cmd_indirect.c
 +++ b/src/nouveau/vulkan/nvk_cmd_indirect.c
 @@ -37,6 +37,7 @@ struct nvk_indirect_commands_layout {
@@ -1384,18 +1458,31 @@ index 7aca0c2..942947d 100644
     struct process_cmd_push push = {
        .in_addr       = info->indirectAddress,
        .out_addr      = info->preprocessAddress,
-@@ -1141,6 +1186,10 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
+@@ -1141,6 +1186,23 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
     struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
 +   cmd->has_shader_work = true;
 +   if (layout->reads_indirect_buffers)
 +      cmd->mirror_full_scan = true;
++   if (layout->set_stages != 0) {
++      cmd->has_non_comm_atomic_shader = true;
++   } else if (layout->stages & VK_SHADER_STAGE_COMPUTE_BIT) {
++      if (cmd->state.cs.shader != NULL &&
++          cmd->state.cs.shader->has_non_commutative_atomic)
++         cmd->has_non_comm_atomic_shader = true;
++   } else if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
++      for (uint32_t stage = 0; stage < ARRAY_SIZE(cmd->state.gfx.shaders); stage++) {
++         const struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
++         if (shader != NULL && shader->has_non_commutative_atomic)
++            cmd->has_non_comm_atomic_shader = true;
++      }
++   }
 +
     if (!isPreprocessed) {
        nvk_cmd_flush_process_state(cmd, info);
        nvk_cmd_process_cmds(cmd, info, &cmd->state);
-@@ -1325,6 +1374,16 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+@@ -1325,6 +1387,16 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
     if (info->copyCount == 0)
        return;
  
@@ -1825,7 +1912,7 @@ index 4bb5e1d..90e426e 100644
     /* There may be duplicate entries in the free table.  For most operations,
      * this is fine as we always consult nvk_descriptor_table::in_use when
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 257ced8..240f412 100644
+index 257ced8..c8387ec 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
 @@ -12,6 +12,9 @@
@@ -1864,8 +1951,8 @@ index 257ced8..240f412 100644
 +         if (result != VK_SUCCESS)
 +            goto fail_zero_page;
 +
-+         memset(dev->mirror_gpu_write_flag->map, 0, sizeof(uint32_t));
-+         nvkmd_mem_sync_map_to_gpu(dev->mirror_gpu_write_flag, 0, sizeof(uint32_t));
++         memset(dev->mirror_gpu_write_flag->map, 0, 0x1000);
++         nvkmd_mem_sync_map_to_gpu(dev->mirror_gpu_write_flag, 0, 0x1000);
 +
 +         result = nvkmd_dev_alloc_va(dev->nvkmd, &pdev->vk.base,
 +                                     NVKMD_VA_GART | NVKMD_VA_ALLOC_FIXED,
@@ -2506,7 +2593,7 @@ index af6f89f..f49dc12 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..79af3bc 100644
+index 4061705..47115cd 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -2520,10 +2607,11 @@ index 4061705..79af3bc 100644
  
  #include "nvk_buffer.h"
  #include "nvk_cmd_buffer.h"
-@@ -11,13 +15,18 @@
+@@ -11,13 +15,20 @@
  #include "nvk_physical_device.h"
  #include "nv_push.h"
  
++#include "clb097.h"
 +#include "clcb97.h"
  #include "nv_push_cl9039.h"
 +#include "nv_push_cl906f.h"
@@ -2535,11 +2623,12 @@ index 4061705..79af3bc 100644
 +#include "nv_push_clb1c0.h"
  #include "nv_push_clc3c0.h"
  #include "nv_push_clc397.h"
++#include "nv_push_clc597.h"
 +#include "nv_push_clc86f.h"
  
  static VkResult
  nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push);
-@@ -205,12 +214,157 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
+@@ -205,12 +216,416 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
     return VK_SUCCESS;
  }
  
@@ -2686,6 +2775,265 @@ index 4061705..79af3bc 100644
 +   return VK_SUCCESS;
 +}
 +
++static VkResult
++nvk_queue_submit_mirror_sync(struct nvk_queue *queue, bool predicated)
++{
++   struct nvk_device *dev = nvk_queue_device(queue);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   if (!(queue->engines & NVKMD_ENGINE_COPY) ||
++       !dev->nvkmd->ops->collect_mirrored_ranges)
++      return VK_SUCCESS;
++
++   uint64_t stack_addrs[64], stack_sizes[64];
++   uint64_t *addrs = stack_addrs;
++   uint64_t *sizes = stack_sizes;
++   uint32_t cap = ARRAY_SIZE(stack_addrs);
++   uint32_t n = dev->nvkmd->ops->collect_mirrored_ranges(dev->nvkmd, addrs,
++                                                         sizes, cap);
++   while (n > cap) {
++      uint64_t *new_addrs = malloc(n * sizeof(*new_addrs));
++      uint64_t *new_sizes = malloc(n * sizeof(*new_sizes));
++      if (!new_addrs || !new_sizes) {
++         free(new_addrs);
++         free(new_sizes);
++         if (addrs != stack_addrs) {
++            free(addrs);
++            free(sizes);
++         }
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      if (addrs != stack_addrs) {
++         free(addrs);
++         free(sizes);
++      }
++      addrs = new_addrs;
++      sizes = new_sizes;
++      cap = n;
++      n = dev->nvkmd->ops->collect_mirrored_ranges(dev->nvkmd, addrs, sizes,
++                                                   cap);
++   }
++
++   const uint64_t max_copy_B = 16ull << 20;
++   uint32_t total_copies = 0;
++   for (uint32_t i = 0; i < n; i++) {
++      if (!nvk_addr_is_mirrored_gart(addrs[i]) || sizes[i] == 0)
++         continue;
++      const uint64_t len = MIN2(sizes[i], NVK_MIRROR_VA_END - addrs[i]);
++      total_copies += (uint32_t)DIV_ROUND_UP(len, max_copy_B);
++   }
++   if (total_copies == 0) {
++      if (addrs != stack_addrs) {
++         free(addrs);
++         free(sizes);
++      }
++      return VK_SUCCESS;
++   }
++
++   const uint32_t max_batch = 1024;
++   uint32_t emitted = 0;
++   uint32_t r_idx = 0;
++   uint64_t r_off = 0;
++   VkResult result = VK_SUCCESS;
++
++   while (emitted < total_copies) {
++      const uint32_t batch = MIN2(total_copies - emitted, max_batch);
++      const bool first_batch = (emitted == 0);
++      const bool final_batch = (emitted + batch == total_copies);
++      const uint32_t pre_dw = first_batch ? (predicated ? 12u : 8u) : 0u;
++      const uint32_t post_dw = final_batch ? (predicated ? 52u : 36u) : 0u;
++      const uint32_t max_dw = pre_dw + batch * 11u + post_dw;
++
++      uint64_t push_addr;
++      void *push_map;
++      result = nvk_mem_stream_alloc(dev, &queue->push_stream,
++                                    max_dw * 4u, 4u,
++                                    &push_addr, &push_map);
++      if (result != VK_SUCCESS)
++         break;
++
++      struct nv_push push;
++      nv_push_init(&push, push_map, max_dw,
++                   nvk_queue_subchannels_from_engines(queue->engines));
++      struct nv_push *p = &push;
++
++      if (first_batch) {
++         /* Drain and flush prior CB writes from 3D/Compute/CE before CE reads
++          * canonical GART.
++          */
++         if (queue->engines & NVKMD_ENGINE_3D) {
++            P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
++               .data = DATA_TRUE,
++               .flush_data = FLUSH_DATA_TRUE,
++            });
++         }
++         if (queue->engines & NVKMD_ENGINE_COMPUTE) {
++            P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
++               .data = DATA_TRUE,
++               .flush_data = FLUSH_DATA_TRUE,
++            });
++         }
++         if (pdev->info.cls_eng3d >= HOPPER_A)
++            __push_immd(p, SUBC_NV90B5, NVC86F_WFI, 0);
++         else
++            __push_immd(p, SUBC_NV90B5, NV906F_SET_REFERENCE, 0);
++
++         if (predicated) {
++            P_MTHD(p, NV90B5, SET_RENDER_ENABLE_A);
++            P_NV90B5_SET_RENDER_ENABLE_A(p, NVK_MIRROR_NON_COMM_FLAG_VA >> 32);
++            P_NV90B5_SET_RENDER_ENABLE_B(p, NVK_MIRROR_NON_COMM_FLAG_VA & 0xffffffffu);
++            P_NV90B5_SET_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++         }
++      }
++
++      for (uint32_t b = 0; b < batch; b++) {
++         while (r_idx < n) {
++            if (!nvk_addr_is_mirrored_gart(addrs[r_idx]) || sizes[r_idx] == 0) {
++               r_idx++;
++               r_off = 0;
++               continue;
++            }
++            const uint64_t len = MIN2(sizes[r_idx], NVK_MIRROR_VA_END - addrs[r_idx]);
++            if (r_off < len)
++               break;
++            r_idx++;
++            r_off = 0;
++         }
++         assert(r_idx < n);
++         const uint64_t len = MIN2(sizes[r_idx], NVK_MIRROR_VA_END - addrs[r_idx]);
++         const uint32_t bytes = (uint32_t)MIN2(len - r_off, max_copy_B);
++         const uint64_t src_addr = addrs[r_idx] + r_off;
++         const uint64_t dst_addr = src_addr | NVK_MIRROR_VA_OFF;
++         const bool is_last = final_batch && (b + 1 == batch);
++
++         P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
++         P_NV90B5_OFFSET_IN_UPPER(p, src_addr >> 32);
++         P_NV90B5_OFFSET_IN_LOWER(p, src_addr & 0xffffffffu);
++         P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
++         P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffffu);
++         P_NV90B5_PITCH_IN(p, bytes);
++         P_NV90B5_PITCH_OUT(p, bytes);
++         P_NV90B5_LINE_LENGTH_IN(p, bytes);
++         P_NV90B5_LINE_COUNT(p, 1);
++         P_IMMD(p, NV90B5, LAUNCH_DMA, {
++            .data_transfer_type = is_last ? DATA_TRANSFER_TYPE_NON_PIPELINED
++                                          : DATA_TRANSFER_TYPE_PIPELINED,
++            .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
++            .flush_enable = is_last ? FLUSH_ENABLE_TRUE : FLUSH_ENABLE_FALSE,
++            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
++            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++         });
++
++         r_off += bytes;
++      }
++
++      if (final_batch) {
++         if (predicated) {
++            const uint64_t zero_src = NVK_MIRROR_NON_COMM_FLAG_VA + 16ull;
++            const uint64_t flag_dst = NVK_MIRROR_NON_COMM_FLAG_VA;
++            P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
++            P_NV90B5_OFFSET_IN_UPPER(p, zero_src >> 32);
++            P_NV90B5_OFFSET_IN_LOWER(p, zero_src & 0xffffffffu);
++            P_NV90B5_OFFSET_OUT_UPPER(p, flag_dst >> 32);
++            P_NV90B5_OFFSET_OUT_LOWER(p, flag_dst & 0xffffffffu);
++            P_NV90B5_PITCH_IN(p, 4);
++            P_NV90B5_PITCH_OUT(p, 4);
++            P_NV90B5_LINE_LENGTH_IN(p, 4);
++            P_NV90B5_LINE_COUNT(p, 1);
++            P_IMMD(p, NV90B5, LAUNCH_DMA, {
++               .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
++               .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
++               .flush_enable = FLUSH_ENABLE_TRUE,
++               .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
++               .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++            });
++            P_MTHD(p, NV90B5, SET_RENDER_ENABLE_C);
++            P_NV90B5_SET_RENDER_ENABLE_C(p, MODE_TRUE);
++         }
++
++         if (pdev->info.cls_eng3d >= HOPPER_A)
++            __push_immd(p, SUBC_NV90B5, NVC86F_WFI, 0);
++         else
++            __push_immd(p, SUBC_NV90B5, NV906F_SET_REFERENCE, 0);
++
++         if (queue->engines & NVKMD_ENGINE_COMPUTE) {
++            if (pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
++               P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
++            P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
++               .lines = LINES_ALL,
++            });
++            P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
++               .lines = LINES_ALL,
++            });
++            if (pdev->info.cls_eng3d >= MAXWELL_A) {
++               P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++                  .lines = LINES_ALL,
++               });
++            } else {
++               P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE, {
++                  .lines = LINES_ALL,
++               });
++            }
++            P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
++               .global_data = GLOBAL_DATA_TRUE,
++               .constant = CONSTANT_TRUE,
++            });
++         }
++         if (queue->engines & NVKMD_ENGINE_3D) {
++            P_IMMD(p, NVA097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
++               .lines = LINES_ALL,
++            });
++            P_IMMD(p, NVA097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
++               .lines = LINES_ALL,
++            });
++            if (pdev->info.cls_eng3d >= MAXWELL_A) {
++               P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++                  .lines = LINES_ALL,
++               });
++            } else {
++               P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE, {
++                  .lines = LINES_ALL,
++               });
++            }
++            P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
++               .global_data = GLOBAL_DATA_TRUE,
++               .constant = CONSTANT_TRUE,
++            });
++            if (pdev->info.cls_eng3d >= HOPPER_A) {
++               P_IMMD(p, NVC86F, WFI, 0);
++               P_MTHD(p, NVC86F, MEM_OP_A);
++               P_NVC86F_MEM_OP_A(p, {});
++               P_NVC86F_MEM_OP_B(p, 0);
++               P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
++               P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
++            } else {
++               __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++               if (pdev->info.cls_eng3d >= TURING_A)
++                  P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0);
++            }
++         }
++      }
++
++      nvk_mem_stream_sync_maps(dev, &queue->push_stream);
++
++      const struct nvkmd_ctx_exec exec = {
++         .addr = push_addr,
++         .size_B = nv_push_dw_count(p) * 4u,
++      };
++      result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base, 1, &exec);
++      if (result != VK_SUCCESS)
++         break;
++
++      emitted += batch;
++   }
++
++   if (addrs != stack_addrs) {
++      free(addrs);
++      free(sizes);
++   }
++   return result;
++}
++
  static VkResult
  nvk_queue_submit_exec(struct nvk_queue *queue,
                        struct vk_queue_submit *submit)
@@ -2697,7 +3045,7 @@ index 4061705..79af3bc 100644
  
     if (submit->command_buffer_count > 0) {
        nvk_descriptor_table_flush_map(dev, &dev->images);
-@@ -244,6 +398,88 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,10 +659,112 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -2731,14 +3079,16 @@ index 4061705..79af3bc 100644
 +         }
 +      }
 +   }
-+   if (submit_has_shader_work && submit_uses_desc &&
-+       __atomic_load_n(&dev->has_mirrored_storage_texel_buf, __ATOMIC_ACQUIRE))
++   const bool has_mirrored_mem =
++      dev->nvkmd->pdev->kmd_info.has_mirror_sync &&
++      dev->nvkmd->ops->has_mirrored_mem &&
++      dev->nvkmd->ops->has_mirrored_mem(dev->nvkmd);
++   const bool has_texel_write =
++      __atomic_load_n(&dev->has_mirrored_storage_texel_buf, __ATOMIC_ACQUIRE) != 0;
++   if (submit_has_shader_work && submit_uses_desc && has_texel_write)
 +      submit_writes_mirrored = true;
 +
-+   if (submit_has_shader_work &&
-+       dev->nvkmd->pdev->kmd_info.has_mirror_sync &&
-+       dev->nvkmd->ops->has_mirrored_mem &&
-+       dev->nvkmd->ops->has_mirrored_mem(dev->nvkmd)) {
++   if (submit_has_shader_work && has_mirrored_mem) {
 +      want_mirror_sync = true;
 +      want_mirror_drain =
 +         __atomic_exchange_n(&dev->mirror_dirty_from_gpu, false, __ATOMIC_ACQ_REL);
@@ -2783,10 +3133,32 @@ index 4061705..79af3bc 100644
 +         goto fail;
 +   }
 +
++   bool prev_cb_wrote_mirrored = false;
++   bool prev_cb_had_non_comm = false;
     for (unsigned i = 0; i < submit->command_buffer_count; i++) {
        struct nvk_cmd_buffer *cmd =
           container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-@@ -261,8 +497,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+ 
++      if (prev_cb_wrote_mirrored && has_mirrored_mem &&
++          (cmd->has_shader_work || cmd->has_global_gpu_write_barrier)) {
++         result = nvk_queue_submit_mirror_sync(queue, false);
++         if (result != VK_SUCCESS)
++            goto fail;
++         prev_cb_wrote_mirrored = false;
++         prev_cb_had_non_comm = false;
++      } else if (prev_cb_had_non_comm && has_mirrored_mem &&
++                 dev->mirror_gpu_write_flag != NULL &&
++                 (cmd->has_shader_work || cmd->has_global_gpu_write_barrier)) {
++         result = nvk_queue_submit_mirror_sync(queue, true);
++         if (result != VK_SUCCESS)
++            goto fail;
++         prev_cb_had_non_comm = false;
++      }
++
+       const uint32_t max_execs =
+          util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
+       STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
+@@ -261,8 +778,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
              .incomplete = push->incomplete,
@@ -2801,14 +3173,29 @@ index 4061705..79af3bc 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -274,14 +515,61 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,16 +794,76 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+ 
+       if (result != VK_SUCCESS)
           goto fail;
++
++      if (cmd->writes_mirrored_gart ||
++          (cmd->has_shader_work && cmd->uses_descriptors && has_texel_write))
++         prev_cb_wrote_mirrored = true;
++      if (cmd->has_non_comm_atomic_shader)
++         prev_cb_had_non_comm = true;
     }
  
 -   result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
 -                             submit->signal_count, submit->signals);
 -   if (result != VK_SUCCESS)
 -      goto fail;
++   if (prev_cb_had_non_comm && !submit_writes_mirrored && has_mirrored_mem &&
++       dev->mirror_gpu_write_flag != NULL) {
++      result = nvk_queue_submit_mirror_sync(queue, true);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
 +   if (queue->push_stream.needs_flush) {
 +      if (queue->push_stream.next_time_point == UINT64_MAX)
 +         abort();
@@ -2868,7 +3255,7 @@ index 4061705..79af3bc 100644
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
-index 6f649f8..61bc3c5 100644
+index 6f649f8..80995a0 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
 @@ -26,6 +26,7 @@
@@ -2887,7 +3274,7 @@ index 6f649f8..61bc3c5 100644
        | (nak_flags << 48);
  }
  
-@@ -363,6 +365,158 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set,
+@@ -363,13 +365,193 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set,
            &sampler->vk.ycbcr_conversion->state : NULL;
  }
  
@@ -2929,7 +3316,9 @@ index 6f649f8..61bc3c5 100644
 +            case nir_intrinsic_load_global:
 +            case nir_intrinsic_load_global_bounded:
 +               if (nir_intrinsic_has_access(intr) &&
-+                   (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE)) {
++                   (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) &&
++                   !(nir_intrinsic_access(intr) &
++                     (ACCESS_COHERENT | ACCESS_VOLATILE))) {
 +                  b.cursor = nir_before_instr(instr);
 +                  nir_src_rewrite(&intr->src[0],
 +                                  nvk_nir_mirror_read_addr(&b, intr->src[0].ssa));
@@ -2954,7 +3343,30 @@ index 6f649f8..61bc3c5 100644
 +}
 +
 +static bool
-+nvk_nir_tee_mirrored_gart_stores(nir_shader *nir)
++nvk_atomic_op_is_commutative(nir_atomic_op op)
++{
++   switch (op) {
++   case nir_atomic_op_iadd:
++   case nir_atomic_op_isub:
++   case nir_atomic_op_imin:
++   case nir_atomic_op_umin:
++   case nir_atomic_op_imax:
++   case nir_atomic_op_umax:
++   case nir_atomic_op_iand:
++   case nir_atomic_op_ior:
++   case nir_atomic_op_ixor:
++   case nir_atomic_op_fadd:
++   case nir_atomic_op_fmin:
++   case nir_atomic_op_fmax:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++nvk_nir_tee_mirrored_gart_stores(nir_shader *nir,
++                                 bool *has_non_commutative_atomic_out)
 +{
 +   bool any_progress = false;
 +
@@ -2975,15 +3387,24 @@ index 6f649f8..61bc3c5 100644
 +         }
 +      }
 +
-+      /* Tee global writes (stores, atomics, and winning swaps) targeting
++      /* Tee global writes (stores and commutative atomics) targeting
 +       * [128, 160) GiB to the 1:1 VRAM mirror at +64 GiB and flag that the GPU
 +       * wrote to mirrored Upload GART so the next submit drains before hashing.
++       * Non-commutative atomics (cmpxchg/fcmpxchg/xchg/wrap) cannot be safely
++       * teed independently; flag the shader so draw/dispatch marks
++       * cmd->writes_mirrored_gart and subsequent barriers resync via CE.
 +       */
 +      util_dynarray_foreach(&stores, nir_intrinsic_instr *, p_intr) {
 +         nir_intrinsic_instr *intr = *p_intr;
 +         nir_def *addr = intr->intrinsic == nir_intrinsic_store_global
 +                            ? intr->src[1].ssa
 +                            : intr->src[0].ssa;
++         const bool is_non_comm_atomic =
++            intr->intrinsic == nir_intrinsic_global_atomic_swap ||
++            (intr->intrinsic == nir_intrinsic_global_atomic &&
++             !nvk_atomic_op_is_commutative(nir_intrinsic_atomic_op(intr)));
++         if (is_non_comm_atomic && has_non_commutative_atomic_out != NULL)
++            *has_non_commutative_atomic_out = true;
 +
 +         b.cursor = nir_after_instr(&intr->instr);
 +         nir_def *lo = nir_unpack_64_2x32_split_x(&b, addr);
@@ -2993,35 +3414,28 @@ index 6f649f8..61bc3c5 100644
 +
 +         nir_push_if(&b, is_mirror);
 +         {
-+            nir_def *mirror_addr =
-+               nir_pack_64_2x32_split(&b, lo, nir_ior_imm(&b, hi, 0x10u));
-+            if (intr->intrinsic == nir_intrinsic_store_global) {
-+               nir_intrinsic_instr *tee =
-+                  nir_store_global(&b, intr->src[0].ssa, mirror_addr);
-+               if (nir_intrinsic_has_write_mask(intr))
-+                  nir_intrinsic_set_write_mask(tee, nir_intrinsic_write_mask(intr));
-+               if (nir_intrinsic_has_align_mul(intr))
-+                  nir_intrinsic_set_align_mul(tee, nir_intrinsic_align_mul(intr));
-+               if (nir_intrinsic_has_align_offset(intr))
-+                  nir_intrinsic_set_align_offset(tee, nir_intrinsic_align_offset(intr));
-+               if (nir_intrinsic_has_access(intr))
-+                  nir_intrinsic_set_access(tee, nir_intrinsic_access(intr));
-+            } else if (intr->intrinsic == nir_intrinsic_global_atomic) {
-+               nir_global_atomic(&b, intr->def.bit_size, mirror_addr,
-+                                 intr->src[1].ssa,
-+                                 .atomic_op = nir_intrinsic_atomic_op(intr));
-+            } else {
-+               nir_def *cmp = intr->src[1].ssa;
-+               nir_def *data = intr->src[2].ssa;
-+               nir_def *won =
-+                  nir_intrinsic_atomic_op(intr) == nir_atomic_op_fcmpxchg
-+                     ? nir_feq(&b, &intr->def, cmp)
-+                     : nir_ieq(&b, &intr->def, cmp);
-+               nir_push_if(&b, won);
-+               {
-+                  nir_store_global(&b, data, mirror_addr);
++            if (!is_non_comm_atomic) {
++               nir_def *mirror_addr =
++                  nir_pack_64_2x32_split(&b, lo, nir_ior_imm(&b, hi, 0x10u));
++               if (intr->intrinsic == nir_intrinsic_store_global) {
++                  nir_intrinsic_instr *tee =
++                     nir_store_global(&b, intr->src[0].ssa, mirror_addr);
++                  if (nir_intrinsic_has_write_mask(intr))
++                     nir_intrinsic_set_write_mask(tee, nir_intrinsic_write_mask(intr));
++                  if (nir_intrinsic_has_align_mul(intr))
++                     nir_intrinsic_set_align_mul(tee, nir_intrinsic_align_mul(intr));
++                  if (nir_intrinsic_has_align_offset(intr))
++                     nir_intrinsic_set_align_offset(tee, nir_intrinsic_align_offset(intr));
++                  if (nir_intrinsic_has_access(intr))
++                     nir_intrinsic_set_access(tee, nir_intrinsic_access(intr));
++               } else {
++                  nir_global_atomic(&b, intr->def.bit_size, mirror_addr,
++                                    intr->src[1].ssa,
++                                    .atomic_op = nir_intrinsic_atomic_op(intr));
 +               }
-+               nir_pop_if(&b, NULL);
++            } else {
++               nir_store_global(&b, nir_imm_int(&b, 1u),
++                                nir_imm_int64(&b, NVK_MIRROR_NON_COMM_FLAG_VA));
 +            }
 +            nir_store_global(&b, nir_imm_int(&b, 1u),
 +                             nir_imm_int64(&b, NVK_MIRROR_GPU_WRITE_FLAG_VA));
@@ -3046,7 +3460,16 @@ index 6f649f8..61bc3c5 100644
  static void
  nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
                VkShaderCreateFlagsEXT shader_flags,
-@@ -458,8 +612,6 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
+               const struct vk_pipeline_robustness_state *rs,
+               uint32_t set_layout_count,
+               struct vk_descriptor_set_layout * const *set_layouts,
+-              struct nvk_cbuf_map *cbuf_map_out)
++              struct nvk_cbuf_map *cbuf_map_out,
++              bool *has_non_commutative_atomic_out)
+ {
+    struct nvk_physical_device *pdev = nvk_device_physical_mut(dev);
+ 
+@@ -458,8 +640,6 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
        }
     }
  
@@ -3055,7 +3478,7 @@ index 6f649f8..61bc3c5 100644
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
              nvk_ssbo_addr_format(pdev, rs));
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
-@@ -467,6 +619,23 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
+@@ -467,6 +647,25 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
     NIR_PASS(_, nir, nir_shader_intrinsics_pass,
              lower_load_intrinsic, nir_metadata_none, pdev);
  
@@ -3070,20 +3493,68 @@ index 6f649f8..61bc3c5 100644
 +   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
 +            nir_address_format_64bit_global);
 +
-+   /* Tee all global stores (SSBO and BDA) targeting [128, 160) GiB to the
-+    * +64 GiB VRAM mirror so subsequent read-only loads see GPU writes.
++   /* Tee all global stores and commutative atomics (SSBO and BDA) targeting
++    * [128, 160) GiB to the +64 GiB VRAM mirror so subsequent read-only loads
++    * see GPU writes.
 +    */
 +   if (pdev->nvkmd->kmd_info.has_mirror_sync)
-+      NIR_PASS(_, nir, nvk_nir_tee_mirrored_gart_stores);
++      NIR_PASS(_, nir, nvk_nir_tee_mirrored_gart_stores,
++               has_non_commutative_atomic_out);
 +
     if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
        nir_variable_mode var_modes = nir_var_mem_shared;
  
+@@ -1125,7 +1324,7 @@ nvk_compile_shader(struct nvk_device *dev,
+ 
+    nvk_lower_nir(dev, nir, info->flags, info->robustness,
+                  info->set_layout_count, info->set_layouts,
+-                 &shader->cbuf_map);
++                 &shader->cbuf_map, &shader->has_non_commutative_atomic);
+ 
+    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+@@ -1274,6 +1473,8 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+    float min_sample_shading;
+    blob_copy_bytes(blob, &min_sample_shading, sizeof(min_sample_shading));
+ 
++   const bool has_non_commutative_atomic = blob_read_uint8(blob) != 0;
++
+    const uint8_t shader_version_override = blob_read_uint8(blob);
+    const uint8_t expected_shader_version_override =
+       nvk_shader_get_shader_version_override(dev, info.stage);
+@@ -1295,6 +1496,7 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+    shader->cbuf_map = cbuf_map;
+    shader->sample_shading_enable = sample_shading_enable;
+    shader->min_sample_shading = min_sample_shading;
++   shader->has_non_commutative_atomic = has_non_commutative_atomic;
+    shader->code_size = code_size;
+    shader->data_size = data_size;
+ 
+@@ -1358,6 +1560,7 @@ nvk_shader_serialize(struct vk_device *vk_dev,
+                     sizeof(shader->sample_shading_enable));
+    blob_write_bytes(blob, &shader->min_sample_shading,
+                     sizeof(shader->min_sample_shading));
++   blob_write_uint8(blob, shader->has_non_commutative_atomic ? 1u : 0u);
+    blob_write_uint8(blob, nvk_shader_get_shader_version_override(dev, shader->info.stage));
+ 
+    blob_write_uint32(blob, shader->code_size);
 diff --git a/src/nouveau/vulkan/nvk_shader.h b/src/nouveau/vulkan/nvk_shader.h
-index 782a788..1ba748b 100644
+index 782a788..0fb33cf 100644
 --- a/src/nouveau/vulkan/nvk_shader.h
 +++ b/src/nouveau/vulkan/nvk_shader.h
-@@ -161,6 +161,7 @@ nvk_nir_lower_descriptors(nir_shader *nir,
+@@ -102,6 +102,11 @@ struct nvk_shader {
+    bool sample_shading_enable;
+    float min_sample_shading;
+ 
++   /* True if this shader executes non-commutative global atomics (xchg/cmpxchg)
++    * that cannot be teed independently to the +64 GiB VRAM mirror.
++    */
++   bool has_non_commutative_atomic;
++
+    struct nak_shader_bin *nak;
+    const char *asm_str;
+    const char *nir_str;
+@@ -161,6 +166,7 @@ nvk_nir_lower_descriptors(nir_shader *nir,
  
  bool nvk_nir_lower_mesh_shader(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags);
  bool nvk_nir_lower_task_shader(nir_shader *nir);
@@ -5944,20 +6415,24 @@ index c6ffb94..619e28f 100644
        return;
  
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 3239bf2..4910eb2 100644
+index 3239bf2..3441465 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
-@@ -33,6 +33,9 @@ struct vk_sync_signal;
+@@ -33,6 +33,13 @@ struct vk_sync_signal;
   * Enums
   */
  
 +#define NVKMD_MIRROR_MAX_SLOTS 64
 +#define NVK_MIRROR_GPU_WRITE_FLAG_VA 0x2fffff0000ull
++/* 32-byte NV90B5 SET_RENDER_ENABLE pair in the same 4 KiB uncached flag page:
++ * [+0..+7] = operand A (set to 1 by non-commutative mirrored atomics, cleared by CE)
++ * [+16..+23] = operand B (always 0). */
++#define NVK_MIRROR_NON_COMM_FLAG_VA  (NVK_MIRROR_GPU_WRITE_FLAG_VA + 0x100ull)
 +
  enum nvkmd_mem_flags {
     /** Place memory as local as possible.
      *
-@@ -56,6 +59,12 @@ enum nvkmd_mem_flags {
+@@ -56,6 +63,12 @@ enum nvkmd_mem_flags {
  
     /** This memory object has coherent CPU maps */
     NVKMD_MEM_COHERENT   = 1 << 5,
@@ -5970,7 +6445,7 @@ index 3239bf2..4910eb2 100644
  };
  
  #define NVKMD_MEM_PLACEMENT_FLAGS \
-@@ -94,6 +103,9 @@ enum nvkmd_va_flags {
+@@ -94,6 +107,9 @@ enum nvkmd_va_flags {
      * Alignment requirements for GART-only are lower.
      */
     NVKMD_VA_GART = 1 << 3,
@@ -5980,7 +6455,7 @@ index 3239bf2..4910eb2 100644
  };
  
  enum nvkmd_engines {
-@@ -121,6 +133,7 @@ struct nvkmd_info {
+@@ -121,6 +137,7 @@ struct nvkmd_info {
     bool has_map_fixed;
     bool has_overmap;
     bool has_compression;
@@ -5988,7 +6463,7 @@ index 3239bf2..4910eb2 100644
  };
  
  struct nvkmd_pdev_ops {
-@@ -198,6 +211,33 @@ struct nvkmd_dev_ops {
+@@ -198,6 +215,33 @@ struct nvkmd_dev_ops {
                            struct vk_object_base *log_obj,
                            enum nvkmd_engines engines,
                            struct nvkmd_ctx **ctx_out);
@@ -6022,7 +6497,7 @@ index 3239bf2..4910eb2 100644
  };
  
  struct nvkmd_dev {
-@@ -309,6 +349,9 @@ struct nvkmd_ctx_exec {
+@@ -309,6 +353,9 @@ struct nvkmd_ctx_exec {
      */
     bool incomplete;
     bool no_prefetch;

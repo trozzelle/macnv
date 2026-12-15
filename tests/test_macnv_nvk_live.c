@@ -1387,6 +1387,11 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	CHECK(vkMapMemory(dev, utb_buf.memory, 0, 4096, 0, (void **)&utb_map));
 	CHECK(vkMapMemory(dev, out_buf.memory, 0, 16384, 0, (void **)&out_map));
 
+	VkBufferDeviceAddressInfo ubo_bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                      .buffer = ubo_buf.handle};
+	const uint64_t ubo_addr = vkGetBufferDeviceAddress(dev, &ubo_bdai);
+	if (!ubo_addr)
+		FAIL("vkGetBufferDeviceAddress(ubo_buf) returned 0");
 	VkBufferDeviceAddressInfo bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
 	                                  .buffer = bda_buf.handle};
 	const uint64_t bda_addr = vkGetBufferDeviceAddress(dev, &bdai);
@@ -1513,6 +1518,18 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	VkPipeline pipe = VK_NULL_HANDLE;
 	CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
 	vkDestroyShaderModule(dev, smod, NULL);
+
+	VkShaderModule cas_smod = load_shader(dev, "build/nvk.mirror_cas.comp.spv");
+	VkComputePipelineCreateInfo cas_cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = cas_smod,
+	                  .pName = "main"},
+		.layout = playout};
+	VkPipeline pipe_cas = VK_NULL_HANDLE;
+	CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cas_cpci, NULL, &pipe_cas));
+	vkDestroyShaderModule(dev, cas_smod, NULL);
 
 	VkCommandPoolCreateInfo cmdpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 	                                  .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -1697,7 +1714,109 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
 	if (out_map[0] != 0x33445566u)
 		FAIL("Gate 2b ABA mismatch: got %#x, expected 0x33445566", out_map[0]);
-	puts("[PASS] mirror Gate 2: GPU transfer -> UBO/RO-SSBO (intra + pipelined + ABA)");
+
+	/* Gate 2c: sibling primary CB[0] (non-teed transfer & cmpxchg/xchg) + CB[1] (global
+	 * VkMemoryBarrier + UBO read from +64 GiB) in ONE vkQueueSubmit, plus same-CB CAS/xchg. */
+	memset(ubo_map, 0, 16);
+	memset(out_map, 0, 16);
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_b, fence)); /* baseline: +64 GiB UBO = {0,0,0,0} */
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (out_map[0] != 0u)
+		FAIL("Gate 2c baseline mismatch: got %#x, expected 0", out_map[0]);
+
+	/* Same-CB: cmpxchg/xchg shader -> global SHADER_WRITE barrier -> UBO read (+64 GiB). */
+	struct mirror_push_constants pc_cas = {.mode = 0, .count = 64, .bda_rw = ubo_addr};
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_cas),
+	                   &pc_cas);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (ubo_map[0] != 64u || out_map[0] != 64u || ubo_map[1] != 0x55aa1234u ||
+	    out_map[1] != 0x55aa1234u || out_map[2] != ubo_map[2] ||
+	    (out_map[2] & 0xffff0000u) != 0x22330000u)
+		FAIL("Gate 2c same-CB cmpxchg/xchg mismatch: ubo={%u,%#x,%#x} out={%u,%#x,%#x}",
+		     ubo_map[0], ubo_map[1], ubo_map[2], out_map[0], out_map[1], out_map[2]);
+
+	/* Sibling primary CB[0] (cmpxchg/xchg) + CB[1] (global barrier + UBO read) in ONE submit. */
+	memset(ubo_map, 0, 16);
+	memset(out_map, 0, 16);
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_b, fence)); /* re-sync +64 GiB to 0 */
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+	vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_cas),
+	                   &pc_cas);
+	vkCmdDispatch(cbs[0], 1, 1, 1);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetCommandBuffer(cbs[1], 0));
+	CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+	barrier(cbs[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[1], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[1], 1, 1, 1);
+	barrier(cbs[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[1]));
+	VkCommandBuffer sib_pair[2] = {cbs[0], cbs[1]};
+	VkSubmitInfo si2_sib = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                        .commandBufferCount = 2,
+	                        .pCommandBuffers = sib_pair};
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_sib, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (ubo_map[0] != 64u || out_map[0] != 64u || ubo_map[1] != 0x55aa1234u ||
+	    out_map[1] != 0x55aa1234u || out_map[2] != ubo_map[2] ||
+	    (out_map[2] & 0xffff0000u) != 0x22330000u)
+		FAIL("Gate 2c sibling-CB cmpxchg/xchg mismatch: ubo={%u,%#x,%#x} out={%u,%#x,%#x}",
+		     ubo_map[0], ubo_map[1], ubo_map[2], out_map[0], out_map[1], out_map[2]);
+
+	/* Sibling primary CB[0] (vkCmdCopyBuffer to mirrored GART) + CB[1] (global barrier + UBO). */
+	CHECK(vkResetCommandBuffer(cbs[0], 0));
+	CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+	vkCmdFillBuffer(cbs[0], vram_src.handle, 0, 16, 0xfeedfaceu);
+	barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	vkCmdCopyBuffer(cbs[0], vram_src.handle, ubo_buf.handle, 1, &cp_ubo);
+	CHECK(vkEndCommandBuffer(cbs[0]));
+	CHECK(vkResetCommandBuffer(cbs[1], 0));
+	CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+	barrier(cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+	vkCmdBindPipeline(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdBindDescriptorSets(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0,
+	                        NULL);
+	vkCmdPushConstants(cbs[1], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a), &pc2a);
+	vkCmdDispatch(cbs[1], 1, 1, 1);
+	barrier(cbs[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cbs[1]));
+	CHECK(vkResetFences(dev, 1, &fence));
+	CHECK(vkQueueSubmit(q, 1, &si2_sib, fence));
+	CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+	if (out_map[0] != 0xfeedfaceu || ubo_map[0] != 0xfeedfaceu)
+		FAIL("Gate 2c sibling-CB copy mismatch: out=%#x ubo=%#x", out_map[0], ubo_map[0]);
+	puts("[PASS] mirror Gate 2: GPU transfer + cmpxchg/xchg + sibling primary CBs (intra + "
+	     "pipelined + ABA)");
 
 	/* --- Gate 3 & Gate 4: Writable SSBO/BDA atomics + stores on Type 1 -> CPU & BDA RO read --- */
 	memset(rw_map, 0, 4096);
@@ -1912,6 +2031,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	vkDestroyEvent(dev, ev_pre, NULL);
 	vkDestroyFence(dev, fence, NULL);
 	vkDestroyCommandPool(dev, cpool, NULL);
+	vkDestroyPipeline(dev, pipe_cas, NULL);
 	vkDestroyPipeline(dev, pipe, NULL);
 	vkDestroyPipelineLayout(dev, playout, NULL);
 	vkDestroyDescriptorPool(dev, dp, NULL);
