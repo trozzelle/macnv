@@ -2140,6 +2140,113 @@ static void test_gart_l2_cache_and_uncached(void)
 	mock_gpu_fini(&m3);
 }
 
+/* vk_emit_mirror_copies must drain the final NV90B5 DMA with SET_REFERENCE (pre-Hopper) or
+ * NVC86F_WFI (Hopper+/Blackwell) before issuing NO_WFI cache invalidations on compute/3D. */
+static void test_mirror_copies_wfi_tail(void)
+{
+	const tinynv_vk_mirror_copy_t copy = {
+		.src_va = (128ull << 30),
+		.dst_va = (192ull << 30),
+		.size_bytes = 4096u,
+	};
+
+	/* 1. Pre-Hopper (Ampere/Ada 0xc56f): uses NVC56F_SET_REFERENCE (0x50) on subc 4. */
+	mock_gpu_t ma;
+	mock_gpu_init(&ma, 2, 1);
+	ma.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+	tinynv_vk_vm_t *vma = fake_vm(&ma);
+	tinynv_vk_chan_t *cha = fake_chan(&ma, vma, 0);
+	cha->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_mirrors_nowait(cha, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_OK);
+	CHECK(cha->mirror_pos == 31u);
+	const uint32_t *mwa = (const uint32_t *)cha->mirror_dma.va;
+	CHECK(mwa[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(mwa[12] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(cha) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vma) == TINYNV_OK);
+	mock_gpu_fini(&ma);
+
+	/* 2. Blackwell (0xc96f >= 0xc86f): uses NVC86F_WFI (0x78) on subc 4. */
+	mock_gpu_t mb;
+	mock_gpu_init(&mb, 3, 1);
+	mb.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_BLACKWELL;
+	tinynv_vk_vm_t *vmb = fake_vm(&mb);
+	tinynv_vk_chan_t *chb = fake_chan(&mb, vmb, 0);
+	chb->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_mirrors_nowait(chb, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_OK);
+	CHECK(chb->mirror_pos == 31u);
+	const uint32_t *mwb = (const uint32_t *)chb->mirror_dma.va;
+	CHECK(mwb[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC86F_WFI >> 2)));
+	CHECK(mwb[12] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(chb) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vmb) == TINYNV_OK);
+	mock_gpu_fini(&mb);
+}
+
+/* Fix 3: failed lazy vk_map_dma_at() for ch->mirror_dma must unmap partial PTEs before freeing
+ * DMA, and must never call dma_free() if the MMU invalidate cannot be confirmed. */
+static void test_mirror_dma_map_failure_cleanup(void)
+{
+	const tinynv_vk_mirror_copy_t copy = {
+		.src_va = (128ull << 30),
+		.dst_va = (192ull << 30),
+		.size_bytes = 4096u,
+	};
+
+	/* 1. Partial map failure (pt_budget exhausted crossing a 2 MiB boundary): unmaps the
+	 * partial PTEs cleanly, frees mirror_dma, leaves device unwedged and mirror_va unmapped. */
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	ch->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	const uint64_t slot_va = ch->fifo_va;
+	/* slot_va is 1 MiB past a 2 MiB boundary; place mirror_va = fifo_va + 0x40000 so it
+	 * straddles slot_va + 1 MiB (the next 2 MiB boundary). */
+	ch->fifo_va = slot_va + (1ull << 20) - 0x60000ull;
+	vm->pt_budget.limit = vm->pt_budget.tables;
+	const uint32_t frees_before = m.hw.dma_frees;
+	CHECK(tinynv_vk_submit_mirrors_nowait(ch, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_ERR_OOM);
+	CHECK(m.hw.dma_frees == frees_before + 1);
+	CHECK(m.g->mm.wedged == 0);
+	CHECK(ch->mirror_dma.va == NULL && ch->mirror_va == 0);
+	expect_kind(&m.g->mm, vm->root_page_table, slot_va + (1ull << 20) - 0x20000ull,
+	            TINYNV_PT_EMPTY, leaf_lv(&m.g->mm));
+	ch->fifo_va = slot_va;
+	vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+
+	/* 2. Unconfirmed MMU invalidate (stall = 1): leaves GPU-reachable DMA leaked instead of
+	 * calling dma_free(), wedges device, accounts leaked_bytes, and does not double-free. */
+	mock_gpu_t m2;
+	mock_gpu_init(&m2, 2, 1);
+	tinynv_vk_vm_t *vm2 = fake_vm(&m2);
+	tinynv_vk_chan_t *ch2 = fake_chan(&m2, vm2, 0);
+	ch2->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
+	const uint64_t leaked_before = m2.g->mm.leaked_bytes;
+	const uint64_t leaked_n_before = m2.g->mm.leaked_n;
+	const uint32_t frees_before2 = m2.hw.dma_frees;
+	m2.hw.stall = 1;
+	CHECK(tinynv_vk_submit_mirrors_nowait(ch2, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
+	      TINYNV_ERR_DRIVER);
+	m2.hw.stall = 0;
+	CHECK(m2.hw.dma_frees == frees_before2);
+	CHECK(m2.g->mm.wedged == 1);
+	CHECK(m2.g->mm.leaked_bytes >= leaked_before + (256ull << 10));
+	CHECK(m2.g->mm.leaked_n == leaked_n_before + 1);
+	CHECK(ch2->mirror_dma.va == NULL && ch2->mirror_va == 0);
+
+	CHECK(tinynv_vk_chan_close_nowait(ch2) == TINYNV_OK);
+	CHECK(m2.hw.dma_frees == frees_before2 + 1); /* scratch_dma only, not leaked mirror */
+	CHECK(tinynv_vk_vm_destroy(vm2) == TINYNV_OK);
+	mock_gpu_fini(&m2);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -2183,6 +2290,8 @@ int main(void)
 	test_vram_bo_ref_and_forget();
 	test_submit_bar1_batching_and_gpget_cache();
 	test_gart_l2_cache_and_uncached();
+	test_mirror_copies_wfi_tail();
+	test_mirror_dma_map_failure_cleanup();
 	printf("test_tinynv_vk: PASS\n");
 
 	return 0;

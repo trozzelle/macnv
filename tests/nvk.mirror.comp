@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RoRef {
+    uint w[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RwRef {
+    uint w[];
+};
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint count;
+    uint64_t bda_ro;
+    uint64_t bda_rw;
+} pc;
+
+layout(set = 0, binding = 0) uniform UboIn {
+    uvec4 ubo_vals;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer RoSsbo {
+    uint ro_words[];
+};
+
+layout(set = 0, binding = 2, std430) buffer RwSsbo {
+    uint rw_words[];
+};
+
+layout(set = 0, binding = 3) uniform usamplerBuffer utb;
+
+layout(set = 0, binding = 4, std430) writeonly buffer OutBuf {
+    uint out_words[];
+};
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count)
+        return;
+
+    if (pc.mode == 0u) {
+        /* Gate 1/2/7: UBO read from mirrored Upload GART -> Readback out_words. */
+        out_words[i] = ubo_vals[i & 3u];
+    } else if (pc.mode == 1u) {
+        /* Gate 2/5: strided 4 KiB page readonly SSBO read (1 word per page). */
+        out_words[i] = ro_words[i * 1024u];
+    } else if (pc.mode == 2u) {
+        /* Gate 3b: pure writable SSBO & BDA stores (no global_atomic*) on mirrored Upload GART. */
+        rw_words[1u + i] = i ^ 0xa5a50000u;
+        RwRef rw = RwRef(pc.bda_rw);
+        rw.w[1u + i] = i ^ 0x5a5a0000u;
+    } else if (pc.mode == 3u) {
+        /* Gate 4: BDA readonly read aliasing a GPU-written mirrored Upload GART buffer. */
+        RoRef ro = RoRef(pc.bda_ro);
+        out_words[i] = ro.w[i];
+    } else if (pc.mode == 4u) {
+        /* Gate 6: UNIFORM_TEXEL_BUFFER read (verifies L1 texture data + TIC inval). */
+        out_words[i] = texelFetch(utb, int(i)).r;
+    } else if (pc.mode == 5u) {
+        /* Gate 3b / Gate 4: contiguous readonly SSBO read (mirrored +64 GiB alias). */
+        out_words[i] = ro_words[i];
+    }
+}

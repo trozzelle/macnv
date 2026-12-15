@@ -158,6 +158,11 @@ typedef struct tinynv_vk_chan {
   uint64_t scratch_va;
   uint32_t scratch_pos; /* dword offset inside scratch_dma */
 
+  /* Lazily-allocated host-DMA pushbuffer for daemon-emitted GART->VRAM mirror copies. */
+  tinynv_dma_t mirror_dma;
+  uint64_t mirror_va;
+  uint32_t mirror_pos; /* dword offset inside mirror_dma */
+
   /* Doorbell & timeline tracking. */
   uint32_t token;
   uint32_t entries;
@@ -267,5 +272,11 @@ int tinynv_vk_chan_submit_internal(tinynv_vk_chan_t *chan, const tinynv_vk_sem_o
                                    uint32_t nwaits, const tinynv_vk_push_t *pushes,
                                    uint32_t npushes, const tinynv_vk_sem_op_t *signals,
                                    uint32_t nsignals, int nowait, tinynv_vk_relax_fn relax, void *arg);
+int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *chan, const tinynv_vk_sem_op_t *waits,
+                                           uint32_t nwaits, const tinynv_vk_mirror_copy_t *mirrors,
+                                           uint32_t nmirrors, const tinynv_vk_push_t *pushes,
+                                           uint32_t npushes, const tinynv_vk_sem_op_t *signals,
+                                           uint32_t nsignals, int nowait, tinynv_vk_relax_fn relax,
+                                           void *arg);
 
 #endif

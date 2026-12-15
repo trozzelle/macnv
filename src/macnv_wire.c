@@ -1117,9 +1117,19 @@ static bool vk_bind_op_ok(const struct macnv_vk_bind_op *op)
 
 static bool vk_push_ok(const struct macnv_vk_push *p)
 {
-	return (p->flags & ~MACNV_VK_PUSH_NO_PREFETCH) == 0 && p->size_bytes != 0 &&
-	       (p->size_bytes & 3u) == 0 && (p->va & 3u) == 0 &&
-	       p->size_bytes <= UINT64_MAX - p->va;
+	if (p->flags & MACNV_VK_PUSH_MIRROR_RANGE) {
+		const uint64_t pmask = MACNV_VK_PAGE_BYTES - 1ull;
+		return p->flags == MACNV_VK_PUSH_MIRROR_RANGE && p->size_bytes != 0 &&
+		       (p->va & pmask) == 0 && (p->size_bytes & pmask) == 0 &&
+		       p->va >= MACNV_VK_MIRROR_VA_START && p->va < MACNV_VK_MIRROR_VA_END &&
+		       (uint64_t)p->size_bytes <= MACNV_VK_MIRROR_VA_END - p->va;
+	}
+
+	const uint32_t allowed =
+		MACNV_VK_PUSH_NO_PREFETCH | MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN;
+
+	return (p->flags & ~allowed) == 0 && p->size_bytes != 0 && (p->size_bytes & 3u) == 0 &&
+	       (p->va & 3u) == 0 && p->size_bytes <= UINT64_MAX - p->va;
 }
 
 int macnv_wire_vk_parse_vm_bind(const void *payload, uint32_t len,

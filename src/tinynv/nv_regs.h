@@ -536,6 +536,7 @@ static inline uint64_t nv_get128(const uint64_t w[2], int lo, int hi) {
 #define NVC56F_MEM_OP_A 0x28
 #define NVC56F_MEM_OP_D 0x34
 #define NVC56F_SET_REFERENCE 0x50
+#define NVC86F_WFI 0x78
 #define NVC56F_SEM_ADDR_LO 0x5c
 #define NVC56F_MEM_OP_D_OPERATION_LO 27
 #define NVC56F_MEM_OP_D_OPERATION_HI 31
