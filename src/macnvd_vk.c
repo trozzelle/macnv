@@ -1452,6 +1452,10 @@ static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, ui
 		return;
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &vk->mirror_commits[start + i];
+		if (!cm->bo || !cm->bo->mirrored || !cm->bo->page_hashes)
+			continue;
+		if (cm->bo_offset > cm->bo->size || cm->size_bytes > cm->bo->size - cm->bo_offset)
+			continue;
 		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(cm->bo->page_hashes + dst_page,
@@ -1594,6 +1598,24 @@ static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, 
 	return 0;
 }
 
+static void refresh_mb_chunk_hashes(const struct macnvd_vk_client *c, struct vk_chan *ch,
+                                    uint32_t start, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
+		struct vk_bo *bo = find_bo(c, cm->bo_id, ch->vm);
+		if (!bo || !bo->mirrored || !bo->cpu)
+			continue;
+		if (cm->bo_offset > bo->size || cm->size_bytes > bo->size - cm->bo_offset)
+			continue;
+		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
+		const uint8_t *cpu = (const uint8_t *)bo->cpu + cm->bo_offset;
+		for (size_t p = 0; p < npages; p++)
+			ch->mb_hashes[cm->pending_page_base + p] =
+				hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
+	}
+}
+
 static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch, uint32_t start,
                            uint32_t count)
 {
@@ -1602,12 +1624,9 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 	struct macnvd_vk_device *vk = c->vk;
 	const uint64_t prev_gen = vk->mirror_commit_gen;
 	const bool stale = ch->mb_stash_gen != prev_gen;
-	const bool rehash = stale || ch->mb_deferred;
 
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
-		vk->mirror_stats.copied_bytes += cm->size_bytes;
-		ch->vm->mirror_stats.copied_bytes += cm->size_bytes;
 		struct vk_bo *bo = find_bo(c, cm->bo_id, ch->vm);
 		if (!bo || !bo->mirrored || !bo->page_hashes)
 			continue;
@@ -1615,15 +1634,10 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 			continue;
 		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
-		if (rehash && bo->cpu != NULL) {
-			const uint8_t *cpu = (const uint8_t *)bo->cpu + cm->bo_offset;
-			for (size_t p = 0; p < npages; p++)
-				bo->page_hashes[dst_page + p] =
-					hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
-		} else {
-			memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
-			       npages * sizeof(*bo->page_hashes));
-		}
+		memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
+		       npages * sizeof(*bo->page_hashes));
+		vk->mirror_stats.copied_bytes += cm->size_bytes;
+		ch->vm->mirror_stats.copied_bytes += cm->size_bytes;
 	}
 	vk->mirror_commit_gen++;
 	if (!stale)
@@ -2521,6 +2535,9 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		const uint32_t chunk = rem > VK_MIRROR_MAX_RUNS ? VK_MIRROR_MAX_RUNS : rem;
 		const bool is_first = !ch->mb_waits_sent;
 		const bool is_last = ch->mb_off + chunk == ch->mb_nruns;
+
+		if ((ch->mb_stash_gen != vk->mirror_commit_gen) || ch->mb_deferred)
+			refresh_mb_chunk_hashes(c, ch, ch->mb_off, chunk);
 
 		int rc = ops->submit_mirrors(ops->ctx, ch->drv, is_first ? waits : NULL,
 		                             is_first ? nwaits : 0, ch->mb_runs + ch->mb_off, chunk,

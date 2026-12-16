@@ -1397,11 +1397,20 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	CHECK(vkMapMemory(dev, utb_buf.memory, 0, 4096, 0, (void **)&utb_map));
 	CHECK(vkMapMemory(dev, out_buf.memory, 0, 16384, 0, (void **)&out_map));
 
+	const char *mirror_env = getenv("NVK_MACNV_MIRROR");
+	if (mirror_env && strcmp(mirror_env, "1") == 0 && t->memory.memoryTypeCount != 3u)
+		FAIL("NVK_MACNV_MIRROR=1 expected 3 memory types, got %u",
+		     t->memory.memoryTypeCount);
+
 	VkBufferDeviceAddressInfo ubo_bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
 	                                      .buffer = ubo_buf.handle};
 	const uint64_t ubo_addr = vkGetBufferDeviceAddress(dev, &ubo_bdai);
 	if (!ubo_addr)
 		FAIL("vkGetBufferDeviceAddress(ubo_buf) returned 0");
+	if (t->memory.memoryTypeCount == 3u &&
+	    (ubo_addr < MACNV_VK_MIRROR_VA_START || ubo_addr >= MACNV_VK_MIRROR_VA_END))
+		FAIL("Type 1 ubo_buf BDA %#llx outside mirrored [128, 160) GiB window",
+		     (unsigned long long)ubo_addr);
 	VkBufferDeviceAddressInfo bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
 	                                  .buffer = bda_buf.handle};
 	const uint64_t bda_addr = vkGetBufferDeviceAddress(dev, &bdai);
@@ -1456,24 +1465,25 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 
 	VkDescriptorPoolSize pool_sizes[3] = {
 		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2},
-		{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 5},
+		{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 7},
 		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .descriptorCount = 1},
 	};
 	VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	                                   .maxSets = 2,
+	                                   .maxSets = 3,
 	                                   .poolSizeCount = 3,
 	                                   .pPoolSizes = pool_sizes};
 	VkDescriptorPool dp = VK_NULL_HANDLE;
 	CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &dp));
-	VkDescriptorSetLayout dsl_pair[2] = {dsl, dsl};
+	VkDescriptorSetLayout dsl_triple[3] = {dsl, dsl, dsl};
 	VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 	                                    .descriptorPool = dp,
-	                                    .descriptorSetCount = 2,
-	                                    .pSetLayouts = dsl_pair};
-	VkDescriptorSet dsets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	                                    .descriptorSetCount = 3,
+	                                    .pSetLayouts = dsl_triple};
+	VkDescriptorSet dsets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 	CHECK(vkAllocateDescriptorSets(dev, &dsai, dsets));
 	VkDescriptorSet dset = dsets[0];
 	VkDescriptorSet dset_aba = dsets[1];
+	VkDescriptorSet dset_s2 = dsets[2];
 
 	VkDescriptorBufferInfo dbi_ubo = {.buffer = ubo_buf.handle, .range = 4096};
 	VkDescriptorBufferInfo dbi_ro = {.buffer = ro_buf.handle,
@@ -1536,6 +1546,24 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	         .pBufferInfo = &dbi_out},
 	};
 	vkUpdateDescriptorSets(dev, 3, aba_writes, 0, NULL);
+
+	VkDescriptorBufferInfo dbi_out_s2 = {
+		.buffer = out_buf.handle, .offset = 8192, .range = 4096};
+	VkWriteDescriptorSet s2_writes[2] = {
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = dset_s2,
+	         .dstBinding = 1,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .pBufferInfo = &dbi_ro},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = dset_s2,
+	         .dstBinding = 4,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .pBufferInfo = &dbi_out_s2},
+	};
+	vkUpdateDescriptorSets(dev, 2, s2_writes, 0, NULL);
 
 	VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
 	                           .offset = 0,
@@ -2254,10 +2282,10 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		if (out_map[0] != 0u)
 			FAIL("Gate 2d baseline mismatch: got %#x, expected 0", out_map[0]);
 
-		/* S1: atomic X -> Y on mirrored ubo_buf + compute padding. */
+		/* S1: atomic X -> Y on mirrored ubo_buf + compute padding (disjoint from S2). */
 		struct mirror_push_constants pc2d_cas = {
 			.mode = 0, .count = 64, .bda_rw = ubo_addr};
-		struct mirror_push_constants pc2d_pad = {.mode = 5, .count = 4096};
+		struct mirror_push_constants pc2d_pad = {.mode = 5, .count = 2048};
 		CHECK(vkResetCommandBuffer(cbs[0], 0));
 		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
 		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
@@ -2269,19 +2297,26 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
 		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
 		                   sizeof(pc2d_pad), &pc2d_pad);
-		for (uint32_t pad = 0; pad < 16u; pad++)
-			vkCmdDispatch(cbs[0], 64, 1, 1);
+		for (uint32_t pad = 0; pad < 16u; pad++) {
+			vkCmdDispatch(cbs[0], 32, 1, 1);
+			if (pad + 1u < 16u)
+				barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				        VK_ACCESS_SHADER_WRITE_BIT,
+				        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				        VK_ACCESS_SHADER_WRITE_BIT);
+		}
 		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 		CHECK(vkEndCommandBuffer(cbs[0]));
 
-		/* S2: pipelined read of ro_buf without waiting on S1. */
+		/* S2: pipelined read of ro_buf writing disjoint out_buf[8192..] without waiting on
+		 * S1. */
 		struct mirror_push_constants pc2d_s2 = {.mode = 5, .count = 64};
 		CHECK(vkResetCommandBuffer(cbs[1], 0));
 		CHECK(vkBeginCommandBuffer(cbs[1], &bi));
 		vkCmdBindPipeline(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
 		vkCmdBindDescriptorSets(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
-		                        &dset, 0, NULL);
+		                        &dset_s2, 0, NULL);
 		vkCmdPushConstants(cbs[1], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2d_s2),
 		                   &pc2d_s2);
 		vkCmdDispatch(cbs[1], 1, 1, 1);
@@ -2338,6 +2373,9 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		const uint64_t canary_va = vkGetBufferDeviceAddress(dev, &cbdai);
 		if (!canary_va)
 			FAIL("vkGetBufferDeviceAddress(canary_buf) returned 0");
+		if (canary_va < MACNV_VK_MIRROR_VA_START || canary_va >= MACNV_VK_MIRROR_VA_END)
+			FAIL("canary_buf BDA %#llx outside mirrored [128, 160) GiB window",
+			     (unsigned long long)canary_va);
 		const uint64_t canary_mirror_va = canary_va + MACNV_VK_MIRROR_VA_OFFSET;
 
 		/* Seed +64 GiB canary_buf = 0x11111111 via mirrored GART atomic + barrier. */
@@ -2451,14 +2489,90 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		puts("[PASS] mirror canary: GA102 SET_RENDER_ENABLE suppression verified");
 	}
 
+	/* --- Live split availability -> visibility dependency chain check --- */
+	{
+		memset(rw_map, 0, 16);
+		memset(ubo_map, 0, 16);
+		memset(out_map, 0, 16);
+		struct mirror_push_constants pc_av_atom = {
+			.mode = 2, .count = 64, .bda_rw = ubo_addr};
+		struct mirror_push_constants pc_av_ubo = {.mode = 0, .count = 4};
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		barrier(cbs[0], VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
+		        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc_av_atom), &pc_av_atom);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+
+		VkMemoryBarrier2 avail = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_2_NONE,
+			.dstAccessMask = VK_ACCESS_2_NONE,
+		};
+		VkDependencyInfo dep_avail = {
+			.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.memoryBarrierCount = 1,
+			.pMemoryBarriers = &avail,
+		};
+		vkCmdPipelineBarrier2(cbs[0], &dep_avail);
+
+		VkMemoryBarrier2 vis = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+			.srcAccessMask = VK_ACCESS_2_NONE,
+			.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT,
+		};
+		VkDependencyInfo dep_vis = {
+			.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.memoryBarrierCount = 1,
+			.pMemoryBarriers = &vis,
+		};
+		vkCmdPipelineBarrier2(cbs[0], &dep_vis);
+
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc_av_ubo), &pc_av_ubo);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 192u || out_map[1] != 0x5a5a0000u)
+			FAIL("split avail->vis mismatch: out={%u,%#x}, expected {192,0x5a5a0000}",
+			     out_map[0], out_map[1]);
+		puts("[PASS] mirror split availability->visibility chain: atomicAdd -> UBO read "
+		     "verified");
+	}
+
 	/* --- Gate 10: UE5-proxy throughput gate (128 MiB mirrored Upload GART, 100 submits) --- */
 	{
 		const VkDeviceSize ue5_bytes = 128ull << 20;
 		struct buffer ue5_buf = make_typed_buffer(
 			dev, &t->memory, ue5_bytes,
 			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-				VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-			upload_want, upload_forbid, false);
+				VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			upload_want, upload_forbid, true);
+		VkBufferDeviceAddressInfo ue5_bdai = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+			.buffer = ue5_buf.handle};
+		const uint64_t ue5_va = vkGetBufferDeviceAddress(dev, &ue5_bdai);
+		if (!ue5_va)
+			FAIL("vkGetBufferDeviceAddress(ue5_buf) returned 0");
+		if (t->memory.memoryTypeCount == 3u &&
+		    (ue5_va < MACNV_VK_MIRROR_VA_START || ue5_va >= MACNV_VK_MIRROR_VA_END))
+			FAIL("Gate 10 ue5_buf BDA %#llx outside mirrored [128, 160) GiB window",
+			     (unsigned long long)ue5_va);
 		uint32_t *ue5_map = NULL;
 		CHECK(vkMapMemory(dev, ue5_buf.memory, 0, ue5_bytes, 0, (void **)&ue5_map));
 		memset(ue5_map, 0, 4096);
