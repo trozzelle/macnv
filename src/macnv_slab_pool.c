@@ -443,13 +443,6 @@ static size_t quota_slabs_locked(const struct macnv_slab_pool *pool, uint64_t ow
 
 #define CLAIM_QUOTA (-2)
 
-/*
- * Claims the best-fitting free block for owner (of process pid) and fills *out. A non-zero owner
- * prefers its own slabs and otherwise binds an empty UNOWNED slab, if its slab quota allows; a
- * slab used since its last zeroing is scrubbed first, outside dma_lock. Returns 1 if claimed, 0 if
- * nothing fits, -1 on metadata allocation failure and CLAIM_QUOTA when the owner may not bind
- * another slab.
- */
 struct slab_diag_entry {
 	uint32_t slab_id;
 	enum macnv_slab_state state;
@@ -566,6 +559,13 @@ static void log_quota_failure(struct macnv_slab_pool *pool, uint64_t owner_id, i
 	}
 }
 
+/*
+ * Claims the best-fitting free block for owner (of process pid) and fills *out. A non-zero owner
+ * prefers its own slabs and otherwise binds an empty UNOWNED slab, if its slab quota allows; a
+ * slab used since its last zeroing is scrubbed first, outside dma_lock. Returns 1 if claimed, 0 if
+ * nothing fits, -1 on metadata allocation failure and CLAIM_QUOTA when the owner may not bind
+ * another slab.
+ */
 static int try_claim(struct macnv_slab_pool *pool, uint64_t owner, int32_t pid, size_t need,
                      struct macnv_slab_alloc_info *out)
 {

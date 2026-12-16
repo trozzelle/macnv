@@ -2967,11 +2967,14 @@ static int op_bo_alloc(struct vk_req *r)
 	bo->mirrored = (modifiers & MACNV_VK_BO_GART_MIRRORED) != 0;
 
 	struct macnv_vk_bo_alloc_resp *o = &r->out.bo;
+	bool gart_oom = false;
 	if (bo->gart) {
 		(void)macnvd_cuda_reap_exited_peers(r->vk->cuda);
 		memset(&mem, 0, sizeof(mem));
 		rc = r->ops->gart_alloc(r->ops->ctx, macnvd_cuda_client_id(c->cc),
 		                        macnvd_cuda_client_peer_pid(c->cc), q.size, &mem);
+		if (rc == -MACNV_LX_ENOMEM)
+			gart_oom = true;
 		if (rc == 0 &&
 		    (mem.slab_id >= MACNV_MAX_WIRE_SLABS || mem.shm_fd < 0 || mem.size < q.size ||
 		     mem.slab_total_size == 0 ||
@@ -3036,7 +3039,7 @@ static int op_bo_alloc(struct vk_req *r)
 		o->slab_id = MACNV_VK_NO_SLAB;
 	}
 	if (rc != 0) {
-		if (bo->gart && rc == -MACNV_LX_ENOMEM)
+		if (gart_oom)
 			log_gart_oom(r->vk, c, q.size, q.flags);
 		free(bo);
 		return rc;

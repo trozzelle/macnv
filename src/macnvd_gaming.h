@@ -53,7 +53,7 @@ struct macnv_gaming_slab_opts {
  * Resolve effective slab pool parameters for macnvd startup.
  *
  * When opts->gaming is true, any field not explicitly set by the caller takes
- * the gaming preset (4 / 12 / 128 MiB / 12 per client). Explicit flags always
+ * the gaming preset (4 / 14 / 130 MiB / 14 per client). Explicit flags always
  * win. Ensures max_slabs >= slabs and clamps max_slabs / slabs / max_per_client
  * to MACNV_SLAB_MAX_SLABS.
  */

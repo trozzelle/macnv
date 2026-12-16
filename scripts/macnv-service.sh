@@ -54,7 +54,7 @@ Commands:
 Install/render options:
   --macnvd PATH                 macnvd binary (default: installed prefix, then build/macnvd)
   --socket PATH                 macnvd Unix socket (default: $SOCK)
-  --gaming                      Use the macnvd gaming DART preset (4..12 x 128 MiB; explicit slab flags override it)
+  --gaming                      Use the macnvd gaming DART preset (4..14 x 130 MiB; explicit slab flags override it)
   --slabs N                     Pinned-memory DART slabs mapped at startup (default: $SLABS)
   --max-slabs M                 Slab growth ceiling (default: $MAX_SLABS)
   --max-slabs-per-client N      Slabs one client process may hold (default: macnvd's max(1, M / 2))
@@ -127,10 +127,10 @@ render_plist() {
   local eff_slabs="$SLABS" eff_max="$MAX_SLABS"
   if (( GAMING != 0 )); then
     (( SLABS_SET != 0 )) || eff_slabs=4
-    (( MAX_SLABS_SET != 0 )) || eff_max=12
+    (( MAX_SLABS_SET != 0 )) || eff_max=14
   fi
   [[ "$eff_slabs" =~ ^[0-9]+$ && "$eff_max" =~ ^[0-9]+$ ]] || die "--slabs and --max-slabs must be integers"
-  (( 10#$eff_max >= 10#$eff_slabs )) || die "--max-slabs must be >= --slabs (the --gaming preset is 4..12)"
+  (( 10#$eff_max >= 10#$eff_slabs )) || die "--max-slabs must be >= --slabs (the --gaming preset is 4..14)"
   local args=("$MACNVD" --socket "$SOCK")
   # --gaming comes first so explicit slab flags override the gaming preset.
   (( GAMING == 0 )) || args+=(--gaming)

@@ -5874,7 +5874,7 @@ static int test_gart_oom_reclaim_and_deferred_sweep(PFN_vkGetInstanceProcAddr gi
 	}
 
 	/* Cap live GART BOs at current count: allocating a 20 MiB mirrored BO must evict the
-	 * idle cached singleton first and succeed on retry. */
+	 * idle mirrored singleton first and succeed on retry. */
 	atomic_store(&gart_alloc_limit, g_mvk.live_gart);
 	VkDeviceMemory big_mir = VK_NULL_HANDLE;
 	const VkMemoryAllocateInfo ai_big_mir = {
