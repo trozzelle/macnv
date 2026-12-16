@@ -1375,10 +1375,12 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	struct buffer utb_buf =
 		make_typed_buffer(dev, &t->memory, 4096, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
 	                          upload_want, upload_forbid, false);
-	struct buffer vram_src = make_typed_buffer(dev, &t->memory, 4096,
-	                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-	                                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-	                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false);
+	struct buffer vram_src = make_typed_buffer(
+		dev, &t->memory, 4096,
+		VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
 	struct buffer out_buf = make_typed_buffer(dev, &t->memory, 16384,
 	                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 	                                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -1409,6 +1411,11 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	    (bda_addr < MACNV_VK_MIRROR_VA_START || bda_addr >= MACNV_VK_MIRROR_VA_END))
 		FAIL("Type 1 BDA %#llx outside mirrored [128, 160) GiB window",
 		     (unsigned long long)bda_addr);
+	VkBufferDeviceAddressInfo vram_bdai = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = vram_src.handle};
+	const uint64_t vram_va = vkGetBufferDeviceAddress(dev, &vram_bdai);
+	if (!vram_va)
+		FAIL("vkGetBufferDeviceAddress(vram_src) returned 0");
 
 	VkBufferViewCreateInfo bvci = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
 	                               .buffer = utb_buf.handle,
@@ -2220,6 +2227,345 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	vkFreeCommandBuffers(dev, cpool, 1, &sec_wr);
 	puts("[PASS] mirror Gate 9: primary->secondary & secondary->secondary vkCmdExecuteCommands "
 	     "sync");
+
+	/* --- Gate 2d: Pipelined same-queue atomic X -> Y + padding, S2 pipelined, host Y -> X,
+	 * S3 read --- */
+	{
+		VkFence fence_s1 = VK_NULL_HANDLE;
+		CHECK(vkCreateFence(dev, &fci, NULL, &fence_s1));
+		memset(ubo_map, 0, 16);
+		memset(out_map, 0, 16);
+
+		/* Baseline sync so +64 GiB and daemon hashes match X = 0. */
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 0u)
+			FAIL("Gate 2d baseline mismatch: got %#x, expected 0", out_map[0]);
+
+		/* S1: atomic X -> Y on mirrored ubo_buf + compute padding. */
+		struct mirror_push_constants pc2d_cas = {
+			.mode = 0, .count = 64, .bda_rw = ubo_addr};
+		struct mirror_push_constants pc2d_pad = {.mode = 5, .count = 4096};
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc2d_cas), &pc2d_cas);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc2d_pad), &pc2d_pad);
+		for (uint32_t pad = 0; pad < 16u; pad++)
+			vkCmdDispatch(cbs[0], 64, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+
+		/* S2: pipelined read of ro_buf without waiting on S1. */
+		struct mirror_push_constants pc2d_s2 = {.mode = 5, .count = 64};
+		CHECK(vkResetCommandBuffer(cbs[1], 0));
+		CHECK(vkBeginCommandBuffer(cbs[1], &bi));
+		vkCmdBindPipeline(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[1], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2d_s2),
+		                   &pc2d_s2);
+		vkCmdDispatch(cbs[1], 1, 1, 1);
+		barrier(cbs[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[1]));
+
+		CHECK(vkResetFences(dev, 1, &fence_s1));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence_s1));
+		CHECK(vkQueueSubmit(q, 1, &si2_b, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence_s1, VK_TRUE, WAIT_NS));
+		if (ubo_map[0] != 64u || ubo_map[1] != 0x55aa1234u)
+			FAIL("Gate 2d S1 atomic mismatch: ubo={%u,%#x}", ubo_map[0], ubo_map[1]);
+
+		/* Host restores Y -> X while S2 may still be in flight / draining, then S3 reads. */
+		memset(ubo_map, 0, 16);
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+
+		memset(out_map, 0xdd, 16);
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 0u || out_map[1] != 0u || out_map[2] != 0u)
+			FAIL("Gate 2d ABA restore mismatch: out={%#x,%#x,%#x}", out_map[0],
+			     out_map[1], out_map[2]);
+		vkDestroyFence(dev, fence_s1, NULL);
+		puts("[PASS] mirror Gate 2d: pipelined same-queue atomic hash-ABA");
+	}
+
+	/* --- Live GA102 SET_RENDER_ENABLE suppression canary --- */
+	if (t->memory.memoryTypeCount == 3u) {
+		struct buffer canary_buf =
+			make_typed_buffer(dev, &t->memory, (16ull << 20) + 4096ull,
+		                          VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		                          upload_want, upload_forbid, true);
+		uint32_t *canary_map = NULL;
+		CHECK(vkMapMemory(dev, canary_buf.memory, 0, 4096, 0, (void **)&canary_map));
+		VkBufferDeviceAddressInfo cbdai = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+			.buffer = canary_buf.handle};
+		const uint64_t canary_va = vkGetBufferDeviceAddress(dev, &cbdai);
+		if (!canary_va)
+			FAIL("vkGetBufferDeviceAddress(canary_buf) returned 0");
+		const uint64_t canary_mirror_va = canary_va + MACNV_VK_MIRROR_VA_OFFSET;
+
+		/* Seed +64 GiB canary_buf = 0x11111111 via mirrored GART atomic + barrier. */
+		canary_map[0] = 0x11111111u;
+		bda_map[0] = 0u;
+		bda_map[1] = 0u;
+		memset(out_map, 0, 16);
+		struct mirror_push_constants pc_fire = {.mode = 1, .count = 1, .bda_rw = bda_addr};
+		struct mirror_push_constants pc_read_canary = {
+			.mode = 3, .count = 1, .bda_ro = canary_mirror_va};
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_fire),
+		                   &pc_fire);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc_read_canary), &pc_read_canary);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 0x11111111u)
+			FAIL("canary seed mismatch: got %#x, expected 0x11111111", out_map[0]);
+
+		/* Drain the gpu_write_flag from the seeding atomic before overwriting canary. */
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+
+		/* CPU overwrites unreferenced canonical canary_buf; VRAM atomicAdd must suppress CE. */
+		canary_map[0] = 0xDEADBEEFu;
+		memset(out_map, 0, 16);
+		struct mirror_push_constants pc_vram = {.mode = 1, .count = 1, .bda_rw = vram_va};
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_vram),
+		                   &pc_vram);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc_read_canary), &pc_read_canary);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 0x11111111u)
+			FAIL("SET_RENDER_ENABLE failed to suppress LAUNCH_DMA: read %#x, expected "
+			     "0x11111111",
+			     out_map[0]);
+
+		/* Now atomic on mirrored GART must activate predication and copy 0xDEADBEEF. */
+		memset(out_map, 0, 16);
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &dset, 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_fire),
+		                   &pc_fire);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		                   sizeof(pc_read_canary), &pc_read_canary);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (out_map[0] != 0xDEADBEEFu)
+			FAIL("SET_RENDER_ENABLE failed to fire on mirrored atomic: read %#x, "
+			     "expected 0xDEADBEEF",
+			     out_map[0]);
+
+		vkUnmapMemory(dev, canary_buf.memory);
+		destroy_typed_buffer(dev, canary_buf);
+		puts("[PASS] mirror canary: GA102 SET_RENDER_ENABLE suppression verified");
+	}
+
+	/* --- Gate 10: UE5-proxy throughput gate (128 MiB mirrored Upload GART, 100 submits) --- */
+	{
+		const VkDeviceSize ue5_bytes = 128ull << 20;
+		struct buffer ue5_buf = make_typed_buffer(
+			dev, &t->memory, ue5_bytes,
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+				VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			upload_want, upload_forbid, false);
+		uint32_t *ue5_map = NULL;
+		CHECK(vkMapMemory(dev, ue5_buf.memory, 0, ue5_bytes, 0, (void **)&ue5_map));
+		memset(ue5_map, 0, 4096);
+
+		VkDescriptorPoolCreateInfo udpci = {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+			.maxSets = 1,
+			.poolSizeCount = 3,
+			.pPoolSizes = pool_sizes};
+		VkDescriptorPool ue5_dp = VK_NULL_HANDLE;
+		CHECK(vkCreateDescriptorPool(dev, &udpci, NULL, &ue5_dp));
+		VkDescriptorSetAllocateInfo udsai = {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = ue5_dp,
+			.descriptorSetCount = 1,
+			.pSetLayouts = &dsl};
+		VkDescriptorSet ue5_dset = VK_NULL_HANDLE;
+		CHECK(vkAllocateDescriptorSets(dev, &udsai, &ue5_dset));
+		VkDescriptorBufferInfo dbi_ue5 = {.buffer = ue5_buf.handle, .range = 4096};
+		VkWriteDescriptorSet ue5_writes[5] = {
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = ue5_dset,
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &dbi_ue5},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = ue5_dset,
+		         .dstBinding = 1,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &dbi_ro},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = ue5_dset,
+		         .dstBinding = 2,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &dbi_rw},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = ue5_dset,
+		         .dstBinding = 3,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+		         .pTexelBufferView = &utb_view},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = ue5_dset,
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &dbi_out},
+		};
+		vkUpdateDescriptorSets(dev, 5, ue5_writes, 0, NULL);
+
+		const struct mirror_push_constants pc_vram = {
+			.mode = 1, .count = 1, .bda_rw = vram_va};
+		const struct mirror_push_constants pc_ubo = {.mode = 0, .count = 4};
+		uint64_t t_start = 0;
+		const uint32_t warmup = 3u;
+		const uint32_t iters = 100u;
+		for (uint32_t it = 0; it < warmup + iters; it++) {
+			if (it == warmup)
+				t_start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+			const uint32_t val = 0x70000000u + it;
+			for (uint32_t w = 0; w < 1024u; w++)
+				ue5_map[w] = val + (w & 3u);
+			CHECK(vkResetCommandBuffer(cbs[0], 0));
+			CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+			vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cas);
+			vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0,
+			                        1, &ue5_dset, 0, NULL);
+			vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			                   sizeof(pc_vram), &pc_vram);
+			vkCmdDispatch(cbs[0], 1, 1, 1);
+			for (uint32_t b = 0; b < 3u; b++)
+				barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				        VK_ACCESS_SHADER_WRITE_BIT,
+				        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+			barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			        VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+			vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+			vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			                   sizeof(pc_ubo), &pc_ubo);
+			vkCmdDispatch(cbs[0], 1, 1, 1);
+			barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+			        VK_ACCESS_HOST_READ_BIT);
+			CHECK(vkEndCommandBuffer(cbs[0]));
+			CHECK(vkResetFences(dev, 1, &fence));
+			CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+			CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+			if (out_map[0] != val)
+				FAIL("Gate 10 iter %u mismatch: out=%#x expected=%#x", it,
+				     out_map[0], val);
+		}
+		const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t_start;
+		const double avg_ms = (double)elapsed_ns / ((double)iters * 1e6);
+		if (t->memory.memoryTypeCount == 3u && avg_ms >= 2.0)
+			FAIL("Gate 10 regression: 128 MiB UE5-proxy avg %.3f ms/submit (>= 2.0 ms)",
+			     avg_ms);
+		printf("[PASS] mirror Gate 10: 128 MiB UE5-proxy avg=%.3f ms/submit\n", avg_ms);
+
+		vkDestroyDescriptorPool(dev, ue5_dp, NULL);
+		vkUnmapMemory(dev, ue5_buf.memory);
+		destroy_typed_buffer(dev, ue5_buf);
+	}
 
 	vkDestroyEvent(dev, ev_go, NULL);
 	vkDestroyEvent(dev, ev_pre, NULL);
