@@ -38,11 +38,15 @@ struct macnvd_server {
 	int lock_fd;
 	int stop_pipe_rd;
 	int own_sig_pipe[2];
+	int diag_pipe[2];
+	bool diag_pending;
 	uint64_t start_ms;
 	struct macnvd_peer_slot peers[MACNVD_MAX_CLIENTS];
 	uint32_t npeers;
 };
 static volatile sig_atomic_t g_sig_write_fd = -1;
+static volatile sig_atomic_t g_diag_write_fd = -1;
+static volatile sig_atomic_t g_diag_requested = 0;
 
 static void macnvd_sig_handler(int sig)
 {
@@ -57,12 +61,29 @@ static void macnvd_sig_handler(int sig)
 	errno = saved_errno;
 }
 
+static void macnvd_usr1_handler(int sig)
+{
+	(void)sig;
+	int saved_errno = errno;
+	int fd = (int)g_diag_write_fd;
+	if (fd >= 0) {
+		uint8_t b = 1;
+		ssize_t ignored = write(fd, &b, 1);
+		(void)ignored;
+	} else {
+		g_diag_requested = 1;
+	}
+	errno = saved_errno;
+}
+
 void macnvd_close_stop_pipe(int fds[2])
 {
 	g_sig_write_fd = -1;
+	g_diag_requested = 0;
 	signal(SIGINT, SIG_DFL);
 	signal(SIGTERM, SIG_DFL);
 	signal(SIGHUP, SIG_DFL);
+	signal(SIGUSR1, SIG_DFL);
 	close(fds[0]);
 	close(fds[1]);
 	fds[0] = fds[1] = -1;
@@ -82,8 +103,11 @@ int macnvd_open_stop_pipe(int fds[2])
 	g_sig_write_fd = fds[1];
 	struct sigaction sa = {.sa_handler = macnvd_sig_handler, .sa_flags = SA_RESTART};
 	sigemptyset(&sa.sa_mask);
+	struct sigaction usr1 = {.sa_handler = macnvd_usr1_handler, .sa_flags = SA_RESTART};
+	sigemptyset(&usr1.sa_mask);
 	if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL) ||
-	    sigaction(SIGHUP, &sa, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+	    sigaction(SIGHUP, &sa, NULL) || sigaction(SIGUSR1, &usr1, NULL) ||
+	    signal(SIGPIPE, SIG_IGN) == SIG_ERR)
 		goto fail;
 	return 0;
 
@@ -372,6 +396,8 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 	srv->stop_pipe_rd = cfg->stop_pipe_rd_fd;
 	srv->own_sig_pipe[0] = -1;
 	srv->own_sig_pipe[1] = -1;
+	srv->diag_pipe[0] = -1;
+	srv->diag_pipe[1] = -1;
 	srv->start_ms = now_mono_ms();
 	snprintf(srv->sock_path, sizeof(srv->sock_path), "%s", sock_path);
 	for (uint32_t i = 0; i < MACNVD_MAX_CLIENTS; ++i)
@@ -409,6 +435,22 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 			return rc;
 		}
 	}
+
+	if (pipe(srv->diag_pipe) != 0) {
+		int rc = -errno;
+		macnvd_server_destroy(srv);
+		return rc;
+	}
+	for (int i = 0; i < 2; i++) {
+		int fl = fcntl(srv->diag_pipe[i], F_GETFL);
+		if (fl < 0 || fcntl(srv->diag_pipe[i], F_SETFD, FD_CLOEXEC) < 0 ||
+		    fcntl(srv->diag_pipe[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+			int rc = -errno;
+			macnvd_server_destroy(srv);
+			return rc;
+		}
+	}
+	g_diag_write_fd = srv->diag_pipe[1];
 
 	*out = srv;
 	return 0;
@@ -532,13 +574,32 @@ static void serve_discovery(struct macnvd_server *srv, uint32_t idx,
 	peer->deferred = true;
 }
 
+static void server_dump_diagnostics_if_due(struct macnvd_server *srv,
+                                           const struct macnv_vk_info_resp *busy_info)
+{
+	if (busy_info)
+		return;
+	if (g_diag_requested) {
+		g_diag_requested = 0;
+		srv->diag_pending = true;
+	}
+	if (!srv->diag_pending)
+		return;
+	srv->diag_pending = false;
+	macnvd_cuda_dump_diagnostics(srv->dev);
+	if (srv->vk)
+		macnvd_vk_dump_diagnostics(srv->vk);
+}
+
 static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 {
 	const struct macnv_vk_info_resp *busy_info = NULL;
 	uint32_t resume_before = MACNVD_MAX_CLIENTS;
 
 	for (;;) {
-		struct pollfd pfds[MACNVD_MAX_CLIENTS + 5u];
+		server_dump_diagnostics_if_due(srv, busy_info);
+
+		struct pollfd pfds[MACNVD_MAX_CLIENTS + 6u];
 		nfds_t nfds = 0;
 
 		int listen_idx = (int)nfds;
@@ -560,6 +621,15 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 		if (srv->stop_pipe_rd >= 0) {
 			stop_idx = (int)nfds;
 			pfds[nfds].fd = srv->stop_pipe_rd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+
+		int diag_idx = -1;
+		if (srv->diag_pipe[0] >= 0) {
+			diag_idx = (int)nfds;
+			pfds[nfds].fd = srv->diag_pipe[0];
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			nfds++;
@@ -619,6 +689,15 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 			break;
 		}
 
+		if (diag_idx >= 0 && (pfds[diag_idx].revents & POLLIN)) {
+			uint8_t buf[64];
+			bool got_byte = false;
+			while (read(srv->diag_pipe[0], buf, sizeof(buf)) > 0)
+				got_byte = true;
+			if (got_byte)
+				srv->diag_pending = true;
+		}
+
 		if (watch_idx >= 0 && (pfds[watch_idx].revents & POLLIN)) {
 			if (busy_info) {
 				char b;
@@ -641,6 +720,8 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 
 		if (export_idx >= 0 && (pfds[export_idx].revents & POLLIN))
 			macnvd_vk_reap_exports(srv->vk);
+
+		server_dump_diagnostics_if_due(srv, busy_info);
 
 		/* Accept new clients */
 		if (pfds[listen_idx].revents & POLLIN) {
@@ -789,6 +870,18 @@ void macnvd_server_destroy(struct macnvd_server *srv)
 	}
 	if (srv->sock_path[0])
 		(void)unlink(srv->sock_path);
+	if (srv->diag_pipe[1] >= 0 && g_diag_write_fd == srv->diag_pipe[1]) {
+		g_diag_write_fd = -1;
+		g_diag_requested = 0;
+	}
+	if (srv->diag_pipe[1] >= 0) {
+		close(srv->diag_pipe[1]);
+		srv->diag_pipe[1] = -1;
+	}
+	if (srv->diag_pipe[0] >= 0) {
+		close(srv->diag_pipe[0]);
+		srv->diag_pipe[0] = -1;
+	}
 	if (srv->own_sig_pipe[0] >= 0)
 		macnvd_close_stop_pipe(srv->own_sig_pipe);
 	macnvd_lock_release(srv->lock_fd);

@@ -211,6 +211,12 @@ struct vk_wait {
 	struct vk_wait_entry e[];
 };
 
+enum vk_gart_kind {
+	VK_GART_CACHED = 0,
+	VK_GART_MIRRORED = 1,
+	VK_GART_UNCACHED = 2,
+};
+
 struct macnvd_vk_client {
 	struct macnvd_vk_device *vk;
 	struct macnvd_vk_client *prev, *next;
@@ -230,6 +236,17 @@ struct macnvd_vk_client {
 	uint32_t nwaits;
 	uint32_t njobs;
 	uint32_t nxjobs;
+	/* Live and peak GART accounting for SIGUSR1 / disconnect diagnostics. */
+	uint64_t live_gart_bytes;
+	uint64_t live_mir_bytes;
+	uint64_t live_cached_bytes;
+	uint64_t live_unc_bytes;
+	uint64_t peak_gart_bytes;
+	uint64_t peak_mir_bytes;
+	uint64_t peak_cached_bytes;
+	uint64_t peak_unc_bytes;
+	uint64_t max_gart_bo_size;
+	enum vk_gart_kind max_gart_bo_kind;
 };
 
 /* Sealed token stored in the socketpair buffer of an exported OPAQUE_FD (read via MSG_PEEK). */
@@ -2873,6 +2890,202 @@ static int op_dev_destroy(struct vk_req *r)
 	return rc;
 }
 
+#define VK_DIAG_DISCONNECT_PEAK_MIN_BYTES (128ull << 20)
+#define VK_DIAG_TOP_GART_BOS 8u
+
+static enum vk_gart_kind bo_gart_kind(const struct vk_bo *bo)
+{
+	if (bo->mirrored)
+		return VK_GART_MIRRORED;
+	if (bo->uncached)
+		return VK_GART_UNCACHED;
+	return VK_GART_CACHED;
+}
+
+static const char *gart_kind_name(enum vk_gart_kind kind)
+{
+	switch (kind) {
+	case VK_GART_MIRRORED:
+		return "mirrored";
+	case VK_GART_UNCACHED:
+		return "uncached";
+	case VK_GART_CACHED:
+	default:
+		return "cached";
+	}
+}
+
+static void client_note_gart_bo_added(struct macnvd_vk_client *c, const struct vk_bo *bo)
+{
+	if (!bo->gart)
+		return;
+	const enum vk_gart_kind kind = bo_gart_kind(bo);
+	c->live_gart_bytes += bo->size;
+	if (kind == VK_GART_MIRRORED)
+		c->live_mir_bytes += bo->size;
+	else if (kind == VK_GART_UNCACHED)
+		c->live_unc_bytes += bo->size;
+	else
+		c->live_cached_bytes += bo->size;
+	if (c->live_gart_bytes > c->peak_gart_bytes) {
+		c->peak_gart_bytes = c->live_gart_bytes;
+		c->peak_mir_bytes = c->live_mir_bytes;
+		c->peak_cached_bytes = c->live_cached_bytes;
+		c->peak_unc_bytes = c->live_unc_bytes;
+	}
+	if (bo->size > c->max_gart_bo_size) {
+		c->max_gart_bo_size = bo->size;
+		c->max_gart_bo_kind = kind;
+	}
+}
+
+static void client_note_gart_bo_removed(struct macnvd_vk_client *c, const struct vk_bo *bo)
+{
+	if (!bo->gart)
+		return;
+	const enum vk_gart_kind kind = bo_gart_kind(bo);
+	c->live_gart_bytes = c->live_gart_bytes >= bo->size ? c->live_gart_bytes - bo->size : 0;
+	if (kind == VK_GART_MIRRORED)
+		c->live_mir_bytes =
+			c->live_mir_bytes >= bo->size ? c->live_mir_bytes - bo->size : 0;
+	else if (kind == VK_GART_UNCACHED)
+		c->live_unc_bytes =
+			c->live_unc_bytes >= bo->size ? c->live_unc_bytes - bo->size : 0;
+	else
+		c->live_cached_bytes =
+			c->live_cached_bytes >= bo->size ? c->live_cached_bytes - bo->size : 0;
+}
+
+struct vk_diag_top_bo {
+	uint32_t id;
+	uint64_t size;
+	enum vk_gart_kind kind;
+	uint32_t map_count;
+	uint32_t mirror_refs;
+};
+
+static void dump_client_diag(const struct macnvd_vk_client *c, bool retiring)
+{
+	uint32_t gart_bos = 0, mir_bos = 0, cached_bos = 0, unc_bos = 0, pinned_mir = 0;
+	uint32_t vram_bos = 0;
+	uint64_t gart_bytes = 0, mir_bytes = 0, cached_bytes = 0, unc_bytes = 0, vram_bytes = 0;
+	uint32_t bkt_lt1m = 0, bkt_1_15m = 0, bkt_16m = 0, bkt_gt16m = 0;
+	struct vk_diag_top_bo top[VK_DIAG_TOP_GART_BOS];
+	uint32_t ntop = 0;
+
+	for (uint32_t i = 0; i < c->bos.cap; i++) {
+		if (c->bos.keys[i] == 0)
+			continue;
+		const struct vk_bo *b = (const struct vk_bo *)c->bos.vals[i];
+		if (!b)
+			continue;
+		if (b->gart) {
+			const enum vk_gart_kind kind = bo_gart_kind(b);
+			gart_bos++;
+			gart_bytes += b->size;
+			if (kind == VK_GART_MIRRORED) {
+				mir_bos++;
+				mir_bytes += b->size;
+				if (b->mirror_refs > 0)
+					pinned_mir++;
+			} else if (kind == VK_GART_UNCACHED) {
+				unc_bos++;
+				unc_bytes += b->size;
+			} else {
+				cached_bos++;
+				cached_bytes += b->size;
+			}
+			if (b->size < (1ull << 20))
+				bkt_lt1m++;
+			else if (b->size < (16ull << 20))
+				bkt_1_15m++;
+			else if (b->size == (16ull << 20))
+				bkt_16m++;
+			else
+				bkt_gt16m++;
+
+			if (ntop < VK_DIAG_TOP_GART_BOS || b->size > top[ntop - 1u].size) {
+				uint32_t pos = ntop < VK_DIAG_TOP_GART_BOS
+				                       ? ntop++
+				                       : (VK_DIAG_TOP_GART_BOS - 1u);
+				while (pos > 0 && b->size > top[pos - 1u].size) {
+					top[pos] = top[pos - 1u];
+					pos--;
+				}
+				top[pos] = (struct vk_diag_top_bo){
+					.id = b->id,
+					.size = b->size,
+					.kind = kind,
+					.map_count = b->map_count,
+					.mirror_refs = b->mirror_refs,
+				};
+			}
+		} else {
+			vram_bos++;
+			vram_bytes += b->size;
+		}
+	}
+
+	fprintf(stderr,
+	        "[macnvd-vk]   client owner=%llu pid=%d%s: vms=%u chans=%u "
+	        "gart=%u/%llu MiB (mirrored=%u/%llu MiB pinned=%u, cached=%u/%llu MiB, "
+	        "uncached=%u/%llu MiB) vram=%u/%llu MiB "
+	        "peak_gart=%llu MiB (mir=%llu cached=%llu unc=%llu) max_gart_bo=%llu KiB (%s)\n",
+	        (unsigned long long)macnvd_cuda_client_id(c->cc),
+	        (int)macnvd_cuda_client_peer_pid(c->cc), retiring ? " [retiring]" : "", c->nvms,
+	        c->nchans, gart_bos, (unsigned long long)(gart_bytes >> 20), mir_bos,
+	        (unsigned long long)(mir_bytes >> 20), pinned_mir, cached_bos,
+	        (unsigned long long)(cached_bytes >> 20), unc_bos,
+	        (unsigned long long)(unc_bytes >> 20), vram_bos,
+	        (unsigned long long)(vram_bytes >> 20),
+	        (unsigned long long)(c->peak_gart_bytes >> 20),
+	        (unsigned long long)(c->peak_mir_bytes >> 20),
+	        (unsigned long long)(c->peak_cached_bytes >> 20),
+	        (unsigned long long)(c->peak_unc_bytes >> 20),
+	        (unsigned long long)(c->max_gart_bo_size >> 10),
+	        gart_kind_name(c->max_gart_bo_kind));
+	if (gart_bos > 0) {
+		fprintf(stderr, "[macnvd-vk]     gart_buckets: <1M=%u 1-15M=%u 16M=%u >16M=%u\n",
+		        bkt_lt1m, bkt_1_15m, bkt_16m, bkt_gt16m);
+		for (uint32_t i = 0; i < ntop; i++) {
+			fprintf(stderr,
+			        "[macnvd-vk]     top_gart_bo #%u: id=%u size=%llu KiB (%llu MiB) "
+			        "kind=%s maps=%u mirror_refs=%u\n",
+			        i + 1u, top[i].id, (unsigned long long)(top[i].size >> 10),
+			        (unsigned long long)(top[i].size >> 20),
+			        gart_kind_name(top[i].kind), top[i].map_count, top[i].mirror_refs);
+		}
+	}
+}
+
+void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
+{
+	if (!vk)
+		return;
+	uint32_t nconnected = 0, nretiring = 0;
+	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
+		nconnected++;
+	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
+		nretiring++;
+
+	fprintf(stderr,
+	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
+	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
+	        "copied=%llu MiB)\n",
+	        nconnected, nretiring, vk->nexports,
+	        (unsigned long long)vk->mirror_stats.diff_scans,
+	        (unsigned long long)vk->mirror_stats.whole_scans,
+	        (unsigned long long)vk->mirror_stats.drain_execs,
+	        (unsigned long long)vk->mirror_stats.other_busy_whole_scans,
+	        (unsigned long long)vk->mirror_stats.overflow_whole_scans,
+	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20));
+	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
+		dump_client_diag(c, false);
+	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
+		dump_client_diag(c, true);
+	fflush(stderr);
+}
+
 static void log_gart_oom(struct macnvd_vk_device *vk, const struct macnvd_vk_client *c,
                          uint64_t req_size, uint32_t req_flags)
 {
@@ -3046,6 +3259,7 @@ static int op_bo_alloc(struct vk_req *r)
 	}
 	idmap_insert(&c->bos, bo->id, bo);
 	v->nbos++;
+	client_note_gart_bo_added(c, bo);
 	o->bo_id = bo->id;
 	o->actual_size = bo->size;
 	r->out_len = sizeof(*o);
@@ -3065,6 +3279,7 @@ static int bo_release(struct macnvd_vk_client *c, struct vk_bo *bo)
 
 	idmap_del(&c->bos, bo->id);
 	bo->vm->nbos--;
+	client_note_gart_bo_removed(c, bo);
 	if (bo->reachable) {
 		if (bo->gart)
 			ops->gart_forget(ops->ctx, bo->drv);
@@ -3995,6 +4210,22 @@ void macnvd_vk_client_destroy(struct macnvd_vk_client *c)
 	struct macnvd_vk_device *vk = c->vk;
 	const struct macnvd_vk_ops *ops = vk->ops;
 	const uint64_t now = macnvd_vk_now_ns();
+
+	if (c->peak_gart_bytes >= VK_DIAG_DISCONNECT_PEAK_MIN_BYTES) {
+		fprintf(stderr,
+		        "[macnvd-vk] client disconnect peak (owner=%llu pid=%d): "
+		        "peak_gart=%llu MiB (mirrored=%llu MiB, cached=%llu MiB, "
+		        "uncached=%llu MiB) max_gart_bo=%llu KiB (%s)\n",
+		        (unsigned long long)macnvd_cuda_client_id(c->cc),
+		        (int)macnvd_cuda_client_peer_pid(c->cc),
+		        (unsigned long long)(c->peak_gart_bytes >> 20),
+		        (unsigned long long)(c->peak_mir_bytes >> 20),
+		        (unsigned long long)(c->peak_cached_bytes >> 20),
+		        (unsigned long long)(c->peak_unc_bytes >> 20),
+		        (unsigned long long)(c->max_gart_bo_size >> 10),
+		        gart_kind_name(c->max_gart_bo_kind));
+		fflush(stderr);
+	}
 
 	/* 1. The connection is gone: nothing is sent, and nothing pending is answered or run. */
 	c->fd = -1;

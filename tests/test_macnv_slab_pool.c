@@ -1222,6 +1222,65 @@ static void test_huge_page_iova_alignment(void)
 	macnv_slab_pool_destroy(mpool);
 }
 
+static void test_dump_diagnostics(void)
+{
+	const size_t mib = 1024u * 1024u;
+	macnv_slab_pool_dump_diagnostics(NULL);
+
+	struct shm_adapter a = shm_adapter_split(1);
+	struct macnv_slab_allocator_ops ops = shm_ops(&a);
+	struct macnv_slab_pool *pool = make_pool(3, 4, 2u * mib, &ops);
+	if (!pool)
+		return;
+
+	struct macnv_slab_alloc_info a1 = {0}, a1b = {0}, a1c = {0}, a2 = {0};
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 256u * 1024u, &a1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 256u * 1024u, &a1b) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 512u * 1024u, &a1c) == 0);
+	/* Free head (256 KiB) and tail (512 KiB -> coalesces to 1536 KiB), leaving 1 alloc and
+	 * 2 free blocks inside the ACTIVE slab. */
+	CHECK(macnv_slab_pool_free(pool, a1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, a1c.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 202u, 4343, 256u * 1024u, &a2) == 0);
+	CHECK(macnv_slab_pool_free(pool, a2.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_retain_owner(pool, 202u, 4343) == 1u);
+
+	int pfd[2];
+	CHECK(pipe(pfd) == 0);
+	int saved_err = dup(STDERR_FILENO);
+	CHECK(saved_err >= 0);
+	fflush(stderr);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	macnv_slab_pool_dump_diagnostics(pool);
+
+	fflush(stderr);
+	CHECK(dup2(saved_err, STDERR_FILENO) >= 0);
+	close(saved_err);
+
+	char buf[4096];
+	ssize_t n = read(pfd[0], buf, sizeof(buf) - 1u);
+	close(pfd[0]);
+	CHECK(n > 0);
+	if (n > 0) {
+		buf[n] = '\0';
+		CHECK(strstr(buf, "DART slab pool diagnostics:") != NULL);
+		CHECK(strstr(buf, "slabs=3/4 bound=2 retained=1") != NULL);
+		CHECK(strstr(buf, "ACTIVE owner=101 pid=4242 retain_pid=0): used=256/2048 KiB "
+		                  "allocs=1 largest_free=1536 KiB free_blocks=2") != NULL);
+		CHECK(strstr(buf, "RETAINED owner=0 pid=0 retain_pid=4343): used=0/2048 KiB "
+		                  "allocs=0 largest_free=2048 KiB free_blocks=1") != NULL);
+		CHECK(strstr(buf, "UNOWNED owner=0 pid=0 retain_pid=0): used=0/2048 KiB "
+		                  "allocs=0 largest_free=2048 KiB free_blocks=1") != NULL);
+	}
+
+	CHECK(macnv_slab_pool_free(pool, a1b.cpu_addr) == 0);
+	macnv_slab_pool_release_owner(pool, 101u);
+	CHECK(macnv_slab_pool_release_retained(pool, 4343) == 1u);
+	macnv_slab_pool_destroy(pool);
+}
+
 int main(void)
 {
 	test_preallocate();
@@ -1239,6 +1298,7 @@ int main(void)
 	test_owner_quota();
 	test_process_quota();
 	test_huge_page_iova_alignment();
+	test_dump_diagnostics();
 
 	if (g_fail) {
 		fprintf(stderr, "test_macnv_slab_pool: FAIL (%d check(s))\n", g_fail);

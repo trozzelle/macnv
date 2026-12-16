@@ -446,6 +446,9 @@ static size_t quota_slabs_locked(const struct macnv_slab_pool *pool, uint64_t ow
 struct slab_diag_entry {
 	uint32_t slab_id;
 	enum macnv_slab_state state;
+	uint64_t owner_id;
+	int32_t owner_pid;
+	int32_t retain_pid;
 	uint64_t used_bytes;
 	uint64_t usable_bytes;
 	uint64_t largest_free;
@@ -1026,4 +1029,80 @@ void macnv_slab_pool_get_stats_for_pid(struct macnv_slab_pool *pool, int32_t pid
 void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_pool_stats *out)
 {
 	macnv_slab_pool_get_stats_for_pid(pool, 0, out, NULL);
+}
+
+void macnv_slab_pool_dump_diagnostics(struct macnv_slab_pool *pool)
+{
+	if (!pool)
+		return;
+
+	struct slab_diag_entry entries[MACNV_SLAB_MAX_SLABS];
+	size_t nentries = 0;
+	uint64_t pool_used = 0, pool_total = 0, peak_bytes = 0, max_iova_end = 0;
+	uint64_t alloc_count = 0, free_count = 0;
+	size_t slab_count = 0, max_slab_count = 0, max_per_owner = 0;
+	size_t bound_count = 0, retained_count = 0;
+
+	pthread_mutex_lock(&pool->dma_lock);
+	pool_used = pool->used_bytes;
+	pool_total = pool->pool_bytes;
+	peak_bytes = pool->peak_bytes;
+	max_iova_end = pool->max_iova_end;
+	alloc_count = pool->alloc_count;
+	free_count = pool->free_count;
+	slab_count = pool->slab_count;
+	max_slab_count = pool->max_slab_count;
+	max_per_owner = pool->max_per_owner;
+
+	uint64_t largest_free_by_slab[MACNV_SLAB_MAX_SLABS] = {0};
+	size_t free_blocks_by_slab[MACNV_SLAB_MAX_SLABS] = {0};
+	for (const struct slab_block *b = pool->blocks; b; b = b->next) {
+		if (!b->used && b->slab_id < pool->slab_count) {
+			free_blocks_by_slab[b->slab_id]++;
+			if ((uint64_t)b->size > largest_free_by_slab[b->slab_id])
+				largest_free_by_slab[b->slab_id] = (uint64_t)b->size;
+		}
+	}
+
+	for (size_t i = 0; i < pool->slab_count && nentries < MACNV_SLAB_MAX_SLABS; i++) {
+		const struct pool_slab *s = &pool->slabs[i];
+		if (s->state != MACNV_SLAB_STATE_UNOWNED)
+			bound_count++;
+		if (s->state == MACNV_SLAB_STATE_RETAINED)
+			retained_count++;
+		entries[nentries++] = (struct slab_diag_entry){
+			.slab_id = (uint32_t)i,
+			.state = s->state,
+			.owner_id = s->owner_id,
+			.owner_pid = s->owner_pid,
+			.retain_pid = s->retain_pid,
+			.used_bytes = s->used_bytes,
+			.usable_bytes = s->usable_bytes,
+			.largest_free = largest_free_by_slab[i],
+			.active_allocs = s->active_allocs,
+			.free_blocks = free_blocks_by_slab[i],
+		};
+	}
+	pthread_mutex_unlock(&pool->dma_lock);
+
+	fprintf(stderr,
+	        "[macnv] DART slab pool diagnostics: used=%llu/%llu MiB peak=%llu MiB "
+	        "slabs=%zu/%zu bound=%zu retained=%zu max_per_owner=%zu max_iova_end=0x%llx "
+	        "allocs=%llu frees=%llu\n",
+	        (unsigned long long)(pool_used >> 20), (unsigned long long)(pool_total >> 20),
+	        (unsigned long long)(peak_bytes >> 20), slab_count, max_slab_count, bound_count,
+	        retained_count, max_per_owner, (unsigned long long)max_iova_end,
+	        (unsigned long long)alloc_count, (unsigned long long)free_count);
+	for (size_t i = 0; i < nentries; i++) {
+		const struct slab_diag_entry *e = &entries[i];
+		fprintf(stderr,
+		        "[macnv]   slab #%u (%s owner=%llu pid=%d retain_pid=%d): "
+		        "used=%llu/%llu KiB allocs=%zu largest_free=%llu KiB free_blocks=%zu\n",
+		        e->slab_id, slab_state_name(e->state), (unsigned long long)e->owner_id,
+		        (int)e->owner_pid, (int)e->retain_pid,
+		        (unsigned long long)(e->used_bytes >> 10),
+		        (unsigned long long)(e->usable_bytes >> 10), e->active_allocs,
+		        (unsigned long long)(e->largest_free >> 10), e->free_blocks);
+	}
+	fflush(stderr);
 }

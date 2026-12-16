@@ -103,8 +103,8 @@ struct macnv_driver_slab_alloc {
  * module_unload, get_kernel, launch, stream_create/destroy/sync, event_create/destroy/record/sync.
  * Optional (NULL answers -MACNV_LX_EOPNOTSUPP where the client asked for it): get_global,
  * stream_wait_event, event_query, event_elapsed, graph_*, slab_*; shutdown, kernel_release,
- * sensors, slab_release_owner, slab_retain_owner and slab_release_retained may be NULL as well
- * (slab_retain_owner and slab_release_retained only together).
+ * sensors, slab_release_owner, slab_retain_owner, slab_release_retained and dump_diagnostics may
+ * be NULL as well (slab_retain_owner and slab_release_retained only together).
  *
  * Every callback runs under the device lock except slab_release_owner, slab_retain_owner and
  * slab_release_retained, which run without it (they may zero whole slabs) and must therefore be
@@ -185,6 +185,7 @@ struct macnvd_ops {
 	int32_t (*power_get)(void *ctx, struct macnv_power_state_resp *out);
 	int32_t (*power_set)(void *ctx, const struct macnv_power_set_req *req,
 	                     struct macnv_power_state_resp *out);
+	void (*dump_diagnostics)(void *ctx);
 };
 
 /*
@@ -261,6 +262,9 @@ int32_t macnvd_cuda_power_set(struct macnvd_cuda_device *dev, const struct macnv
 
 /* Attach an optional power manager (caller owns its lifetime, must outlive dev). */
 void macnvd_cuda_set_power(struct macnvd_cuda_device *dev, struct macnvd_power *power);
+
+/* Log driver/slab-pool diagnostics to stderr if the backend supports it. */
+void macnvd_cuda_dump_diagnostics(struct macnvd_cuda_device *dev);
 
 #ifdef __cplusplus
 }

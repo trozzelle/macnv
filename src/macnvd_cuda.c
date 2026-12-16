@@ -1590,6 +1590,15 @@ void macnvd_cuda_set_power(struct macnvd_cuda_device *dev, struct macnvd_power *
 	pthread_mutex_unlock(&dev->lock);
 }
 
+void macnvd_cuda_dump_diagnostics(struct macnvd_cuda_device *dev)
+{
+	if (!dev || !dev->ops || !dev->ops->dump_diagnostics)
+		return;
+	pthread_mutex_lock(&dev->lock);
+	dev->ops->dump_diagnostics(dev->ops->ctx);
+	pthread_mutex_unlock(&dev->lock);
+}
+
 int32_t macnvd_cuda_power_get(struct macnvd_cuda_device *dev, struct macnv_power_state_resp *out)
 {
 	int32_t rc = 0;
