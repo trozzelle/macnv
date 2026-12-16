@@ -280,6 +280,8 @@ struct macnvd_vk_device {
 	size_t mirror_pending_pages_cap;
 	uint64_t mirror_commit_gen;
 	struct macnvd_vk_mirror_stats mirror_stats;
+	uint64_t gart_oom_log_ns;
+	uint64_t gart_oom_suppressed;
 };
 
 /* One request being served. */
@@ -2871,6 +2873,60 @@ static int op_dev_destroy(struct vk_req *r)
 	return rc;
 }
 
+static void log_gart_oom(struct macnvd_vk_device *vk, const struct macnvd_vk_client *c,
+                         uint64_t req_size, uint32_t req_flags)
+{
+	const uint64_t now = macnvd_vk_now_ns();
+	if (vk->gart_oom_log_ns != 0 && now >= vk->gart_oom_log_ns &&
+	    now - vk->gart_oom_log_ns < 5000000000ULL) {
+		vk->gart_oom_suppressed++;
+		return;
+	}
+	const uint64_t suppressed = vk->gart_oom_suppressed;
+	vk->gart_oom_suppressed = 0;
+	vk->gart_oom_log_ns = now ? now : 1u;
+
+	uint32_t gart_bos = 0, mir_bos = 0, cached_bos = 0, unc_bos = 0, pinned_mir = 0;
+	uint32_t vram_bos = 0;
+	uint64_t mir_bytes = 0, cached_bytes = 0, unc_bytes = 0, vram_bytes = 0;
+	for (uint32_t i = 0; i < c->bos.cap; i++) {
+		if (c->bos.keys[i] == 0)
+			continue;
+		const struct vk_bo *b = (const struct vk_bo *)c->bos.vals[i];
+		if (!b)
+			continue;
+		if (b->gart) {
+			gart_bos++;
+			if (b->mirrored) {
+				mir_bos++;
+				mir_bytes += b->size;
+				if (b->mirror_refs > 0)
+					pinned_mir++;
+			} else if (b->uncached) {
+				unc_bos++;
+				unc_bytes += b->size;
+			} else {
+				cached_bos++;
+				cached_bytes += b->size;
+			}
+		} else {
+			vram_bos++;
+			vram_bytes += b->size;
+		}
+	}
+	fprintf(stderr,
+	        "[macnvd-vk] GART BO alloc ENOMEM (owner=%llu pid=%d req=%llu KiB flags=0x%x): "
+	        "gart=%u (mirrored=%u/%llu MiB pinned=%u, cached=%u/%llu MiB, uncached=%u/%llu "
+	        "MiB) "
+	        "vram=%u/%llu MiB suppressed=%llu\n",
+	        (unsigned long long)macnvd_cuda_client_id(c->cc),
+	        (int)macnvd_cuda_client_peer_pid(c->cc), (unsigned long long)(req_size >> 10),
+	        req_flags, gart_bos, mir_bos, (unsigned long long)(mir_bytes >> 20), pinned_mir,
+	        cached_bos, (unsigned long long)(cached_bytes >> 20), unc_bos,
+	        (unsigned long long)(unc_bytes >> 20), vram_bos,
+	        (unsigned long long)(vram_bytes >> 20), (unsigned long long)suppressed);
+}
+
 static int op_bo_alloc(struct vk_req *r)
 {
 	struct macnv_vk_bo_alloc_req q;
@@ -2980,6 +3036,8 @@ static int op_bo_alloc(struct vk_req *r)
 		o->slab_id = MACNV_VK_NO_SLAB;
 	}
 	if (rc != 0) {
+		if (bo->gart && rc == -MACNV_LX_ENOMEM)
+			log_gart_oom(r->vk, c, q.size, q.flags);
 		free(bo);
 		return rc;
 	}

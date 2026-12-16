@@ -5744,6 +5744,209 @@ static int test_mirrored_atomic_and_ue5_proxy(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+static atomic_int gart_alloc_limit = 0;
+static atomic_bool unmap_inject_ebusy = false;
+
+static int mvk_gart_alloc_capped(void *ctx, uint64_t owner, int32_t pid, uint64_t size,
+                                 struct macnvd_vk_mem *out)
+{
+	int lim = atomic_load(&gart_alloc_limit);
+	if (lim > 0 && g_mvk.live_gart >= lim)
+		return -MACNV_LX_ENOMEM;
+	return mvk_gart_alloc(ctx, owner, pid, size, out);
+}
+
+static int mvk_unmap_maybe_ebusy(void *ctx, void *vm, uint64_t va, uint64_t size)
+{
+	if (atomic_load(&unmap_inject_ebusy) && va >= 0x2000000000ull && va < 0x2800000000ull)
+		return -MACNV_LX_EBUSY;
+	return mvk_unmap(ctx, vm, va, size);
+}
+
+static int test_gart_oom_reclaim_and_deferred_sweep(PFN_vkGetInstanceProcAddr gipa)
+{
+	int failed = 0;
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	atomic_store(&gart_alloc_limit, 0);
+	atomic_store(&unmap_inject_ebusy, false);
+
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	atomic_store(&pause_gpu_retire, false);
+	atomic_store(&fault_next_mirror_submit, 0u);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	vk_ops.gart_alloc = mvk_gart_alloc_capped;
+	vk_ops.unmap = mvk_unmap_maybe_ebusy;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			instance, "vkGetPhysicalDeviceMemoryProperties");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gipa(instance, "vkDestroyDevice");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gipa(instance, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gipa(instance, "vkFreeMemory");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(pdev, &mp);
+	uint32_t mirrored_type = UINT32_MAX, cached_type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		VkMemoryPropertyFlags pf = mp.memoryTypes[i].propertyFlags;
+		if (pf ==
+		    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+			mirrored_type = i;
+		if (pf ==
+		    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		     VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+			cached_type = i;
+	}
+	assert(mirrored_type != UINT32_MAX && cached_type != UINT32_MAX);
+
+	float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+	                                     .queueFamilyIndex = 0,
+	                                     .queueCount = 1,
+	                                     .pQueuePriorities = &prio};
+	const VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+	                                .queueCreateInfoCount = 1,
+	                                .pQueueCreateInfos = &qci};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	/* 1) Empty retained singleton chunk must be evicted under GART OOM so a larger
+	 *    allocation succeeds instead of returning VK_ERROR_OUT_OF_DEVICE_MEMORY.
+	 *    Use mirrored_type for the empty singleton since dev->chunks already holds
+	 *    live internal device allocations from vkCreateDevice. */
+	const int base_gart = g_mvk.live_gart;
+	VkDeviceMemory small_mir = VK_NULL_HANDLE;
+	const VkMemoryAllocateInfo ai_small_mir = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 64u * 1024u,
+		.memoryTypeIndex = mirrored_type,
+	};
+	const VkMemoryAllocateInfo ai_small_cached = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 64u * 1024u,
+		.memoryTypeIndex = cached_type,
+	};
+	assert(alloc_mem(dev, &ai_small_mir, NULL, &small_mir) == VK_SUCCESS);
+	free_mem(dev, small_mir, NULL);
+	/* Singleton 16 MiB mirrored chunk stays retained while under no pressure. */
+	if (g_mvk.live_gart != base_gart + 1) {
+		fprintf(stderr,
+		        "Expected retained mirrored singleton chunk (live_gart=%d base=%d)\n",
+		        g_mvk.live_gart, base_gart);
+		failed = 1;
+	}
+
+	/* Cap live GART BOs at current count: allocating a 20 MiB mirrored BO must evict the
+	 * idle cached singleton first and succeed on retry. */
+	atomic_store(&gart_alloc_limit, g_mvk.live_gart);
+	VkDeviceMemory big_mir = VK_NULL_HANDLE;
+	const VkMemoryAllocateInfo ai_big_mir = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 20u * 1024u * 1024u,
+		.memoryTypeIndex = mirrored_type,
+	};
+	VkResult r = alloc_mem(dev, &ai_big_mir, NULL, &big_mir);
+	if (r != VK_SUCCESS) {
+		fprintf(stderr, "Idle singleton eviction on OOM failed (rc=%d, live_gart=%d)\n",
+		        (int)r, g_mvk.live_gart);
+		failed = 1;
+	}
+
+	/* 2) Deferred mirrored chunk (unmap returned -EBUSY) must be swept under OOM pressure
+	 *    once the pin clears, allowing a subsequent allocation at the cap to succeed. */
+	atomic_store(&unmap_inject_ebusy, true);
+	if (big_mir != VK_NULL_HANDLE)
+		free_mem(dev, big_mir, NULL);
+	big_mir = VK_NULL_HANDLE;
+	if (g_mvk.live_gart != base_gart + 1) {
+		fprintf(stderr, "Expected deferred mirrored chunk to stay live on -EBUSY (%d)\n",
+		        g_mvk.live_gart);
+		failed = 1;
+	}
+	atomic_store(&unmap_inject_ebusy, false);
+	r = alloc_mem(dev, &ai_big_mir, NULL, &big_mir);
+	if (r != VK_SUCCESS) {
+		fprintf(stderr, "Deferred chunk sweep on OOM failed (rc=%d, live_gart=%d)\n",
+		        (int)r, g_mvk.live_gart);
+		failed = 1;
+	}
+
+	/* 3) Deferred mirrored chunk must also be swept proactively on a subsequent free_mem
+	 *    (before vkDestroyDevice). */
+	atomic_store(&gart_alloc_limit, 0);
+	VkDeviceMemory small_c2 = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &ai_small_cached, NULL, &small_c2) == VK_SUCCESS);
+	atomic_store(&unmap_inject_ebusy, true);
+	if (big_mir != VK_NULL_HANDLE)
+		free_mem(dev, big_mir, NULL);
+	big_mir = VK_NULL_HANDLE;
+	const int live_with_deferred = g_mvk.live_gart;
+	atomic_store(&unmap_inject_ebusy, false);
+	free_mem(dev, small_c2, NULL);
+	if (g_mvk.live_gart != live_with_deferred - 1) {
+		fprintf(stderr,
+		        "Expected free_mem to sweep deferred chunk (live_gart=%d expected=%d)\n",
+		        g_mvk.live_gart, live_with_deferred - 1);
+		failed = 1;
+	}
+
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after GART OOM reclaim test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	printf("GART OOM singleton reclaim & deferred sweep offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -5767,7 +5970,8 @@ int main(int argc, char **argv)
 	             test_vram_pushbuf_huge_va_wsi_and_drirc(gipa) ||
 	             test_mirrored_gart_split_heaps_and_flags(gipa) ||
 	             test_mirrored_atomic_and_ue5_proxy(gipa) ||
-	             test_faulted_channel_mirrored_chunk_cleanup(gipa);
+	             test_faulted_channel_mirrored_chunk_cleanup(gipa) ||
+	             test_gart_oom_reclaim_and_deferred_sweep(gipa);
 	dlclose(handle);
 	return failed;
 }

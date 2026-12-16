@@ -343,9 +343,9 @@ void print_service_usage()
 		"  --socket PATH              macnvd Unix socket (default: $MACNV_SOCKET or "
 		"/tmp/macnvd.sock)\n"
 		"  --device SEL               macnvd GPU selector: auto | index:N | pci:10de:XXXX\n"
-		"  --gaming                   Run macnvd with its gaming DART preset (4..12 x 128 "
+		"  --gaming                   Run macnvd with its gaming DART preset (4..14 x 130 "
 		"MiB "
-		"= 1536 MiB; explicit slab flags override it)\n"
+		"= 1820 MiB; explicit slab flags override it)\n"
 		"  --slabs N                  Pinned-memory slabs mapped at startup (1-24, "
 		"default: 2; gaming preset when --gaming)\n"
 		"  --max-slabs M              Pinned-memory slab ceiling (1-24, default: 8; gaming "
@@ -700,7 +700,7 @@ int parse_service_install_args(const std::vector<std::string> &args, ServiceInst
 	                                 ? MACNV_GAMING_MAX_SLAB_COUNT
 	                                 : cfg.max_slabs;
 	if (eff_max < eff_slabs) {
-		err = "--max-slabs must be >= --slabs (the --gaming preset is 4..12)";
+		err = "--max-slabs must be >= --slabs (the --gaming preset is 4..14)";
 		return -EINVAL;
 	}
 	if (cfg.allow_over_default && cfg.power_limit_w == 0u) {

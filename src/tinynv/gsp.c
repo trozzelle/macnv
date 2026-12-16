@@ -1231,8 +1231,10 @@ int tinynv_gsp_open_client(tinynv_gpu_t *g) {
   // because leaving it out moves every address after it, which is how its absence was found.
   if (tinynv_mm_alloc_buffer(&g->mm, 0x1000, 0, 0, 0, 0, 0, &gsp->scratch)) return -1;
 
-  // and the buffer copies are staged through. A remote cannot map the host's own pages, so every transfer in either
-  // direction goes through this one allocation in chunks; it is taken once and kept for the life of the device.
+  // Unused at runtime (exec owns its own two 16 MiB copy staging buffers). Keep the allocation only on
+  // offline recordings so recorded GPU VA layouts stay bit-identical; skipping it on live devices frees
+  // 128 MiB of Apple Silicon's 2 GiB DART IOVA window for client workloads.
+  if (g->dev.pci->live) return 0;
   return tinynv_mm_alloc_buffer(&g->mm, 128ull << 20, 1, 0, 0, 0, 0, &gsp->staging);
 }
 
