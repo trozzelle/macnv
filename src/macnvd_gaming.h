@@ -19,21 +19,23 @@
 extern "C" {
 #endif
 
-/* Reported GTT cap and recommended client budget (1,792 MiB), not a mapping limit.
+/* Reported GTT cap and recommended client budget (1,856 MiB), not a mapping limit.
  * Client and private slabs share Apple Silicon's ~2,047 MiB DART IOVA window per
- * TinyGPU session. The 1,536 MiB gaming preset leaves room for active private slabs. */
-#define MACNV_DART_SAFE_CEILING_BYTES (1792ULL << 20)
+ * TinyGPU session. With live gsp->staging skipped and gaming TINYNV_DESC_MB=4, active
+ * private slabs take 128 MiB, leaving room for 14 x 130 MiB (1,820 MiB) client slabs. */
+#define MACNV_DART_SAFE_CEILING_BYTES (1856ULL << 20)
 
 /* Default non-gaming client slab pool settings. */
 #define MACNV_DEFAULT_SLAB_COUNT 2u
 #define MACNV_DEFAULT_MAX_SLAB_COUNT 8u
 #define MACNV_DEFAULT_SLAB_MIB 64u
 
-/* --gaming preset: 1,536 MiB client DART ceiling, full budget available to one game. */
+/* --gaming preset: 4..14 x 130 MiB client slabs (1,820 MiB raw, 1,792 MiB of
+ * 2 MiB-aligned 16 MiB chunks), full budget available to one game. */
 #define MACNV_GAMING_SLAB_COUNT 4u
-#define MACNV_GAMING_MAX_SLAB_COUNT 12u
-#define MACNV_GAMING_SLAB_MIB 128u
-#define MACNV_GAMING_MAX_SLABS_PER_CLIENT 12u
+#define MACNV_GAMING_MAX_SLAB_COUNT 14u
+#define MACNV_GAMING_SLAB_MIB 130u
+#define MACNV_GAMING_MAX_SLABS_PER_CLIENT 14u
 
 struct macnv_gaming_slab_opts {
 	bool gaming;
@@ -51,7 +53,7 @@ struct macnv_gaming_slab_opts {
  * Resolve effective slab pool parameters for macnvd startup.
  *
  * When opts->gaming is true, any field not explicitly set by the caller takes
- * the gaming preset (4 / 12 / 128 MiB / 12 per client). Explicit flags always
+ * the gaming preset (4 / 14 / 130 MiB / 14 per client). Explicit flags always
  * win. Ensures max_slabs >= slabs and clamps max_slabs / slabs / max_per_client
  * to MACNV_SLAB_MAX_SLABS.
  */

@@ -36,9 +36,9 @@ static void test_gaming_preset_and_overrides(void)
 	o.gaming = true;
 	macnvd_gaming_resolve_slab_opts(&o);
 	assert(o.slabs == 4u);
-	assert(o.max_slabs == 12u);
-	assert(o.slab_mib == 128u);
-	assert(o.max_per_client == 12u);
+	assert(o.max_slabs == 14u);
+	assert(o.slab_mib == 130u);
+	assert(o.max_per_client == 14u);
 
 	/* Explicit flags override gaming defaults; max_per_client clamps to max_slabs. */
 	memset(&o, 0, sizeof(o));
@@ -147,11 +147,11 @@ static void test_gart_budget_computation(void)
 	                                    .bound_slab_count = 4};
 	macnvd_gaming_compute_gart_budget(&st, NULL, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES,
 	                                  &total, &free_b);
-	assert(total == (1792ULL << 20) && free_b == total);
+	assert(total == (1856ULL << 20) && free_b == total);
 	st.bound_slab_count = 16;
 	macnvd_gaming_compute_gart_budget(&st, NULL, 128ULL << 20, MACNV_DART_SAFE_CEILING_BYTES,
 	                                  &total, &free_b);
-	assert(total == (1792ULL << 20) && free_b == (1024ULL << 20));
+	assert(total == (1856ULL << 20) && free_b == (1024ULL << 20));
 
 	/* With no configured limits, use the current pool and saturate both products. */
 	st = (struct macnv_slab_pool_stats){.slab_count = 3, .bound_slab_count = 1};

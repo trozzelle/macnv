@@ -73,7 +73,7 @@ Details: [recipes/sd/README.md](../recipes/sd/README.md).
 - **Installs:** `<prefix>/apps/gaming/bin/macnv-wine`, `<prefix>/apps/gaming/lib/libvulkan.1.dylib` (universal), `<prefix>/apps/gaming/dxvk/{x64,x32}`, and `<prefix>/apps/gaming/vkd3d-proton/{x64,x86}`.
 
 ```sh
-macnv service install --gaming               # recommended 1,536 MiB DART preset
+macnv service install --gaming               # recommended 1,820 MiB DART preset
 macnv gaming install
 macnv gaming bottle enable "My Bottle"       # configure a CrossOver bottle for NVIDIA NVK
 macnv gaming run -- --version                # or launch a Windows .exe via Wine / CrossOver

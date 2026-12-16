@@ -77,8 +77,9 @@ static void usage(FILE *out)
 	        "                            for it (default max(1, max-slabs / 2); clamped to\n"
 	        "                            1..max-slabs)\n"
 	        "  --slab-mib N              slab size in MiB (default 64, max 512)\n"
-	        "  --gaming                  gaming DART preset (4..12 x 128 MiB slabs, 1,536 MiB\n"
-	        "                            ceiling, full budget per client; MACNV_GAMING=1)\n"
+	        "  --gaming                  gaming DART preset (4..14 x 130 MiB slabs, 1,820 MiB\n"
+	        "                            ceiling, full budget per client, 4 MiB CUDA desc;\n"
+	        "                            MACNV_GAMING=1)\n"
 	        "A slab serves one client at a time: at most max-slabs clients hold pinned\n"
 	        "memory concurrently, and one request is at most %llu MiB. A slab whose fd a\n"
 	        "client received stays reserved until that client's process exits.\n",
@@ -246,14 +247,20 @@ int main(int argc, char **argv)
 	dcfg.firmware_dir = fw_dir;
 	dcfg.exe_path = NULL;
 	macnvd_gaming_resolve_slab_opts(&slab_opts);
+	if (slab_opts.gaming) {
+		/* Keep CUDA's private descriptor mirror inside the initial 2 x 64 MiB
+		 * private slabs unless the caller explicitly set TINYNV_DESC_MB. */
+		(void)setenv("TINYNV_DESC_MB", "4", 0);
+	}
 	if ((uint64_t)slab_opts.max_slabs * ((uint64_t)slab_opts.slab_mib << 20) >
 	    MACNV_DART_SAFE_CEILING_BYTES) {
 		fprintf(stderr,
 		        "macnvd: warning: %u x %u MiB client slabs exceed the recommended "
-		        "1,792 MiB client DART budget. This caps reported GTT, not mappings. "
+		        "%llu MiB client DART budget. This caps reported GTT, not mappings. "
 		        "The daemon's private pool (2..8 x 64 MiB) shares the same TinyGPU "
 		        "DART session.\n",
-		        slab_opts.max_slabs, slab_opts.slab_mib);
+		        slab_opts.max_slabs, slab_opts.slab_mib,
+		        (unsigned long long)(MACNV_DART_SAFE_CEILING_BYTES >> 20));
 	}
 	dcfg.slab_initial_slabs = slab_opts.slabs;
 	dcfg.slab_max_slabs = slab_opts.max_slabs;

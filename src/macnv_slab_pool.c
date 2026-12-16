@@ -25,11 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_INITIAL_SLABS 4u
 #define DEFAULT_SLAB_SIZE (64ULL << 20)
 #define HUGE_PAGE_ALIGN (2ULL << 20)
+#define QUOTA_LOG_INTERVAL_NS 5000000000ULL
 
 struct slab_block {
 	uint8_t *cpu;
@@ -73,7 +75,17 @@ struct macnv_slab_pool {
 	uint64_t alloc_count;
 	uint64_t free_count;
 	uint64_t max_iova_end;
+	uint64_t quota_log_last_ns;
+	uint64_t quota_log_suppressed;
 };
+
+static uint64_t slab_now_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static bool is_power_of_two(size_t v)
 {
@@ -338,6 +350,12 @@ static bool huge_pad_locked(const struct macnv_slab_pool *pool, const struct poo
 	size_t pad = rem ? (size_t)(HUGE_PAGE_ALIGN - rem) : 0u;
 	if ((pad & (pool->page_size - 1u)) != 0 || pad > b->size || b->size - pad < need)
 		return false;
+	/* Avoid sacrificing whole-slot packing capacity when a slab/block lacks 2 MiB alignment
+	 * slack (e.g. 8 x 16 MiB or 2 x 64 MiB inside a misaligned 128 MiB slab). Slabs sized
+	 * with >= 2 MiB slack (such as 130 MiB) preserve both full slot density and 2 MiB
+	 * huge-page alignment. */
+	if (pad > 0 && (b->size - pad) / need < b->size / need)
+		return false;
 	/* Multi-segment slabs can change IOVA phase across a segment boundary; verify alignment. */
 	if (pad > 0 && (iova_at_locked(s, b->slab_off + pad) & (HUGE_PAGE_ALIGN - 1u)) != 0)
 		return false;
@@ -424,6 +442,122 @@ static size_t quota_slabs_locked(const struct macnv_slab_pool *pool, uint64_t ow
 }
 
 #define CLAIM_QUOTA (-2)
+
+struct slab_diag_entry {
+	uint32_t slab_id;
+	enum macnv_slab_state state;
+	uint64_t used_bytes;
+	uint64_t usable_bytes;
+	uint64_t largest_free;
+	size_t active_allocs;
+	size_t free_blocks;
+};
+
+static const char *slab_state_name(enum macnv_slab_state st)
+{
+	switch (st) {
+	case MACNV_SLAB_STATE_UNOWNED:
+		return "UNOWNED";
+	case MACNV_SLAB_STATE_ACTIVE:
+		return "ACTIVE";
+	case MACNV_SLAB_STATE_RETAINED:
+		return "RETAINED";
+	case MACNV_SLAB_STATE_SCRUBBING:
+		return "SCRUBBING";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+/* Rate-limited quota diagnostic dump: logs pool summary and per-slab occupancy/fragmentation
+ * for owner/pid so OOM reports distinguish full slabs from fragmentation or retained slabs. */
+static void log_quota_failure(struct macnv_slab_pool *pool, uint64_t owner_id, int32_t owner_pid,
+                              size_t need)
+{
+	if (!pool->verbose)
+		return;
+
+	struct slab_diag_entry entries[MACNV_SLAB_MAX_SLABS];
+	size_t nentries = 0;
+	uint64_t pool_used = 0, pool_total = 0, max_iova_end = 0, suppressed = 0;
+	size_t slab_count = 0, max_slab_count = 0, max_per_owner = 0, retained_count = 0;
+	const uint64_t now = slab_now_ns();
+
+	pthread_mutex_lock(&pool->dma_lock);
+	if (pool->quota_log_last_ns != 0 && now >= pool->quota_log_last_ns &&
+	    now - pool->quota_log_last_ns < QUOTA_LOG_INTERVAL_NS) {
+		pool->quota_log_suppressed++;
+		pthread_mutex_unlock(&pool->dma_lock);
+		return;
+	}
+	suppressed = pool->quota_log_suppressed;
+	pool->quota_log_suppressed = 0;
+	pool->quota_log_last_ns = now ? now : 1u;
+
+	pool_used = pool->used_bytes;
+	pool_total = pool->pool_bytes;
+	max_iova_end = pool->max_iova_end;
+	slab_count = pool->slab_count;
+	max_slab_count = pool->max_slab_count;
+	max_per_owner = pool->max_per_owner;
+
+	uint64_t largest_free_by_slab[MACNV_SLAB_MAX_SLABS] = {0};
+	size_t free_blocks_by_slab[MACNV_SLAB_MAX_SLABS] = {0};
+	for (const struct slab_block *b = pool->blocks; b; b = b->next) {
+		if (!b->used && b->slab_id < pool->slab_count) {
+			free_blocks_by_slab[b->slab_id]++;
+			if ((uint64_t)b->size > largest_free_by_slab[b->slab_id])
+				largest_free_by_slab[b->slab_id] = (uint64_t)b->size;
+		}
+	}
+
+	for (size_t i = 0; i < pool->slab_count; i++) {
+		const struct pool_slab *s = &pool->slabs[i];
+		if (s->state == MACNV_SLAB_STATE_RETAINED)
+			retained_count++;
+		bool match = false;
+		if (s->owner_id != 0 &&
+		    (s->state == MACNV_SLAB_STATE_ACTIVE ||
+		     s->state == MACNV_SLAB_STATE_SCRUBBING) &&
+		    (s->owner_id == owner_id || (owner_pid > 0 && s->owner_pid == owner_pid))) {
+			match = true;
+		} else if (owner_pid > 0 && s->state == MACNV_SLAB_STATE_RETAINED &&
+		           s->retain_pid == owner_pid) {
+			match = true;
+		}
+		if (match && nentries < MACNV_SLAB_MAX_SLABS) {
+			entries[nentries++] = (struct slab_diag_entry){
+				.slab_id = (uint32_t)i,
+				.state = s->state,
+				.used_bytes = s->used_bytes,
+				.usable_bytes = s->usable_bytes,
+				.largest_free = largest_free_by_slab[i],
+				.active_allocs = s->active_allocs,
+				.free_blocks = free_blocks_by_slab[i],
+			};
+		}
+	}
+	pthread_mutex_unlock(&pool->dma_lock);
+
+	fprintf(stderr,
+	        "[macnv] DART slab quota: owner %llu (pid %d) already holds %zu slab(s) "
+	        "(req=%zu used=%llu/%llu MiB slabs=%zu/%zu retained=%zu max_iova_end=0x%llx"
+	        " suppressed=%llu)\n",
+	        (unsigned long long)owner_id, (int)owner_pid, max_per_owner, need,
+	        (unsigned long long)(pool_used >> 20), (unsigned long long)(pool_total >> 20),
+	        slab_count, max_slab_count, retained_count, (unsigned long long)max_iova_end,
+	        (unsigned long long)suppressed);
+	for (size_t i = 0; i < nentries; i++) {
+		const struct slab_diag_entry *e = &entries[i];
+		fprintf(stderr,
+		        "[macnv]   slab #%u (%s): used=%llu/%llu KiB allocs=%zu "
+		        "largest_free=%llu KiB free_blocks=%zu\n",
+		        e->slab_id, slab_state_name(e->state),
+		        (unsigned long long)(e->used_bytes >> 10),
+		        (unsigned long long)(e->usable_bytes >> 10), e->active_allocs,
+		        (unsigned long long)(e->largest_free >> 10), e->free_blocks);
+	}
+}
 
 /*
  * Claims the best-fitting free block for owner (of process pid) and fills *out. A non-zero owner
@@ -558,10 +692,8 @@ int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id,
 
 	struct macnv_slab_alloc_info info;
 	int rc = try_claim(pool, owner_id, owner_pid, need, &info);
-	if (rc == CLAIM_QUOTA && pool->verbose)
-		fprintf(stderr,
-		        "[macnv] DART slab quota: owner %llu (pid %d) already holds %zu slab(s)\n",
-		        (unsigned long long)owner_id, (int)owner_pid, pool->max_per_owner);
+	if (rc == CLAIM_QUOTA)
+		log_quota_failure(pool, owner_id, owner_pid, need);
 	if (rc < 0)
 		return -1;
 	if (rc == 0) {
@@ -591,6 +723,8 @@ int macnv_slab_pool_alloc_owned(struct macnv_slab_pool *pool, uint64_t owner_id,
 			}
 		}
 		pthread_mutex_unlock(&pool->grow_lock);
+		if (rc == CLAIM_QUOTA)
+			log_quota_failure(pool, owner_id, owner_pid, need);
 		if (rc < 0)
 			return -1;
 	}

@@ -5948,10 +5948,10 @@ index 0000000..a28457c
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..28dd591
+index 0000000..4c62d31
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,834 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -6045,6 +6045,88 @@ index 0000000..28dd591
 +   retire_chunk_locked(dev, c);
 +   if (!try_destroy_chunk_io(dev, c))
 +      list_addtail(&c->link, &dev->deferred_chunks);
++}
++
++/* Retry destroying previously deferred chunks (e.g. mirrored chunks whose
++ * unmap/free returned -EBUSY while a channel still held a mirror pin).
++ * Must be called without dev->pool_mutex held. */
++static uint32_t
++macnv_sweep_deferred_chunks(struct nvkmd_macnv_dev *dev)
++{
++   struct list_head pending, retry;
++   list_inithead(&pending);
++   list_inithead(&retry);
++
++   simple_mtx_lock(&dev->pool_mutex);
++   if (list_is_empty(&dev->deferred_chunks)) {
++      simple_mtx_unlock(&dev->pool_mutex);
++      return 0;
++   }
++   list_splicetail(&dev->deferred_chunks, &pending);
++   list_inithead(&dev->deferred_chunks);
++   simple_mtx_unlock(&dev->pool_mutex);
++
++   uint32_t freed = 0;
++   list_for_each_entry_safe(struct macnv_chunk, c, &pending, link) {
++      list_del(&c->link);
++      if (try_destroy_chunk_io(dev, c))
++         freed++;
++      else
++         list_addtail(&c->link, &retry);
++   }
++
++   if (!list_is_empty(&retry)) {
++      simple_mtx_lock(&dev->pool_mutex);
++      list_splicetail(&retry, &dev->deferred_chunks);
++      simple_mtx_unlock(&dev->pool_mutex);
++   }
++   return freed;
++}
++
++/* Under GART allocation pressure, evict any empty retained singleton chunks
++ * across all three GART lists and sweep deferred chunks so their DART slab
++ * slices are returned to the daemon before retrying.
++ * Must be called without dev->pool_mutex held. */
++static uint32_t
++macnv_reclaim_idle_chunks(struct nvkmd_macnv_dev *dev)
++{
++   struct list_head dead, retry;
++   list_inithead(&dead);
++   list_inithead(&retry);
++
++   simple_mtx_lock(&dev->pool_mutex);
++   struct list_head *lists[3] = {
++      &dev->chunks, &dev->uncached_chunks, &dev->mirrored_chunks
++   };
++   for (unsigned i = 0; i < 3; i++) {
++      list_for_each_entry_safe(struct macnv_chunk, c, lists[i], link) {
++         if (c->users == 0) {
++            retire_chunk_locked(dev, c);
++            list_addtail(&c->link, &dead);
++         }
++      }
++   }
++   if (!list_is_empty(&dev->deferred_chunks)) {
++      list_splicetail(&dev->deferred_chunks, &dead);
++      list_inithead(&dev->deferred_chunks);
++   }
++   simple_mtx_unlock(&dev->pool_mutex);
++
++   uint32_t freed = 0;
++   list_for_each_entry_safe(struct macnv_chunk, c, &dead, link) {
++      list_del(&c->link);
++      if (try_destroy_chunk_io(dev, c))
++         freed++;
++      else
++         list_addtail(&c->link, &retry);
++   }
++
++   if (!list_is_empty(&retry)) {
++      simple_mtx_lock(&dev->pool_mutex);
++      list_splicetail(&retry, &dev->deferred_chunks);
++      simple_mtx_unlock(&dev->pool_mutex);
++   }
++   return freed;
 +}
 +
 +static void
@@ -6158,6 +6240,7 @@ index 0000000..28dd591
 +   struct list_head dead_list;
 +   list_inithead(&dead_list);
 +   simple_mtx_lock(&dev->pool_mutex);
++   const bool had_deferred = !list_is_empty(&dev->deferred_chunks);
 +   for (uint32_t i = 0; i < count; i++) {
 +      struct macnv_chunk *c = pins[i];
 +      if (!c)
@@ -6169,6 +6252,8 @@ index 0000000..28dd591
 +      }
 +   }
 +   simple_mtx_unlock(&dev->pool_mutex);
++   if (had_deferred)
++      (void)macnv_sweep_deferred_chunks(dev);
 +   list_for_each_entry_safe(struct macnv_chunk, c, &dead_list, link) {
 +      list_del(&c->link);
 +      destroy_chunk_unlocked(dev, c);
@@ -6499,6 +6584,7 @@ index 0000000..28dd591
 +      struct macnv_chunk *c = mem->chunk;
 +      struct macnv_chunk *dead = NULL;
 +      simple_mtx_lock(&dev->pool_mutex);
++      const bool had_deferred = !list_is_empty(&dev->deferred_chunks);
 +      struct list_head *list = c->uncached ? &dev->uncached_chunks :
 +                               (c->mirrored ? &dev->mirrored_chunks : &dev->chunks);
 +      const uint64_t def_size = c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE;
@@ -6508,6 +6594,8 @@ index 0000000..28dd591
 +         dead = c;
 +      }
 +      simple_mtx_unlock(&dev->pool_mutex);
++      if (had_deferred)
++         (void)macnv_sweep_deferred_chunks(dev);
 +      if (dead)
 +         destroy_chunk_unlocked(dev, dead);
 +   } else if (mem->bo_id) {
@@ -6540,12 +6628,20 @@ index 0000000..28dd591
 +   if (gart) {
 +      simple_mtx_lock(&dev->pool_mutex);
 +      result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
++      simple_mtx_unlock(&dev->pool_mutex);
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++          macnv_reclaim_idle_chunks(dev) > 0) {
++         simple_mtx_lock(&dev->pool_mutex);
++         result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
++         simple_mtx_unlock(&dev->pool_mutex);
++      }
 +      /* Graceful fallback to unmirrored [160, 192) GiB GART under VRAM pressure. */
 +      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && mirrored) {
 +         mem->base.flags &= ~NVKMD_MEM_MIRRORED;
++         simple_mtx_lock(&dev->pool_mutex);
 +         result = alloc_gart_locked(dev, log, mem, align, false, false);
++         simple_mtx_unlock(&dev->pool_mutex);
 +      }
-+      simple_mtx_unlock(&dev->pool_mutex);
 +   } else {
 +
 +      struct macnv_vk_bo_alloc_req req = {
