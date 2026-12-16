@@ -708,6 +708,13 @@ static int tnv_slab_info(void *ctx, uint64_t *pool_bytes, uint64_t *used_bytes, 
 	return 0;
 }
 
+static void tnv_dump_diagnostics(void *ctx)
+{
+	(void)ctx;
+	if (g_tnv.client_pool)
+		macnv_slab_pool_dump_diagnostics(g_tnv.client_pool);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Power hardware backend (RUSD read-only on GSP-RM 570.144 MIT headers)     */
 /* ------------------------------------------------------------------------- */
@@ -817,6 +824,7 @@ static const struct macnvd_ops g_tinynv_ops = {
 	.slab_retain_owner = tnv_slab_retain_owner,
 	.slab_release_retained = tnv_slab_release_retained,
 	.slab_info = tnv_slab_info,
+	.dump_diagnostics = tnv_dump_diagnostics,
 };
 
 const struct macnvd_ops *macnvd_tinynv_ops(void)

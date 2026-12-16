@@ -38,6 +38,7 @@ struct mock_gpu {
 	uint64_t next_va;
 	int live_allocs;
 	int live_streams;
+	int diag_dumps;
 	uint64_t free_vram;
 	uint64_t total_vram;
 };
@@ -242,6 +243,12 @@ static int m_event_sync(void *ctx, void *e)
 	(void)ctx;
 	(void)e;
 	return 0;
+}
+
+static void m_dump_diagnostics(void *ctx)
+{
+	struct mock_gpu *g = (struct mock_gpu *)ctx;
+	__atomic_fetch_add(&g->diag_dumps, 1, __ATOMIC_RELEASE);
 }
 
 static int m_sensors(void *ctx, struct macnv_driver_sensors *s)
@@ -492,6 +499,7 @@ int main(void)
 	ops.event_record = m_event_record;
 	ops.event_sync = m_event_sync;
 	ops.sensors = m_sensors;
+	ops.dump_diagnostics = m_dump_diagnostics;
 
 	struct macnvd_cuda_config dcfg;
 	memset(&dcfg, 0, sizeof(dcfg));
@@ -685,6 +693,18 @@ int main(void)
 	assert(__atomic_load_n(&g_mvk.live_chans, __ATOMIC_ACQUIRE) == 0);
 	const uint64_t retired = mono_ms() - t6;
 	assert(retired >= 1500 && retired < 5000);
+	/* SIGUSR1 wakes the server loop to dump diagnostics without stopping it */
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 0);
+	assert(kill(getpid(), SIGUSR1) == 0);
+	uint64_t t_diag = mono_ms();
+	while (__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 0 &&
+	       mono_ms() - t_diag < 2000) {
+		usleep(5000);
+	}
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
+	ping(vd, 5);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
+
 	close(vc);
 	close(vd);
 

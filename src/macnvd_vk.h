@@ -182,6 +182,9 @@ struct macnvd_vk_mirror_stats {
 void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
                                 struct macnvd_vk_mirror_stats *out);
 
+/* Log Vulkan device and per-client GART/VRAM BO diagnostics to stderr. */
+void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk);
+
 /*
  * Serve one Vulkan request (0x001..0x00F, 0x013..0x014) from the connection peer_fd. *cuda_slot
  * is the connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan

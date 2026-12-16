@@ -193,6 +193,8 @@ void macnv_slab_pool_get_stats(struct macnv_slab_pool *pool, struct macnv_slab_p
 void macnv_slab_pool_get_stats_for_pid(struct macnv_slab_pool *pool, int32_t pid,
                                        struct macnv_slab_pool_stats *out,
                                        struct macnv_slab_pid_usage *pid_out);
+/* Logs pool summary and per-slab occupancy/fragmentation to stderr. */
+void macnv_slab_pool_dump_diagnostics(struct macnv_slab_pool *pool);
 
 #ifdef __cplusplus
 }
