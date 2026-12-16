@@ -404,9 +404,13 @@ static void init_device(struct test *t)
 	VkPhysicalDeviceSynchronization2Features sync2 = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
 		.synchronization2 = VK_TRUE};
+	VkPhysicalDeviceHostQueryResetFeatures host_query_reset = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
+		.pNext = &sync2,
+		.hostQueryReset = VK_TRUE};
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-		.pNext = &sync2,
+		.pNext = &host_query_reset,
 		.timelineSemaphore = VK_TRUE};
 	VkPhysicalDeviceFeatures features = {.sparseBinding = VK_TRUE};
 	VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1117,6 +1121,28 @@ static void test_gart_l2_coherency_and_queries(const struct test *t)
 	                                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 	if (nr != VK_NOT_READY)
 		FAIL("expected VK_NOT_READY after host vkResetQueryPool, got %d", nr);
+
+	/* The pool stays host-reset: the GPU only writes the timestamps. */
+	CHECK(vkResetCommandBuffer(cmd, 0));
+	VkCommandBufferBeginInfo post_bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+	CHECK(vkBeginCommandBuffer(cmd, &post_bi));
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+	CHECK(vkEndCommandBuffer(cmd));
+	CHECK(vkResetFences(t->device, 1, &fence));
+	VkSubmitInfo post_si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                        .commandBufferCount = 1,
+	                        .pCommandBuffers = &cmd};
+	CHECK(vkQueueSubmit(t->queue, 1, &post_si, fence));
+	CHECK(vkWaitForFences(t->device, 1, &fence, VK_TRUE, WAIT_NS));
+	uint64_t post_ts[2] = {0, 0};
+	CHECK(vkGetQueryPoolResults(t->device, qp, 0, 2, sizeof(post_ts), post_ts, sizeof(uint64_t),
+	                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+	if (post_ts[0] == 0 || post_ts[1] < post_ts[0])
+		FAIL("host-reset query pool timestamps invalid after GPU write: %" PRIu64
+		     " -> %" PRIu64,
+		     post_ts[0], post_ts[1]);
 
 	vkDestroyFence(t->device, fence, NULL);
 	vkFreeCommandBuffers(t->device, t->pool, 1, &cmd);

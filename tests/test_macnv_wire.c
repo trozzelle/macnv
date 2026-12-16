@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MACNV_VERSION
@@ -1169,6 +1171,157 @@ static void test_connect_and_telemetry(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Persistent VK_INFO connection                                              */
+/* ------------------------------------------------------------------------- */
+
+struct info_server {
+	int lfd;
+	atomic_int accepted;
+	int rc;
+};
+
+/* Answer one VK_INFO request; vram_free_bytes carries the reply sequence number. */
+static int info_reply(int cfd, uint64_t seq)
+{
+	struct macnv_msg_hdr h;
+	uint8_t *p = NULL;
+	if (macnv_wire_recv(cfd, &h, &p, NULL, NULL, 0) != 0 || h.op != MACNV_OP_VK_INFO ||
+	    h.payload_len != 0)
+		return -1;
+	free(p);
+	struct macnv_vk_info_resp info;
+	memset(&info, 0, sizeof(info));
+	info.vram_free_bytes = seq;
+	/* deliberately unterminated: the client must terminate the strings */
+	memset(info.chip_name, 'c', sizeof(info.chip_name));
+	memset(info.device_name, 'd', sizeof(info.device_name));
+	memcpy(info.daemon_version, MACNV_VERSION, strlen(MACNV_VERSION) + 1);
+	struct macnv_msg_hdr r = make_hdr(MACNV_OP_VK_INFO, 0, h.req_id, sizeof(info));
+	return macnv_wire_send(cfd, &r, &info, NULL, 0);
+}
+
+static void *info_serve(void *arg)
+{
+	struct info_server *s = arg;
+	uint64_t seq = 0;
+	s->rc = 0;
+	for (int conn = 0; conn < 4; conn++) {
+		int cfd = accept(s->lfd, NULL, NULL);
+		if (cfd < 0) {
+			s->rc = -1;
+			return NULL;
+		}
+		atomic_fetch_add(&s->accepted, 1);
+		int replies = conn == 0 ? 2 : conn == 1 ? 2 : 1;
+		for (int i = 0; i < replies; i++)
+			if (info_reply(cfd, ++seq) != 0)
+				s->rc = -2;
+		if (conn == 1) {
+			/* Daemon wedged: read the next request, never answer, wait for the client. */
+			struct macnv_msg_hdr h;
+			uint8_t *p = NULL;
+			if (macnv_wire_recv(cfd, &h, &p, NULL, NULL, 0) != 0)
+				s->rc = -3;
+			free(p);
+		}
+		if (conn >= 1) {
+			char b;
+			if (read(cfd, &b, 1) != 0)
+				s->rc = -4;
+		}
+		/* conn 0 closes with the client still caching it: a daemon restart. */
+		close(cfd);
+	}
+	return NULL;
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void test_vk_info_cached(void)
+{
+	const int fds_base = count_open_fds();
+	char dir[] = "/tmp/macnv-wire-XXXXXX";
+	if (!mkdtemp(dir)) {
+		perror("mkdtemp");
+		exit(2);
+	}
+	char path[128];
+	snprintf(path, sizeof(path), "%s/s", dir);
+
+	int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+	if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 8) != 0) {
+		perror("bind/listen");
+		exit(2);
+	}
+	struct info_server srv = {.lfd = lfd, .rc = -9};
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, info_serve, &srv) == 0);
+
+	struct macnv_vk_info_resp info;
+	int fd = -1;
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, NULL), -MACNV_LX_EINVAL);
+	CHECK(fd == -1);
+
+	/* First call connects; the second reuses that very connection. */
+	memset(&info, 0, sizeof(info));
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), 0);
+	CHECK(fd >= 0 && info.vram_free_bytes == 1 && atomic_load(&srv.accepted) == 1);
+	CHECK(strlen(info.chip_name) == sizeof(info.chip_name) - 1);
+	CHECK(strlen(info.device_name) == sizeof(info.device_name) - 1);
+	const int cached_fd = fd;
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), 0);
+	CHECK(fd == cached_fd && info.vram_free_bytes == 2 && atomic_load(&srv.accepted) == 1);
+
+	/* The daemon dropped the cached connection: reconnect exactly once and recover. */
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), 0);
+	CHECK(fd >= 0 && info.vram_free_bytes == 3 && atomic_load(&srv.accepted) == 2);
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), 0);
+	CHECK(info.vram_free_bytes == 4 && atomic_load(&srv.accepted) == 2);
+
+	/* A silent daemon times out in ~300 ms without a retry and leaves no cached fd. */
+	int64_t start = now_ms();
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), -MACNV_LX_ETIMEDOUT);
+	int64_t ms = now_ms() - start;
+	CHECK(ms >= 250 && ms < 750);
+	CHECK(fd == -1 && atomic_load(&srv.accepted) == 2);
+
+	/* The next call starts clean on a fresh connection. */
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), 0);
+	CHECK(fd >= 0 && info.vram_free_bytes == 5 && atomic_load(&srv.accepted) == 3);
+	close(fd);
+	fd = -1;
+
+	/* The plain wrapper uses a private connection that it closes itself. */
+	CHECK_RC(macnv_wire_vk_info(path, &info), 0);
+	CHECK(info.vram_free_bytes == 6 && atomic_load(&srv.accepted) == 4);
+	pthread_join(t, NULL);
+	CHECK(srv.rc == 0);
+
+	/* Daemon gone: a stale cached fd is dropped and the failed reconnect reported. */
+	close(lfd);
+	unlink(path);
+	rmdir(dir);
+	int sv[2];
+	make_pair(sv);
+	close(sv[1]);
+	fd = sv[0];
+	CHECK_RC(macnv_wire_vk_info_cached(path, &fd, &info), -MACNV_LX_ENOENT);
+	CHECK(fd == -1);
+	CHECK_RC(macnv_wire_vk_info(path, &info), -MACNV_LX_ENOENT);
+	/* No path leaves a descriptor behind. */
+	CHECK(count_open_fds() == fds_base);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Vulkan payloads                                                            */
 /* ------------------------------------------------------------------------- */
 
@@ -1758,6 +1911,7 @@ int main(void)
 	test_send_validation();
 	test_sigpipe();
 	test_connect_and_telemetry();
+	test_vk_info_cached();
 	test_vk_layout();
 	test_vk_vm_bind();
 	test_vk_exec();

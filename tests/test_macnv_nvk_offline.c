@@ -15,6 +15,7 @@
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -249,13 +250,14 @@ static int gpu_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *info
 	return 0;
 }
 
+static atomic_bool slow_sync_armed = true;
+
 static int slow_sync(void *ctx, void *stream)
 {
 	(void)ctx;
 	(void)stream;
-	/* Teardown also drains the default stream. Only stall the request. */
-	static int calls;
-	if (calls++ == 0) {
+	/* Teardown also drains the default stream. Only stall the armed request. */
+	if (atomic_exchange(&slow_sync_armed, false)) {
 		assert(write(entered[1], "s", 1) == 1);
 		usleep(500000);
 	}
@@ -505,6 +507,261 @@ static int mvk_submit_retire_after(void *ctx, void *p, const struct macnvd_vk_se
 {
 	return mvk_submit_mirrors_retire_after(ctx, p, waits, nwaits, NULL, 0, pushes, npushes,
 	                                       signals, nsignals);
+}
+
+/* Sockets open in this process, client and in-process daemon ends alike. */
+static uint64_t open_sockets(bool *is_sock, int max)
+{
+	uint64_t n = 0;
+	for (int fd = 0; fd < max; fd++) {
+		struct stat st;
+		is_sock[fd] = fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+		n += is_sock[fd];
+	}
+	return n;
+}
+
+#define MARKER_SECS 4242
+#define MAX_SCAN_FDS 1024
+
+static bool has_marker(int fd)
+{
+	struct timeval tv;
+	socklen_t len = sizeof(tv);
+	return getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0 && tv.tv_sec == MARKER_SECS;
+}
+
+struct queued_alloc {
+	PFN_vkAllocateMemory alloc;
+	VkDevice dev;
+	VkMemoryAllocateInfo info;
+	VkDeviceMemory mem;
+	VkResult result;
+	atomic_bool done;
+};
+
+static void *queued_alloc_thread(void *arg)
+{
+	struct queued_alloc *q = arg;
+	q->result = q->alloc(q->dev, &q->info, NULL, &q->mem);
+	atomic_store(&q->done, true);
+	return NULL;
+}
+
+/*
+ * VK_EXT_memory_budget must use its own persistent VK_INFO connection. With a VkDevice open and a
+ * Vulkan request queued on the device connection behind a long CUDA sync, a budget query must not
+ * wait for that request, and repeated queries must keep the same connection.
+ */
+static int test_budget_independent_of_device_connection(PFN_vkGetInstanceProcAddr gipa)
+{
+	int failed = 0;
+	unsetenv("NVK_MACNV_MIRROR");
+	atomic_store(&sm_override, 0);
+	atomic_store(&vram_total_gib_override, 0);
+	atomic_store(&free_gib, 18);
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	atomic_store(&slow_sync_armed, false);
+	atomic_store(&pause_gpu_retire, false);
+	atomic_store(&fault_next_mirror_submit, 0u);
+	atomic_store(&capture_push_words_enabled, false);
+
+	struct macnvd_ops ops = g_mcu_ops;
+	ops.stream_sync = slow_sync;
+	struct macnvd_cuda_device *cuda;
+	assert(macnvd_cuda_create(&ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	struct macnvd_vk_device *vk;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+	int stop[2];
+	assert(pipe(stop) == 0 && pipe(entered) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance;
+	assert(create(&ci, NULL, &instance) == VK_SUCCESS);
+	PFN_vkEnumeratePhysicalDevices enumerate =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			instance, "vkGetPhysicalDeviceMemoryProperties");
+	uint32_t count = 1;
+	VkPhysicalDevice pdev;
+	assert(enumerate(instance, &count, &pdev) == VK_SUCCESS && count == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+	};
+	VkDevice dev;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(pdev, &mp);
+	uint32_t type = UINT32_MAX;
+	for (uint32_t i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; i++)
+		if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+			type = i;
+	assert(type != UINT32_MAX);
+
+	/* The first budget query opens the persistent info connection. */
+	bool before[MAX_SCAN_FDS], after[MAX_SCAN_FDS];
+	uint64_t socks_before = open_sockets(before, MAX_SCAN_FDS);
+	usleep(2000);
+	uint64_t idle = vram_budget(gipa, instance, pdev);
+	uint64_t socks_first = open_sockets(after, MAX_SCAN_FDS);
+	/* One client end plus its daemon peer. */
+	if (idle < (16ull << 30) || socks_first != socks_before + 2) {
+		fprintf(stderr,
+		        "Expected idle budget >= 16 GiB and one new connection (%llu, "
+		        "%llu->%llu)\n",
+		        idle >> 30, socks_before, socks_first);
+		failed = 1;
+	}
+	/* Tag the new endpoints: a reconnect would replace them with untagged sockets. */
+	int tagged = 0;
+	for (int fd = 0; fd < MAX_SCAN_FDS; fd++) {
+		if (!after[fd] || before[fd])
+			continue;
+		struct timeval tv = {.tv_sec = MARKER_SECS};
+		assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+		tagged++;
+	}
+	if (tagged != 2) {
+		fprintf(stderr, "Expected two tagged budget sockets, got %d\n", tagged);
+		failed = 1;
+	}
+
+	/* Park a Vulkan request on the device connection behind a 500 ms CUDA sync. */
+	atomic_store(&free_gib, 10);
+	usleep(2000);
+	atomic_store(&slow_sync_armed, true);
+	int fd;
+	assert(macnv_wire_connect(path, &fd) == 0);
+	struct macnv_cuda_handle_req req = {0};
+	struct macnv_msg_hdr hdr = {.magic = MACNV_WIRE_MAGIC,
+	                            .version = MACNV_WIRE_VERSION,
+	                            .op = MACNV_OP_CUDA_STREAM_SYNC,
+	                            .req_id = 1,
+	                            .payload_len = sizeof(req)};
+	assert(macnv_wire_send(fd, &hdr, &req, NULL, 0) == 0);
+	struct pollfd ready = {.fd = entered[0], .events = POLLIN};
+	assert(poll(&ready, 1, 2000) == 1);
+
+	struct queued_alloc q = {
+		.alloc = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory"),
+		.dev = dev,
+		.info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                 .allocationSize = 64u << 20,
+	                 .memoryTypeIndex = type},
+	};
+	pthread_t alloc_thread;
+	assert(pthread_create(&alloc_thread, NULL, queued_alloc_thread, &q) == 0);
+	usleep(50000);
+	if (atomic_load(&q.done)) {
+		fprintf(stderr, "Expected a Vulkan request queued behind the CUDA sync\n");
+		failed = 1;
+	}
+
+	bool unused[MAX_SCAN_FDS];
+	const uint64_t socks_busy = open_sockets(unused, MAX_SCAN_FDS);
+	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	uint64_t budget = 0;
+	for (int i = 0; i < 5; i++) {
+		usleep(2000); /* expire the 1 ms sample */
+		budget = vram_budget(gipa, instance, pdev);
+		if (budget < (8ull << 30) || budget > (10ull << 30)) {
+			fprintf(stderr, "Busy budget %llu MiB outside the 10 GiB snapshot\n",
+			        budget >> 20);
+			failed = 1;
+		}
+	}
+	double ms = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6;
+	printf("Queued device request + 500 ms CUDA sync: 5 budget queries in %.3f ms\n", ms);
+	if (ms >= 200) {
+		fprintf(stderr, "Budget queries waited behind the device connection (%.3f ms)\n",
+		        ms);
+		failed = 1;
+	}
+	if (atomic_load(&q.done)) {
+		fprintf(stderr, "Vulkan request finished before the CUDA sync ended\n");
+		failed = 1;
+	}
+
+	/* Same two endpoints, no additional ones: the connection was reused. */
+	int still_tagged = 0;
+	uint64_t socks_after = open_sockets(after, MAX_SCAN_FDS);
+	for (int i = 0; i < MAX_SCAN_FDS; i++)
+		still_tagged += after[i] && !before[i] && has_marker(i);
+	if (still_tagged != 2 || socks_after != socks_busy) {
+		fprintf(stderr, "Budget queries reconnected (tagged %d, sockets %llu->%llu)\n",
+		        still_tagged, socks_busy, socks_after);
+		failed = 1;
+	}
+
+	assert(pthread_join(alloc_thread, NULL) == 0);
+	if (q.result != VK_SUCCESS) {
+		fprintf(stderr, "Queued vkAllocateMemory failed (%d)\n", q.result);
+		failed = 1;
+	} else {
+		free_mem(dev, q.mem, NULL);
+	}
+	uint8_t *payload;
+	assert(macnv_wire_recv(fd, &hdr, &payload, NULL, NULL, 0) == 0);
+	assert(!hdr.status && hdr.op == MACNV_OP_CUDA_STREAM_SYNC && !payload);
+	close(fd);
+
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	for (int i = 0; i < 2; i++) {
+		close(entered[i]);
+		close(stop[i]);
+	}
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after budget connection test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	printf("VK_EXT_memory_budget dedicated connection offline: %s\n", failed ? "FAIL" : "PASS");
+	return failed;
 }
 
 static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
@@ -1621,11 +1878,11 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	 * GPU submits (avoiding blocking copy-engine round-trips in DXVK/DX11). */
 	VkDevice dev2 = VK_NULL_HANDLE;
 	assert(create_dev(pdev, &dci, NULL, &dev2) == VK_SUCCESS);
-	/* Verify VK_EXT_memory_budget succeeds over the active device connection (pdev->conn). */
+	/* Verify VK_EXT_memory_budget succeeds while a VkDevice is open. */
 	usleep(2000);
 	const uint64_t active_budget = vram_budget(gipa, instance, pdev);
 	if (active_budget == 0) {
-		fprintf(stderr, "Expected non-zero VRAM budget over active pdev->conn\n");
+		fprintf(stderr, "Expected non-zero VRAM budget with an open VkDevice\n");
 		failed = 1;
 	}
 	const int vram_before_qp = g_mvk.live_vram;
@@ -5969,6 +6226,7 @@ int main(int argc, char **argv)
 	int failed = opt_out_failed || !gipa || fork_mapping() || check_surface_extensions(gipa) ||
 	             probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
 	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
+	             test_budget_independent_of_device_connection(gipa) ||
 	             test_external_memory_fd(gipa) ||
 	             test_gart_chunk_premap_and_exec_pipeline(gipa) ||
 	             test_noreply_exec_device_loss(gipa) ||

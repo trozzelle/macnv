@@ -4449,7 +4449,7 @@ index 782a788..0fb33cf 100644
  VkResult
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
 diff --git a/src/nouveau/vulkan/nvk_upload_queue.c b/src/nouveau/vulkan/nvk_upload_queue.c
-index 6602cd9..937c8ce 100644
+index 6602cd9..8ab9ffc 100644
 --- a/src/nouveau/vulkan/nvk_upload_queue.c
 +++ b/src/nouveau/vulkan/nvk_upload_queue.c
 @@ -13,6 +13,13 @@
@@ -4476,16 +4476,7 @@ index 6602cd9..937c8ce 100644
  
     return VK_SUCCESS;
  
-@@ -49,6 +55,8 @@ void
- nvk_upload_queue_finish(struct nvk_device *dev,
-                         struct nvk_upload_queue *queue)
- {
-+   if (queue->download_mem != NULL)
-+      nvkmd_mem_unref(queue->download_mem);
-    nvk_mem_stream_finish(dev, &queue->stream);
-    nvkmd_ctx_destroy(queue->ctx);
-    simple_mtx_destroy(&queue->mutex);
-@@ -69,18 +77,18 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
+@@ -69,18 +75,18 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
  
     /* nvk_mem_stream_flush() will not update last_time_point if it fails.  If
      * we do fail and lose the device, nvk_upload_queue_sync won't wait forever
@@ -4508,152 +4499,9 @@ index 6602cd9..937c8ce 100644
     if (time_point_out != NULL)
        *time_point_out = queue->last_time_point;
  
-@@ -131,6 +139,16 @@ nvk_upload_queue_sync(struct nvk_device *dev,
-    return result;
- }
- 
-+void
-+nvk_upload_queue_discard(struct nvk_device *dev,
-+                         struct nvk_upload_queue *queue)
-+{
-+   (void)dev;
-+   simple_mtx_lock(&queue->mutex);
-+   nvk_upload_queue_reset_push_locked(queue);
-+   simple_mtx_unlock(&queue->mutex);
-+}
-+
- static VkResult
- nvk_upload_queue_upload_locked(struct nvk_device *dev,
-                                struct nvk_upload_queue *queue,
-@@ -283,3 +301,87 @@ nvk_upload_queue_fill(struct nvk_device *dev,
- 
-    return result;
- }
-+
-+static VkResult
-+nvk_upload_queue_download_locked(struct nvk_device *dev,
-+                                 struct nvk_upload_queue *queue,
-+                                 void *dst, uint64_t src_addr, size_t size)
-+{
-+   VkResult result;
-+
-+   assert(src_addr % 4 == 0);
-+   assert(size % 4 == 0);
-+   if (size == 0)
-+      return VK_SUCCESS;
-+
-+   if (queue->download_mem == NULL) {
-+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
-+                                          NVK_MEM_STREAM_MAX_ALLOC_SIZE, 0,
-+                                          NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,
-+                                          &queue->download_mem);
-+      if (result != VK_SUCCESS)
-+         return result;
-+   }
-+
-+   const uint64_t data_addr = queue->download_mem->va->addr;
-+   uint8_t *dst_bytes = dst;
-+   while (size > 0) {
-+      const uint32_t cmd_size_dw = 12;
-+      if (queue->push.end + cmd_size_dw > queue->push.limit) {
-+         result = nvk_upload_queue_flush_locked(dev, queue, NULL);
-+         if (result != VK_SUCCESS)
-+            return result;
-+      }
-+      struct nv_push *p = &queue->push;
-+
-+      const uint32_t data_size = MIN2(size, NVK_MEM_STREAM_MAX_ALLOC_SIZE);
-+      assert(data_size <= (1 << 17));
-+
-+      P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
-+      P_NV90B5_OFFSET_IN_UPPER(p, src_addr >> 32);
-+      P_NV90B5_OFFSET_IN_LOWER(p, src_addr & 0xffffffff);
-+      P_NV90B5_OFFSET_OUT_UPPER(p, data_addr >> 32);
-+      P_NV90B5_OFFSET_OUT_LOWER(p, data_addr & 0xffffffff);
-+      P_NV90B5_PITCH_IN(p, data_size);
-+      P_NV90B5_PITCH_OUT(p, data_size);
-+      P_NV90B5_LINE_LENGTH_IN(p, data_size);
-+      P_NV90B5_LINE_COUNT(p, 1);
-+
-+      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-+         .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
-+         .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
-+         .flush_enable = FLUSH_ENABLE_TRUE,
-+         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-+         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-+      });
-+
-+      result = nvk_upload_queue_sync_locked(dev, queue);
-+      if (result != VK_SUCCESS) {
-+         nvk_upload_queue_reset_push_locked(queue);
-+         return result;
-+      }
-+
-+      nvkmd_mem_sync_map_from_gpu(queue->download_mem, 0, data_size);
-+      memcpy(dst_bytes, queue->download_mem->map, data_size);
-+
-+      src_addr += data_size;
-+      dst_bytes += data_size;
-+      size -= data_size;
-+   }
-+
-+   return VK_SUCCESS;
-+}
-+
-+VkResult
-+nvk_upload_queue_download(struct nvk_device *dev,
-+                          struct nvk_upload_queue *queue,
-+                          void *dst, uint64_t src_addr, size_t size)
-+{
-+   VkResult result;
-+
-+   simple_mtx_lock(&queue->mutex);
-+   result = nvk_upload_queue_download_locked(dev, queue, dst, src_addr, size);
-+   simple_mtx_unlock(&queue->mutex);
-+
-+   return result;
-+}
-diff --git a/src/nouveau/vulkan/nvk_upload_queue.h b/src/nouveau/vulkan/nvk_upload_queue.h
-index 0e8c8df..976fb0e 100644
---- a/src/nouveau/vulkan/nvk_upload_queue.h
-+++ b/src/nouveau/vulkan/nvk_upload_queue.h
-@@ -12,12 +12,14 @@
- 
- struct nvk_device;
- struct nvkmd_ctx;
-+struct nvkmd_mem;
- 
- struct nvk_upload_queue {
-    simple_mtx_t mutex;
- 
-    struct nvkmd_ctx *ctx;
-    struct nvk_mem_stream stream;
-+   struct nvkmd_mem *download_mem;
-    uint64_t last_time_point;
- 
-    uint32_t push_data[4096];
-@@ -37,6 +39,9 @@ VkResult nvk_upload_queue_flush(struct nvk_device *dev,
- VkResult nvk_upload_queue_sync(struct nvk_device *dev,
-                                struct nvk_upload_queue *queue);
- 
-+void nvk_upload_queue_discard(struct nvk_device *dev,
-+                              struct nvk_upload_queue *queue);
-+
- VkResult nvk_upload_queue_upload(struct nvk_device *dev,
-                                  struct nvk_upload_queue *queue,
-                                  uint64_t dst_addr,
-@@ -46,4 +51,8 @@ VkResult nvk_upload_queue_fill(struct nvk_device *dev,
-                                struct nvk_upload_queue *queue,
-                                uint64_t dst_addr, uint32_t data, size_t size);
- 
-+VkResult nvk_upload_queue_download(struct nvk_device *dev,
-+                                   struct nvk_upload_queue *queue,
-+                                   void *dst, uint64_t src_addr, size_t size);
-+
- #endif /* NVK_UPLOAD_QUEUE_H */
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
-index 0000000..d211e5e
+index 0000000..6600886
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 @@ -0,0 +1,153 @@
@@ -4675,6 +4523,9 @@ index 0000000..d211e5e
 +   uint64_t last_refresh_ns;
 +   pthread_mutex_t mutex;
 +   struct macnv_connection *conn;
++   /* Dedicated persistent VK_INFO connection (VK_EXT_memory_budget). */
++   pthread_mutex_t info_mutex;
++   int info_fd;
 +};
 +NVKMD_DECL_SUBCLASS(pdev, macnv);
 +
@@ -4752,9 +4603,6 @@ index 0000000..d211e5e
 +                    uint32_t req_len, void *resp, uint32_t resp_len);
 +VkResult macnv_send_noreply(struct nvkmd_macnv_dev *, uint16_t op,
 +                            const void *req, uint32_t req_len);
-+VkResult macnv_conn_call_fd(struct macnv_connection *, uint16_t op,
-+                            const void *req, uint32_t req_len, int in_fd,
-+                            void *resp, uint32_t resp_len, int *out_fd);
 +VkResult macnv_call_fd(struct nvkmd_macnv_dev *, uint16_t op, const void *req,
 +                       uint32_t req_len, int in_fd, void *resp,
 +                       uint32_t resp_len, int *out_fd);
@@ -5341,10 +5189,10 @@ index 0000000..02e3f67
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
-index 0000000..2be0fcc
+index 0000000..a28457c
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,428 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -5482,12 +5330,12 @@ index 0000000..2be0fcc
 +}
 +
 +VkResult
-+macnv_conn_call_fd(struct macnv_connection *conn, uint16_t op, const void *req,
-+                   uint32_t len, int in_fd, void *resp, uint32_t size,
-+                   int *out_fd)
++macnv_call_fd(struct nvkmd_macnv_dev *dev, uint16_t op, const void *req,
++              uint32_t len, int in_fd, void *resp, uint32_t size, int *out_fd)
 +{
 +   if (out_fd)
 +      *out_fd = -1;
++   struct macnv_connection *conn = dev->conn;
 +   struct pending p = {
 +      .ready = PTHREAD_COND_INITIALIZER, .op = op, .resp = resp, .size = size,
 +      .out_fd = out_fd,
@@ -5536,13 +5384,6 @@ index 0000000..2be0fcc
 +   pthread_mutex_unlock(&conn->lock);
 +   pthread_cond_destroy(&p.ready);
 +   return p.result;
-+}
-+
-+VkResult
-+macnv_call_fd(struct nvkmd_macnv_dev *dev, uint16_t op, const void *req,
-+              uint32_t len, int in_fd, void *resp, uint32_t size, int *out_fd)
-+{
-+   return macnv_conn_call_fd(dev->conn, op, req, len, in_fd, resp, size, out_fd);
 +}
 +
 +VkResult
@@ -6622,10 +6463,10 @@ index 0000000..4c62d31
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
 new file mode 100644
-index 0000000..654cd65
+index 0000000..5f22c95
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,167 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/os_time.h"
@@ -6648,25 +6489,19 @@ index 0000000..654cd65
 +   return total > free_B ? total - free_B : 0;
 +}
 +
++/* Dedicated persistent VK_INFO connection with a 300 ms deadline: never queues
++ * behind Vulkan frames on p->conn, so the daemon's discovery path answers
++ * immediately during long waits and a wedged daemon cannot stall p->conn. */
 +static VkResult
 +get_info_pdev(struct nvkmd_macnv_pdev *p, struct macnv_vk_info_resp *info)
 +{
-+   struct macnv_connection *conn = NULL;
-+   pthread_mutex_lock(&p->mutex);
-+   if (p->conn && !macnv_connection_lost(p->conn)) {
-+      conn = p->conn;
-+      p_atomic_inc(&conn->refs);
-+   }
-+   pthread_mutex_unlock(&p->mutex);
-+
-+   if (conn) {
-+      VkResult res = macnv_conn_call_fd(conn, MACNV_OP_VK_INFO, NULL, 0, -1,
-+                                        info, sizeof(*info), NULL);
-+      macnv_connection_unref(conn);
-+      if (res == VK_SUCCESS)
-+         return VK_SUCCESS;
-+   }
-+   return get_info(info);
++   pthread_mutex_lock(&p->info_mutex);
++   int ret = macnv_wire_vk_info_cached(getenv("MACNV_SOCKET"), &p->info_fd, info);
++   pthread_mutex_unlock(&p->info_mutex);
++   if (ret == -MACNV_LX_ENOENT || ret == -MACNV_LX_ECONNREFUSED ||
++       ret == -MACNV_LX_ETIMEDOUT)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   return ret ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
 +}
 +
 +/* Share a successful VK_INFO sample between the VRAM and GART heap queries. */
@@ -6713,6 +6548,9 @@ index 0000000..654cd65
 +{
 +   struct nvkmd_macnv_pdev *p = nvkmd_macnv_pdev(pdev);
 +   macnv_connection_unref(p->conn);
++   if (p->info_fd >= 0)
++      close(p->info_fd);
++   pthread_mutex_destroy(&p->info_mutex);
 +   pthread_mutex_destroy(&p->mutex);
 +   free(p);
 +}
@@ -6747,6 +6585,8 @@ index 0000000..654cd65
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   static const struct vk_sync_type *const types[] = { &nvkmd_macnv_sync_type, NULL };
 +   pthread_mutex_init(&pdev->mutex, NULL);
++   pthread_mutex_init(&pdev->info_mutex, NULL);
++   pdev->info_fd = -1;
 +   pdev->max_push = MIN2(i.max_push, MACNV_VK_MAX_PUSHES);
 +   pdev->vram_used_B = used_bytes(i.vram_total_bytes, i.vram_free_bytes);
 +   pdev->gart_used_B = MIN2(used_bytes(i.gart_total_bytes, i.gart_free_bytes),
