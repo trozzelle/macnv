@@ -125,7 +125,9 @@ struct vk_chan {
 	struct vk_page_hash *mb_hashes;
 	uint32_t mb_nruns;
 	uint32_t mb_off;
+	uint64_t mb_stash_gen;
 	bool mb_waits_sent;
+	bool mb_deferred;
 	bool mirror_inflight; /* channel has emitted mirror copies that may not have retired */
 	struct vk_bo **mirror_pin_bos;
 	uint32_t nmirror_pin_bos;
@@ -186,6 +188,7 @@ struct vk_vm {
 	uint32_t nranges, nspare;
 	struct vk_mirror_map *mirrors;
 	uint32_t nmirrors, cap_mirrors;
+	struct macnvd_vk_mirror_stats mirror_stats;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
 	/* vm_faulted answers, cached: asking the driver can cost a device round trip */
 	bool faulted;
@@ -275,6 +278,8 @@ struct macnvd_vk_device {
 	size_t mirror_dirty_words_cap;
 	struct vk_page_hash *mirror_pending_hashes;
 	size_t mirror_pending_pages_cap;
+	uint64_t mirror_commit_gen;
+	struct macnvd_vk_mirror_stats mirror_stats;
 };
 
 /* One request being served. */
@@ -725,6 +730,24 @@ static void ranges_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 
 static void vm_free(struct vk_vm *v, bool reachable)
 {
+	const struct macnvd_vk_mirror_stats *ms = &v->mirror_stats;
+	if (ms->diff_scans || ms->whole_scans || ms->drain_execs || ms->copied_bytes) {
+		const char *env = getenv("MACNV_VK_MIRROR_STATS");
+		if (env && strcmp(env, "1") == 0) {
+			fprintf(stderr,
+			        "macnvd_vk mirror stats (vm=%u): diff_scans=%llu "
+			        "whole_scans=%llu drain_execs=%llu drain_whole=%llu "
+			        "other_busy_whole=%llu overflow_whole=%llu "
+			        "copied_bytes=%llu\n",
+			        v->id, (unsigned long long)ms->diff_scans,
+			        (unsigned long long)ms->whole_scans,
+			        (unsigned long long)ms->drain_execs,
+			        (unsigned long long)ms->drain_whole_scans,
+			        (unsigned long long)ms->other_busy_whole_scans,
+			        (unsigned long long)ms->overflow_whole_scans,
+			        (unsigned long long)ms->copied_bytes);
+		}
+	}
 	rt_free(v->ranges, reachable);
 	while (v->spare) {
 		struct vk_range *n = v->spare;
@@ -1013,11 +1036,16 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 	return 0;
 }
 
-static int collect_whole_mirrors(struct macnvd_vk_device *vk, const struct vk_mirror_map *maps,
-                                 uint32_t nmirrors, uint32_t *nruns_out)
+static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                                 const struct vk_mirror_map *maps, uint32_t nmirrors,
+                                 uint32_t *nruns_out)
 {
 	uint32_t nruns = 0;
 	size_t total_pages = 0;
+
+	vk->mirror_stats.whole_scans++;
+	if (vm)
+		vm->mirror_stats.whole_scans++;
 
 	for (uint32_t i = 0; i < nmirrors; i++)
 		total_pages += (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
@@ -1114,15 +1142,20 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, const struct vk_mi
 
 /* Read-only dirty-page scan over the supplied mirrored Upload GART mappings.
  * Never mutates bo->page_hashes so -EAGAIN deferral cannot lose dirty pages. */
-static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirror_map *maps,
-                               uint32_t nmirrors, bool force_all, uint32_t *nruns_out)
+static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
+                               uint32_t *nruns_out)
 {
 	if (nmirrors == 0) {
 		*nruns_out = 0;
 		return 0;
 	}
 	if (force_all)
-		return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
+		return collect_whole_mirrors(vk, vm, maps, nmirrors, nruns_out);
+
+	vk->mirror_stats.diff_scans++;
+	if (vm)
+		vm->mirror_stats.diff_scans++;
 
 	uint32_t nruns = 0;
 	size_t total_pages = 0;
@@ -1246,8 +1279,12 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 						if (rc == -MACNV_LX_ENOSPC) {
 							if (slices != stack_slices)
 								free(slices);
+							vk->mirror_stats.overflow_whole_scans++;
+							if (vm)
+								vm->mirror_stats
+									.overflow_whole_scans++;
 							return collect_whole_mirrors(
-								vk, maps, nmirrors, nruns_out);
+								vk, vm, maps, nmirrors, nruns_out);
 						}
 						if (rc != 0) {
 							if (slices != stack_slices)
@@ -1280,8 +1317,13 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 							if (rc == -MACNV_LX_ENOSPC) {
 								if (slices != stack_slices)
 									free(slices);
+								vk->mirror_stats
+									.overflow_whole_scans++;
+								if (vm)
+									vm->mirror_stats
+										.overflow_whole_scans++;
 								return collect_whole_mirrors(
-									vk, maps, nmirrors,
+									vk, vm, maps, nmirrors,
 									nruns_out);
 							}
 							if (rc != 0) {
@@ -1304,7 +1346,11 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 				if (rc == -MACNV_LX_ENOSPC) {
 					if (slices != stack_slices)
 						free(slices);
-					return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
+					vk->mirror_stats.overflow_whole_scans++;
+					if (vm)
+						vm->mirror_stats.overflow_whole_scans++;
+					return collect_whole_mirrors(vk, vm, maps, nmirrors,
+					                             nruns_out);
 				}
 				if (rc != 0) {
 					if (slices != stack_slices)
@@ -1347,9 +1393,14 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 							page_base + (size_t)(run_off /
 						                             MACNV_VK_PAGE_BYTES),
 							VK_MIRROR_MAX_RUNS);
-						if (rc == -MACNV_LX_ENOSPC)
+						if (rc == -MACNV_LX_ENOSPC) {
+							vk->mirror_stats.overflow_whole_scans++;
+							if (vm)
+								vm->mirror_stats
+									.overflow_whole_scans++;
 							return collect_whole_mirrors(
-								vk, maps, nmirrors, nruns_out);
+								vk, vm, maps, nmirrors, nruns_out);
+						}
 						if (rc != 0)
 							return rc;
 					}
@@ -1362,8 +1413,13 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 					run_len,
 					page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
 					VK_MIRROR_MAX_RUNS);
-				if (rc == -MACNV_LX_ENOSPC)
-					return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
+				if (rc == -MACNV_LX_ENOSPC) {
+					vk->mirror_stats.overflow_whole_scans++;
+					if (vm)
+						vm->mirror_stats.overflow_whole_scans++;
+					return collect_whole_mirrors(vk, vm, maps, nmirrors,
+					                             nruns_out);
+				}
 				if (rc != 0)
 					return rc;
 				run_len = 0;
@@ -1374,8 +1430,12 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 			                      m->va + run_off, run_len,
 			                      page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
 			                      VK_MIRROR_MAX_RUNS);
-			if (rc == -MACNV_LX_ENOSPC)
-				return collect_whole_mirrors(vk, maps, nmirrors, nruns_out);
+			if (rc == -MACNV_LX_ENOSPC) {
+				vk->mirror_stats.overflow_whole_scans++;
+				if (vm)
+					vm->mirror_stats.overflow_whole_scans++;
+				return collect_whole_mirrors(vk, vm, maps, nmirrors, nruns_out);
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -1385,16 +1445,27 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, const struct vk_mirr
 	return 0;
 }
 
-static void commit_mirror_runs(const struct macnvd_vk_device *vk, uint32_t start, uint32_t count)
+static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t start,
+                               uint32_t count)
 {
+	if (count == 0)
+		return;
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &vk->mirror_commits[start + i];
+		if (!cm->bo || !cm->bo->mirrored || !cm->bo->page_hashes)
+			continue;
+		if (cm->bo_offset > cm->bo->size || cm->size_bytes > cm->bo->size - cm->bo_offset)
+			continue;
 		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(cm->bo->page_hashes + dst_page,
 		       vk->mirror_pending_hashes + cm->pending_page_base,
 		       npages * sizeof(*cm->bo->page_hashes));
+		vk->mirror_stats.copied_bytes += cm->size_bytes;
+		if (vm)
+			vm->mirror_stats.copied_bytes += cm->size_bytes;
 	}
+	vk->mirror_commit_gen++;
 }
 
 static void chan_unpin_mirror_bos_from(struct vk_chan *ch, uint32_t start, bool mark_reachable)
@@ -1474,6 +1545,7 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->mb_nruns = 0;
 	ch->mb_off = 0;
 	ch->mb_waits_sent = false;
+	ch->mb_deferred = false;
 	if (!ch->mirror_inflight)
 		chan_unpin_mirror_bos_from(ch, 0u, false);
 }
@@ -1520,13 +1592,39 @@ static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, 
 	ch->mb_hashes = hashes;
 	ch->mb_nruns = nruns;
 	ch->mb_off = 0;
+	ch->mb_stash_gen = vk->mirror_commit_gen;
 	ch->mb_waits_sent = false;
+	ch->mb_deferred = false;
 	return 0;
 }
 
-static void commit_mb_runs(const struct macnvd_vk_client *c, const struct vk_chan *ch,
-                           uint32_t start, uint32_t count)
+static void refresh_mb_chunk_hashes(const struct macnvd_vk_client *c, struct vk_chan *ch,
+                                    uint32_t start, uint32_t count)
 {
+	for (uint32_t i = 0; i < count; i++) {
+		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
+		struct vk_bo *bo = find_bo(c, cm->bo_id, ch->vm);
+		if (!bo || !bo->mirrored || !bo->cpu)
+			continue;
+		if (cm->bo_offset > bo->size || cm->size_bytes > bo->size - cm->bo_offset)
+			continue;
+		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
+		const uint8_t *cpu = (const uint8_t *)bo->cpu + cm->bo_offset;
+		for (size_t p = 0; p < npages; p++)
+			ch->mb_hashes[cm->pending_page_base + p] =
+				hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
+	}
+}
+
+static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch, uint32_t start,
+                           uint32_t count)
+{
+	if (count == 0)
+		return;
+	struct macnvd_vk_device *vk = c->vk;
+	const uint64_t prev_gen = vk->mirror_commit_gen;
+	const bool stale = ch->mb_stash_gen != prev_gen;
+
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
 		struct vk_bo *bo = find_bo(c, cm->bo_id, ch->vm);
@@ -1538,7 +1636,12 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, const struct vk_cha
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
 		       npages * sizeof(*bo->page_hashes));
+		vk->mirror_stats.copied_bytes += cm->size_bytes;
+		ch->vm->mirror_stats.copied_bytes += cm->size_bytes;
 	}
+	vk->mirror_commit_gen++;
+	if (!stale)
+		ch->mb_stash_gen = vk->mirror_commit_gen;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2374,9 +2477,21 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			}
 		}
 
+		if (want_drain) {
+			vk->mirror_stats.drain_execs++;
+			ch->vm->mirror_stats.drain_execs++;
+			if (scan_n > 0) {
+				vk->mirror_stats.drain_whole_scans++;
+				ch->vm->mirror_stats.drain_whole_scans++;
+			}
+		} else if (other_mirror_busy && scan_n > 0) {
+			vk->mirror_stats.other_busy_whole_scans++;
+			ch->vm->mirror_stats.other_busy_whole_scans++;
+		}
+
 		uint32_t nruns = 0;
-		int rc = collect_mirror_runs(vk, scan_maps, scan_n, want_drain || other_mirror_busy,
-		                             &nruns);
+		int rc = collect_mirror_runs(vk, ch->vm, scan_maps, scan_n,
+		                             want_drain || other_mirror_busy, &nruns);
 		if (rc != 0) {
 			free(hw_alloc);
 			return rc;
@@ -2399,7 +2514,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			rc = ops->submit_mirrors(ops->ctx, ch->drv, waits, nwaits, vk->mirror_runs,
 			                         nruns, hw_pushes, nhw, signals, nsignals);
 			if (rc == 0) {
-				commit_mirror_runs(vk, 0, nruns);
+				commit_mirror_runs(vk, ch->vm, 0, nruns);
 				ch->mirror_inflight = true;
 			} else {
 				chan_unpin_mirror_bos_from(ch, prev_pins, false);
@@ -2421,6 +2536,9 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		const bool is_first = !ch->mb_waits_sent;
 		const bool is_last = ch->mb_off + chunk == ch->mb_nruns;
 
+		if ((ch->mb_stash_gen != vk->mirror_commit_gen) || ch->mb_deferred)
+			refresh_mb_chunk_hashes(c, ch, ch->mb_off, chunk);
+
 		int rc = ops->submit_mirrors(ops->ctx, ch->drv, is_first ? waits : NULL,
 		                             is_first ? nwaits : 0, ch->mb_runs + ch->mb_off, chunk,
 		                             is_last ? hw_pushes : NULL, is_last ? nhw : 0,
@@ -2431,6 +2549,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 				free(hw_alloc);
 				return -MACNV_LX_EIO;
 			}
+			ch->mb_deferred = true;
 			free(hw_alloc);
 			return -MACNV_LX_EAGAIN;
 		}
@@ -3587,6 +3706,18 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk)
 	free(vk->mirror_dirty_bits);
 	free(vk->mirror_pending_hashes);
 	free(vk);
+}
+
+void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
+                                struct macnvd_vk_mirror_stats *out)
+{
+	if (!out)
+		return;
+	if (!vk) {
+		memset(out, 0, sizeof(*out));
+		return;
+	}
+	*out = vk->mirror_stats;
 }
 
 static int client_new(struct macnvd_vk_device *vk, struct macnv_client **cuda_slot, int fd,

@@ -2902,6 +2902,141 @@ static void test_mirror_chan_destroy_busy_no_leak(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_mirror_stats_and_mb_stale_hash_aba(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch1 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 1. 100 incremental dirty submits -> 0 whole_scans and exact copied_bytes. */
+	const uint64_t inc_sz = 1ull << 20;
+	struct macnv_vk_bo_alloc_resp inc = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, inc_sz, &inc, NULL),
+	         0);
+	uint8_t *ihost = g_mvk.slabs[inc.slab_id].base + inc.slab_offset;
+	const uint64_t mva0 = MACNV_VK_MIRROR_VA_START + (20ull << 20);
+	struct macnv_vk_bind_op imop = op_map(inc.bo_id, mva0, inc_sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &imop, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	struct macnv_vk_push p_drain = {
+		.va = VA(16),
+		.size_bytes = 64,
+		.flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN,
+	};
+
+	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0}, s2 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+	for (uint32_t i = 0; i < 100u; i++) {
+		ihost[(size_t)(i % 256u) * 4096u] ^= (uint8_t)((i & 0xfeu) | 1u);
+		CHECK_EQ(vk_exec(&a, ch1, &p_sync, 1, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+	}
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.diff_scans, s0.diff_scans + 100u);
+	CHECK_EQ(s1.whole_scans, s0.whole_scans);
+	CHECK_EQ(s1.drain_execs, s0.drain_execs);
+	CHECK_EQ(s1.drain_whole_scans, s0.drain_whole_scans);
+	CHECK_EQ(s1.other_busy_whole_scans, s0.other_busy_whole_scans);
+	CHECK_EQ(s1.overflow_whole_scans, s0.overflow_whole_scans);
+	CHECK_EQ(s1.copied_bytes, s0.copied_bytes + 100ull * 4096ull);
+
+	/* Explicit MIRROR_DRAIN increments drain_execs and drain_whole_scans. */
+	CHECK_EQ(vk_exec(&a, ch1, &p_drain, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &s2);
+	CHECK_EQ(s2.drain_execs, s1.drain_execs + 1u);
+	CHECK_EQ(s2.drain_whole_scans, s1.drain_whole_scans + 1u);
+	CHECK_EQ(s2.whole_scans, s1.whole_scans + 1u);
+	CHECK_EQ(s2.copied_bytes, s1.copied_bytes + inc_sz);
+
+	struct macnv_vk_bind_op iuop = op_plain(MACNV_VK_BIND_UNMAP, mva0, inc_sz);
+	CHECK_EQ(vm_bind(&a, vm, &iuop, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, inc.bo_id), 0);
+
+	/* 2. Stale mb_hashes overwrite ABA: 4,500 stashed runs on -EAGAIN + interleaved commit on
+	 * ch2 + host restore back to stashed value must still emit the copy. */
+	const uint32_t nfrag = 4500u;
+	struct macnv_vk_bo_alloc_resp frag = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED,
+	                  (uint64_t)nfrag * 4096u, &frag, NULL),
+	         0);
+	uint8_t *fhost = g_mvk.slabs[frag.slab_id].base + frag.slab_offset;
+	const uint64_t mva1 = MACNV_VK_MIRROR_VA_START + (24ull << 20);
+	struct macnv_vk_bind_op fops[256];
+	for (uint32_t base_i = 0; base_i < nfrag; base_i += 256u) {
+		const uint32_t batch = nfrag - base_i > 256u ? 256u : nfrag - base_i;
+		for (uint32_t j = 0; j < batch; j++) {
+			const uint32_t idx = base_i + j;
+			fops[j] = op_map(frag.bo_id, mva1 + (uint64_t)idx * 8192u, 4096u,
+			                 (uint64_t)idx * 4096u, MACNV_VK_PTE_KIND_PITCH);
+		}
+		CHECK_EQ(vm_bind(&a, vm, fops, batch, NULL, 0, NULL, 0), 0);
+	}
+	for (uint32_t idx = 0; idx < nfrag; idx++)
+		fhost[(size_t)idx * 4096u] = 0x11u;
+
+	g_mvk.ring_cap = 1;
+	const uint32_t req = exec_send(&a, 0, ch1, &p_sync, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	/* Host writes 0x22 to slice 4499 and ch2 commits it while ch1 is still stashed at 0x11. */
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x22u;
+	g_mvk.ring_cap = 0;
+	CHECK_EQ(vk_exec(&a, ch2, &p_sync, 1, NULL, 0, NULL, 0), 0);
+
+	/* Retire ch1 Chunk 0 and complete Chunk 1 (must re-hash 0x22, not copy stale 0x11). */
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+
+	/* Restore slice 4499 back to 0x11: next MIRROR_SYNC MUST detect the change and copy it! */
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x11u;
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch1, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva1 + (uint64_t)(nfrag - 1u) * 8192u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 4096u);
+	mvk_gpu_retire();
+
+	struct macnvd_vk_mirror_stats s3 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s3);
+	CHECK(s3.overflow_whole_scans > s2.overflow_whole_scans);
+	CHECK(s3.other_busy_whole_scans > s2.other_busy_whole_scans);
+
+	/* 3. Single-channel multi-batch -EAGAIN deferral stale-hash ABA: dirty all 4,500 slices to
+	 * 0x22 -> Chunk 0 commits, Chunk 1 hits -EAGAIN, host mutates Chunk 1 page (0x22 -> 0x33)
+	 * during deferral, Chunk 1 retries & commits live hash(0x33), then host restores
+	 * 0x33 -> 0x22 -> next sync MUST emit the 4 KiB copy. */
+	for (uint32_t idx = 0; idx < nfrag; idx++)
+		fhost[(size_t)idx * 4096u] = 0x22u;
+	g_mvk.ring_cap = 1;
+	const uint32_t sc_req = exec_send(&a, 0, ch1, &p_sync, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x33u;
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, sc_req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	g_mvk.ring_cap = 0;
+	mvk_gpu_retire();
+
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x22u;
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch1, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva1 + (uint64_t)(nfrag - 1u) * 8192u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 4096u);
+	mvk_gpu_retire();
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -2955,6 +3090,7 @@ int main(void)
 	test_mirror_faulted_vm_bind_does_not_hang();
 	test_mirror_bind_no_head_of_line_blocking();
 	test_mirror_chan_destroy_busy_no_leak();
+	test_mirror_stats_and_mb_stale_hash_aba();
 
 	macnvd_vk_destroy(g_vk);
 

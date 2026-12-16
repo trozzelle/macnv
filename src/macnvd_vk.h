@@ -169,6 +169,19 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk);
  * remains valid until the next sample, even if a refresh fails. */
 const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk);
 
+struct macnvd_vk_mirror_stats {
+	uint64_t diff_scans;
+	uint64_t whole_scans;
+	uint64_t drain_execs;
+	uint64_t drain_whole_scans;
+	uint64_t other_busy_whole_scans;
+	uint64_t overflow_whole_scans;
+	uint64_t copied_bytes;
+};
+
+void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
+                                struct macnvd_vk_mirror_stats *out);
+
 /*
  * Serve one Vulkan request (0x001..0x00F, 0x013..0x014) from the connection peer_fd. *cuda_slot
  * is the connection's CUDA client, created (peer process unknown) when NULL; *slot is its Vulkan
