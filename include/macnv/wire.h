@@ -1020,6 +1020,15 @@ void *macnv_wire_map_slab(int fd, size_t size);
 int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info);
 
 /*
+ * Same exchange over a caller-owned persistent connection with a 300 ms deadline. `*fd_inout` < 0
+ * (or fd_inout == NULL) connects fresh; a stale reused fd is closed and retried once on a new
+ * connection. Any failure, including timeout, closes the fd and leaves *fd_inout == -1; on success
+ * the fd stays cached in *fd_inout (closed instead when fd_inout is NULL).
+ */
+int macnv_wire_vk_info_cached(const char *sock_path, int *fd_inout,
+                              struct macnv_vk_info_resp *info);
+
+/*
  * Compare a daemon-reported version string against client_version (NULL or "" uses the compiled-in
  * libmacnv_wire version). Returns 0 when they match (or when daemon_version is empty in a local
  * "0.1.0-dev" build); otherwise returns 1 and writes a diagnostic message into msg when non-NULL.

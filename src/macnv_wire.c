@@ -731,41 +731,76 @@ int macnv_wire_connect(const char *sock_path, int *fd_out)
 	return connect_until(sock_path, fd_out, 0);
 }
 
-int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info)
+/* One VK_INFO request/response on an established fd, bounded by `deadline`. */
+static int vk_info_exchange(int fd, struct macnv_vk_info_resp *info, int64_t deadline)
 {
-	const int64_t deadline = monotonic_ms() + 300;
-	int fd;
-	int rc = connect_until(sock_path, &fd, deadline);
-	if (rc)
-		return rc;
 	struct macnv_msg_hdr h = {.magic = MACNV_WIRE_MAGIC,
 	                          .version = MACNV_WIRE_VERSION,
 	                          .op = MACNV_OP_VK_INFO,
 	                          .req_id = 1};
 	struct iovec iov = {.iov_base = &h, .iov_len = sizeof(h)};
-	rc = send_iov_all(fd, &iov, 1, NULL, 0, deadline);
-	if (!rc) {
-		int fds[MACNV_MAX_WIRE_SLABS];
-		uint32_t nfds = 0;
-		rc = recv_hdr_with_fds(fd, &h, fds, &nfds, deadline);
-		if (!rc) {
-			close_fds(fds, nfds);
-			if (nfds || h.magic != MACNV_WIRE_MAGIC ||
-			    h.version != MACNV_WIRE_VERSION || h.op != MACNV_OP_VK_INFO ||
-			    h.req_id != 1 || h.flags || h.status || h.payload_len != sizeof(*info))
-				rc = -MACNV_LX_EPROTO;
-			else
-				rc = recv_all(fd, info, sizeof(*info), deadline);
+	int rc = send_iov_all(fd, &iov, 1, NULL, 0, deadline);
+	if (rc)
+		return rc;
+	int fds[MACNV_MAX_WIRE_SLABS];
+	uint32_t nfds = 0;
+	rc = recv_hdr_with_fds(fd, &h, fds, &nfds, deadline);
+	if (rc)
+		return rc;
+	close_fds(fds, nfds);
+	if (nfds || h.magic != MACNV_WIRE_MAGIC || h.version != MACNV_WIRE_VERSION ||
+	    h.op != MACNV_OP_VK_INFO || h.req_id != 1 || h.flags || h.status ||
+	    h.payload_len != sizeof(*info))
+		return -MACNV_LX_EPROTO;
+	return recv_all(fd, info, sizeof(*info), deadline);
+}
+
+int macnv_wire_vk_info_cached(const char *sock_path, int *fd_inout, struct macnv_vk_info_resp *info)
+{
+	if (!info)
+		return -MACNV_LX_EINVAL;
+	const int64_t deadline = monotonic_ms() + 300;
+	int fd = fd_inout ? *fd_inout : -1;
+	bool reused = fd >= 0;
+	int rc = 0;
+
+	for (;;) {
+		if (fd < 0) {
+			rc = connect_until(sock_path, &fd, deadline);
+			if (rc)
+				break;
 		}
+		rc = vk_info_exchange(fd, info, deadline);
+		if (!rc)
+			break;
+		/* A failed or timed-out exchange leaves the stream desynchronized. */
+		close(fd);
+		fd = -1;
+		/* A stale cached fd (daemon restart) gets exactly one fresh attempt. */
+		if (!reused || rc == -MACNV_LX_ETIMEDOUT || monotonic_ms() >= deadline)
+			break;
+		reused = false;
 	}
-	close(fd);
-	if (rc == 0) {
-		info->daemon_version[sizeof(info->daemon_version) - 1] = '\0';
-		info->chip_name[sizeof(info->chip_name) - 1] = '\0';
-		info->device_name[sizeof(info->device_name) - 1] = '\0';
-		macnv_wire_warn_daemon_version("Vulkan client", info->daemon_version);
+
+	if (rc) {
+		if (fd_inout)
+			*fd_inout = -1;
+		return rc;
 	}
-	return rc;
+	info->daemon_version[sizeof(info->daemon_version) - 1] = '\0';
+	info->chip_name[sizeof(info->chip_name) - 1] = '\0';
+	info->device_name[sizeof(info->device_name) - 1] = '\0';
+	macnv_wire_warn_daemon_version("Vulkan client", info->daemon_version);
+	if (fd_inout)
+		*fd_inout = fd;
+	else
+		close(fd);
+	return 0;
+}
+
+int macnv_wire_vk_info(const char *sock_path, struct macnv_vk_info_resp *info)
+{
+	return macnv_wire_vk_info_cached(sock_path, NULL, info);
 }
 
 int macnv_wire_call(int fd, uint16_t op, uint32_t flags, uint32_t req_id, const void *req,
