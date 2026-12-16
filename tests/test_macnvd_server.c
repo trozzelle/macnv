@@ -39,6 +39,10 @@ struct mock_gpu {
 	int live_allocs;
 	int live_streams;
 	int diag_dumps;
+	pthread_mutex_t sync_mu;
+	pthread_cond_t sync_cv;
+	bool sync_block;
+	bool sync_entered;
 	uint64_t free_vram;
 	uint64_t total_vram;
 };
@@ -210,8 +214,16 @@ static int m_stream_destroy(void *ctx, void *s)
 
 static int m_stream_sync(void *ctx, void *s)
 {
-	(void)ctx;
+	struct mock_gpu *g = (struct mock_gpu *)ctx;
 	(void)s;
+	pthread_mutex_lock(&g->sync_mu);
+	if (g->sync_block) {
+		g->sync_entered = true;
+		pthread_cond_broadcast(&g->sync_cv);
+		while (g->sync_block)
+			pthread_cond_wait(&g->sync_cv, &g->sync_mu);
+	}
+	pthread_mutex_unlock(&g->sync_mu);
 	return 0;
 }
 
@@ -446,6 +458,7 @@ int main(void)
 	macnvd_close_stop_pipe(wake_pipe);
 	struct sigaction action;
 	assert(sigaction(SIGHUP, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+	assert(sigaction(SIGUSR1, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
 
 	char dir[] = "/tmp/macnvd_srv_XXXXXX";
 	assert(mkdtemp(dir) != NULL);
@@ -474,6 +487,8 @@ int main(void)
 	/* 2. Start server thread over mock macnvd_ops */
 	struct mock_gpu gpu;
 	memset(&gpu, 0, sizeof(gpu));
+	assert(pthread_mutex_init(&gpu.sync_mu, NULL) == 0);
+	assert(pthread_cond_init(&gpu.sync_cv, NULL) == 0);
 	struct macnvd_ops ops;
 	memset(&ops, 0, sizeof(ops));
 	ops.ctx = &gpu;
@@ -522,6 +537,8 @@ int main(void)
 	};
 	struct macnvd_server *srv = NULL;
 	assert(macnvd_server_create(dev, &scfg, &srv) == 0);
+	/* install_signal_handlers == false must not install a process-wide SIGUSR1 handler. */
+	assert(sigaction(SIGUSR1, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
 
 	assert(stat(sockp, &st) == 0);
 	assert((st.st_mode & 0777) == 0600);
@@ -693,18 +710,6 @@ int main(void)
 	assert(__atomic_load_n(&g_mvk.live_chans, __ATOMIC_ACQUIRE) == 0);
 	const uint64_t retired = mono_ms() - t6;
 	assert(retired >= 1500 && retired < 5000);
-	/* SIGUSR1 wakes the server loop to dump diagnostics without stopping it */
-	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 0);
-	assert(kill(getpid(), SIGUSR1) == 0);
-	uint64_t t_diag = mono_ms();
-	while (__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 0 &&
-	       mono_ms() - t_diag < 2000) {
-		usleep(5000);
-	}
-	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
-	ping(vd, 5);
-	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
-
 	close(vc);
 	close(vd);
 
@@ -733,6 +738,114 @@ int main(void)
 	close(stop_pipe[1]);
 
 	macnvd_server_destroy(srv);
+
+	/* 8. SIGUSR1 diagnostics: early signal before server create, idle wakeup, and deferral
+	 * while the CUDA worker owns dev->lock (without stalling discovery). */
+	int sig_pipe[2];
+	assert(macnvd_open_stop_pipe(sig_pipe) == 0);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 0);
+	assert(raise(SIGUSR1) == 0);
+
+	struct macnvd_server_config diag_cfg = {
+		.socket_path = sockp,
+		.lock_path = lockp,
+		.preacquired_lock_fd = -1,
+		.install_signal_handlers = false,
+		.stop_pipe_rd_fd = sig_pipe[0],
+		.vk = vk,
+	};
+	struct macnvd_server *dsrv = NULL;
+	assert(macnvd_server_create(dev, &diag_cfg, &dsrv) == 0);
+	pthread_t dth;
+	assert(pthread_create(&dth, NULL, srv_thread_fn, dsrv) == 0);
+
+	/* Early SIGUSR1 raised before macnvd_server_create fires once on startup. */
+	uint64_t t_diag = mono_ms();
+	while (__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) < 1 &&
+	       mono_ms() - t_diag < 2000) {
+		usleep(5000);
+	}
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
+
+	int dc = -1, dd = -1;
+	assert(macnv_wire_connect(sockp, &dc) == 0);
+	assert(macnv_wire_connect(sockp, &dd) == 0);
+	ping(dd, 1);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 1);
+
+	/* Idle SIGUSR1 wakes poll() and dumps once without stopping the server. */
+	assert(kill(getpid(), SIGUSR1) == 0);
+	t_diag = mono_ms();
+	while (__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) < 2 &&
+	       mono_ms() - t_diag < 2000) {
+		usleep(5000);
+	}
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 2);
+	ping(dd, 2);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 2);
+
+	/* SIGUSR1 while the CUDA worker is blocked in stream_sync must defer until completion
+	 * without blocking VK_INFO discovery on another connection. */
+	struct macnv_cuda_create_req screq = {.flags = 0};
+	uint8_t *sresp = NULL;
+	uint32_t slen = 0;
+	int32_t sstat = -1;
+	assert(macnv_wire_call(dc, MACNV_OP_CUDA_STREAM_CREATE, 0, 10, &screq, sizeof(screq),
+	                       &sresp, &slen, &sstat) == 0);
+	assert(sstat == 0 && slen == sizeof(struct macnv_cuda_handle_resp));
+	struct macnv_cuda_handle_resp sh;
+	memcpy(&sh, sresp, sizeof(sh));
+	free(sresp);
+
+	pthread_mutex_lock(&gpu.sync_mu);
+	gpu.sync_block = true;
+	gpu.sync_entered = false;
+	pthread_mutex_unlock(&gpu.sync_mu);
+
+	struct macnv_cuda_handle_req hreq = {.handle = sh.handle};
+	send_req(dc, MACNV_OP_CUDA_STREAM_SYNC, 11, &hreq, sizeof(hreq));
+
+	pthread_mutex_lock(&gpu.sync_mu);
+	while (!gpu.sync_entered)
+		pthread_cond_wait(&gpu.sync_cv, &gpu.sync_mu);
+	pthread_mutex_unlock(&gpu.sync_mu);
+
+	assert(kill(getpid(), SIGUSR1) == 0);
+	/* Discovery still answers immediately while the worker holds dev->lock. */
+	uint8_t *iresp = NULL;
+	uint32_t ilen = 0;
+	int32_t istat = -1;
+	assert(macnv_wire_call(dd, MACNV_OP_VK_INFO, 0, 3, NULL, 0, &iresp, &ilen, &istat) == 0);
+	assert(istat == 0 && ilen == sizeof(struct macnv_vk_info_resp));
+	free(iresp);
+	usleep(50000);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 2);
+
+	pthread_mutex_lock(&gpu.sync_mu);
+	gpu.sync_block = false;
+	pthread_cond_broadcast(&gpu.sync_cv);
+	pthread_mutex_unlock(&gpu.sync_mu);
+
+	assert(recv_reply(dc, MACNV_OP_CUDA_STREAM_SYNC, 11) == 0);
+	t_diag = mono_ms();
+	while (__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) < 3 &&
+	       mono_ms() - t_diag < 2000) {
+		usleep(5000);
+	}
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 3);
+	ping(dd, 4);
+	assert(__atomic_load_n(&gpu.diag_dumps, __ATOMIC_ACQUIRE) == 3);
+
+	close(dc);
+	close(dd);
+	assert(write(sig_pipe[1], &wake, 1) == 1);
+	pthread_join(dth, NULL);
+	macnvd_server_destroy(dsrv);
+	macnvd_close_stop_pipe(sig_pipe);
+	assert(sigaction(SIGUSR1, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+
+	pthread_cond_destroy(&gpu.sync_cv);
+	pthread_mutex_destroy(&gpu.sync_mu);
 	macnvd_vk_destroy(vk);
 	macnvd_cuda_destroy(dev);
 	assert(mvk_live_total() == 0);

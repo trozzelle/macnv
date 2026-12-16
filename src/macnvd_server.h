@@ -7,7 +7,7 @@
  *     (LOCAL_PEERPID / SO_PEERCRED) keeps its delivered slabs retained until it exits
  *   - Up to 128 concurrent clients multiplexed with poll(); Vulkan waits and queued binds
  *     are advanced between requests, never blocking the loop
- *   - Self-pipe wakeup for clean SIGINT/SIGTERM/SIGHUP GSP unload
+ *   - Self-pipe wakeup for clean SIGINT/SIGTERM/SIGHUP GSP unload and SIGUSR1 diagnostics
  */
 #ifndef MACNVD_SERVER_H
 #define MACNVD_SERVER_H
@@ -36,7 +36,8 @@ struct macnvd_server_config {
 
 struct macnvd_server;
 
-/* Arm SIGINT/SIGTERM/SIGHUP before device initialization. The caller owns both ends. */
+/* Arm SIGINT/SIGTERM/SIGHUP (stop) and SIGUSR1 (diagnostics) before device initialization.
+ * The caller owns both ends of the stop pipe. */
 int macnvd_open_stop_pipe(int fds[2]);
 void macnvd_close_stop_pipe(int fds[2]);
 

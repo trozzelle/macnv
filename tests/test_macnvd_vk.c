@@ -3074,13 +3074,21 @@ static void test_gart_diagnostics_and_disconnect_peak(void)
 	cl_open(&c);
 	uint32_t vm = dev_create(&c, NULL, NULL);
 
+	/* Allocate 11 GART BOs out of size order (so top-8 insertion and eviction run), then
+	 * free the 16 MiB mirrored BO so 10 remain live while peak preserves the 16 MiB BO. */
 	uint32_t bo_mir = bo_new(&c, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 16ull << 20);
-	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 4ull << 20);
-	(void)bo_new(&c, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_UNCACHED, 2ull << 20);
 	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 64ull << 10);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 128ull << 10);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 4ull << 20);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 256ull << 10);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_UNCACHED, 2ull << 20);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 8ull << 20);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_UNCACHED, 512ull << 10);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 3ull << 20);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 6ull << 20);
+	(void)bo_new(&c, vm, MACNV_VK_BO_GART, 1ull << 20);
 	(void)bo_new(&c, vm, MACNV_VK_BO_VRAM, 8ull << 20);
 
-	/* Free the 16 MiB mirrored BO before dumping to confirm live drops while peak stays. */
 	CHECK_EQ(id_op(&c, MACNV_OP_VK_BO_FREE, bo_mir), 0);
 
 	int pfd[2];
@@ -3104,19 +3112,50 @@ static void test_gart_diagnostics_and_disconnect_peak(void)
 	if (n > 0) {
 		buf[n] = '\0';
 		CHECK(strstr(buf, "[macnvd-vk] diagnostics: connected=1 retiring=0") != NULL);
-		CHECK(strstr(buf, "gart=3/6 MiB (mirrored=0/0 MiB pinned=0, cached=2/4 MiB, "
-		                  "uncached=1/2 MiB) vram=1/8 MiB") != NULL);
-		CHECK(strstr(buf, "peak_gart=22 MiB (mir=16 cached=4 unc=2) max_gart_bo=16384 KiB "
-		                  "(mirrored)") != NULL);
-		CHECK(strstr(buf, "gart_buckets: <1M=1 1-15M=2 16M=0 >16M=0") != NULL);
-		CHECK(strstr(buf, "top_gart_bo #1:") != NULL);
-		CHECK(strstr(buf, "size=4096 KiB (4 MiB) kind=cached") != NULL);
+		CHECK(strstr(buf, "gart=10/24 MiB (mirrored=0/0 MiB pinned=0, cached=8/22 MiB, "
+		                  "uncached=2/2 MiB) vram=1/8 MiB") != NULL);
+		CHECK(strstr(buf, "peak_gart=40 MiB (mir=16 cached=22 unc=2) max_gart_bo=16384 "
+		                  "KiB (mirrored)") != NULL);
+		CHECK(strstr(buf, "gart_buckets: <1M=4 1-15M=6 16M=0 >16M=0") != NULL);
+		const char *t1 = strstr(buf, "top_gart_bo #1:");
+		const char *t2 = strstr(buf, "top_gart_bo #2:");
+		const char *t3 = strstr(buf, "top_gart_bo #3:");
+		const char *t4 = strstr(buf, "top_gart_bo #4:");
+		const char *t5 = strstr(buf, "top_gart_bo #5:");
+		const char *t6 = strstr(buf, "top_gart_bo #6:");
+		const char *t7 = strstr(buf, "top_gart_bo #7:");
+		const char *t8 = strstr(buf, "top_gart_bo #8:");
+		CHECK(t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8);
+		CHECK(strstr(buf, "top_gart_bo #9:") == NULL);
+		if (t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8) {
+			CHECK(t1 < t2 && t2 < t3 && t3 < t4 && t4 < t5 && t5 < t6 && t6 < t7 &&
+			      t7 < t8);
+			const char *s1 = strstr(t1, "size=8192 KiB (8 MiB) kind=cached");
+			const char *s2 = strstr(t2, "size=6144 KiB (6 MiB) kind=cached");
+			const char *s3 = strstr(t3, "size=4096 KiB (4 MiB) kind=cached");
+			const char *s4 = strstr(t4, "size=3072 KiB (3 MiB) kind=cached");
+			const char *s5 = strstr(t5, "size=2048 KiB (2 MiB) kind=uncached");
+			const char *s6 = strstr(t6, "size=1024 KiB (1 MiB) kind=cached");
+			const char *s7 = strstr(t7, "size=512 KiB (0 MiB) kind=uncached");
+			const char *s8 = strstr(t8, "size=256 KiB (0 MiB) kind=cached");
+			CHECK(s1 && s1 < t2);
+			CHECK(s2 && s2 < t3);
+			CHECK(s3 && s3 < t4);
+			CHECK(s4 && s4 < t5);
+			CHECK(s5 && s5 < t6);
+			CHECK(s6 && s6 < t7);
+			CHECK(s7 && s7 < t8);
+			CHECK(s8 != NULL);
+			/* 128 KiB and 64 KiB were evicted from the top-8 list. */
+			CHECK(strstr(t1, "size=128 KiB") == NULL);
+			CHECK(strstr(t1, "size=64 KiB") == NULL);
+		}
 	}
 
 	cl_close(&c);
 	CHECK_EQ(mvk_live_total(), 0);
 
-	/* Disconnect peak log fires once a client hits >= 128 MiB peak GART. */
+	/* Disconnect peak log stays silent below 128 MiB and fires at >= 128 MiB. */
 	struct macnvd_vk_ops big_ops = g_mvk_ops;
 	big_ops.gart_alloc = diag_big_gart_alloc;
 	big_ops.gart_free = diag_big_gart_free;
@@ -3126,6 +3165,29 @@ static void test_gart_diagnostics_and_disconnect_peak(void)
 
 	struct macnvd_vk_device *saved_vk = g_vk;
 	g_vk = big_vk;
+
+	struct cl under;
+	cl_open(&under);
+	uint32_t uvm = dev_create(&under, NULL, NULL);
+	(void)bo_new(&under, uvm, MACNV_VK_BO_GART, (128ull << 20) - 4096ull);
+
+	CHECK_EQ(pipe(pfd), 0);
+	saved_err = dup(STDERR_FILENO);
+	CHECK(saved_err >= 0);
+	fflush(stderr);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	cl_close(&under);
+
+	fflush(stderr);
+	CHECK(dup2(saved_err, STDERR_FILENO) >= 0);
+	close(saved_err);
+
+	n = read(pfd[0], buf, sizeof(buf) - 1u);
+	close(pfd[0]);
+	CHECK_EQ(n, 0);
+
 	struct cl bc;
 	cl_open(&bc);
 	uint32_t bvm = dev_create(&bc, NULL, NULL);

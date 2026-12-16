@@ -1233,8 +1233,14 @@ static void test_dump_diagnostics(void)
 	if (!pool)
 		return;
 
-	struct macnv_slab_alloc_info a1 = {0}, a2 = {0};
-	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 512u * 1024u, &a1) == 0);
+	struct macnv_slab_alloc_info a1 = {0}, a1b = {0}, a1c = {0}, a2 = {0};
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 256u * 1024u, &a1) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 256u * 1024u, &a1b) == 0);
+	CHECK(macnv_slab_pool_alloc_owned(pool, 101u, 4242, 512u * 1024u, &a1c) == 0);
+	/* Free head (256 KiB) and tail (512 KiB -> coalesces to 1536 KiB), leaving 1 alloc and
+	 * 2 free blocks inside the ACTIVE slab. */
+	CHECK(macnv_slab_pool_free(pool, a1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, a1c.cpu_addr) == 0);
 	CHECK(macnv_slab_pool_alloc_owned(pool, 202u, 4343, 256u * 1024u, &a2) == 0);
 	CHECK(macnv_slab_pool_free(pool, a2.cpu_addr) == 0);
 	CHECK(macnv_slab_pool_retain_owner(pool, 202u, 4343) == 1u);
@@ -1260,12 +1266,16 @@ static void test_dump_diagnostics(void)
 	if (n > 0) {
 		buf[n] = '\0';
 		CHECK(strstr(buf, "DART slab pool diagnostics:") != NULL);
-		CHECK(strstr(buf, "ACTIVE owner=101 pid=4242") != NULL);
-		CHECK(strstr(buf, "RETAINED owner=0 pid=0 retain_pid=4343") != NULL);
-		CHECK(strstr(buf, "UNOWNED owner=0 pid=0 retain_pid=0") != NULL);
+		CHECK(strstr(buf, "slabs=3/4 bound=2 retained=1") != NULL);
+		CHECK(strstr(buf, "ACTIVE owner=101 pid=4242 retain_pid=0): used=256/2048 KiB "
+		                  "allocs=1 largest_free=1536 KiB free_blocks=2") != NULL);
+		CHECK(strstr(buf, "RETAINED owner=0 pid=0 retain_pid=4343): used=0/2048 KiB "
+		                  "allocs=0 largest_free=2048 KiB free_blocks=1") != NULL);
+		CHECK(strstr(buf, "UNOWNED owner=0 pid=0 retain_pid=0): used=0/2048 KiB "
+		                  "allocs=0 largest_free=2048 KiB free_blocks=1") != NULL);
 	}
 
-	CHECK(macnv_slab_pool_free(pool, a1.cpu_addr) == 0);
+	CHECK(macnv_slab_pool_free(pool, a1b.cpu_addr) == 0);
 	macnv_slab_pool_release_owner(pool, 101u);
 	CHECK(macnv_slab_pool_release_retained(pool, 4343) == 1u);
 	macnv_slab_pool_destroy(pool);

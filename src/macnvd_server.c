@@ -40,8 +40,6 @@ struct macnvd_server {
 	int own_sig_pipe[2];
 	int diag_pipe[2];
 	bool diag_pending;
-	bool usr1_installed;
-	struct sigaction prev_usr1;
 	uint64_t start_ms;
 	struct macnvd_peer_slot peers[MACNVD_MAX_CLIENTS];
 	uint32_t npeers;
@@ -453,14 +451,6 @@ int macnvd_server_create(struct macnvd_cuda_device *dev, const struct macnvd_ser
 		}
 	}
 	g_diag_write_fd = srv->diag_pipe[1];
-	struct sigaction usr1 = {.sa_handler = macnvd_usr1_handler, .sa_flags = SA_RESTART};
-	sigemptyset(&usr1.sa_mask);
-	if (sigaction(SIGUSR1, &usr1, &srv->prev_usr1) != 0) {
-		int rc = -errno;
-		macnvd_server_destroy(srv);
-		return rc;
-	}
-	srv->usr1_installed = true;
 
 	*out = srv;
 	return 0;
@@ -883,10 +873,6 @@ void macnvd_server_destroy(struct macnvd_server *srv)
 	if (srv->diag_pipe[1] >= 0 && g_diag_write_fd == srv->diag_pipe[1]) {
 		g_diag_write_fd = -1;
 		g_diag_requested = 0;
-	}
-	if (srv->usr1_installed) {
-		(void)sigaction(SIGUSR1, &srv->prev_usr1, NULL);
-		srv->usr1_installed = false;
 	}
 	if (srv->diag_pipe[1] >= 0) {
 		close(srv->diag_pipe[1]);
