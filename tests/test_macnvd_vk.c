@@ -3008,6 +3008,31 @@ static void test_mirror_stats_and_mb_stale_hash_aba(void)
 	CHECK(s3.overflow_whole_scans > s2.overflow_whole_scans);
 	CHECK(s3.other_busy_whole_scans > s2.other_busy_whole_scans);
 
+	/* 3. Single-channel multi-batch -EAGAIN deferral stale-hash ABA: dirty all 4,500 slices to
+	 * 0x22 -> Chunk 0 commits, Chunk 1 hits -EAGAIN, host mutates Chunk 1 page (0x22 -> 0x33)
+	 * during deferral, Chunk 1 retries & commits live hash(0x33), then host restores
+	 * 0x33 -> 0x22 -> next sync MUST emit the 4 KiB copy. */
+	for (uint32_t idx = 0; idx < nfrag; idx++)
+		fhost[(size_t)idx * 4096u] = 0x22u;
+	g_mvk.ring_cap = 1;
+	const uint32_t sc_req = exec_send(&a, 0, ch1, &p_sync, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x33u;
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, sc_req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	g_mvk.ring_cap = 0;
+	mvk_gpu_retire();
+
+	fhost[(size_t)(nfrag - 1u) * 4096u] = 0x22u;
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch1, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva1 + (uint64_t)(nfrag - 1u) * 8192u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 4096u);
+	mvk_gpu_retire();
+
 	cl_close(&a);
 	CHECK_EQ(mvk_live_total(), 0);
 }

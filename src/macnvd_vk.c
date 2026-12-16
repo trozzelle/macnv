@@ -127,6 +127,7 @@ struct vk_chan {
 	uint32_t mb_off;
 	uint64_t mb_stash_gen;
 	bool mb_waits_sent;
+	bool mb_deferred;
 	bool mirror_inflight; /* channel has emitted mirror copies that may not have retired */
 	struct vk_bo **mirror_pin_bos;
 	uint32_t nmirror_pin_bos;
@@ -1540,6 +1541,7 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->mb_nruns = 0;
 	ch->mb_off = 0;
 	ch->mb_waits_sent = false;
+	ch->mb_deferred = false;
 	if (!ch->mirror_inflight)
 		chan_unpin_mirror_bos_from(ch, 0u, false);
 }
@@ -1588,6 +1590,7 @@ static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, 
 	ch->mb_off = 0;
 	ch->mb_stash_gen = vk->mirror_commit_gen;
 	ch->mb_waits_sent = false;
+	ch->mb_deferred = false;
 	return 0;
 }
 
@@ -1599,6 +1602,7 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 	struct macnvd_vk_device *vk = c->vk;
 	const uint64_t prev_gen = vk->mirror_commit_gen;
 	const bool stale = ch->mb_stash_gen != prev_gen;
+	const bool rehash = stale || ch->mb_deferred;
 
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &ch->mb_commits[start + i];
@@ -1611,7 +1615,7 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 			continue;
 		const size_t dst_page = (size_t)(cm->bo_offset / MACNV_VK_PAGE_BYTES);
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
-		if (stale && bo->cpu != NULL) {
+		if (rehash && bo->cpu != NULL) {
 			const uint8_t *cpu = (const uint8_t *)bo->cpu + cm->bo_offset;
 			for (size_t p = 0; p < npages; p++)
 				bo->page_hashes[dst_page + p] =
@@ -2528,6 +2532,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 				free(hw_alloc);
 				return -MACNV_LX_EIO;
 			}
+			ch->mb_deferred = true;
 			free(hw_alloc);
 			return -MACNV_LX_EAGAIN;
 		}
