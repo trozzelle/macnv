@@ -1498,8 +1498,13 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
   uint32_t new_put = (uint32_t)(ch->put % ch->entries);
   nv_wr32(&g->dev.vram, ch->gpput_paddr, new_put);
 
-  /* Mandatory BAR1 readback fence before ringing BAR0 doorbell (see submit.c). */
-  (void)nv_rd32(&g->dev.vram, ch->gpput_paddr);
+  /* Mandatory BAR1 readback fence before ringing BAR0 doorbell (see submit.c).
+   * Pipeline the read via nv_rd32_send(): direct-MMIO BARs still execute a synchronous read
+   * before the doorbell, while the in-order TinyGPU RPC stream executes BAR1 write -> BAR1 read
+   * -> BAR0 doorbell strictly in order without blocking the daemon on each submit's RTT. Drain
+   * any pending CUDA ring first so its split read reply is never overwritten. */
+  if (g->ring_pending) (void)tinynv_submit_ring_complete(g);
+  nv_rd32_send(&g->dev.vram, ch->gpput_paddr);
   tinynv_wr32(&g->dev, TINYNV_DOORBELL, ch->token);
   ch->fence_seq = next_seq;
   return TINYNV_OK;

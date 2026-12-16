@@ -129,6 +129,11 @@ typedef struct {
 	uint32_t doorbells, last_token;
 	uint32_t dma_allocs, dma_frees;
 	uint32_t vram_rd32_count, vram_wr_block_count;
+	uint32_t vram_rd32_send_count, vram_rd32_recv_count;
+	uint32_t pending_val;
+	int pending_read;
+	uint8_t op_log[32]; /* 1=wr_block, 2=wr32_vram, 3=rd32_send, 4=rd32_recv, 5=doorbell */
+	uint32_t op_log_n;
 	/* When set, every write to video memory is followed by a walk of probe_va, as the MMU could make at that moment,
 	 * counting the walks that did not find probe_want. */
 	tinynv_mm_t *probe_mm;
@@ -153,6 +158,8 @@ static void mmu_mock_mmio_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
 	if (off == TINYNV_DOORBELL) {
 		hw->doorbells++;
 		hw->last_token = v;
+		if (hw->op_log_n < sizeof(hw->op_log))
+			hw->op_log[hw->op_log_n++] = 5u;
 	}
 }
 
@@ -171,6 +178,30 @@ static void mmu_mock_vram_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + 4 <= hw->vram_size);
 	memcpy(hw->vram + off, &v, 4);
+	if (hw->op_log_n < sizeof(hw->op_log))
+		hw->op_log[hw->op_log_n++] = 2u;
+}
+
+static int mmu_mock_vram_rd32_send(tinynv_mmio_t *m, uint64_t off)
+{
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
+	assert(off + 4 <= hw->vram_size);
+	hw->vram_rd32_send_count++;
+	memcpy(&hw->pending_val, hw->vram + off, 4);
+	hw->pending_read = 1;
+	if (hw->op_log_n < sizeof(hw->op_log))
+		hw->op_log[hw->op_log_n++] = 3u;
+	return 0;
+}
+
+static uint32_t mmu_mock_vram_rd32_recv(tinynv_mmio_t *m)
+{
+	mock_hw_t *hw = (mock_hw_t *)m->ctx;
+	hw->vram_rd32_recv_count++;
+	hw->pending_read = 0;
+	if (hw->op_log_n < sizeof(hw->op_log))
+		hw->op_log[hw->op_log_n++] = 4u;
+	return hw->pending_val;
 }
 
 static void mmu_mock_vram_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_t n)
@@ -186,6 +217,8 @@ static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *s
 	assert(off + n <= hw->vram_size);
 	hw->vram_wr_block_count++;
 	memcpy(hw->vram + off, src, n);
+	if (hw->op_log_n < sizeof(hw->op_log))
+		hw->op_log[hw->op_log_n++] = 1u;
 	if (hw->probe_mm) {
 		hw->probe_n++;
 		if (tinynv_pt_lookup(hw->probe_mm, hw->probe_root, hw->probe_va, NULL, NULL) !=
@@ -2288,6 +2321,56 @@ int main(void)
 	test_vm_create_failure_quarantine();
 	test_binds_record_matches_model();
 	test_vram_bo_ref_and_forget();
+	/* Verify pipelined BAR1 gpput fence (rd32_send -> doorbell) and CUDA ring_pending drain. */
+	{
+		mock_gpu_t m;
+		mock_gpu_init(&m, 2, 1);
+		m.g->dev.vram.rd32_send = mmu_mock_vram_rd32_send;
+		m.g->dev.vram.rd32_recv = mmu_mock_vram_rd32_recv;
+		tinynv_vk_vm_t *vm = fake_vm(&m);
+		tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+		tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 64u, .flags = 0u};
+
+		m.hw.vram_rd32_count = 0;
+		m.hw.vram_rd32_send_count = 0;
+		m.hw.op_log_n = 0;
+		CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+		CHECK(m.hw.vram_rd32_count == 0u);
+		CHECK(m.hw.vram_rd32_send_count == 1u);
+		CHECK(m.hw.op_log_n == 4u);
+		CHECK(m.hw.op_log[0] == 1u); /* wr_block(GPFIFO) */
+		CHECK(m.hw.op_log[1] == 2u); /* wr32(gpput) */
+		CHECK(m.hw.op_log[2] == 3u); /* rd32_send(gpput) */
+		CHECK(m.hw.op_log[3] == 5u); /* wr32(TINYNV_DOORBELL) */
+
+		/* Pending CUDA staged ring must be completed (rd32_recv + CUDA doorbell)
+		 * before Vulkan issues its own rd32_send so CUDA's reply is never clobbered. */
+		tinynv_queue_t cuda_q = {.token = 0xbeefu};
+		m.g->ring_q[0] = &cuda_q;
+		m.g->ring_n = 1;
+		m.g->ring_want = 7u;
+		m.g->ring_pending = 1;
+		m.g->submit_checked = 1;
+		m.hw.pending_val = 7u;
+		m.hw.vram_rd32_recv_count = 0;
+		m.hw.op_log_n = 0;
+		CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+		CHECK(m.g->ring_pending == 0);
+		CHECK(m.hw.vram_rd32_recv_count == 1u);
+		/* Order: wr_block, wr32(gpput), rd32_recv(CUDA), doorbell(CUDA), rd32_send(VK),
+		 * doorbell(VK). */
+		CHECK(m.hw.op_log_n == 6u);
+		CHECK(m.hw.op_log[0] == 1u);
+		CHECK(m.hw.op_log[1] == 2u);
+		CHECK(m.hw.op_log[2] == 4u);
+		CHECK(m.hw.op_log[3] == 5u);
+		CHECK(m.hw.op_log[4] == 3u);
+		CHECK(m.hw.op_log[5] == 5u);
+
+		CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+		CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+		mock_gpu_fini(&m);
+	}
 	test_submit_bar1_batching_and_gpget_cache();
 	test_gart_l2_cache_and_uncached();
 	test_mirror_copies_wfi_tail();

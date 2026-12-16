@@ -1099,7 +1099,24 @@ static void test_gart_l2_coherency_and_queries(const struct test *t)
 		if (qres_map[0] == 0 || qres_map[1] < qres_map[0])
 			FAIL("query pool wait iter %u: bad timestamps %" PRIu64 " -> %" PRIu64,
 			     iter, qres_map[0], qres_map[1]);
+		uint64_t host_ts[2] = {0, 0};
+		CHECK(vkGetQueryPoolResults(t->device, qp, 0, 2, sizeof(host_ts), host_ts,
+		                            sizeof(uint64_t),
+		                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+		if (host_ts[0] != qres_map[0] || host_ts[1] != qres_map[1])
+			FAIL("host vkGetQueryPoolResults iter %u mismatch: %" PRIu64 "/%" PRIu64
+			     " vs %" PRIu64 "/%" PRIu64,
+			     iter, host_ts[0], host_ts[1], qres_map[0], qres_map[1]);
 	}
+
+	/* Verify host vkResetQueryPool + non-blocking VK_NOT_READY + GPU write + WAIT_BIT
+	 * readback on uncached host-mapped GART. */
+	vkResetQueryPool(t->device, qp, 0, 2);
+	uint64_t reset_ts[2] = {0, 0};
+	VkResult nr = vkGetQueryPoolResults(t->device, qp, 0, 2, sizeof(reset_ts), reset_ts,
+	                                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+	if (nr != VK_NOT_READY)
+		FAIL("expected VK_NOT_READY after host vkResetQueryPool, got %d", nr);
 
 	vkDestroyFence(t->device, fence, NULL);
 	vkFreeCommandBuffers(t->device, t->pool, 1, &cmd);

@@ -36,6 +36,11 @@ struct mock_tgpu {
 	uint32_t bar_map_calls[TINYNV_MAX_BARS];
 	uint32_t probe_calls;
 	uint32_t ping_calls;
+	uint32_t mmio_reads;
+	uint32_t mmio_writes;
+	uint32_t mmio_bar1_val;
+	uint8_t mmio_log[32]; /* 1=wr_bar1, 2=rd_bar1, 3=wr_bar0 */
+	uint32_t mmio_log_n;
 	bool fail_map;          /* answer CMD_MAP_SYSMEM_FD with a failed reply */
 	bool hw_ones_cfg;       /* return 0xffffffff with status=0 on offset 0x04 */
 	bool drop_on_cfg_04;    /* close socket on offset 0x04 to simulate server crash */
@@ -172,6 +177,31 @@ static void *mock_tgpu_thread(void *arg)
 			m->ping_calls++;
 			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
 			break;
+		case CMD_MMIO_WRITE: {
+			uint32_t v = 0;
+			assert(rq.arg1 == 4u);
+			assert(xfer_all(m->fd, &v, 4u, 0) == 0);
+			m->mmio_writes++;
+			if (rq.bar == 1u) {
+				m->mmio_bar1_val = v;
+				if (m->mmio_log_n < sizeof(m->mmio_log))
+					m->mmio_log[m->mmio_log_n++] = 1u;
+			} else if (rq.bar == 0u) {
+				if (m->mmio_log_n < sizeof(m->mmio_log))
+					m->mmio_log[m->mmio_log_n++] = 3u;
+			}
+			break;
+		}
+		case CMD_MMIO_READ: {
+			assert(rq.arg1 == 4u);
+			m->mmio_reads++;
+			if (rq.bar == 1u && m->mmio_log_n < sizeof(m->mmio_log))
+				m->mmio_log[m->mmio_log_n++] = 2u;
+			uint32_t v = (rq.bar == 1u) ? m->mmio_bar1_val : 0x12345678u;
+			assert(xfer_all(m->fd, &rp, sizeof(rp), 1) == 0);
+			assert(xfer_all(m->fd, &v, 4u, 1) == 0);
+			break;
+		}
 		case CMD_MAP_SYSMEM_FD: {
 			if (m->fail_map) {
 				rp.status = 1;
@@ -740,6 +770,55 @@ static void test_pci_bar_map_memoization(void)
 	}
 }
 
+static void test_pci_pipelined_rd32_send_and_doorbell(void)
+{
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+	struct mock_tgpu srv;
+	memset(&srv, 0, sizeof(srv));
+	srv.fd = sv[1];
+	pthread_t tid;
+	assert(pthread_create(&tid, NULL, mock_tgpu_thread, &srv) == 0);
+
+	struct macnv_tinygpu_selected sel;
+	tinynv_pci_t pci;
+	memset(&sel, 0, sizeof(sel));
+	memset(&pci, 0, sizeof(pci));
+	assert(macnv_pci_open_tinygpu_fd(sv[0], "auto", &sel, &pci) == 0);
+
+	tinynv_mmio_t bar0, bar1;
+	assert(pci.bar_map(&pci, 0, 0, 0x10000, &bar0) == 0);
+	assert(pci.bar_map(&pci, 1, 0, 0x10000, &bar1) == 0);
+
+	/* Back-to-back pipelined submits: wr(BAR1) -> rd32_send(BAR1) -> wr(BAR0).
+	 * Second rd32_send drains the first reply; subsequent rd32 and ping drain cleanly. */
+	nv_wr32(&bar1, 0x88, 0x11u);
+	nv_rd32_send(&bar1, 0x88);
+	nv_wr32(&bar0, 0x90, 0xaaaau);
+
+	nv_wr32(&bar1, 0x88, 0x22u);
+	nv_rd32_send(&bar1, 0x88);
+	nv_wr32(&bar0, 0x90, 0xbbbbu);
+
+	assert(nv_rd32(&bar1, 0x88) == 0x22u);
+	assert(macnv_pci_ping(&pci) == 0);
+
+	pci.close(&pci);
+	assert(pthread_join(tid, NULL) == 0);
+
+	assert(srv.mmio_writes == 4u);
+	assert(srv.mmio_reads == 3u);
+	assert(srv.mmio_log_n == 7u);
+	assert(srv.mmio_log[0] == 1u); /* wr1(0x11) */
+	assert(srv.mmio_log[1] == 2u); /* rd1(fence) */
+	assert(srv.mmio_log[2] == 3u); /* wr0(doorbell 1) */
+	assert(srv.mmio_log[3] == 1u); /* wr1(0x22) */
+	assert(srv.mmio_log[4] == 2u); /* rd1(fence) */
+	assert(srv.mmio_log[5] == 3u); /* wr0(doorbell 2) */
+	assert(srv.mmio_log[6] == 2u); /* final sync rd1 */
+}
+
 static void test_pci_transport_state_and_ping(void)
 {
 	/* Case 1: live server returning hardware 0xffffffff on CFG_READ keeps transport healthy,
@@ -1080,6 +1159,7 @@ int main(int argc, char **argv)
 	test_pci_slab_pooling();
 	test_pci_slab_pool_error();
 	test_pci_bar_map_memoization();
+	test_pci_pipelined_rd32_send_and_doorbell();
 	test_pci_transport_state_and_ping();
 	test_pci_fault_breaker();
 	test_tinynv_host_dma_and_power_validation();

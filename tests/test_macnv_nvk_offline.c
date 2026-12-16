@@ -1358,7 +1358,7 @@ static int test_noreply_exec_device_loss(PFN_vkGetInstanceProcAddr gipa)
  *  - dev->images (TIC) and dev->samplers (TSC) allocate VRAM;
  *  - VkDescriptorPool stays in L2-cached GART so vkUpdateDescriptorSets needs no CE submit;
  *  - VkEvent (event_heap) maps via MACNV_VK_BO_GART_UNCACHED (VOL=1);
- *  - VkQueryPool allocates VRAM and supports host reset/readback via dev->upload;
+ *  - VkQueryPool allocates host-mapped uncached GART with zero GPU submits on host reset/readback;
  *  - command buffer upload chunks allocate VRAM shadow BOs and prepend upload copies cleanly. */
 static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr gipa)
 {
@@ -1616,12 +1616,20 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		failed = 1;
 	}
 
-	/* VkQueryPool must allocate in VRAM (NVKMD_MEM_LOCAL) when bar_size_B == 0 rather than
-	 * uncached GART, and host reset/readback must route cleanly through dev->upload. */
+	/* VkQueryPool must allocate in host-mapped uncached GART when bar_size_B == 0 so
+	 * host create(RESET_BIT), vkResetQueryPool, and vkGetQueryPoolResults perform zero
+	 * GPU submits (avoiding blocking copy-engine round-trips in DXVK/DX11). */
 	VkDevice dev2 = VK_NULL_HANDLE;
 	assert(create_dev(pdev, &dci, NULL, &dev2) == VK_SUCCESS);
-	const int uncached_before_qp = g_mvk.map_gart_uncached_count;
+	/* Verify VK_EXT_memory_budget succeeds over the active device connection (pdev->conn). */
+	usleep(2000);
+	const uint64_t active_budget = vram_budget(gipa, instance, pdev);
+	if (active_budget == 0) {
+		fprintf(stderr, "Expected non-zero VRAM budget over active pdev->conn\n");
+		failed = 1;
+	}
 	const int vram_before_qp = g_mvk.live_vram;
+	const int submits_before_qp = g_mvk.submits;
 	VkQueryPoolCreateInfo qpci = {
 		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1629,14 +1637,9 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	VkQueryPool qp = VK_NULL_HANDLE;
 	assert(create_qp(dev2, &qpci, NULL, &qp) == VK_SUCCESS);
-	if (g_mvk.live_vram <= vram_before_qp) {
-		fprintf(stderr, "Expected VRAM allocation for VkQueryPool (vram %d -> %d)\n",
+	if (g_mvk.live_vram != vram_before_qp) {
+		fprintf(stderr, "Unexpected VRAM allocation for VkQueryPool (vram %d -> %d)\n",
 		        vram_before_qp, g_mvk.live_vram);
-		failed = 1;
-	}
-	if (g_mvk.map_gart_uncached_count != uncached_before_qp) {
-		fprintf(stderr, "Unexpected uncached GART mapping for VkQueryPool (%d -> %d)\n",
-		        uncached_before_qp, g_mvk.map_gart_uncached_count);
 		failed = 1;
 	}
 	reset_qp(dev2, qp, 0, 4);
@@ -1649,16 +1652,20 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	VkResult qr = get_qp_results(dev2, qp, 0, 4, sizeof(qres), qres, sizeof(uint64_t),
 	                             VK_QUERY_RESULT_64_BIT);
 	if (qr != VK_NOT_READY) {
-		fprintf(stderr, "Expected VK_NOT_READY for unexecuted VRAM query pool, got %d\n",
-		        qr);
+		fprintf(stderr, "Expected VK_NOT_READY for unexecuted query pool, got %d\n", qr);
+		failed = 1;
+	}
+	if (g_mvk.submits != submits_before_qp) {
+		fprintf(stderr, "Expected 0 GPU submits for timestamp query host ops, got %d\n",
+		        g_mvk.submits - submits_before_qp);
 		failed = 1;
 	}
 
 	/* Also verify VK_QUERY_TYPE_OCCLUSION (SEPARATE layout) with
-	 * VK_QUERY_POOL_CREATE_RESET_BIT_KHR: VRAM allocation, zero uncached GART, and
-	 * VK_NOT_READY readback (skipping the second report download when none are available). */
-	const int uncached_before_occ = g_mvk.map_gart_uncached_count;
+	 * VK_QUERY_POOL_CREATE_RESET_BIT_KHR: uncached GART allocation, zero GPU submits on
+	 * create/reset/readback, and VK_NOT_READY readback. */
 	const int vram_before_occ = g_mvk.live_vram;
+	const int submits_before_occ = g_mvk.submits;
 	VkQueryPoolCreateInfo occ_qpci = {
 		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.flags = VK_QUERY_POOL_CREATE_RESET_BIT_KHR,
@@ -1667,19 +1674,12 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	};
 	VkQueryPool occ_qp = VK_NULL_HANDLE;
 	assert(create_qp(dev2, &occ_qpci, NULL, &occ_qp) == VK_SUCCESS);
-	if (g_mvk.live_vram <= vram_before_occ) {
-		fprintf(stderr, "Expected VRAM allocation for occlusion VkQueryPool (%d -> %d)\n",
+	if (g_mvk.live_vram != vram_before_occ) {
+		fprintf(stderr, "Unexpected VRAM allocation for occlusion VkQueryPool (%d -> %d)\n",
 		        vram_before_occ, g_mvk.live_vram);
 		failed = 1;
 	}
-	if (g_mvk.map_gart_uncached_count != uncached_before_occ) {
-		fprintf(stderr,
-		        "Unexpected uncached GART mapping for occlusion VkQueryPool (%d -> %d)\n",
-		        uncached_before_occ, g_mvk.map_gart_uncached_count);
-		failed = 1;
-	}
 	reset_qp(dev2, occ_qp, 0, 4);
-	const int submits_before_occ_get = g_mvk.submits;
 	VkResult occ_qr = get_qp_results(dev2, occ_qp, 0, 4, sizeof(qres), qres, sizeof(uint64_t),
 	                                 VK_QUERY_RESULT_64_BIT);
 	if (occ_qr != VK_NOT_READY) {
@@ -1687,14 +1687,15 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 		        occ_qr);
 		failed = 1;
 	}
-	if (g_mvk.submits - submits_before_occ_get != 1) {
+	if (g_mvk.submits != submits_before_occ) {
 		fprintf(stderr,
-		        "Expected 1 GPU download for unavailable SEPARATE query pool, got %d\n",
-		        g_mvk.submits - submits_before_occ_get);
+		        "Expected 0 GPU submits for host occlusion query pool ops, got %d\n",
+		        g_mvk.submits - submits_before_occ);
 		failed = 1;
 	}
 
-	/* Also verify pipeline statistics query pool with pipelineStatistics == 0 (reports_bytes == 0). */
+	/* Also verify pipeline statistics query pool with pipelineStatistics == 0. */
+	const int submits_before_stat0 = g_mvk.submits;
 	VkQueryPoolCreateInfo stat0_qpci = {
 		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 		.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
@@ -1710,6 +1711,11 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	if (stat0_qr != VK_NOT_READY) {
 		fprintf(stderr, "Expected VK_NOT_READY for 0-stat pipeline query pool, got %d\n",
 		        stat0_qr);
+		failed = 1;
+	}
+	if (g_mvk.submits != submits_before_stat0) {
+		fprintf(stderr, "Expected 0 GPU submits for 0-stat pipeline query pool, got %d\n",
+		        g_mvk.submits - submits_before_stat0);
 		failed = 1;
 	}
 
