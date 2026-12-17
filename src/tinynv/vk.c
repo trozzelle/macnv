@@ -10,6 +10,7 @@
 #include "nv_structs.h"
 #include "submit.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -120,6 +121,148 @@ int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *s
 
 static int vk_fence_retired(const tinynv_vk_chan_t *ch, uint64_t target);
 
+static void vk_format_engines(uint32_t mask, char *buf, size_t cap) {
+  static const struct {
+    uint32_t bit;
+    const char *name;
+  } bits[] = {
+      {TINYNV_VK_ENGINE_3D, "3d"},
+      {TINYNV_VK_ENGINE_COMPUTE, "comp"},
+      {TINYNV_VK_ENGINE_2D, "2d"},
+      {TINYNV_VK_ENGINE_M2MF, "i2m"},
+      {TINYNV_VK_ENGINE_COPY, "copy"},
+  };
+  size_t pos = 0;
+  for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+    if (!(mask & bits[i].bit)) continue;
+    int n = snprintf(buf + pos, cap - pos, "%s%s", pos ? "+" : "", bits[i].name);
+    if (n < 0) break;
+    if ((size_t)n >= cap - pos) {
+      pos = cap - 1;
+      break;
+    }
+    pos += (size_t)n;
+  }
+  if (!pos) snprintf(buf, cap, "none");
+}
+
+static uint32_t vk_pick_debugger_obj(const tinynv_vk_chan_t *ch) {
+  if (ch->rm_obj_3d) return ch->rm_obj_3d;
+  if (ch->rm_obj_compute) return ch->rm_obj_compute;
+  uint32_t comp_fallback = 0;
+  uint64_t mask = ch->vm->chan_slots;
+  while (mask) {
+    uint32_t s = (uint32_t)__builtin_ctzll(mask);
+    mask &= mask - 1;
+    const tinynv_vk_chan_t *och = ch->vm->chans[s];
+    if (!och) continue;
+    if (och->rm_obj_3d) return och->rm_obj_3d;
+    if (och->rm_obj_compute && !comp_fallback) comp_fallback = och->rm_obj_compute;
+  }
+  return comp_fallback;
+}
+
+static void vk_decode_fault_via_debugger(tinynv_vk_chan_t *ch, uint32_t n0, tinynv_vk_fault_info_t *fi) {
+  tinynv_gpu_t *g = ch->vm->gpu;
+  if (tinynv_is_faithful() || !g->gsp.stat_q.base) return;
+
+  /* Drain any queued event 4101 / OS_ERROR_LOG immediately so logs stay adjacent. */
+  (void)tinynv_gsp_poll(g);
+
+  const uint32_t dbg_obj = vk_pick_debugger_obj(ch);
+  if (!dbg_obj) {
+    fprintf(stderr,
+            "tinynv: Vulkan channel %#x faulted but VM has no 3D/compute object for 0x83de debugger attachment\n",
+            ch->rm_channel);
+    return;
+  }
+
+  tinynv_debugger_alloc_t dbg;
+  memset(&dbg, 0, sizeof(dbg));
+  dbg.hAppClient = ch->vm->rm_client;
+  dbg.hClass3dObject = dbg_obj;
+
+  uint32_t dbg_handle = 0;
+  int rc = tinynv_gsp_rm_alloc_as(g, ch->vm->rm_client, ch->vm->rm_device, 0, TINYNV_CLASS_DEBUGGER, &dbg,
+                                  sizeof(dbg), &dbg_handle);
+  if (rc != 0 || g->gsp.last_alloc_status != 0) {
+    fprintf(stderr,
+            "tinynv: Vulkan fault debugger alloc (class %#x on obj %#x) failed (rc=%d rm_status=%#x: %s)\n",
+            TINYNV_CLASS_DEBUGGER, dbg_obj, rc, g->gsp.last_alloc_status, tinynv_last_error());
+    return;
+  }
+
+  tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
+  if (st) {
+    st->hTargetChannel = ch->rm_channel;
+    st->numSMsToRead = TINYNV_DEBUG_MAX_SMS_PER_CALL;
+    int crc = tinynv_gsp_rm_control_as(g, ch->vm->rm_client, dbg_handle,
+                                       TINYNV_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES, st, sizeof(*st));
+    if (crc != 0 || g->gsp.last_ctrl_status != 0) {
+      fprintf(stderr, "tinynv: Vulkan fault READ_ALL_SM_ERROR_STATES failed (rc=%d rm_status=%#x: %s)\n", crc,
+              g->gsp.last_ctrl_status, tinynv_last_error());
+    } else {
+      fi->mmu_fault_valid = st->mmuFault.valid;
+      fi->mmu_fault_word = st->mmuFault.faultInfo;
+
+      uint32_t nsm =
+          st->numSMsToRead < TINYNV_DEBUG_MAX_SMS_PER_CALL ? st->numSMsToRead : TINYNV_DEBUG_MAX_SMS_PER_CALL;
+      uint32_t shown = 0;
+      for (uint32_t i = 0; i < nsm; i++) {
+        const tinynv_sm_error_state_t *e = &st->smErrorStateArray[i];
+        if (!e->hwwGlobalEsr && !e->hwwWarpEsr && !e->hwwCgaEsr) continue;
+        if (fi->sm_error_count == 0) {
+          fi->sm_id = i;
+          fi->sm_global_esr = e->hwwGlobalEsr;
+          fi->sm_warp_esr = e->hwwWarpEsr;
+          fi->sm_warp_pc = e->hwwWarpEsrPc64;
+          fi->sm_esr_addr = e->hwwEsrAddr;
+        }
+        fi->sm_error_count++;
+        if (shown < 8u) {
+          fprintf(stderr, "tinynv:   SM %u: global esr %#x, warp esr %#x, cga esr %#x, warp pc %#llx, address %#llx\n",
+                  i, e->hwwGlobalEsr, e->hwwWarpEsr, e->hwwCgaEsr, (unsigned long long)e->hwwWarpEsrPc64,
+                  (unsigned long long)e->hwwEsrAddr);
+          shown++;
+        } else if (shown == 8u) {
+          fprintf(stderr, "tinynv:   (more SMs report errors; showing first 8)\n");
+          shown++;
+        }
+      }
+
+      if (st->mmuFault.valid || n0 == 0x1fu) {
+        tinynv_mmu_fault_info_t info;
+        memset(&info, 0, sizeof(info));
+        int mrc = tinynv_gsp_rm_control_as(g, ch->vm->rm_client, dbg_handle,
+                                           TINYNV_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO, &info, sizeof(info));
+        if (mrc != 0 || g->gsp.last_ctrl_status != 0) {
+          fprintf(stderr,
+                  "tinynv: Vulkan fault READ_MMU_FAULT_INFO failed (rc=%d rm_status=%#x mmu_word=%#x: %s)\n", mrc,
+                  g->gsp.last_ctrl_status, st->mmuFault.faultInfo, tinynv_last_error());
+        } else {
+          uint32_t n = info.count;
+          if (n > TINYNV_MMU_FAULT_ENTRIES) n = TINYNV_MMU_FAULT_ENTRIES;
+          if (n > TINYNV_VK_FAULT_MAX_ENTRIES) n = TINYNV_VK_FAULT_MAX_ENTRIES;
+          fi->mmu_count = n;
+          fprintf(stderr, "tinynv: Vulkan channel %#x MMU fault (%u entr%s, mmu_valid=%u word=%#x):\n", ch->rm_channel,
+                  n, n == 1u ? "y" : "ies", st->mmuFault.valid, st->mmuFault.faultInfo);
+          for (uint32_t i = 0; i < n; i++) {
+            fi->mmu_entries[i].va = info.mmuFaultInfoList[i].faultAddress;
+            fi->mmu_entries[i].fault_type = info.mmuFaultInfoList[i].faultType;
+            fi->mmu_entries[i].access_type = info.mmuFaultInfoList[i].accessType;
+            fprintf(stderr, "tinynv:   %#018llx  %s (type=0x%x) %s (access=0x%x)\n",
+                    (unsigned long long)fi->mmu_entries[i].va,
+                    tinynv_gsp_fault_type_name(g, fi->mmu_entries[i].fault_type), fi->mmu_entries[i].fault_type,
+                    tinynv_gsp_fault_access_name(fi->mmu_entries[i].access_type), fi->mmu_entries[i].access_type);
+          }
+        }
+      }
+    }
+    free(st);
+  }
+  (void)tinynv_gsp_rm_free_as(g, ch->vm->rm_client, ch->vm->rm_device, dbg_handle);
+}
+
 /* skip_idle: a channel whose submitted work has all retired is not read. A faulted channel's trailing fence never
  * completes, so an idle one has nothing a fault could be stopping, and skipping it keeps a poll to host memory: the
  * notifier lives in video memory, one TinyGPU round trip per read. A fault already reported always counts. */
@@ -132,8 +275,27 @@ static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
   if ((n1 >> 16) != 0xffffu) return 0;
   ch->fault_reported = 1;
   uint32_t n0 = nv_rd32(&g->dev.vram, ch->notifier_paddr + 8);
-  fprintf(stderr, "tinynv: Vulkan channel %#x faulted (notifier info32=%#x info16=%#x status=0xffff)\n",
-          ch->rm_channel, n0, n1 & 0xffffu);
+  uint64_t retired = tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot);
+  char eng_buf[32];
+  vk_format_engines(ch->engines, eng_buf, sizeof(eng_buf));
+  fprintf(stderr,
+          "tinynv: Vulkan channel %#x [%s] faulted (notifier info32=%#x [%s] info16=%#x status=0xffff "
+          "fence=%llu retired=%llu)\n",
+          ch->rm_channel, eng_buf, n0, tinynv_gsp_rc_name(n0), n1 & 0xffffu, (unsigned long long)ch->fence_seq,
+          (unsigned long long)retired);
+
+  tinynv_vk_fault_info_t fi;
+  memset(&fi, 0, sizeof(fi));
+  fi.valid = 1;
+  fi.rm_channel = ch->rm_channel;
+  fi.engine_mask = ch->engines;
+  fi.notifier_info32 = n0;
+  fi.notifier_info16 = n1 & 0xffffu;
+  fi.fence_seq = ch->fence_seq;
+  fi.retired_seq = retired;
+
+  vk_decode_fault_via_debugger(ch, n0, &fi);
+  if (!ch->vm->fault_info.valid) ch->vm->fault_info = fi;
   return 1;
 }
 
@@ -146,6 +308,16 @@ int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm) {
     if (vk_chan_faulted(vm->chans[s], 1)) return 1;
   }
   return 0;
+}
+
+int tinynv_vk_vm_get_fault_info(const tinynv_vk_vm_t *vm, tinynv_vk_fault_info_t *out) {
+  if (!out) return 0;
+  if (!vm || !vm->fault_info.valid) {
+    memset(out, 0, sizeof(*out));
+    return 0;
+  }
+  *out = vm->fault_info;
+  return 1;
 }
 
 int tinynv_vk_vm_sem_check(const tinynv_vk_vm_t *vm, uint32_t slot) {

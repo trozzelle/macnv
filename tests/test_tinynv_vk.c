@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Evaluated in every build, unlike assert: most checks here call the code under test. */
 #define CHECK(x)                                                                                   \
@@ -2658,6 +2659,430 @@ static void test_run_writes_are_identical(int mmu_ver)
 	        mmu_ver, 16u, 2u, slow.cost.wr, fast.cost.wr, top_slow.cost.wr, top_fast.cost.wr);
 }
 
+/* --- Mock GSP command/status ring responder for Vulkan 0x83de fault decoding tests --- */
+
+typedef struct {
+	uint8_t *qmem;
+	size_t qmem_size;
+	tinynv_gsp_t *gsp;
+	uint32_t want_client;
+	uint32_t want_device;
+	uint32_t want_3d_obj;
+	uint32_t want_channel;
+	uint32_t alloc_count;
+	uint32_t alloc_dbg_handle;
+	uint32_t sm_ctrl_count;
+	uint32_t mmu_ctrl_count;
+	uint32_t free_dbg_count;
+	uint32_t free_other_count;
+	uint32_t fault_type0;
+} mock_gsp_fault_t;
+
+static uint32_t mock_gsp_q_rd32(tinynv_mmio_t *m, uint64_t off)
+{
+	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
+	CHECK(off + 4 <= mg->qmem_size);
+	uint32_t v = 0;
+	memcpy(&v, mg->qmem + off, 4);
+	return v;
+}
+
+static void mock_gsp_q_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
+{
+	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
+	CHECK(off + 4 <= mg->qmem_size);
+	memcpy(mg->qmem + off, &v, 4);
+}
+
+static void mock_gsp_q_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_t n)
+{
+	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
+	CHECK(off + n <= mg->qmem_size);
+	memcpy(dst, mg->qmem + off, n);
+}
+
+static void mock_gsp_q_wr_block(tinynv_mmio_t *m, uint64_t off, const void *src, size_t n)
+{
+	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
+	CHECK(off + n <= mg->qmem_size);
+	memcpy(mg->qmem + off, src, n);
+}
+
+static void mock_gsp_stat_push(mock_gsp_fault_t *mg, uint32_t func, const void *payload, size_t len)
+{
+	tinynv_rpcq_t *sq = &mg->gsp->stat_q;
+	const uint32_t msg_sz = sq->tx.msgSize;
+	const uint32_t msg_cnt = sq->tx.msgCount;
+	const uint64_t ring_len = (uint64_t)msg_sz * msg_cnt;
+	const size_t hdrs = sizeof(tinynv_msg_element_t) + sizeof(tinynv_msg_header_t);
+	const uint32_t elems = (uint32_t)((len + hdrs + msg_sz - 1u) / msg_sz);
+	const size_t total = (size_t)elems * msg_sz;
+
+	uint8_t *rec = calloc(1, total);
+	CHECK(rec != NULL);
+	tinynv_msg_element_t *eh = (tinynv_msg_element_t *)rec;
+	eh->elemCount = elems;
+	tinynv_msg_header_t *mh = (tinynv_msg_header_t *)(rec + sizeof(tinynv_msg_element_t));
+	mh->header_version = TINYNV_MSG_HEADER_VERSION;
+	mh->signature = TINYNV_MSG_SIGNATURE_VALID;
+	mh->function = func;
+	mh->length = (uint32_t)(len + sizeof(tinynv_msg_header_t));
+	if (len > 0 && payload)
+		memcpy(rec + hdrs, payload, len);
+
+	uint32_t wp = 0;
+	memcpy(&wp, mg->qmem + sq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), 4);
+	const uint64_t off = (uint64_t)wp * msg_sz;
+	size_t first = (size_t)(ring_len - off);
+	if (first > total)
+		first = total;
+	memcpy(mg->qmem + sq->entries + off, rec, first);
+	if (first < total)
+		memcpy(mg->qmem + sq->entries, rec + first, total - first);
+	wp = (wp + elems) % msg_cnt;
+	memcpy(mg->qmem + sq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), &wp, 4);
+	free(rec);
+}
+
+static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
+{
+	tinynv_rpcq_t *cq = &mg->gsp->cmd_q;
+	const uint32_t msg_sz = cq->tx.msgSize;
+	const uint32_t msg_cnt = cq->tx.msgCount;
+	const uint64_t ring_len = (uint64_t)msg_sz * msg_cnt;
+
+	uint32_t rp = 0, wp = 0;
+	memcpy(&rp, mg->qmem + cq->rx_off, 4);
+	memcpy(&wp, mg->qmem + cq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), 4);
+	while (rp != wp) {
+		const uint64_t slot_off = (uint64_t)rp * msg_sz;
+		tinynv_msg_header_t mh;
+		memcpy(&mh, mg->qmem + cq->entries + slot_off + sizeof(tinynv_msg_element_t),
+		       sizeof(mh));
+		const uint32_t plen = mh.length > sizeof(tinynv_msg_header_t)
+		                              ? mh.length - (uint32_t)sizeof(tinynv_msg_header_t)
+		                              : 0u;
+		uint8_t *buf = calloc(1, plen ? plen : 1u);
+		CHECK(buf != NULL);
+		if (plen > 0) {
+			uint64_t doff = (slot_off + sizeof(tinynv_msg_element_t) +
+			                 sizeof(tinynv_msg_header_t)) %
+			                ring_len;
+			size_t first = (size_t)(ring_len - doff);
+			if (first > plen)
+				first = plen;
+			memcpy(buf, mg->qmem + cq->entries + doff, first);
+			if (first < plen)
+				memcpy(buf + first, mg->qmem + cq->entries, plen - first);
+		}
+		const uint32_t slots = (uint32_t)(((uint64_t)mh.length +
+		                                   sizeof(tinynv_msg_element_t) + msg_sz - 1u) /
+		                                  msg_sz);
+		rp = (rp + (slots ? slots : 1u)) % msg_cnt;
+		memcpy(mg->qmem + cq->rx_off, &rp, 4);
+
+		if (mh.function == TINYNV_MSG_FUNCTION_GSP_RM_ALLOC) {
+			CHECK(plen >=
+			      sizeof(tinynv_rpc_rm_alloc_t) + sizeof(tinynv_debugger_alloc_t));
+			tinynv_rpc_rm_alloc_t a;
+			tinynv_debugger_alloc_t d;
+			memcpy(&a, buf, sizeof(a));
+			memcpy(&d, buf + sizeof(a), sizeof(d));
+			CHECK(a.hClass == TINYNV_CLASS_DEBUGGER);
+			CHECK(a.hClient == mg->want_client);
+			CHECK(a.hParent == mg->want_device);
+			CHECK(d.hAppClient == mg->want_client);
+			CHECK(d.hClass3dObject == mg->want_3d_obj);
+			a.status = 0;
+			mg->alloc_count++;
+			mg->alloc_dbg_handle = a.hObject;
+			memcpy(buf, &a, sizeof(a));
+			mock_gsp_stat_push(mg, mh.function, buf, plen);
+		} else if (mh.function == TINYNV_MSG_FUNCTION_GSP_RM_CONTROL) {
+			CHECK(plen >= sizeof(tinynv_rpc_rm_control_t));
+			tinynv_rpc_rm_control_t c;
+			memcpy(&c, buf, sizeof(c));
+			CHECK(c.hClient == mg->want_client);
+			CHECK(c.hObject == mg->alloc_dbg_handle);
+			c.status = 0;
+			if (c.cmd == TINYNV_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES) {
+				CHECK(plen >= sizeof(c) + sizeof(tinynv_sm_error_states_t));
+				tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
+				CHECK(st != NULL);
+				memcpy(st, buf + sizeof(c), sizeof(*st));
+				CHECK(st->hTargetChannel == mg->want_channel);
+				st->mmuFault.valid = 1;
+				st->mmuFault.faultInfo = 0x1234abcdu;
+				st->smErrorStateArray[5].hwwGlobalEsr = 0x400u;
+				st->smErrorStateArray[5].hwwWarpEsr = 0x10u;
+				st->smErrorStateArray[5].hwwWarpEsrPc64 = 0x7000123400ull;
+				st->smErrorStateArray[5].hwwEsrAddr = 0x3000008000ull;
+				st->smErrorStateArray[7].hwwGlobalEsr = 0x200u;
+				mg->sm_ctrl_count++;
+				memcpy(buf, &c, sizeof(c));
+				memcpy(buf + sizeof(c), st, sizeof(*st));
+				free(st);
+				mock_gsp_stat_push(mg, mh.function, buf, plen);
+			} else if (c.cmd == TINYNV_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO) {
+				CHECK(plen >= sizeof(c) + sizeof(tinynv_mmu_fault_info_t));
+				tinynv_mmu_fault_info_t info;
+				memset(&info, 0, sizeof(info));
+				info.count = 2;
+				info.mmuFaultInfoList[0].faultAddress = 0x3000004000ull;
+				info.mmuFaultInfoList[0].faultType = mg->fault_type0;
+				info.mmuFaultInfoList[0].accessType = TINYNV_PFAULT_ACCESS_READ;
+				info.mmuFaultInfoList[1].faultAddress = 0x0010000000ull;
+				info.mmuFaultInfoList[1].faultType = TINYNV_PFAULT_TYPE_PTE;
+				info.mmuFaultInfoList[1].accessType = TINYNV_PFAULT_ACCESS_WRITE;
+				mg->mmu_ctrl_count++;
+				memcpy(buf, &c, sizeof(c));
+				memcpy(buf + sizeof(c), &info, sizeof(info));
+				mock_gsp_stat_push(mg, mh.function, buf, plen);
+			} else {
+				CHECK(0 && "unexpected RM control cmd");
+			}
+		} else if (mh.function == TINYNV_MSG_FUNCTION_FREE) {
+			CHECK(plen >= sizeof(tinynv_rm_free_t));
+			tinynv_rm_free_t fr;
+			memcpy(&fr, buf, sizeof(fr));
+			fr.status = 0;
+			if (fr.hObjectOld == mg->alloc_dbg_handle && mg->alloc_dbg_handle != 0)
+				mg->free_dbg_count++;
+			else
+				mg->free_other_count++;
+			memcpy(buf, &fr, sizeof(fr));
+			mock_gsp_stat_push(mg, mh.function, buf, plen);
+		}
+		free(buf);
+	}
+}
+
+static mock_gsp_fault_t *g_active_mock_gsp;
+
+static void mock_gsp_mmio_wr32(tinynv_mmio_t *m, uint64_t off, uint32_t v)
+{
+	mmu_mock_mmio_wr32(m, off, v);
+	if (off == NV_PGSP_QUEUE_HEAD(0) && g_active_mock_gsp)
+		mock_gsp_handle_cmd(g_active_mock_gsp);
+}
+
+static void setup_mock_gsp_queues(mock_gpu_t *m, mock_gsp_fault_t *mg, uint32_t stat_start_slot)
+{
+	memset(mg, 0, sizeof(*mg));
+	const uint32_t msg_sz = 0x1000u;
+	const uint32_t msg_cnt = 16u;
+	const uint64_t q_bytes = (uint64_t)(msg_cnt + 1u) * msg_sz;
+	mg->qmem_size = (size_t)(2u * q_bytes);
+	mg->qmem = calloc(1, mg->qmem_size);
+	CHECK(mg->qmem != NULL);
+	mg->gsp = &m->g->gsp;
+
+	tinynv_gsp_t *gsp = &m->g->gsp;
+	gsp->next_handle = 0xcf000100u;
+	gsp->queues.view.ctx = mg;
+	gsp->queues.view.size = mg->qmem_size;
+	gsp->queues.view.rd32 = mock_gsp_q_rd32;
+	gsp->queues.view.wr32 = mock_gsp_q_wr32;
+	gsp->queues.view.rd_block = mock_gsp_q_rd_block;
+	gsp->queues.view.wr_block = mock_gsp_q_wr_block;
+
+	gsp->cmd_q.base = 0;
+	gsp->cmd_q.entries = msg_sz;
+	gsp->cmd_q.tx.msgSize = msg_sz;
+	gsp->cmd_q.tx.msgCount = msg_cnt;
+	gsp->cmd_q.tx.entryOff = msg_sz;
+	gsp->cmd_q.rx_off = q_bytes + sizeof(tinynv_msgq_tx_header_t);
+
+	gsp->stat_q.base = q_bytes;
+	gsp->stat_q.entries = q_bytes + msg_sz;
+	gsp->stat_q.tx.msgSize = msg_sz;
+	gsp->stat_q.tx.msgCount = msg_cnt;
+	gsp->stat_q.tx.entryOff = msg_sz;
+	gsp->stat_q.rx_off = sizeof(tinynv_msgq_tx_header_t);
+
+	/* Start stat_q near the end of the ring so multi-slot replies wrap across ring_len. */
+	memcpy(mg->qmem + gsp->stat_q.rx_off, &stat_start_slot, 4);
+	memcpy(mg->qmem + gsp->stat_q.base + offsetof(tinynv_msgq_tx_header_t, writePtr),
+	       &stat_start_slot, 4);
+
+	m->g->dev.mmio.wr32 = mock_gsp_mmio_wr32;
+	g_active_mock_gsp = mg;
+}
+
+static void test_vk_fault_debugger_decode_and_event_4101(void)
+{
+	/* Verify chip-aware fault type names (GA102 vs GB202) and RC notifier names. */
+	tinynv_gpu_t g_amp, g_blk;
+	memset(&g_amp, 0, sizeof(g_amp));
+	memset(&g_blk, 0, sizeof(g_blk));
+	snprintf(g_amp.dev.chip_name, sizeof(g_amp.dev.chip_name), "GA102");
+	snprintf(g_blk.dev.chip_name, sizeof(g_blk.dev.chip_name), "GB202");
+	CHECK(strcmp(tinynv_gsp_fault_type_name(&g_amp, 0xbu), "compression failure") == 0);
+	CHECK(strcmp(tinynv_gsp_fault_type_name(&g_blk, 0xbu),
+	             "confidential-computing violation") == 0);
+	CHECK(strcmp(tinynv_gsp_fault_type_name(&g_amp, 0x7u), "fault type 0x7") == 0);
+	CHECK(strcmp(tinynv_gsp_fault_type_name(&g_blk, 0x7u), "read from a write-only mapping") ==
+	      0);
+	CHECK(strcmp(tinynv_gsp_rc_name(0x1fu), "FIFO_ERROR_MMU_ERR_FLT") == 0);
+	CHECK(strcmp(tinynv_gsp_rc_name(0x20u), "PBDMA_ERROR") == 0);
+	CHECK(strcmp(tinynv_gsp_rc_name(0x0du), "GR_EXCEPTION") == 0);
+	CHECK(strcmp(tinynv_gsp_rc_name(0x08u), "FIFO_ERROR_CHANNEL_RESET") == 0);
+	CHECK(strcmp(tinynv_gsp_rc_name(0x45u), "GR_CLASS_ERROR") == 0);
+
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+
+	mock_gsp_fault_t mg;
+	/* Start stat_q at slot 14 of 16: event 4101 takes slot 14, alloc reply slot 15,
+	 * READ_ALL_SM_ERROR_STATES (4824 B = 2 slots) wraps across slots 0..1 or 15..0. */
+	setup_mock_gsp_queues(&m, &mg, 13u);
+
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	vm->rm_client = 0xc1d00001u;
+	vm->rm_device = 0xc1d00002u;
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	ch->engines = TINYNV_VK_ENGINE_ALL;
+	ch->rm_channel = 0xc1d00010u;
+	ch->rm_obj_3d = 0xc1d00011u;
+	ch->fence_seq = 5;
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, 3);
+
+	mg.want_client = vm->rm_client;
+	mg.want_device = vm->rm_device;
+	mg.want_3d_obj = ch->rm_obj_3d;
+	mg.want_channel = ch->rm_channel;
+	mg.fault_type0 = 0xbu;
+
+	/* Queue a bare 0-byte event 4101 notification (mh.length == 32) before the fault poll. */
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+
+	/* Write error notifier: info32=0x1f (MMU fault), info16=0x2, status=0xffff. */
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0002u);
+
+	/* Capture stderr to assert clean event 4101 log and GA102 fault naming. */
+	int pfd[2];
+	CHECK(pipe(pfd) == 0);
+	fflush(stderr);
+	int saved_stderr = dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+
+	fflush(stderr);
+	CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+	close(saved_stderr);
+
+	char logbuf[8192];
+	ssize_t nread = read(pfd[0], logbuf, sizeof(logbuf) - 1u);
+	close(pfd[0]);
+	CHECK(nread > 0);
+	logbuf[nread] = '\0';
+
+	CHECK(strstr(logbuf, "(event 4101, 0 byte payload)") != NULL);
+	CHECK(strstr(logbuf, "tinynv:   0000:") == NULL);
+	CHECK(strstr(logbuf, "[3d+comp+2d+i2m+copy]") != NULL);
+	CHECK(strstr(logbuf, "FIFO_ERROR_MMU_ERR_FLT") != NULL);
+	CHECK(strstr(logbuf, "compression failure (type=0xb) read (access=0x0)") != NULL);
+	CHECK(strstr(logbuf, "SM 5:") != NULL);
+
+	CHECK(mg.alloc_count == 1u);
+	CHECK(mg.sm_ctrl_count == 1u);
+	CHECK(mg.mmu_ctrl_count == 1u);
+	CHECK(mg.free_dbg_count == 1u);
+
+	tinynv_vk_fault_info_t fi;
+	memset(&fi, 0, sizeof(fi));
+	CHECK(tinynv_vk_vm_fault_info(vm, &fi) == 1);
+	CHECK(fi.valid == 1u);
+	CHECK(fi.rm_channel == ch->rm_channel);
+	CHECK(fi.engine_mask == TINYNV_VK_ENGINE_ALL);
+	CHECK(fi.notifier_info32 == 0x1fu);
+	CHECK(fi.notifier_info16 == 0x2u);
+	CHECK(fi.fence_seq == 5u);
+	CHECK(fi.retired_seq == 3u);
+	CHECK(fi.mmu_fault_valid == 1u);
+	CHECK(fi.mmu_fault_word == 0x1234abcdu);
+	CHECK(fi.mmu_count == 2u);
+	CHECK(fi.mmu_entries[0].va == 0x3000004000ull);
+	CHECK(fi.mmu_entries[0].fault_type == 0xbu);
+	CHECK(fi.mmu_entries[0].access_type == TINYNV_PFAULT_ACCESS_READ);
+	CHECK(fi.mmu_entries[1].va == 0x0010000000ull);
+	CHECK(fi.mmu_entries[1].fault_type == TINYNV_PFAULT_TYPE_PTE);
+	CHECK(fi.mmu_entries[1].access_type == TINYNV_PFAULT_ACCESS_WRITE);
+	CHECK(fi.sm_error_count == 2u);
+	CHECK(fi.sm_id == 5u);
+	CHECK(fi.sm_global_esr == 0x400u);
+	CHECK(fi.sm_warp_esr == 0x10u);
+	CHECK(fi.sm_warp_pc == 0x7000123400ull);
+	CHECK(fi.sm_esr_addr == 0x3000008000ull);
+
+	/* A second copy-only channel faulting attaches via sibling's 3D object, and does not
+	 * overwrite the first-fault latch on vm->fault_info. */
+	tinynv_vk_chan_t *ch_copy = fake_chan(&m, vm, 1);
+	ch_copy->engines = TINYNV_VK_ENGINE_COPY;
+	ch_copy->rm_channel = 0xc1d00020u;
+	ch_copy->fence_seq = 2;
+	mg.want_channel = ch_copy->rm_channel;
+	nv_wr32(&m.g->dev.vram, ch_copy->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_copy->notifier_paddr + 12, 0xffff0004u);
+	ch->fault_reported = 0; /* let scan reach ch_copy */
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0u);
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+	CHECK(mg.alloc_count == 2u);
+	CHECK(mg.free_dbg_count == 2u);
+	tinynv_vk_fault_info_t fi2;
+	CHECK(tinynv_vk_vm_fault_info(vm, &fi2) == 1);
+	CHECK(fi2.rm_channel == ch->rm_channel); /* first fault stayed latched */
+
+	ch->rm_channel = 0;
+	ch->rm_obj_3d = 0;
+	ch_copy->rm_channel = 0;
+	CHECK(tinynv_vk_chan_destroy(ch_copy, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+static void test_pt_batch_kill_switch(void)
+{
+	const char *saved = getenv("TINYNV_PT_BATCH");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+
+	for (int ver = 2; ver <= 3; ver++) {
+		unsetenv("TINYNV_PT_BATCH");
+		tinynv_pt_reload_batch_env();
+		const blocks_t enabled_apply = apply_cycles(ver, 0);
+		const tinynv_paddr_range_t leaf[2] = {{.paddr = 0x1000000ull, .size = 0x8000ull},
+		                                      {.paddr = 0x3000000ull, .size = 0x8000ull}};
+		const run_t enabled_run = map_run(ver, 0, 0x40000000ull, leaf, 2, 0, 1, 16);
+
+		setenv("TINYNV_PT_BATCH", "0", 1);
+		tinynv_pt_reload_batch_env();
+		const blocks_t disabled_apply = apply_cycles(ver, 0);
+		const run_t disabled_run = map_run(ver, 0, 0x40000000ull, leaf, 2, 0, 1, 16);
+
+		CHECK(enabled_apply.rd < disabled_apply.rd);
+		CHECK(enabled_run.cost.wr == 2u);
+		CHECK(disabled_run.cost.wr == 16u);
+		CHECK(memcmp(enabled_run.w0, disabled_run.w0, sizeof(enabled_run.w0)) == 0);
+		CHECK(memcmp(enabled_run.w1, disabled_run.w1, sizeof(enabled_run.w1)) == 0);
+	}
+
+	if (saved_copy) {
+		setenv("TINYNV_PT_BATCH", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("TINYNV_PT_BATCH");
+	}
+	tinynv_pt_reload_batch_env();
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -2759,6 +3184,8 @@ int main(void)
 		test_range_collision_reporting(ver);
 		test_run_writes_are_identical(ver);
 	}
+	test_vk_fault_debugger_decode_and_event_4101();
+	test_pt_batch_kill_switch();
 	printf("test_tinynv_vk: PASS\n");
 
 	return 0;

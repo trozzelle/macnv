@@ -286,33 +286,49 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
 
     // read the position again rather than reuse the one the comparison saw. it costs nothing, it is what the oracle
     // does, and it does not assume that this side is the only writer of a field that lives in shared memory.
-    uint64_t slot = q->entries + (uint64_t)nv_rd32(&gsp->queues.view, q->rx_off) * q->tx.msgSize;
+    uint32_t cur_rp = nv_rd32(&gsp->queues.view, q->rx_off);
+    if (cur_rp >= q->tx.msgCount)
+      return tinynv_fail("the status queue's read pointer is outside the ring (read %u, %u slots): the memory "
+                         "gsp-rm writes has been corrupted", cur_rp, q->tx.msgCount);
+    uint64_t ring = q->entries, ring_len = (uint64_t)q->tx.msgSize * q->tx.msgCount;
+    uint64_t slot_off = (uint64_t)cur_rp * q->tx.msgSize;
     tinynv_msg_header_t mh;
-    nv_rd_block(&gsp->queues.view, slot + sizeof(tinynv_msg_element_t), &mh, sizeof(mh));
+    nv_rd_block(&gsp->queues.view, ring + slot_off + sizeof(tinynv_msg_element_t), &mh, sizeof(mh));
+
+    if (mh.length > ring_len)
+      return tinynv_fail("the status queue record length %u exceeds the %llu byte ring: the memory gsp-rm writes "
+                         "has been corrupted", mh.length, (unsigned long long)ring_len);
 
     uint8_t *msg = NULL;
+    uint32_t payload_len =
+        mh.length > sizeof(tinynv_msg_header_t) ? mh.length - (uint32_t)sizeof(tinynv_msg_header_t) : 0u;
     if (mh.length) {
       if (!(msg = malloc(mh.length))) return tinynv_fail("out of memory for a %u byte rpc reply", mh.length);
-      nv_rd_block(&gsp->queues.view, slot + sizeof(tinynv_msg_element_t) + sizeof(tinynv_msg_header_t), msg, mh.length);
+      uint64_t data_off =
+          (slot_off + sizeof(tinynv_msg_element_t) + sizeof(tinynv_msg_header_t)) % ring_len;
+      size_t first = (size_t)(ring_len - data_off);
+      if (first > mh.length) first = mh.length;
+      nv_rd_block(&gsp->queues.view, ring + data_off, msg, first);
+      if (first < mh.length) nv_rd_block(&gsp->queues.view, ring, msg + first, mh.length - first);
     }
 
     if (mh.function == TINYNV_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && run_cpu_seq(g, msg, mh.length)) { free(msg); return -1; }
-    else if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && mh.length > 12)
-      fprintf(stderr, "tinynv: gsp log: %.*s\n", (int)(mh.length - 12), (const char *)msg + 12);
+    else if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && payload_len > 12)
+      fprintf(stderr, "tinynv: gsp log: %.*s\n", (int)(payload_len - 12), (const char *)msg + 12);
     if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG || mh.function == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED) {
       gsp->err_state = 1;
       // Keep what it said. An MMU fault arrives as a notification - the addresses live in a fault buffer this driver
       // does not register yet - so the payload is often short and sometimes empty, and saying so is still better than
       // the driver claiming something was logged when nothing was.
       gsp->err_fn = mh.function;
-      gsp->err_len = mh.length;
-      uint32_t keep = mh.length < sizeof(gsp->err_head) ? mh.length : (uint32_t)sizeof(gsp->err_head);
+      gsp->err_len = payload_len;
+      uint32_t keep = payload_len < sizeof(gsp->err_head) ? payload_len : (uint32_t)sizeof(gsp->err_head);
       if (msg && keep) memcpy(gsp->err_head, msg, keep);
       fprintf(stderr, "tinynv: gsp-rm reported %s (event %u, %u byte payload)\n",
               mh.function == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED ? "an mmu fault - some engine touched an address that is "
                                                                  "not mapped, so look at what a descriptor points at"
                                                                : "an error log",
-              mh.function, mh.length);
+              mh.function, payload_len);
       for (uint32_t i = 0; i < keep; i += 16) {
         fprintf(stderr, "tinynv:   %04x:", i);
         for (uint32_t j = i; j < i + 16 && j < keep; j++) fprintf(stderr, " %02x", gsp->err_head[j]);
@@ -320,8 +336,9 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
       }
     }
 
-    // advance past however many slots this message occupied
-    uint32_t slots = (mh.length + q->tx.msgSize - 1) / q->tx.msgSize;
+    // advance past however many slots this message occupied (element header + header-inclusive length)
+    uint32_t slots = (uint32_t)(((uint64_t)mh.length + sizeof(tinynv_msg_element_t) + q->tx.msgSize - 1) /
+                                q->tx.msgSize);
     if (!slots) slots = 1;
     nv_wr32(&gsp->queues.view, q->rx_off, (nv_rd32(&gsp->queues.view, q->rx_off) + slots) % q->tx.msgCount);
     __sync_synchronize();
@@ -744,7 +761,8 @@ int tinynv_gsp_sensors_read(tinynv_gpu_t *g, tinynv_rusd_t *out) {
 // Two questions, in this order. The first reads the per-SM error registers and, with them, a valid bit for a fault on
 // the target channel - so it also answers "was this an MMU fault at all", which the notification does not. Only if
 // that bit is set is the second worth asking, and it returns up to four addresses with the access that caused each.
-static const char *fault_type_name(uint32_t t) {
+const char *tinynv_gsp_fault_type_name(const tinynv_gpu_t *g, uint32_t t) {
+  const int is_blackwell = g && g->dev.chip_name[0] == 'G' && g->dev.chip_name[1] == 'B';
   switch (t) {
     case TINYNV_PFAULT_TYPE_PDE:                  return "no page directory entry";
     case TINYNV_PFAULT_TYPE_PDE_SIZE:             return "page directory entry of the wrong size";
@@ -753,12 +771,13 @@ static const char *fault_type_name(uint32_t t) {
     case TINYNV_PFAULT_TYPE_UNBOUND_INST_BLOCK:   return "unbound instance block - the channel was never set up";
     case TINYNV_PFAULT_TYPE_PRIV_VIOLATION:       return "privilege violation";
     case TINYNV_PFAULT_TYPE_RO_VIOLATION:         return "wrote to a read-only mapping";
-    case TINYNV_PFAULT_TYPE_WO_VIOLATION:         return "read from a write-only mapping";
+    case TINYNV_PFAULT_TYPE_WO_VIOLATION:         return is_blackwell ? "read from a write-only mapping" : "fault type 0x7";
     case TINYNV_PFAULT_TYPE_PITCH_MASK_VIOLATION: return "pitch mask violation";
     case TINYNV_PFAULT_TYPE_WORK_CREATION:        return "work creation fault";
     case TINYNV_PFAULT_TYPE_UNSUPPORTED_APERTURE: return "unsupported aperture - the memory is not of a kind this "
                                                          "engine can reach";
-    case TINYNV_PFAULT_TYPE_CC_VIOLATION:         return "confidential computing violation";
+    case TINYNV_PFAULT_TYPE_CC_VIOLATION:         return is_blackwell ? "confidential-computing violation"
+                                                                      : "compression failure";
     case TINYNV_PFAULT_TYPE_UNSUPPORTED_KIND:     return "unsupported kind";
     case TINYNV_PFAULT_TYPE_REGION_VIOLATION:     return "region violation";
     case TINYNV_PFAULT_TYPE_POISONED:             return "poisoned memory";
@@ -769,7 +788,7 @@ static const char *fault_type_name(uint32_t t) {
 
 // The physical variants matter more than they look: a fault on a physical address is not in this driver's page tables
 // at all, so the whole of the mapping code is the wrong place to start looking.
-static const char *fault_access_name(uint32_t a) {
+const char *tinynv_gsp_fault_access_name(uint32_t a) {
   switch (a) {
     case TINYNV_PFAULT_ACCESS_READ:          return "read";
     case TINYNV_PFAULT_ACCESS_WRITE:         return "write";
@@ -782,6 +801,17 @@ static const char *fault_access_name(uint32_t a) {
     case TINYNV_PFAULT_ACCESS_PHYS_ATOMIC:   return "atomic on a PHYSICAL address";
     case TINYNV_PFAULT_ACCESS_PHYS_PREFETCH: return "prefetch of a PHYSICAL address";
     default:                                 return "an access kind this driver does not name";
+  }
+}
+
+const char *tinynv_gsp_rc_name(uint32_t info32) {
+  switch (info32) {
+    case 0x08u: return "FIFO_ERROR_CHANNEL_RESET";
+    case 0x0du: return "GR_EXCEPTION";
+    case 0x1fu: return "FIFO_ERROR_MMU_ERR_FLT";
+    case 0x20u: return "PBDMA_ERROR";
+    case 0x45u: return "GR_CLASS_ERROR";
+    default:    return "UNKNOWN_RC";
   }
 }
 
@@ -828,9 +858,12 @@ static void fault_report(tinynv_gpu_t *g) {
     }
     fprintf(stderr, "tinynv: mmu fault on the compute channel, %u address%s recorded:\n", n, n == 1 ? "" : "es");
     for (uint32_t i = 0; i < n; i++)
-      fprintf(stderr, "tinynv:   %#018llx  %s (%s)\n", (unsigned long long)info.mmuFaultInfoList[i].faultAddress,
-              fault_type_name(info.mmuFaultInfoList[i].faultType),
-              fault_access_name(info.mmuFaultInfoList[i].accessType));
+      fprintf(stderr, "tinynv:   %#018llx  %s (type=0x%x) %s (access=0x%x)\n",
+              (unsigned long long)info.mmuFaultInfoList[i].faultAddress,
+              tinynv_gsp_fault_type_name(g, info.mmuFaultInfoList[i].faultType),
+              info.mmuFaultInfoList[i].faultType,
+              tinynv_gsp_fault_access_name(info.mmuFaultInfoList[i].accessType),
+              info.mmuFaultInfoList[i].accessType);
     // The interface says so, and it is the difference between "it faulted four times" and "it faulted once and this
     // list has not been cleared since". Nothing here clears it, so the older entries can be from earlier runs.
     if (n > 1) fprintf(stderr, "tinynv:   (this list is kept until newer faults push entries out, so an older one may "

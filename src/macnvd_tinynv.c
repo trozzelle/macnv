@@ -1245,6 +1245,42 @@ static bool tnv_vk_vm_faulted(void *ctx, void *vm)
 	return tinynv_vk_vm_faulted(((struct tnv_vk_vm *)vm)->vm) != 0;
 }
 
+static bool tnv_vk_vm_fault_info(void *ctx, void *vm, struct macnvd_vk_fault_info *out)
+{
+	tinynv_vk_fault_info_t fi;
+
+	(void)ctx;
+	if (!vm || !out)
+		return false;
+	memset(&fi, 0, sizeof(fi));
+	if (!tinynv_vk_vm_fault_info(((struct tnv_vk_vm *)vm)->vm, &fi) || !fi.valid)
+		return false;
+	memset(out, 0, sizeof(*out));
+	out->valid = fi.valid;
+	out->rm_channel = fi.rm_channel;
+	out->engine_mask = fi.engine_mask;
+	out->notifier_info32 = fi.notifier_info32;
+	out->notifier_info16 = fi.notifier_info16;
+	out->fence_seq = fi.fence_seq;
+	out->retired_seq = fi.retired_seq;
+	out->mmu_fault_valid = fi.mmu_fault_valid;
+	out->mmu_fault_word = fi.mmu_fault_word;
+	out->mmu_count = fi.mmu_count < MACNVD_VK_FAULT_MAX_ENTRIES ? fi.mmu_count
+	                                                            : MACNVD_VK_FAULT_MAX_ENTRIES;
+	for (uint32_t i = 0; i < out->mmu_count; i++) {
+		out->mmu_entries[i].va = fi.mmu_entries[i].va;
+		out->mmu_entries[i].fault_type = fi.mmu_entries[i].fault_type;
+		out->mmu_entries[i].access_type = fi.mmu_entries[i].access_type;
+	}
+	out->sm_error_count = fi.sm_error_count;
+	out->sm_id = fi.sm_id;
+	out->sm_global_esr = fi.sm_global_esr;
+	out->sm_warp_esr = fi.sm_warp_esr;
+	out->sm_warp_pc = fi.sm_warp_pc;
+	out->sm_esr_addr = fi.sm_esr_addr;
+	return true;
+}
+
 static int tnv_vk_submit_mirrors(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits,
                                  uint32_t nwaits, const struct macnvd_vk_mirror_copy *mirrors,
                                  uint32_t nmirrors, const struct macnv_vk_push *pushes,
@@ -1318,6 +1354,7 @@ static const struct macnvd_vk_ops g_tinynv_vk_ops = {
 	.submit = tnv_vk_submit,
 	.submit_mirrors = tnv_vk_submit_mirrors,
 	.vm_faulted = tnv_vk_vm_faulted,
+	.vm_fault_info = tnv_vk_vm_fault_info,
 };
 
 const struct macnvd_vk_ops *macnvd_tinynv_vk_ops(void)

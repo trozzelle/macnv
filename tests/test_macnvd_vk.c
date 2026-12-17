@@ -3775,6 +3775,177 @@ static void test_mirror_parallel_dirty_overflow_falls_back_to_whole(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static uint32_t count_substr(const char *haystack, const char *needle)
+{
+	uint32_t cnt = 0;
+	const size_t nlen = strlen(needle);
+	if (nlen == 0)
+		return 0;
+	for (const char *p = haystack; (p = strstr(p, needle)) != NULL; p += nlen)
+		cnt++;
+	return cnt;
+}
+
+static void test_vk_fault_diagnostics_journal(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t sync = sync_new(&a, vm, 0);
+
+	/* 1. Map live VRAM, mirrored GART, temporary VRAM (unmapped + freed), and sparse. */
+	const uint32_t vram_bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 2ull << 20);
+	const uint64_t vram_va = VA(32);
+	struct macnv_vk_bind_op b_vram =
+		op_map(vram_bo, vram_va, 2ull << 20, 0, MACNV_VK_PTE_KIND_GENERIC);
+	CHECK_EQ(vm_bind(&a, vm, &b_vram, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnv_vk_bo_alloc_resp mir_resp = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, 64ull << 10,
+	                  &mir_resp, NULL),
+	         0);
+	uint8_t *mir_host = g_mvk.slabs[mir_resp.slab_id].base + mir_resp.slab_offset;
+	const uint64_t canon_va = MACNV_VK_MIRROR_VA_START + (4ull << 20);
+	struct macnv_vk_bind_op b_mir =
+		op_map(mir_resp.bo_id, canon_va, 64ull << 10, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &b_mir, 1, NULL, 0, NULL, 0), 0);
+
+	const uint32_t freed_bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 64ull << 10);
+	const uint64_t freed_va = VA(48);
+	struct macnv_vk_bind_op b_tmp =
+		op_map(freed_bo, freed_va, 64ull << 10, 0, MACNV_VK_PTE_KIND_GENERIC);
+	CHECK_EQ(vm_bind(&a, vm, &b_tmp, 1, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_bind_op u_tmp = op_plain(MACNV_VK_BIND_UNMAP, freed_va, 64ull << 10);
+	CHECK_EQ(vm_bind(&a, vm, &u_tmp, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, freed_bo), 0);
+
+	struct macnv_vk_bind_op b_sp = op_plain(MACNV_VK_BIND_MAP_SPARSE, VA(64), 64ull << 10);
+	CHECK_EQ(vm_bind(&a, vm, &b_sp, 1, NULL, 0, NULL, 0), 0);
+
+	/* 2. Submit a mirror-sync exec and retire it so it is in the recent-exec ring. */
+	mir_host[0] = 0x5a;
+	struct macnv_vk_push p_mir = {
+		.va = vram_va, .size_bytes = 128, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	CHECK_EQ(vk_exec(&a, ch, &p_mir, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+
+	/* 3. Unmap the mirrored GART range so a subsequent MIRROR_VRAM_ALIAS fault hits UNMAP. */
+	struct macnv_vk_bind_op u_mir = op_plain(MACNV_VK_BIND_UNMAP, canon_va, 64ull << 10);
+	CHECK_EQ(vm_bind(&a, vm, &u_mir, 1, NULL, 0, NULL, 0), 0);
+
+	/* 4. Submit an exec signaling sync=1, leave it in flight, and inject a hardware fault. */
+	struct macnv_vk_push p2 = {.va = vram_va + 256u, .size_bytes = 64, .flags = 0};
+	struct macnv_vk_sync_op sig1 = {.sync_id = sync, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch, &p2, 1, NULL, 0, &sig1, 1), 0);
+	CHECK(g_mvk.nsubs == 1);
+
+	const uint64_t alias_fault_va = canon_va + MACNV_VK_MIRROR_VA_OFFSET + 0x1234ull;
+	const uint64_t live_vram_fault_va = vram_va + 0x5678ull;
+	memset(&g_mvk.fault_info, 0, sizeof(g_mvk.fault_info));
+	g_mvk.has_fault_info = true;
+	g_mvk.fault_info.valid = 1;
+	g_mvk.fault_info.rm_channel = 0xcf000010u;
+	g_mvk.fault_info.engine_mask = MACNV_VK_ENGINE_ALL;
+	g_mvk.fault_info.notifier_info32 = 0x1fu;
+	g_mvk.fault_info.notifier_info16 = 0x2u;
+	g_mvk.fault_info.fence_seq = 2;
+	g_mvk.fault_info.retired_seq = 1;
+	g_mvk.fault_info.mmu_fault_valid = 1;
+	g_mvk.fault_info.mmu_fault_word = 0xdeadbeefu;
+	g_mvk.fault_info.mmu_count = 2;
+	g_mvk.fault_info.mmu_entries[0] = (struct macnvd_vk_fault_entry){
+		.va = alias_fault_va, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.fault_info.mmu_entries[1] = (struct macnvd_vk_fault_entry){
+		.va = live_vram_fault_va, .fault_type = 0xbu, .access_type = 0x1u};
+	g_mvk.fault_info.sm_error_count = 1;
+	g_mvk.fault_info.sm_id = 3;
+	g_mvk.fault_info.sm_global_esr = 0x400u;
+	g_mvk.fault_info.sm_warp_esr = 0x10u;
+	g_mvk.fault_info.sm_warp_pc = 0x10004000ull;
+	g_mvk.fault_info.sm_esr_addr = freed_va + 0x100ull;
+
+	g_mvk.subs[0].ch->faulted = true;
+
+	/* Redirect stderr into a pipe and trigger two vm_is_faulted() evaluations. */
+	int pfd[2];
+	CHECK_EQ(pipe(pfd), 0);
+	fflush(stderr);
+	int saved_stderr = dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	const uint32_t wreq1 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig1, 1);
+	CHECK_EQ(cl_recv(&a, wreq1, MACNV_OP_VK_SYNC_WAIT, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+
+	/* Second faulted wait + tick past throttle must NOT duplicate the dump. */
+	const uint32_t wreq2 = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig1, 1);
+	CHECK_EQ(cl_recv(&a, wreq2, MACNV_OP_VK_SYNC_WAIT, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+
+	/* Also submit on the faulted channel (-EIO path): still no duplicate dump. */
+	CHECK_EQ(vk_exec(&a, ch, &p2, 1, NULL, 0, NULL, 0), -MACNV_LX_EIO);
+
+	fflush(stderr);
+	CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+	close(saved_stderr);
+
+	char outbuf[16384];
+	ssize_t nread = read(pfd[0], outbuf, sizeof(outbuf) - 1u);
+	close(pfd[0]);
+	CHECK(nread > 0);
+	outbuf[nread] = '\0';
+
+	CHECK(strstr(outbuf, "[macnvd-vk] FAULT") != NULL);
+	CHECK(strstr(outbuf, "MIRROR_VRAM_ALIAS") != NULL);
+	CHECK(strstr(outbuf, "canonical=") != NULL);
+	CHECK(strstr(outbuf, "UNMAP") != NULL);
+	CHECK(strstr(outbuf, "LIVE RANGE") != NULL);
+	CHECK(strstr(outbuf, "MAP_SPARSE") != NULL);
+	CHECK(strstr(outbuf, "BO_FREE") != NULL);
+	CHECK(strstr(outbuf, "exec:") != NULL);
+	CHECK(strstr(outbuf, "sm_esr_addr") != NULL);
+	CHECK_EQ(count_substr(outbuf, "[macnvd-vk] FAULT vm="), 1u);
+
+	g_mvk.has_fault_info = false;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+
+	/* 5. Verify submit_exec() returning -EIO triggers immediate fault dump before disconnect. */
+	struct cl b;
+	cl_open(&b);
+	const uint32_t vm2 = dev_create(&b, NULL, NULL);
+	const uint32_t ch2 = chan_new(&b, vm2, MACNV_VK_ENGINE_ALL);
+	struct macnv_vk_push p_b = {.va = VA(16), .size_bytes = 64, .flags = 0};
+	CHECK_EQ(vk_exec(&b, ch2, &p_b, 1, NULL, 0, NULL, 0), 0);
+	CHECK(g_mvk.nsubs == 1);
+	g_mvk.subs[0].ch->faulted = true;
+
+	int pfd2[2];
+	CHECK_EQ(pipe(pfd2), 0);
+	fflush(stderr);
+	int saved2 = dup(STDERR_FILENO);
+	CHECK(saved2 >= 0);
+	CHECK(dup2(pfd2[1], STDERR_FILENO) >= 0);
+	close(pfd2[1]);
+
+	CHECK_EQ(vk_exec(&b, ch2, &p_b, 1, NULL, 0, NULL, 0), -MACNV_LX_EIO);
+
+	fflush(stderr);
+	CHECK(dup2(saved2, STDERR_FILENO) >= 0);
+	close(saved2);
+
+	char outbuf2[4096];
+	ssize_t nread2 = read(pfd2[0], outbuf2, sizeof(outbuf2) - 1u);
+	close(pfd2[0]);
+	CHECK(nread2 > 0);
+	outbuf2[nread2] = '\0';
+	CHECK_EQ(count_substr(outbuf2, "[macnvd-vk] FAULT vm="), 1u);
+
+	cl_close(&b);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -3835,6 +4006,7 @@ int main(void)
 	test_hash_page_rejects_one_round_differential();
 	test_mirror_parallel_scan_worker_parity();
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
+	test_vk_fault_diagnostics_journal();
 
 	macnvd_vk_destroy(g_vk);
 

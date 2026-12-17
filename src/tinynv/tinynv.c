@@ -1916,3 +1916,15 @@ int tinynv_vk_vm_faulted(tinynv_vk_vm_handle_t vm) {
   pthread_mutex_unlock(&g_lock);
   return faulted;
 }
+
+int tinynv_vk_vm_fault_info(tinynv_vk_vm_handle_t vm, tinynv_vk_fault_info_t *out) {
+  if (!out) return 0;
+  if (!vm) {
+    memset(out, 0, sizeof(*out));
+    return 0;
+  }
+  pthread_mutex_lock(&g_lock);
+  int have = tinynv_vk_vm_get_fault_info(vm, out);
+  pthread_mutex_unlock(&g_lock);
+  return have;
+}

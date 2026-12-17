@@ -20,6 +20,24 @@
 _Static_assert(PAGE == TINYNV_MAP_PAGE, "this file's page size and the one guarantee 3 refuses against "
                                         "have diverged, so a mapping could be aligned for one and not the other");
 
+// Cached kill switch for page-table batching (default enabled; TINYNV_PT_BATCH=0 disables batching
+// independently of TINYNV_FAITHFUL for A/B diagnostics).
+static int g_pt_batch_disabled = -1;
+
+static int pt_batch_disabled(void) {
+  int v = __atomic_load_n(&g_pt_batch_disabled, __ATOMIC_RELAXED);
+  if (v < 0) {
+    const char *e = getenv("TINYNV_PT_BATCH");
+    v = (e && e[0] == '0' && e[1] == '\0') ? 1 : 0;
+    __atomic_store_n(&g_pt_batch_disabled, v, __ATOMIC_RELAXED);
+  }
+  return v;
+}
+
+void tinynv_pt_reload_batch_env(void) {
+  __atomic_store_n(&g_pt_batch_disabled, -1, __ATOMIC_RELAXED);
+}
+
 // how many entries a table at this level holds, and how much address space each of them covers
 static uint64_t pte_covers(tinynv_mm_t *mm, int lv) { return mm->pte_covers[lv]; }
 static uint32_t pte_count(tinynv_mm_t *mm, int lv) { return mm->pte_cnt[lv]; }
@@ -87,7 +105,7 @@ int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
   // The oracle reads this entry three times to answer the same question, because its accessor re-reads inside the test
   // that decides how to decode. In faithful mode so does this, so the streams match operation for operation. Not at the
   // lowest level: there the oracle's test answers "a page" without reading anything, so there is nothing to mirror.
-  if (tinynv_is_faithful()) {
+  if (tinynv_is_faithful() || pt_batch_disabled()) {
     if (pt->lv < mm->levels - 1) entry_read(mm, pt, idx, w);
     return words_valid(mm, pt->lv, w, tinynv_pt_is_page(mm, pt, idx));
   }
@@ -278,10 +296,10 @@ static int level_down(tinynv_pt_walk_t *c) {
 
   // One read of the entry says whether it is valid, whether it is a page and where it points; a faithful replay keeps
   // the oracle's separate reads of each.
-  const int faithful = tinynv_is_faithful();
+  const int unbatched = tinynv_is_faithful() || pt_batch_disabled();
   uint64_t w[2] = {0, 0};
   int valid;
-  if (faithful) valid = tinynv_pt_valid(mm, &f->pt, f->idx);
+  if (unbatched) valid = tinynv_pt_valid(mm, &f->pt, f->idx);
   else {
     entry_read(mm, &f->pt, f->idx, w);
     valid = words_valid(mm, f->pt.lv, w, words_is_page(mm, f->pt.lv, w));
@@ -308,14 +326,14 @@ static int level_down(tinynv_pt_walk_t *c) {
     tinynv_pt_set_entry(mm, &f->pt, f->idx, child, 1, 0, 1);
     made = child;   // what was just written needs no read back
   }
-  const int page = faithful ? tinynv_pt_is_page(mm, &f->pt, f->idx)
-                            : made != TINYNV_BAD_ADDR ? f->pt.lv >= mm->levels - 1 : words_is_page(mm, f->pt.lv, w);
+  const int page = unbatched ? tinynv_pt_is_page(mm, &f->pt, f->idx)
+                             : made != TINYNV_BAD_ADDR ? f->pt.lv >= mm->levels - 1 : words_is_page(mm, f->pt.lv, w);
   if (page) return tinynv_fail("level %d entry %u is a page where a table was needed", f->pt.lv, f->idx);
 
   int lv = f->pt.lv + 1;
   tinynv_pt_frame_t *n = &c->stack[c->depth++];
-  n->pt = (tinynv_pt_t){.paddr = faithful ? entry_target(mm, &f->pt, f->idx)
-                                          : made != TINYNV_BAD_ADDR ? made : words_target(mm, f->pt.lv, w),
+  n->pt = (tinynv_pt_t){.paddr = unbatched ? entry_target(mm, &f->pt, f->idx)
+                                           : made != TINYNV_BAD_ADDR ? made : words_target(mm, f->pt.lv, w),
                         .lv = lv};
   n->idx = pte_index(mm, lv, c->vaddr);
   n->covers = pte_covers(mm, lv);
@@ -508,7 +526,7 @@ static int range_is_mapped_fast(tinynv_mm_t *mm, uint64_t table, int lv, uint64_
 
 // Is any part of this range mapped? One answer, whichever way it is found.
 static int range_in_use(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, uint64_t *where) {
-  if (tinynv_is_faithful()) return range_is_mapped(mm, root, vaddr, size, where);
+  if (tinynv_is_faithful() || pt_batch_disabled()) return range_is_mapped(mm, root, vaddr, size, where);
   uint64_t lo = vaddr - mm->va_base;
   return range_is_mapped_fast(mm, root, 0, 0, lo, lo + size, where);
 }
@@ -714,7 +732,7 @@ static int pt_apply(pt_op_t *o, uint64_t table, int lv, uint64_t base, uint64_t 
   // iteration i, so words read ahead are as current as ones read in turn. Not in a faithful replay, which reads each.
   const uint32_t step = is_dual(mm, lv) ? 2 : 1;
   uint64_t span[PAGE / 8];
-  const int batched = !tinynv_is_faithful() && last > first;
+  const int batched = !(tinynv_is_faithful() || pt_batch_disabled()) && last > first;
   if (batched) nv_rd_block(&mm->dev->vram, entry_addr(mm, &pt, first), span, (size_t)(last - first + 1) * step * 8);
 
   for (uint32_t i = first; i <= last; i++) {
@@ -821,7 +839,7 @@ static int map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t si
   // so there is nothing to find, and looking costs reads. It may still sit under tables an earlier mapping left behind;
   // the walk below descends into those rather than replacing them. A faithful replay looks regardless.
   uint64_t clash = 0;
-  int busy = fresh && !tinynv_is_faithful() ? 0 : range_in_use(mm, root, vaddr, size, &clash);
+  int busy = fresh && !(tinynv_is_faithful() || pt_batch_disabled()) ? 0 : range_in_use(mm, root, vaddr, size, &clash);
   if (busy < 0) return -1;
   if (busy)
     return tinynv_fail("mapping %#llx+%#llx: %#llx is already mapped by level %d entry %d = %#llx (of %d levels)",
@@ -837,7 +855,7 @@ static int map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t si
     off = 0;
     while ((rc = tinynv_pt_walk_next(&build, &left, &off, paddrs[i].paddr, &run)) > 0) {
       const uint64_t pa = paddrs[i].paddr + run.off;
-      if (!tinynv_is_faithful() && run.entries > 1 && !is_dual(mm, run.pt.lv)) {
+      if (!(tinynv_is_faithful() || pt_batch_disabled()) && run.entries > 1 && !is_dual(mm, run.pt.lv)) {
         // single-word entries side by side: one write for the run. A 128 bit entry keeps its two ordered writes.
         uint64_t img[PAGE / 8], w[2];
         for (uint32_t e = 0; e < run.entries; e++) {

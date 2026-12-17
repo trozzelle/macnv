@@ -96,6 +96,8 @@ struct mvk {
 	uint64_t vram_total_override;
 	uint64_t vram_free_override;
 	bool has_vram_free_override;
+	bool has_fault_info;
+	struct macnvd_vk_fault_info fault_info;
 };
 
 static struct mvk g_mvk;
@@ -597,6 +599,16 @@ static bool mvk_vm_faulted(void *ctx, void *p)
 	return false;
 }
 
+static bool mvk_vm_fault_info(void *ctx, void *p, struct macnvd_vk_fault_info *out)
+{
+	(void)ctx;
+	(void)p;
+	if (!g_mvk.has_fault_info || !out)
+		return false;
+	*out = g_mvk.fault_info;
+	return true;
+}
+
 static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
                       const struct macnv_vk_push *pushes, uint32_t npushes,
                       const struct macnvd_vk_sem_op *signals, uint32_t nsignals)
@@ -685,6 +697,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.submit = mvk_submit,
 	.submit_mirrors = mvk_submit_mirrors,
 	.vm_faulted = mvk_vm_faulted,
+	.vm_fault_info = mvk_vm_fault_info,
 };
 
 /* ------------------------------------------------------------------------- */

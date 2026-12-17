@@ -58,6 +58,8 @@
 #define VK_MIRROR_VRAM_END (MACNV_VK_MIRROR_VA_END + MACNV_VK_MIRROR_VA_OFFSET)
 #define VK_MIRROR_MAX_RUNS 4096u
 #define VK_MIRROR_MAX_COPY_BYTES (16u << 20)
+#define VK_VA_JOURNAL_CAP 256u
+#define VK_EXEC_JOURNAL_CAP 64u
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -128,6 +130,8 @@ struct vk_chan {
 	uint32_t mb_nruns;
 	uint32_t mb_off;
 	uint64_t mb_stash_gen;
+	uint64_t mb_copied_bytes;
+	uint8_t mb_exec_flags;
 	bool mb_waits_sent;
 	bool mb_deferred;
 	bool mirror_inflight; /* channel has emitted mirror copies that may not have retired */
@@ -180,8 +184,61 @@ struct vk_job {
 	struct macnv_vk_sync_op *signals;
 };
 
+enum vk_gart_kind {
+	VK_GART_CACHED = 0,
+	VK_GART_MIRRORED = 1,
+	VK_GART_UNCACHED = 2,
+};
+
+enum vk_va_op {
+	VK_VA_OP_MAP_VRAM = 1,
+	VK_VA_OP_MAP_GART = 2,
+	VK_VA_OP_MAP_SPARSE = 3,
+	VK_VA_OP_UNMAP = 4,
+	VK_VA_OP_BO_FREE = 5,
+};
+
+#define VK_VA_JFLAG_UNCACHED (1u << 0)
+#define VK_VA_JFLAG_MIRRORED (1u << 1)
+#define VK_VA_JFLAG_DEFERRED (1u << 2)
+#define VK_VA_JFLAG_GART (1u << 3)
+
+struct vk_va_journal_entry {
+	uint64_t ts_ns;
+	uint64_t seq;
+	uint64_t va;
+	uint64_t size;
+	uint64_t bo_offset;
+	uint32_t bo_id;
+	uint8_t op;        /* enum vk_va_op */
+	uint8_t gart_kind; /* enum vk_gart_kind */
+	uint8_t pte_kind;
+	uint8_t flags; /* VK_VA_JFLAG_* */
+};
+
+#define VK_EXEC_JFLAG_MIRROR_SYNC (1u << 0)
+#define VK_EXEC_JFLAG_MIRROR_DRAIN (1u << 1)
+#define VK_EXEC_JFLAG_FULL_VM (1u << 2)
+#define VK_EXEC_JFLAG_OTHER_BUSY (1u << 3)
+
+struct vk_exec_journal_entry {
+	uint64_t ts_ns;
+	uint64_t seq;
+	uint64_t first_push_va;
+	uint64_t mirror_copied_bytes;
+	uint32_t chan_id;
+	uint32_t engine_mask;
+	uint32_t npushes;
+	uint32_t nreq_ranges;
+	uint32_t nmirror_runs;
+	uint32_t first_push_bytes;
+	uint8_t flags; /* VK_EXEC_JFLAG_* */
+};
+
 struct vk_vm {
 	uint32_t id;
+	uint64_t owner_id;
+	pid_t owner_pid;
 	void *drv;
 	struct macnvd_vk_mem sem;
 	uint32_t nchans, nsyncs, nbos;
@@ -192,9 +249,15 @@ struct vk_vm {
 	uint32_t nmirrors, cap_mirrors;
 	struct macnvd_vk_mirror_stats mirror_stats;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
+	/* Per-VM VA lifetime and recent-exec rings for first-fault correlation diagnostics. */
+	uint64_t va_journal_seq;
+	struct vk_va_journal_entry va_journal[VK_VA_JOURNAL_CAP];
+	uint64_t exec_journal_seq;
+	struct vk_exec_journal_entry exec_journal[VK_EXEC_JOURNAL_CAP];
 	/* vm_faulted answers, cached: asking the driver can cost a device round trip */
 	bool faulted;
 	bool fault_checked;
+	bool fault_dumped;
 	uint64_t last_fault_check_ns;
 };
 
@@ -211,12 +274,6 @@ struct vk_wait {
 	uint64_t deadline_ns; /* UINT64_MAX: never */
 	uint32_t count;
 	struct vk_wait_entry e[];
-};
-
-enum vk_gart_kind {
-	VK_GART_CACHED = 0,
-	VK_GART_MIRRORED = 1,
-	VK_GART_UNCACHED = 2,
 };
 
 struct macnvd_vk_client {
@@ -1941,6 +1998,8 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->mb_hashes = NULL;
 	ch->mb_nruns = 0;
 	ch->mb_off = 0;
+	ch->mb_copied_bytes = 0;
+	ch->mb_exec_flags = 0;
 	ch->mb_waits_sent = false;
 	ch->mb_deferred = false;
 	if (!ch->mirror_inflight)
@@ -2080,6 +2139,438 @@ static void wait_free(struct macnvd_vk_client *c, struct vk_wait *w)
 	c->vk->npending--;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Per-VM VA lifetime journal, recent-exec ring & first-fault diagnostics    */
+/* ------------------------------------------------------------------------- */
+
+static enum vk_gart_kind bo_gart_kind(const struct vk_bo *bo)
+{
+	if (bo->mirrored)
+		return VK_GART_MIRRORED;
+	if (bo->uncached)
+		return VK_GART_UNCACHED;
+	return VK_GART_CACHED;
+}
+
+static const char *gart_kind_name(enum vk_gart_kind kind)
+{
+	switch (kind) {
+	case VK_GART_MIRRORED:
+		return "mirrored";
+	case VK_GART_UNCACHED:
+		return "uncached";
+	case VK_GART_CACHED:
+	default:
+		return "cached";
+	}
+}
+
+static const char *va_op_name(uint8_t op)
+{
+	switch ((enum vk_va_op)op) {
+	case VK_VA_OP_MAP_VRAM:
+		return "MAP_VRAM";
+	case VK_VA_OP_MAP_GART:
+		return "MAP_GART";
+	case VK_VA_OP_MAP_SPARSE:
+		return "MAP_SPARSE";
+	case VK_VA_OP_UNMAP:
+		return "UNMAP";
+	case VK_VA_OP_BO_FREE:
+		return "BO_FREE";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static void format_va_jflags(uint8_t flags, char *buf, size_t cap)
+{
+	size_t pos = 0;
+	static const struct {
+		uint8_t bit;
+		const char *name;
+	} bits[] = {
+		{VK_VA_JFLAG_GART, "gart"},
+		{VK_VA_JFLAG_MIRRORED, "mirrored"},
+		{VK_VA_JFLAG_UNCACHED, "uncached"},
+		{VK_VA_JFLAG_DEFERRED, "deferred"},
+	};
+	for (size_t k = 0; k < sizeof(bits) / sizeof(bits[0]); k++) {
+		if (!(flags & bits[k].bit))
+			continue;
+		int n = snprintf(buf + pos, cap - pos, "%s%s", pos ? "," : "", bits[k].name);
+		if (n < 0 || (size_t)n >= cap - pos) {
+			pos = cap - 1u;
+			break;
+		}
+		pos += (size_t)n;
+	}
+	if (pos == 0)
+		snprintf(buf, cap, "-");
+}
+
+static void format_exec_jflags(uint8_t flags, char *buf, size_t cap)
+{
+	size_t pos = 0;
+	static const struct {
+		uint8_t bit;
+		const char *name;
+	} bits[] = {
+		{VK_EXEC_JFLAG_MIRROR_SYNC, "mirror_sync"},
+		{VK_EXEC_JFLAG_MIRROR_DRAIN, "mirror_drain"},
+		{VK_EXEC_JFLAG_FULL_VM, "full_vm"},
+		{VK_EXEC_JFLAG_OTHER_BUSY, "other_busy"},
+	};
+	for (size_t k = 0; k < sizeof(bits) / sizeof(bits[0]); k++) {
+		if (!(flags & bits[k].bit))
+			continue;
+		int n = snprintf(buf + pos, cap - pos, "%s%s", pos ? "," : "", bits[k].name);
+		if (n < 0 || (size_t)n >= cap - pos) {
+			pos = cap - 1u;
+			break;
+		}
+		pos += (size_t)n;
+	}
+	if (pos == 0)
+		snprintf(buf, cap, "-");
+}
+
+static void vm_journal_va(struct vk_vm *vm, enum vk_va_op op, uint64_t va, uint64_t size,
+                          uint64_t bo_offset, uint32_t bo_id, uint8_t gart_kind, uint8_t pte_kind,
+                          uint8_t flags)
+{
+	const uint64_t seq = ++vm->va_journal_seq;
+	vm->va_journal[(seq - 1u) % VK_VA_JOURNAL_CAP] = (struct vk_va_journal_entry){
+		.ts_ns = macnvd_vk_now_ns(),
+		.seq = seq,
+		.va = va,
+		.size = size,
+		.bo_offset = bo_offset,
+		.bo_id = bo_id,
+		.op = (uint8_t)op,
+		.gart_kind = gart_kind,
+		.pte_kind = pte_kind,
+		.flags = flags,
+	};
+}
+
+static void vm_journal_exec(struct vk_vm *vm, uint64_t now_ns, const struct vk_chan *ch,
+                            uint32_t npushes, uint32_t nreq_ranges, uint32_t nmirror_runs,
+                            uint64_t mirror_copied_bytes, const struct macnv_vk_push *hw_pushes,
+                            uint8_t flags)
+{
+	const uint64_t seq = ++vm->exec_journal_seq;
+	vm->exec_journal[(seq - 1u) % VK_EXEC_JOURNAL_CAP] = (struct vk_exec_journal_entry){
+		.ts_ns = now_ns ? now_ns : macnvd_vk_now_ns(),
+		.seq = seq,
+		.first_push_va = (npushes > 0 && hw_pushes) ? hw_pushes[0].va : 0ull,
+		.mirror_copied_bytes = mirror_copied_bytes,
+		.chan_id = ch->id,
+		.engine_mask = ch->engines,
+		.npushes = npushes,
+		.nreq_ranges = nreq_ranges,
+		.nmirror_runs = nmirror_runs,
+		.first_push_bytes = (npushes > 0 && hw_pushes) ? hw_pushes[0].size_bytes : 0u,
+		.flags = flags,
+	};
+}
+
+static const char *vk_va_region_name(const struct macnvd_vk_device *vk, uint64_t va)
+{
+	const uint64_t va_start = vk->va_start ? vk->va_start : (4ull << 20);
+	const uint64_t va_end = vk->va_end ? vk->va_end : (1ull << 39);
+	const uint64_t replay_start = 1ull << 38; /* 256 GiB */
+
+	if (va < va_start)
+		return "NULL/LOW";
+	if (va < MACNV_VK_MIRROR_VA_START)
+		return "VRAM";
+	if (va < MACNV_VK_MIRROR_VA_END)
+		return "MIRROR_GART";
+	if (va < VK_MIRROR_VRAM_START)
+		return "GART";
+	if (va < VK_MIRROR_VRAM_END)
+		return "MIRROR_VRAM_ALIAS";
+	if (va >= replay_start && va < va_end)
+		return "REPLAY";
+	return "OTHER";
+}
+
+static const struct vk_range *rt_find_hit(const struct vk_range *n, uint64_t va)
+{
+	if (!n || n->max_end <= va)
+		return NULL;
+	const struct vk_range *l = rt_find_hit(n->kid[0], va);
+	if (l)
+		return l;
+	if (n->va > va)
+		return NULL;
+	if (rt_end(n) > va)
+		return n;
+	return rt_find_hit(n->kid[1], va);
+}
+
+static void rt_nearest_below(const struct vk_range *n, uint64_t va, const struct vk_range **best,
+                             uint64_t *best_end)
+{
+	if (!n)
+		return;
+	if (n->va < va) {
+		if (n->kid[1] && (!*best || n->kid[1]->max_end > *best_end))
+			rt_nearest_below(n->kid[1], va, best, best_end);
+		const uint64_t end = rt_end(n);
+		if (end <= va && (!*best || end > *best_end)) {
+			*best = n;
+			*best_end = end;
+		}
+	}
+	if (n->kid[0] && (!*best || n->kid[0]->max_end > *best_end))
+		rt_nearest_below(n->kid[0], va, best, best_end);
+}
+
+static const struct vk_range *rt_nearest_above(const struct vk_range *n, uint64_t va)
+{
+	const struct vk_range *above = NULL;
+	while (n) {
+		if (n->va > va) {
+			above = n;
+			n = n->kid[0];
+		} else {
+			n = n->kid[1];
+		}
+	}
+	return above;
+}
+
+static bool journal_entry_near_va(const struct vk_va_journal_entry *e, uint64_t va)
+{
+	if (e->op == VK_VA_OP_BO_FREE || e->size == 0)
+		return false;
+	const uint64_t lo = va > 0x10000ull ? va - 0x10000ull : 0ull;
+	const uint64_t hi = va <= UINT64_MAX - 0x10000ull ? va + 0x10000ull : UINT64_MAX;
+	const uint64_t e_end = e->size <= UINT64_MAX - e->va ? e->va + e->size : UINT64_MAX;
+	return e->va <= hi && e_end >= lo;
+}
+
+static void print_va_journal_line(const char *prefix, const struct vk_va_journal_entry *e)
+{
+	char fbuf[64];
+	format_va_jflags(e->flags, fbuf, sizeof(fbuf));
+	if (e->op == VK_VA_OP_BO_FREE) {
+		const char *kind = (e->flags & VK_VA_JFLAG_GART)
+		                           ? gart_kind_name((enum vk_gart_kind)e->gart_kind)
+		                           : "vram";
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT %s seq=%llu ts_ms=%llu %s bo=%u size=%#llx kind=%s "
+		        "flags=%s\n",
+		        prefix, (unsigned long long)e->seq,
+		        (unsigned long long)(e->ts_ns / 1000000ull), va_op_name(e->op), e->bo_id,
+		        (unsigned long long)e->size, kind, fbuf);
+	} else {
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT %s seq=%llu ts_ms=%llu %s va=%#llx+%#llx bo=%u "
+		        "bo_off=%#llx pte_kind=%#x gart_kind=%s flags=%s\n",
+		        prefix, (unsigned long long)e->seq,
+		        (unsigned long long)(e->ts_ns / 1000000ull), va_op_name(e->op),
+		        (unsigned long long)e->va, (unsigned long long)e->size, e->bo_id,
+		        (unsigned long long)e->bo_offset, (unsigned)e->pte_kind,
+		        (e->flags & VK_VA_JFLAG_GART)
+		                ? gart_kind_name((enum vk_gart_kind)e->gart_kind)
+		                : "-",
+		        fbuf);
+	}
+}
+
+static void vm_dump_fault_va(const struct macnvd_vk_device *vk, const struct vk_vm *vm,
+                             const char *label, uint64_t va, bool has_type, uint32_t fault_type,
+                             uint32_t access_type)
+{
+	const char *region = vk_va_region_name(vk, va);
+	if (has_type) {
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT   %s va=%#018llx region=%s type=0x%x access=0x%x\n",
+		        label, (unsigned long long)va, region, fault_type, access_type);
+	} else {
+		fprintf(stderr, "[macnvd-vk] FAULT   %s va=%#018llx region=%s\n", label,
+		        (unsigned long long)va, region);
+	}
+
+	const struct vk_range *hit = rt_find_hit(vm->ranges, va);
+	if (hit) {
+		const struct vk_bo *bo = hit->bo;
+		const char *bkind =
+			bo ? (bo->gart ? gart_kind_name(bo_gart_kind(bo)) : "vram") : "unknown";
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT     LIVE RANGE [%#llx, %#llx) bo=%u size=%llu (%#llx) "
+		        "kind=%s off=%#llx\n",
+		        (unsigned long long)hit->va, (unsigned long long)rt_end(hit),
+		        bo ? bo->id : 0u, (unsigned long long)hit->size,
+		        (unsigned long long)hit->size, bkind, (unsigned long long)(va - hit->va));
+	} else {
+		const struct vk_range *below = NULL;
+		uint64_t below_end = 0;
+		rt_nearest_below(vm->ranges, va, &below, &below_end);
+		const struct vk_range *above = rt_nearest_above(vm->ranges, va);
+		char bbuf[128], abuf[128];
+		if (below) {
+			snprintf(bbuf, sizeof(bbuf), "[%#llx,%#llx) bo=%u +%lluB",
+			         (unsigned long long)below->va, (unsigned long long)below_end,
+			         below->bo ? below->bo->id : 0u,
+			         (unsigned long long)(va - below_end));
+		} else {
+			snprintf(bbuf, sizeof(bbuf), "none");
+		}
+		if (above) {
+			snprintf(abuf, sizeof(abuf), "[%#llx,%#llx) bo=%u -%lluB",
+			         (unsigned long long)above->va, (unsigned long long)rt_end(above),
+			         above->bo ? above->bo->id : 0u,
+			         (unsigned long long)(above->va - va));
+		} else {
+			snprintf(abuf, sizeof(abuf), "none");
+		}
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT     UNMAPPED in live ranges (below=%s above=%s)\n", bbuf,
+		        abuf);
+	}
+
+	const bool is_mirror_alias = va >= VK_MIRROR_VRAM_START && va < VK_MIRROR_VRAM_END;
+	uint64_t canon = 0;
+	if (is_mirror_alias) {
+		canon = va - MACNV_VK_MIRROR_VA_OFFSET;
+		const struct vk_range *chit = rt_find_hit(vm->ranges, canon);
+		const struct vk_mirror_map *mhit = NULL;
+		for (uint32_t mi = 0; mi < vm->nmirrors; mi++) {
+			const struct vk_mirror_map *mm = &vm->mirrors[mi];
+			if (canon >= mm->va && canon < mm->va + mm->size) {
+				mhit = mm;
+				break;
+			}
+		}
+		char rbuf[128], mbuf[128];
+		if (chit) {
+			snprintf(rbuf, sizeof(rbuf), "LIVE [%#llx,%#llx) bo=%u",
+			         (unsigned long long)chit->va, (unsigned long long)rt_end(chit),
+			         chit->bo ? chit->bo->id : 0u);
+		} else {
+			snprintf(rbuf, sizeof(rbuf), "UNMAPPED");
+		}
+		if (mhit) {
+			snprintf(mbuf, sizeof(mbuf), "MIRROR [%#llx,%#llx) bo=%u bo_off=%#llx",
+			         (unsigned long long)mhit->va,
+			         (unsigned long long)(mhit->va + mhit->size),
+			         mhit->bo ? mhit->bo->id : 0u, (unsigned long long)mhit->bo_offset);
+		} else {
+			snprintf(mbuf, sizeof(mbuf), "NONE");
+		}
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT     MIRROR_VRAM_ALIAS canonical=%#018llx: range=%s "
+		        "mirror=%s\n",
+		        (unsigned long long)canon, rbuf, mbuf);
+	}
+
+	const uint64_t jcnt =
+		vm->va_journal_seq < VK_VA_JOURNAL_CAP ? vm->va_journal_seq : VK_VA_JOURNAL_CAP;
+	uint32_t matched = 0;
+	for (uint64_t k = 0; k < jcnt && matched < 8u; k++) {
+		const uint64_t jseq = vm->va_journal_seq - k;
+		const struct vk_va_journal_entry *e =
+			&vm->va_journal[(jseq - 1u) % VK_VA_JOURNAL_CAP];
+		if (!journal_entry_near_va(e, va) &&
+		    !(is_mirror_alias && journal_entry_near_va(e, canon)))
+			continue;
+		char pfx[32];
+		snprintf(pfx, sizeof(pfx), "    match#%u:", ++matched);
+		print_va_journal_line(pfx, e);
+	}
+}
+
+static void vm_dump_fault_report(const struct macnvd_vk_device *vk, struct vk_vm *vm)
+{
+	if (!vm || vm->fault_dumped)
+		return;
+	vm->fault_dumped = true;
+
+	fprintf(stderr, "[macnvd-vk] FAULT vm=%u owner=%llu pid=%d chans=%u ranges=%u mirrors=%u\n",
+	        vm->id, (unsigned long long)vm->owner_id, (int)vm->owner_pid, vm->nchans,
+	        vm->nranges, vm->nmirrors);
+
+	struct macnvd_vk_fault_info fi;
+	memset(&fi, 0, sizeof(fi));
+	const bool have_fi = vk->ops->vm_fault_info &&
+	                     vk->ops->vm_fault_info(vk->ops->ctx, vm->drv, &fi) && fi.valid;
+	if (have_fi) {
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT hw: chan=%#x engines=%#x info32=%#x info16=%#x "
+		        "fence=%llu retired=%llu mmu_valid=%u mmu_word=%#x mmu_count=%u "
+		        "sm_errs=%u\n",
+		        fi.rm_channel, fi.engine_mask, fi.notifier_info32, fi.notifier_info16,
+		        (unsigned long long)fi.fence_seq, (unsigned long long)fi.retired_seq,
+		        fi.mmu_fault_valid, fi.mmu_fault_word, fi.mmu_count, fi.sm_error_count);
+		if (fi.sm_error_count > 0) {
+			fprintf(stderr,
+			        "[macnvd-vk] FAULT sm: count=%u sm_id=%u global_esr=%#x "
+			        "warp_esr=%#x warp_pc=%#llx esr_addr=%#llx\n",
+			        fi.sm_error_count, fi.sm_id, fi.sm_global_esr, fi.sm_warp_esr,
+			        (unsigned long long)fi.sm_warp_pc,
+			        (unsigned long long)fi.sm_esr_addr);
+		}
+		const uint32_t mcnt = fi.mmu_count < MACNVD_VK_FAULT_MAX_ENTRIES
+		                              ? fi.mmu_count
+		                              : MACNVD_VK_FAULT_MAX_ENTRIES;
+		for (uint32_t mi = 0; mi < mcnt; mi++) {
+			vm_dump_fault_va(vk, vm, "mmu", fi.mmu_entries[mi].va, true,
+			                 fi.mmu_entries[mi].fault_type,
+			                 fi.mmu_entries[mi].access_type);
+		}
+		if (fi.sm_error_count > 0 && fi.sm_esr_addr != 0) {
+			bool dup = false;
+			for (uint32_t mi = 0; mi < mcnt; mi++) {
+				if (fi.mmu_entries[mi].va == fi.sm_esr_addr) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				vm_dump_fault_va(vk, vm, "sm_esr_addr", fi.sm_esr_addr, false, 0,
+				                 0);
+		}
+	}
+
+	const uint64_t va_avail =
+		vm->va_journal_seq < VK_VA_JOURNAL_CAP ? vm->va_journal_seq : VK_VA_JOURNAL_CAP;
+	const uint64_t va_show = va_avail < 16u ? va_avail : 16u;
+	fprintf(stderr, "[macnvd-vk] FAULT   recent VA ops (%llu of %llu total, newest-first):\n",
+	        (unsigned long long)va_show, (unsigned long long)vm->va_journal_seq);
+	for (uint64_t k = 0; k < va_show; k++) {
+		const uint64_t jseq = vm->va_journal_seq - k;
+		const struct vk_va_journal_entry *e =
+			&vm->va_journal[(jseq - 1u) % VK_VA_JOURNAL_CAP];
+		print_va_journal_line("   va:", e);
+	}
+
+	const uint64_t ex_avail = vm->exec_journal_seq < VK_EXEC_JOURNAL_CAP ? vm->exec_journal_seq
+	                                                                     : VK_EXEC_JOURNAL_CAP;
+	const uint64_t ex_show = ex_avail < 16u ? ex_avail : 16u;
+	fprintf(stderr, "[macnvd-vk] FAULT   recent execs (%llu of %llu total, newest-first):\n",
+	        (unsigned long long)ex_show, (unsigned long long)vm->exec_journal_seq);
+	for (uint64_t k = 0; k < ex_show; k++) {
+		const uint64_t eseq = vm->exec_journal_seq - k;
+		const struct vk_exec_journal_entry *e =
+			&vm->exec_journal[(eseq - 1u) % VK_EXEC_JOURNAL_CAP];
+		char eflags[64];
+		format_exec_jflags(e->flags, eflags, sizeof(eflags));
+		fprintf(stderr,
+		        "[macnvd-vk] FAULT     exec: seq=%llu ts_ms=%llu chan=%u engines=%#x "
+		        "pushes=%u req_ranges=%u mirror_runs=%u mirror_bytes=%llu "
+		        "first_push=%#llx+%u flags=%s\n",
+		        (unsigned long long)e->seq, (unsigned long long)(e->ts_ns / 1000000ull),
+		        e->chan_id, e->engine_mask, e->npushes, e->nreq_ranges, e->nmirror_runs,
+		        (unsigned long long)e->mirror_copied_bytes,
+		        (unsigned long long)e->first_push_va, e->first_push_bytes, eflags);
+	}
+	fflush(stderr);
+}
+
 /* How long a vm_faulted answer is reused. A fault is noticed within this, and a faulted channel
  * that is closed stops failing waits within it. */
 #define VK_FAULT_RECHECK_NS 10000000ull
@@ -2098,7 +2589,19 @@ static bool vm_is_faulted(const struct macnvd_vk_device *vk, struct vk_vm *vm, u
 		vm->fault_checked = true;
 		vm->last_fault_check_ns = now_ns;
 	}
+	if (vm->faulted && !vm->fault_dumped)
+		vm_dump_fault_report(vk, vm);
 	return vm->faulted;
+}
+
+/* Force an unthrottled fault check (e.g. after submit returned -EIO) so the first-fault dump runs
+ * immediately before the client disconnects and tears down the VM. */
+static void vm_check_fault_now(const struct macnvd_vk_device *vk, struct vk_vm *vm, uint64_t now_ns)
+{
+	if (!vm)
+		return;
+	vm->fault_checked = false;
+	(void)vm_is_faulted(vk, vm, now_ns, true);
 }
 
 /*
@@ -2255,7 +2758,8 @@ static int bind_check(const struct vk_req *r, struct vk_vm *v,
 	return 0;
 }
 
-static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct macnv_vk_bind_op *op)
+static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct macnv_vk_bind_op *op,
+                    bool deferred)
 {
 	const struct macnvd_vk_ops *ops = c->vk->ops;
 	const bool map = op->op == MACNV_VK_BIND_MAP;
@@ -2318,6 +2822,23 @@ static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct ma
 			mirrors_remove(v, op->va, op->range);
 			mirrors_add(v, op->va, op->range, bo, op->bo_offset);
 		}
+		const uint8_t dflag = deferred ? VK_VA_JFLAG_DEFERRED : 0u;
+		if (op->op == MACNV_VK_BIND_UNMAP) {
+			vm_journal_va(
+				v, VK_VA_OP_UNMAP, op->va, op->range, 0, 0, 0, 0,
+				(uint8_t)(dflag | (mirror_unmap ? VK_VA_JFLAG_MIRRORED : 0u)));
+		} else if (op->op == MACNV_VK_BIND_MAP_SPARSE) {
+			vm_journal_va(v, VK_VA_OP_MAP_SPARSE, op->va, op->range, 0, 0, 0, 0, dflag);
+		} else if (bo && bo->gart) {
+			const uint8_t gf = (uint8_t)(dflag | VK_VA_JFLAG_GART |
+			                             (bo->uncached ? VK_VA_JFLAG_UNCACHED : 0u) |
+			                             (bo->mirrored ? VK_VA_JFLAG_MIRRORED : 0u));
+			vm_journal_va(v, VK_VA_OP_MAP_GART, op->va, op->range, op->bo_offset,
+			              bo->id, (uint8_t)bo_gart_kind(bo), op->pte_kind, gf);
+		} else if (bo) {
+			vm_journal_va(v, VK_VA_OP_MAP_VRAM, op->va, op->range, op->bo_offset,
+			              bo->id, 0, op->pte_kind, dflag);
+		}
 	} else if (rc != -MACNV_LX_EINVAL && bo) {
 		/* the BO's pages may be in the tables now: it stays recorded as mapped there */
 		ranges_add(v, op->va, op->range, bo);
@@ -2328,10 +2849,11 @@ static int bind_one(struct macnvd_vk_client *c, struct vk_vm *v, const struct ma
 /* Run the ops in order, stopping at the first failure (the earlier ones stay applied); the
  * signals go up only if all succeed. */
 static int bind_run(struct macnvd_vk_client *c, struct vk_vm *v, const struct macnv_vk_bind_op *ops,
-                    uint32_t nops, const struct macnv_vk_sync_op *signals, uint32_t nsignals)
+                    uint32_t nops, const struct macnv_vk_sync_op *signals, uint32_t nsignals,
+                    bool deferred)
 {
 	for (uint32_t i = 0; i < nops; i++) {
-		int rc = bind_one(c, v, &ops[i]);
+		int rc = bind_one(c, v, &ops[i], deferred);
 
 		if (rc != 0)
 			return rc;
@@ -2575,7 +3097,7 @@ static bool run_jobs(struct macnvd_vk_client *c, uint64_t now_ns)
 			}
 			const int rc = mirror_busy ? -MACNV_LX_EIO
 			                           : bind_run(c, v, j->ops, j->nops, j->signals,
-			                                      j->nsignals);
+			                                      j->nsignals, true);
 			if (rc != 0) {
 				for (uint32_t k = 0; k < j->nsignals; k++)
 					vk->failed_syncs[k] =
@@ -2811,6 +3333,15 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		if (!want_sync || !ops->submit_mirrors || ch->vm->nmirrors == 0) {
 			int rc0 = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw,
 			                      signals, nsignals);
+			if (rc0 == 0) {
+				const uint8_t eflags =
+					(uint8_t)((want_sync ? VK_EXEC_JFLAG_MIRROR_SYNC : 0u) |
+				                  (want_drain ? VK_EXEC_JFLAG_MIRROR_DRAIN : 0u));
+				vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, 0, 0,
+				                hw_pushes, eflags);
+			} else if (rc0 == -MACNV_LX_EIO) {
+				vm_check_fault_now(vk, ch->vm, now_ns);
+			}
 			free(hw_alloc);
 			return rc0;
 		}
@@ -2900,9 +3431,21 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			return rc;
 		}
 
+		const uint8_t exec_flags =
+			(uint8_t)(VK_EXEC_JFLAG_MIRROR_SYNC |
+		                  (want_drain ? VK_EXEC_JFLAG_MIRROR_DRAIN : 0u) |
+		                  (scope != MIRROR_SCOPE_RANGED ? VK_EXEC_JFLAG_FULL_VM : 0u) |
+		                  (other_mirror_busy ? VK_EXEC_JFLAG_OTHER_BUSY : 0u));
+
 		if (nruns == 0) {
 			rc = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw, signals,
 			                 nsignals);
+			if (rc == 0) {
+				vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, 0, 0,
+				                hw_pushes, exec_flags);
+			} else if (rc == -MACNV_LX_EIO) {
+				vm_check_fault_now(vk, ch->vm, now_ns);
+			}
 			free(hw_alloc);
 			return rc;
 		}
@@ -2917,10 +3460,17 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			rc = ops->submit_mirrors(ops->ctx, ch->drv, waits, nwaits, vk->mirror_runs,
 			                         nruns, hw_pushes, nhw, signals, nsignals);
 			if (rc == 0) {
+				uint64_t copied = 0;
+				for (uint32_t ri = 0; ri < nruns; ri++)
+					copied += vk->mirror_runs[ri].size_bytes;
 				commit_mirror_runs(vk, ch->vm, 0, nruns);
 				ch->mirror_inflight = true;
+				vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, nruns, copied,
+				                hw_pushes, exec_flags);
 			} else {
 				chan_unpin_mirror_bos_from(ch, prev_pins, false);
+				if (rc == -MACNV_LX_EIO)
+					vm_check_fault_now(vk, ch->vm, now_ns);
 			}
 			free(hw_alloc);
 			return rc;
@@ -2931,6 +3481,11 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			free(hw_alloc);
 			return rc;
 		}
+		uint64_t mb_bytes = 0;
+		for (uint32_t ri = 0; ri < nruns; ri++)
+			mb_bytes += ch->mb_runs[ri].size_bytes;
+		ch->mb_copied_bytes = mb_bytes;
+		ch->mb_exec_flags = exec_flags;
 	}
 
 	while (ch->mb_off < ch->mb_nruns) {
@@ -2957,6 +3512,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			return -MACNV_LX_EAGAIN;
 		}
 		if (rc != 0) {
+			if (rc == -MACNV_LX_EIO)
+				vm_check_fault_now(vk, ch->vm, now_ns);
 			chan_clear_mb(ch);
 			free(hw_alloc);
 			return rc;
@@ -2966,6 +3523,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		ch->mb_waits_sent = true;
 		ch->mirror_inflight = true;
 	}
+	vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, ch->mb_nruns, ch->mb_copied_bytes,
+	                hw_pushes, ch->mb_exec_flags);
 	chan_clear_mb(ch);
 	free(hw_alloc);
 	return 0;
@@ -3226,6 +3785,8 @@ static int op_dev_create(struct vk_req *r)
 		free(v);
 		return rc;
 	}
+	v->owner_id = macnvd_cuda_client_id(c->cc);
+	v->owner_pid = (pid_t)macnvd_cuda_client_peer_pid(c->cc);
 	/* slabs retained for processes that have exited become claimable first */
 	(void)macnvd_cuda_reap_exited_peers(r->vk->cuda);
 	rc = r->ops->vm_create(r->ops->ctx, macnvd_cuda_client_id(c->cc),
@@ -3276,28 +3837,6 @@ static int op_dev_destroy(struct vk_req *r)
 
 #define VK_DIAG_DISCONNECT_PEAK_MIN_BYTES (128ull << 20)
 #define VK_DIAG_TOP_GART_BOS 8u
-
-static enum vk_gart_kind bo_gart_kind(const struct vk_bo *bo)
-{
-	if (bo->mirrored)
-		return VK_GART_MIRRORED;
-	if (bo->uncached)
-		return VK_GART_UNCACHED;
-	return VK_GART_CACHED;
-}
-
-static const char *gart_kind_name(enum vk_gart_kind kind)
-{
-	switch (kind) {
-	case VK_GART_MIRRORED:
-		return "mirrored";
-	case VK_GART_UNCACHED:
-		return "uncached";
-	case VK_GART_CACHED:
-	default:
-		return "cached";
-	}
-}
 
 static void client_note_gart_bo_added(struct macnvd_vk_client *c, const struct vk_bo *bo)
 {
@@ -3701,6 +4240,11 @@ static int op_bo_free(struct vk_req *r)
 	vm_refresh_mirror_pins(r->c, bo->vm);
 	if (bo->map_count || bo->bind_refs || bo->mirror_refs)
 		return -MACNV_LX_EBUSY;
+	const uint8_t fflags = (uint8_t)((bo->gart ? VK_VA_JFLAG_GART : 0u) |
+	                                 (bo->uncached ? VK_VA_JFLAG_UNCACHED : 0u) |
+	                                 (bo->mirrored ? VK_VA_JFLAG_MIRRORED : 0u));
+	vm_journal_va(bo->vm, VK_VA_OP_BO_FREE, 0, bo->size, 0, bo->id,
+	              bo->gart ? (uint8_t)bo_gart_kind(bo) : 0u, 0, fflags);
 	return bo_release(r->c, bo);
 }
 
@@ -3988,7 +4532,8 @@ static int op_vm_bind(struct vk_req *r)
 	if (b.hdr.nwaits == 0 && !bind_blocked_by_queue(r->c, v, b.ops, b.hdr.nops, b.waits,
 	                                                b.hdr.nwaits, b.signals, b.hdr.nsignals)) {
 		if (!bind_mirror_busy(r->c, v, b.ops, b.hdr.nops))
-			return bind_run(r->c, v, b.ops, b.hdr.nops, b.signals, b.hdr.nsignals);
+			return bind_run(r->c, v, b.ops, b.hdr.nops, b.signals, b.hdr.nsignals,
+			                false);
 		if (vm_is_faulted(r->vk, v, macnvd_vk_now_ns(), true) &&
 		    bind_mirror_busy(r->c, v, b.ops, b.hdr.nops)) {
 			for (uint32_t k = 0; k < b.hdr.nsignals; k++)

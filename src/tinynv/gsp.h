@@ -181,6 +181,11 @@ int tinynv_gsp_init_channel(tinynv_gpu_t *g);
 // bad news. Cheap, and the only way a stalled engine ever explains itself.
 int tinynv_gsp_poll(tinynv_gpu_t *g);
 
+// Chip-aware human-readable names for MMU fault types, access types, and RC error notifier codes.
+const char *tinynv_gsp_fault_type_name(const tinynv_gpu_t *g, uint32_t t);
+const char *tinynv_gsp_fault_access_name(uint32_t a);
+const char *tinynv_gsp_rc_name(uint32_t info32);
+
 // Allocate the graphics engine's context buffers, tell GSP-RM where they are, and attach the compute and copy classes.
 int tinynv_gsp_init_gr_context(tinynv_gpu_t *g);
 

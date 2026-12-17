@@ -76,6 +76,35 @@ struct macnvd_vk_sem_op {
 	uint64_t value;
 };
 
+#define MACNVD_VK_FAULT_MAX_ENTRIES 4u
+
+struct macnvd_vk_fault_entry {
+	uint64_t va;
+	uint32_t fault_type;
+	uint32_t access_type;
+};
+
+/* First-fault hardware diagnostics decoded by the driver for a faulted VM. */
+struct macnvd_vk_fault_info {
+	uint32_t valid;
+	uint32_t rm_channel;
+	uint32_t engine_mask;
+	uint32_t notifier_info32;
+	uint32_t notifier_info16;
+	uint64_t fence_seq;
+	uint64_t retired_seq;
+	uint32_t mmu_fault_valid;
+	uint32_t mmu_fault_word;
+	uint32_t mmu_count;
+	struct macnvd_vk_fault_entry mmu_entries[MACNVD_VK_FAULT_MAX_ENTRIES];
+	uint32_t sm_error_count;
+	uint32_t sm_id;
+	uint32_t sm_global_esr;
+	uint32_t sm_warp_esr;
+	uint64_t sm_warp_pc;
+	uint64_t sm_esr_addr;
+};
+
 /*
  * Driver operations. Every callback returns 0 or a negated Linux errno (-MACNV_LX_*); every one
  * except the optional vm_faulted check is required. Driver handles (void *) never leave the
@@ -150,6 +179,9 @@ struct macnvd_vk_ops {
 	 * reported fault may be skipped. The daemon asks at most once per VM per 10 ms, as the
 	 * check may cost a device round trip. */
 	bool (*vm_faulted)(void *ctx, void *vm);
+	/* Optional: returns true and fills *out when the driver captured hardware fault details
+	 * for vm (channel, notifier, MMU fault entries, SM error state). */
+	bool (*vm_fault_info)(void *ctx, void *vm, struct macnvd_vk_fault_info *out);
 };
 
 /*
