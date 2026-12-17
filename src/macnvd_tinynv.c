@@ -1263,6 +1263,10 @@ static bool tnv_vk_vm_fault_info(void *ctx, void *vm, struct macnvd_vk_fault_inf
 	out->notifier_info16 = fi.notifier_info16;
 	out->fence_seq = fi.fence_seq;
 	out->retired_seq = fi.retired_seq;
+	out->rc_have = fi.rc_have;
+	out->rc_chid = fi.rc_chid;
+	out->rc_engine_type = fi.rc_engine_type;
+	out->rc_scope = fi.rc_scope;
 	out->mmu_fault_valid = fi.mmu_fault_valid;
 	out->mmu_fault_word = fi.mmu_fault_word;
 	out->mmu_count = fi.mmu_count < MACNVD_VK_FAULT_MAX_ENTRIES ? fi.mmu_count

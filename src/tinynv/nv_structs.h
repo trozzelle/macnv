@@ -171,8 +171,35 @@ TINYNV_AT(tinynv_libos_region_t, loc, 25);
 #define TINYNV_MSG_FUNCTION_UNLOADING_GUEST_DRIVER 47
 #define TINYNV_MSG_EVENT_GSP_INIT_DONE 4097
 #define TINYNV_MSG_EVENT_GSP_RUN_CPU_SEQUENCER 4098
+#define TINYNV_MSG_EVENT_RC_TRIGGERED 4100
 #define TINYNV_MSG_EVENT_MMU_FAULT_QUEUED 4101
 #define TINYNV_MSG_EVENT_OS_ERROR_LOG 4102
+
+// Fixed prefix of GSP-RM event 4100 (RC_TRIGGERED) on 570.x+ firmware, followed by an optional RC journal buffer.
+// Offsets 0..39 are stable across 570.144 and newer branches, carrying the faulting channel, engine, Xid exception
+// code, and (for MMU faults) the exact 64-bit faulting virtual address and hardware fault type.
+typedef struct {
+  uint32_t nv2080EngineType;
+  uint32_t chid;
+  uint32_t gfid;
+  uint32_t exceptLevel;
+  uint32_t exceptType;
+  uint32_t scope;
+  uint16_t partitionAttributionId;
+  uint16_t _pad0;
+  uint32_t mmuFaultAddrLo;
+  uint32_t mmuFaultAddrHi;
+  uint32_t mmuFaultType;
+  uint8_t bCallbackNeeded;
+  uint8_t _pad1[3];
+  uint32_t rcJournalBufferSize;
+} tinynv_rc_triggered_t;
+TINYNV_SIZE(tinynv_rc_triggered_t, 48);
+TINYNV_AT(tinynv_rc_triggered_t, exceptType, 16);
+TINYNV_AT(tinynv_rc_triggered_t, mmuFaultAddrLo, 28);
+TINYNV_AT(tinynv_rc_triggered_t, mmuFaultAddrHi, 32);
+TINYNV_AT(tinynv_rc_triggered_t, mmuFaultType, 36);
+TINYNV_AT(tinynv_rc_triggered_t, rcJournalBufferSize, 44);
 
 typedef struct {
   uint8_t authTagBuffer[16], aadBuffer[16]; // confidential computing only; zero here
@@ -738,6 +765,7 @@ TINYNV_AT(tinynv_mmu_fault_info_t, count, 64);
 #define TINYNV_PFAULT_TYPE_CC_VIOLATION         0xbu
 #define TINYNV_PFAULT_TYPE_UNSUPPORTED_KIND     0xcu
 #define TINYNV_PFAULT_TYPE_REGION_VIOLATION     0xdu
+#define TINYNV_PFAULT_ACCESS_UNKNOWN            0xffffffffu
 #define TINYNV_PFAULT_TYPE_POISONED             0xeu
 #define TINYNV_PFAULT_TYPE_ATOMIC_VIOLATION     0xfu
 

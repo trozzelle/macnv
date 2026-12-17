@@ -31,6 +31,19 @@ typedef struct tinynv_queue {
   tinynv_vmap_t grctx[3]; // this channel's own copy of the graphics context, on a compute channel
 } tinynv_queue_t;
 
+#define TINYNV_GSP_RC_EVENTS 16u
+
+typedef struct {
+  uint32_t seq;
+  uint32_t engine_type;
+  uint32_t chid;
+  uint32_t except_level;
+  uint32_t except_type;
+  uint32_t scope;
+  uint32_t mmu_fault_type;
+  uint64_t mmu_fault_addr;
+} tinynv_gsp_rc_event_t;
+
 typedef struct {
   tinynv_gpu_t *gpu;
 
@@ -66,6 +79,9 @@ typedef struct {
   uint32_t fault_type, fault_access;
   int fault_sm_have;      // no mmu fault, but an SM reported an error: a kernel did something illegal
   uint32_t fault_sm_esr;  // that SM's warp error status, which says what
+  // Ring of recent GSP-RM RC_TRIGGERED (event 4100) records captured during status-queue drains.
+  tinynv_gsp_rc_event_t rc_events[TINYNV_GSP_RC_EVENTS];
+  uint32_t rc_event_seq;
   uint32_t cpu_seq_requests; // register sequences gsp-rm asked us to run. zero in the recording, so watch it on hardware
   uint32_t cpu_seq_saved[8]; // the sequencer's save-register op: eight slots, matching rpc_run_cpu_sequencer's own area
   // An rpc gave up waiting, so its reply may still be coming and nothing has claimed it. The next request must not be
@@ -181,10 +197,11 @@ int tinynv_gsp_init_channel(tinynv_gpu_t *g);
 // bad news. Cheap, and the only way a stalled engine ever explains itself.
 int tinynv_gsp_poll(tinynv_gpu_t *g);
 
-// Chip-aware human-readable names for MMU fault types, access types, and RC error notifier codes.
+// Chip-aware human-readable names for MMU fault types, access types, RC error notifier codes, and NV2080 engines.
 const char *tinynv_gsp_fault_type_name(const tinynv_gpu_t *g, uint32_t t);
 const char *tinynv_gsp_fault_access_name(uint32_t a);
 const char *tinynv_gsp_rc_name(uint32_t info32);
+const char *tinynv_gsp_engine_name(uint32_t engine_type);
 
 // Allocate the graphics engine's context buffers, tell GSP-RM where they are, and attach the compute and copy classes.
 int tinynv_gsp_init_gr_context(tinynv_gpu_t *g);

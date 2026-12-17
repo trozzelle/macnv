@@ -2676,6 +2676,8 @@ typedef struct {
 	uint32_t free_dbg_count;
 	uint32_t free_other_count;
 	uint32_t fault_type0;
+	int empty_debugger_reply;
+	uint32_t last_num_sms;
 } mock_gsp_fault_t;
 
 static uint32_t mock_gsp_q_rd32(tinynv_mmio_t *m, uint64_t off)
@@ -2811,13 +2813,16 @@ static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
 				CHECK(st != NULL);
 				memcpy(st, buf + sizeof(c), sizeof(*st));
 				CHECK(st->hTargetChannel == mg->want_channel);
-				st->mmuFault.valid = 1;
-				st->mmuFault.faultInfo = 0x1234abcdu;
-				st->smErrorStateArray[5].hwwGlobalEsr = 0x400u;
-				st->smErrorStateArray[5].hwwWarpEsr = 0x10u;
-				st->smErrorStateArray[5].hwwWarpEsrPc64 = 0x7000123400ull;
-				st->smErrorStateArray[5].hwwEsrAddr = 0x3000008000ull;
-				st->smErrorStateArray[7].hwwGlobalEsr = 0x200u;
+				mg->last_num_sms = st->numSMsToRead;
+				if (!mg->empty_debugger_reply) {
+					st->mmuFault.valid = 1;
+					st->mmuFault.faultInfo = 0x1234abcdu;
+					st->smErrorStateArray[5].hwwGlobalEsr = 0x400u;
+					st->smErrorStateArray[5].hwwWarpEsr = 0x10u;
+					st->smErrorStateArray[5].hwwWarpEsrPc64 = 0x7000123400ull;
+					st->smErrorStateArray[5].hwwEsrAddr = 0x3000008000ull;
+					st->smErrorStateArray[7].hwwGlobalEsr = 0x200u;
+				}
 				mg->sm_ctrl_count++;
 				memcpy(buf, &c, sizeof(c));
 				memcpy(buf + sizeof(c), st, sizeof(*st));
@@ -2827,13 +2832,17 @@ static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
 				CHECK(plen >= sizeof(c) + sizeof(tinynv_mmu_fault_info_t));
 				tinynv_mmu_fault_info_t info;
 				memset(&info, 0, sizeof(info));
-				info.count = 2;
-				info.mmuFaultInfoList[0].faultAddress = 0x3000004000ull;
-				info.mmuFaultInfoList[0].faultType = mg->fault_type0;
-				info.mmuFaultInfoList[0].accessType = TINYNV_PFAULT_ACCESS_READ;
-				info.mmuFaultInfoList[1].faultAddress = 0x0010000000ull;
-				info.mmuFaultInfoList[1].faultType = TINYNV_PFAULT_TYPE_PTE;
-				info.mmuFaultInfoList[1].accessType = TINYNV_PFAULT_ACCESS_WRITE;
+				if (!mg->empty_debugger_reply) {
+					info.count = 2;
+					info.mmuFaultInfoList[0].faultAddress = 0x3000004000ull;
+					info.mmuFaultInfoList[0].faultType = mg->fault_type0;
+					info.mmuFaultInfoList[0].accessType =
+						TINYNV_PFAULT_ACCESS_READ;
+					info.mmuFaultInfoList[1].faultAddress = 0x0010000000ull;
+					info.mmuFaultInfoList[1].faultType = TINYNV_PFAULT_TYPE_PTE;
+					info.mmuFaultInfoList[1].accessType =
+						TINYNV_PFAULT_ACCESS_WRITE;
+				}
 				mg->mmu_ctrl_count++;
 				memcpy(buf, &c, sizeof(c));
 				memcpy(buf + sizeof(c), &info, sizeof(info));
@@ -3049,6 +3058,154 @@ static void test_vk_fault_debugger_decode_and_event_4101(void)
 	mock_gpu_fini(&m);
 }
 
+static void test_vk_fault_rc_triggered_and_sm_clamp(void)
+{
+	CHECK(strcmp(tinynv_gsp_engine_name(0x1u), "GR0") == 0);
+	CHECK(strcmp(tinynv_gsp_engine_name(0x9u), "COPY0") == 0);
+	CHECK(strcmp(tinynv_gsp_fault_access_name(TINYNV_PFAULT_ACCESS_UNKNOWN), "n/a") == 0);
+
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	/* RTX 3090 topology: 41 TPCs * 2 SMs/TPC = 82 enabled SMs (< 100 ceiling). */
+	m.g->gsp.tpc_count = 41u;
+	m.g->gsp.max_sm_per_tpc = 2u;
+
+	mock_gsp_fault_t mg;
+	/* Start near end of 16-slot stat_q so the multi-slot event 4100 payload wraps the ring. */
+	setup_mock_gsp_queues(&m, &mg, 14u);
+	mg.empty_debugger_reply = 1;
+
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	vm->rm_client = 0xc1d00001u;
+	vm->rm_device = 0xc1d00002u;
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	ch->engines = TINYNV_VK_ENGINE_ALL;
+	ch->rm_channel = 0xc1d00030u;
+	ch->rm_obj_3d = 0xc1d00031u;
+	ch->token = (1u << 30) | (0u << 16) | 4u; /* hardware chid = 4 */
+	ch->fence_seq = 9;
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, 7);
+
+	mg.want_client = vm->rm_client;
+	mg.want_device = vm->rm_device;
+	mg.want_3d_obj = ch->rm_obj_3d;
+	mg.want_channel = ch->rm_channel;
+
+	/* Queue an OS_ERROR_LOG (4102) with trailing binary bytes after errString[256], plus
+	 * a bare event 4101 and a multi-slot event 4100 (RC_TRIGGERED) wrapping stat_q. */
+	uint8_t errlog[12u + 256u + 4u];
+	memset(errlog, 'X', sizeof(errlog));
+	memcpy(errlog + 12u, "Xid 31 test", 12u); /* includes NUL terminator */
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_OS_ERROR_LOG, errlog, sizeof(errlog));
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+
+	size_t rc_len = sizeof(tinynv_rc_triggered_t) + 9000u;
+	uint8_t *rc_buf = calloc(1, rc_len);
+	CHECK(rc_buf != NULL);
+	tinynv_rc_triggered_t rce;
+	memset(&rce, 0, sizeof(rce));
+	rce.nv2080EngineType = 0x1u;
+	rce.chid = 4u;
+	rce.exceptLevel = 2u;
+	rce.exceptType = 0x1fu;
+	rce.scope = 1u;
+	rce.mmuFaultAddrLo = 0x34561000u;
+	rce.mmuFaultAddrHi = 0x00000012u;
+	rce.mmuFaultType = TINYNV_PFAULT_TYPE_PTE;
+	rce.bCallbackNeeded = 1u;
+	rce.rcJournalBufferSize = 9000u;
+	memcpy(rc_buf, &rce, sizeof(rce));
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, rc_buf, rc_len);
+	free(rc_buf);
+
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0001u);
+
+	int pfd[2];
+	CHECK(pipe(pfd) == 0);
+	fflush(stderr);
+	int saved_stderr = dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+
+	fflush(stderr);
+	CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+	close(saved_stderr);
+
+	char logbuf[8192];
+	ssize_t nread = read(pfd[0], logbuf, sizeof(logbuf) - 1u);
+	close(pfd[0]);
+	CHECK(nread > 0);
+	logbuf[nread] = '\0';
+
+	CHECK(strstr(logbuf, "tinynv: gsp log: Xid 31 test\n") != NULL);
+	CHECK(strstr(logbuf, "XXXX") == NULL);
+	CHECK(strstr(logbuf, "gsp-rm RC event (fn=4100): chid=4 engine=0x1 [GR0]") != NULL);
+	CHECK(strstr(logbuf, "fault_va=0x0000001234561000") != NULL);
+
+	/* READ_ALL_SM_ERROR_STATES clamped numSMsToRead to 82 (enabled SMs on GA102). */
+	CHECK(mg.sm_ctrl_count == 1u);
+	CHECK(mg.last_num_sms == 82u);
+	/* Even when 0x83de returned 0 entries, event 4100 populated fault_info. */
+	tinynv_vk_fault_info_t fi;
+	memset(&fi, 0, sizeof(fi));
+	CHECK(tinynv_vk_vm_fault_info(vm, &fi) == 1);
+	CHECK(fi.valid == 1u);
+	CHECK(fi.rc_have == 1u);
+	CHECK(fi.rc_chid == 4u);
+	CHECK(fi.rc_engine_type == 0x1u);
+	CHECK(fi.rc_scope == 1u);
+	CHECK(fi.mmu_fault_valid == 1u);
+	CHECK(fi.mmu_count == 1u);
+	CHECK(fi.mmu_entries[0].va == 0x0000001234561000ull);
+	CHECK(fi.mmu_entries[0].fault_type == TINYNV_PFAULT_TYPE_PTE);
+	CHECK(fi.mmu_entries[0].access_type == TINYNV_VK_FAULT_ACCESS_UNKNOWN);
+
+	/* Also verify a copy-only VM (no 3D/compute object at all) decodes event 4100 without 0x83de. */
+	tinynv_vk_vm_t *vm2 = fake_vm(&m);
+	tinynv_vk_chan_t *ce = fake_chan(&m, vm2, 0);
+	ce->engines = TINYNV_VK_ENGINE_COPY;
+	ce->rm_channel = 0xc1d00040u;
+	ce->token = (1u << 30) | (1u << 16) | 7u; /* hardware chid = 7 */
+	ce->fence_seq = 1;
+	memset(&rce, 0, sizeof(rce));
+	rce.nv2080EngineType = 0x9u;
+	rce.chid = 7u;
+	rce.exceptLevel = 2u;
+	rce.exceptType = 0x1fu;
+	rce.scope = 1u;
+	rce.mmuFaultAddrLo = 0xdead0000u;
+	rce.mmuFaultAddrHi = 0x00000042u;
+	rce.mmuFaultType = TINYNV_PFAULT_TYPE_PDE;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+	nv_wr32(&m.g->dev.vram, ce->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ce->notifier_paddr + 12, 0xffff0001u);
+
+	const uint32_t allocs_before = mg.alloc_count;
+	CHECK(tinynv_vk_vm_check_fault(vm2) == 1);
+	CHECK(mg.alloc_count == allocs_before); /* no 0x83de alloc attempted */
+	memset(&fi, 0, sizeof(fi));
+	CHECK(tinynv_vk_vm_fault_info(vm2, &fi) == 1);
+	CHECK(fi.rc_have == 1u && fi.rc_chid == 7u && fi.rc_engine_type == 0x9u);
+	CHECK(fi.mmu_count == 1u && fi.mmu_entries[0].va == 0x00000042dead0000ull);
+	CHECK(fi.mmu_entries[0].fault_type == TINYNV_PFAULT_TYPE_PDE);
+
+	ch->rm_channel = 0;
+	ch->rm_obj_3d = 0;
+	ce->rm_channel = 0;
+	CHECK(tinynv_vk_chan_destroy(ce, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm2) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
 static void test_pt_batch_kill_switch(void)
 {
 	const char *saved = getenv("TINYNV_PT_BATCH");
@@ -3185,6 +3342,7 @@ int main(void)
 		test_run_writes_are_identical(ver);
 	}
 	test_vk_fault_debugger_decode_and_event_4101();
+	test_vk_fault_rc_triggered_and_sm_clamp();
 	test_pt_batch_kill_switch();
 	printf("test_tinynv_vk: PASS\n");
 

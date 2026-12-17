@@ -2387,9 +2387,17 @@ static void vm_dump_fault_va(const struct macnvd_vk_device *vk, const struct vk_
 {
 	const char *region = vk_va_region_name(vk, va);
 	if (has_type) {
-		fprintf(stderr,
-		        "[macnvd-vk] FAULT   %s va=%#018llx region=%s type=0x%x access=0x%x\n",
-		        label, (unsigned long long)va, region, fault_type, access_type);
+		if (access_type == MACNVD_VK_FAULT_ACCESS_UNKNOWN) {
+			fprintf(stderr,
+			        "[macnvd-vk] FAULT   %s va=%#018llx region=%s type=0x%x "
+			        "access=n/a\n",
+			        label, (unsigned long long)va, region, fault_type);
+		} else {
+			fprintf(stderr,
+			        "[macnvd-vk] FAULT   %s va=%#018llx region=%s type=0x%x "
+			        "access=0x%x\n",
+			        label, (unsigned long long)va, region, fault_type, access_type);
+		}
 	} else {
 		fprintf(stderr, "[macnvd-vk] FAULT   %s va=%#018llx region=%s\n", label,
 		        (unsigned long long)va, region);
@@ -2499,13 +2507,26 @@ static void vm_dump_fault_report(const struct macnvd_vk_device *vk, struct vk_vm
 	const bool have_fi = vk->ops->vm_fault_info &&
 	                     vk->ops->vm_fault_info(vk->ops->ctx, vm->drv, &fi) && fi.valid;
 	if (have_fi) {
-		fprintf(stderr,
-		        "[macnvd-vk] FAULT hw: chan=%#x engines=%#x info32=%#x info16=%#x "
-		        "fence=%llu retired=%llu mmu_valid=%u mmu_word=%#x mmu_count=%u "
-		        "sm_errs=%u\n",
-		        fi.rm_channel, fi.engine_mask, fi.notifier_info32, fi.notifier_info16,
-		        (unsigned long long)fi.fence_seq, (unsigned long long)fi.retired_seq,
-		        fi.mmu_fault_valid, fi.mmu_fault_word, fi.mmu_count, fi.sm_error_count);
+		if (fi.rc_have) {
+			fprintf(stderr,
+			        "[macnvd-vk] FAULT hw: chan=%#x chid=%u rc_engine=%#x rc_scope=%u "
+			        "engines=%#x info32=%#x info16=%#x fence=%llu retired=%llu "
+			        "mmu_valid=%u mmu_word=%#x mmu_count=%u sm_errs=%u\n",
+			        fi.rm_channel, fi.rc_chid, fi.rc_engine_type, fi.rc_scope,
+			        fi.engine_mask, fi.notifier_info32, fi.notifier_info16,
+			        (unsigned long long)fi.fence_seq,
+			        (unsigned long long)fi.retired_seq, fi.mmu_fault_valid,
+			        fi.mmu_fault_word, fi.mmu_count, fi.sm_error_count);
+		} else {
+			fprintf(stderr,
+			        "[macnvd-vk] FAULT hw: chan=%#x engines=%#x info32=%#x info16=%#x "
+			        "fence=%llu retired=%llu mmu_valid=%u mmu_word=%#x mmu_count=%u "
+			        "sm_errs=%u\n",
+			        fi.rm_channel, fi.engine_mask, fi.notifier_info32,
+			        fi.notifier_info16, (unsigned long long)fi.fence_seq,
+			        (unsigned long long)fi.retired_seq, fi.mmu_fault_valid,
+			        fi.mmu_fault_word, fi.mmu_count, fi.sm_error_count);
+		}
 		if (fi.sm_error_count > 0) {
 			fprintf(stderr,
 			        "[macnvd-vk] FAULT sm: count=%u sm_id=%u global_esr=%#x "

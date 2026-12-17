@@ -313,8 +313,42 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
     }
 
     if (mh.function == TINYNV_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && run_cpu_seq(g, msg, mh.length)) { free(msg); return -1; }
-    else if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && payload_len > 12)
-      fprintf(stderr, "tinynv: gsp log: %.*s\n", (int)(payload_len - 12), (const char *)msg + 12);
+    else if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && payload_len > 12) {
+      size_t max_str = payload_len - 12u;
+      if (max_str > 256u) max_str = 256u;
+      size_t slen = strnlen((const char *)msg + 12, max_str);
+      fprintf(stderr, "tinynv: gsp log: %.*s\n", (int)slen, (const char *)msg + 12);
+    } else if (mh.function == TINYNV_MSG_EVENT_RC_TRIGGERED &&
+               payload_len >= offsetof(tinynv_rc_triggered_t, bCallbackNeeded)) {
+      tinynv_rc_triggered_t rce;
+      memset(&rce, 0, sizeof(rce));
+      size_t copy_len = payload_len < sizeof(rce) ? payload_len : sizeof(rce);
+      memcpy(&rce, msg, copy_len);
+      uint64_t fva = ((uint64_t)rce.mmuFaultAddrHi << 32) | (uint64_t)rce.mmuFaultAddrLo;
+      uint32_t seq = ++gsp->rc_event_seq;
+      tinynv_gsp_rc_event_t *slot = &gsp->rc_events[(seq - 1u) % TINYNV_GSP_RC_EVENTS];
+      slot->seq = seq;
+      slot->engine_type = rce.nv2080EngineType;
+      slot->chid = rce.chid;
+      slot->except_level = rce.exceptLevel;
+      slot->except_type = rce.exceptType;
+      slot->scope = rce.scope;
+      slot->mmu_fault_type = rce.mmuFaultType;
+      slot->mmu_fault_addr = fva;
+      if (rce.exceptType == 0x1fu || fva != 0) {
+        fprintf(stderr,
+                "tinynv: gsp-rm RC event (fn=4100): chid=%u engine=%#x [%s] except=%#x [%s] level=%u scope=%u "
+                "fault_va=%#018llx fault_type=%s (type=0x%x)\n",
+                rce.chid, rce.nv2080EngineType, tinynv_gsp_engine_name(rce.nv2080EngineType), rce.exceptType,
+                tinynv_gsp_rc_name(rce.exceptType), rce.exceptLevel, rce.scope, (unsigned long long)fva,
+                tinynv_gsp_fault_type_name(g, rce.mmuFaultType), rce.mmuFaultType);
+      } else {
+        fprintf(stderr,
+                "tinynv: gsp-rm RC event (fn=4100): chid=%u engine=%#x [%s] except=%#x [%s] level=%u scope=%u\n",
+                rce.chid, rce.nv2080EngineType, tinynv_gsp_engine_name(rce.nv2080EngineType), rce.exceptType,
+                tinynv_gsp_rc_name(rce.exceptType), rce.exceptLevel, rce.scope);
+      }
+    }
     if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG || mh.function == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED) {
       gsp->err_state = 1;
       // Keep what it said. An MMU fault arrives as a notification - the addresses live in a fault buffer this driver
@@ -800,6 +834,7 @@ const char *tinynv_gsp_fault_access_name(uint32_t a) {
     case TINYNV_PFAULT_ACCESS_PHYS_WRITE:    return "write to a PHYSICAL address";
     case TINYNV_PFAULT_ACCESS_PHYS_ATOMIC:   return "atomic on a PHYSICAL address";
     case TINYNV_PFAULT_ACCESS_PHYS_PREFETCH: return "prefetch of a PHYSICAL address";
+    case TINYNV_PFAULT_ACCESS_UNKNOWN:       return "n/a";
     default:                                 return "an access kind this driver does not name";
   }
 }
@@ -815,6 +850,24 @@ const char *tinynv_gsp_rc_name(uint32_t info32) {
   }
 }
 
+const char *tinynv_gsp_engine_name(uint32_t engine_type) {
+  switch (engine_type) {
+    case 0x01u: return "GR0";
+    case 0x09u: return "COPY0";
+    case 0x0au: return "COPY1";
+    case 0x0bu: return "COPY2";
+    case 0x0cu: return "COPY3";
+    case 0x0du: return "COPY4";
+    case 0x0eu: return "COPY5";
+    case 0x0fu: return "COPY6";
+    case 0x10u: return "COPY7";
+    case 0x11u: return "COPY8";
+    case 0x12u: return "COPY9";
+    case 0x14u: return "NVDEC0";
+    default:    return "UNKNOWN";
+  }
+}
+
 static void fault_report(tinynv_gpu_t *g) {
   tinynv_gsp_t *gsp = &g->gsp;
   if (gsp->fault_reported) return;
@@ -827,7 +880,9 @@ static void fault_report(tinynv_gpu_t *g) {
   tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
   if (!st) return;
   st->hTargetChannel = gsp->compute_q.channel;
-  st->numSMsToRead = TINYNV_DEBUG_MAX_SMS_PER_CALL;
+  uint32_t enabled_sms = gsp->tpc_count * gsp->max_sm_per_tpc;
+  st->numSMsToRead =
+      (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL) ? enabled_sms : TINYNV_DEBUG_MAX_SMS_PER_CALL;
   if (rm_control_as(g, TINYNV_RM_USER_ROOT, gsp->user_debugger, TINYNV_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES, st,
                     sizeof(*st))) {
     // Worth saying rather than swallowing: "the debugger did not answer" is itself a fact about how far gone the

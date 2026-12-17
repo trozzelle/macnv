@@ -3851,11 +3851,17 @@ static void test_vk_fault_diagnostics_journal(void)
 	g_mvk.fault_info.notifier_info16 = 0x2u;
 	g_mvk.fault_info.fence_seq = 2;
 	g_mvk.fault_info.retired_seq = 1;
+	g_mvk.fault_info.rc_have = 1;
+	g_mvk.fault_info.rc_chid = 4;
+	g_mvk.fault_info.rc_engine_type = 0x1u;
+	g_mvk.fault_info.rc_scope = 1;
 	g_mvk.fault_info.mmu_fault_valid = 1;
 	g_mvk.fault_info.mmu_fault_word = 0xdeadbeefu;
 	g_mvk.fault_info.mmu_count = 2;
-	g_mvk.fault_info.mmu_entries[0] = (struct macnvd_vk_fault_entry){
-		.va = alias_fault_va, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.fault_info.mmu_entries[0] =
+		(struct macnvd_vk_fault_entry){.va = alias_fault_va,
+	                                       .fault_type = 0x2u,
+	                                       .access_type = MACNVD_VK_FAULT_ACCESS_UNKNOWN};
 	g_mvk.fault_info.mmu_entries[1] = (struct macnvd_vk_fault_entry){
 		.va = live_vram_fault_va, .fault_type = 0xbu, .access_type = 0x1u};
 	g_mvk.fault_info.sm_error_count = 1;
@@ -3897,6 +3903,8 @@ static void test_vk_fault_diagnostics_journal(void)
 	outbuf[nread] = '\0';
 
 	CHECK(strstr(outbuf, "[macnvd-vk] FAULT") != NULL);
+	CHECK(strstr(outbuf, "chid=4 rc_engine=0x1 rc_scope=1") != NULL);
+	CHECK(strstr(outbuf, "access=n/a") != NULL);
 	CHECK(strstr(outbuf, "MIRROR_VRAM_ALIAS") != NULL);
 	CHECK(strstr(outbuf, "canonical=") != NULL);
 	CHECK(strstr(outbuf, "UNMAP") != NULL);

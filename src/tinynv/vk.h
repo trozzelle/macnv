@@ -142,6 +142,7 @@ typedef struct tinynv_vk_chan {
   uint32_t rm_obj_2d;
   uint32_t rm_obj_i2m;
   uint32_t rm_obj_copy;
+  uint32_t rm_debugger;
 
   /* BAR1-visible channel state (from TINYNV_REGION_PTABLE) and VRAM method buffer. */
   uint64_t notifier_paddr;

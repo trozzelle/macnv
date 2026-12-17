@@ -77,6 +77,7 @@ struct macnvd_vk_sem_op {
 };
 
 #define MACNVD_VK_FAULT_MAX_ENTRIES 4u
+#define MACNVD_VK_FAULT_ACCESS_UNKNOWN 0xffffffffu
 
 struct macnvd_vk_fault_entry {
 	uint64_t va;
@@ -93,6 +94,10 @@ struct macnvd_vk_fault_info {
 	uint32_t notifier_info16;
 	uint64_t fence_seq;
 	uint64_t retired_seq;
+	uint32_t rc_have;
+	uint32_t rc_chid;
+	uint32_t rc_engine_type;
+	uint32_t rc_scope;
 	uint32_t mmu_fault_valid;
 	uint32_t mmu_fault_word;
 	uint32_t mmu_count;

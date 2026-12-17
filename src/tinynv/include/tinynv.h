@@ -382,6 +382,8 @@ tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms
 int tinynv_vk_vm_faulted(tinynv_vk_vm_handle_t vm);
 
 #define TINYNV_VK_FAULT_MAX_ENTRIES 4u
+#define TINYNV_VK_FAULT_ACCESS_UNKNOWN 0xffffffffu
+
 typedef struct {
   uint64_t va;
   uint32_t fault_type;
@@ -396,6 +398,10 @@ typedef struct {
   uint32_t notifier_info16;
   uint64_t fence_seq;
   uint64_t retired_seq;
+  uint32_t rc_have;
+  uint32_t rc_chid;
+  uint32_t rc_engine_type;
+  uint32_t rc_scope;
   uint32_t mmu_fault_valid;
   uint32_t mmu_fault_word;
   uint32_t mmu_count;
