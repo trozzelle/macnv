@@ -3121,10 +3121,30 @@ index ec92181..e942a56 100644
                                struct nvk_mem_stream *stream,
                                struct nvkmd_ctx *ctx,
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index 9f7af9f..0db4f8f 100644
+index 9f7af9f..de63cdc 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
-@@ -1694,6 +1694,19 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+@@ -119,7 +119,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .KHR_16bit_storage = true,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
++#ifndef __APPLE__
+       .KHR_calibrated_timestamps = true,
++#endif
+       .KHR_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
+       .KHR_cooperative_matrix = info->cls_eng3d >= TURING_A,
+       .KHR_copy_commands2 = true,
+@@ -218,7 +220,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+       .EXT_attachment_feedback_loop_layout = true,
+       .EXT_border_color_swizzle = true,
+       .EXT_buffer_device_address = true,
++#ifndef __APPLE__
+       .EXT_calibrated_timestamps = true,
++#endif
+       .EXT_conditional_rendering = true,
+       .EXT_conservative_rasterization = info->cls_eng3d >= MAXWELL_B,
+       .EXT_color_write_enable = true,
+@@ -1694,6 +1698,19 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
           .heapIndex = sysmem_heap_idx,
        };
     } else {
