@@ -95,8 +95,8 @@ struct macnv_wsi_stats {
  * present_ts_ns[(frames_presented - 1) % ring_size] has been written. A reader
  * loads frames_presented with acquire semantics, copies the desired range from
  * present_ts_ns[], issues an acquire fence, reloads frames_presented as n2, and
- * discards any copied entries older than n2 - ring_size (when n2 > ring_size)
- * so a concurrent wrap cannot mix a newer timestamp into the oldest slot.
+ * discards any copied entries at indices <= n2 - ring_size (when n2 >= ring_size)
+ * so an in-flight overwrite of the oldest slot cannot mix a newer timestamp in.
  *
  * Header seqlock protocol: generation is even while the header is stable and
  * odd while width, height, and present_mode are being rewritten; it advances by

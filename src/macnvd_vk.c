@@ -1644,8 +1644,8 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		return rc;
 
 	if (total_pages >= VK_MIRROR_PARALLEL_MIN_PAGES) {
-		/* Flat dirty bitmask in which every mapping owns a whole number of 64-byte cache
-		 * lines (512 pages = 2 MiB), so workers claiming one line at a time never share one. */
+		/* Flat dirty bitmask in which every mapping owns a whole number of 8-word units
+		 * (512 pages = 2 MiB), so workers claiming one unit at a time write disjoint words. */
 		size_t total_words = 0;
 		for (uint32_t i = 0; i < nmirrors; i++) {
 			const size_t npages = (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
