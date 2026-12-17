@@ -4090,6 +4090,350 @@ static void test_vk_fault_journal_boundaries_and_wraparound(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void ranged_drain_aba_case(uint32_t npages_a, uint32_t npages_b)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	const uint64_t sz_a = (uint64_t)npages_a * 4096u;
+	const uint64_t sz_b = (uint64_t)npages_b * 4096u;
+	struct macnv_vk_bo_alloc_resp ba = {0}, bb = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz_a, &ba, NULL),
+	         0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz_b, &bb, NULL),
+	         0);
+
+	const uint64_t va_a = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	const uint64_t va_b = MACNV_VK_MIRROR_VA_START + (64ull << 20);
+	struct macnv_vk_bind_op mops[2] = {
+		op_map(ba.bo_id, va_a, sz_a, 0, MACNV_VK_PTE_KIND_PITCH),
+		op_map(bb.bo_id, va_b, sz_b, 0, MACNV_VK_PTE_KIND_PITCH),
+	};
+	CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+	const struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	const struct macnv_vk_push p_drain = {
+		.va = VA(16),
+		.size_bytes = 64,
+		.flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN,
+	};
+
+	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+
+	/* Ranged drain covering only BO A copies only BO A, leaving BO B invalidated. */
+	struct macnv_vk_push drain_a[2] = {
+		{.va = va_a, .size_bytes = (uint32_t)sz_a, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_drain,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, drain_a, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_execs, s0.drain_execs + 1u);
+	CHECK_EQ(s1.drain_ranged_scans, s0.drain_ranged_scans + 1u);
+	CHECK_EQ(s1.drain_whole_scans, s0.drain_whole_scans);
+	CHECK_EQ(s1.copied_bytes, s0.copied_bytes + sz_a);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz_a);
+
+	/* Non-drain diff scan on BO A with unchanged bytes copies nothing (hash_valid == 1). */
+	struct macnv_vk_push sync_a[2] = {
+		{.va = va_a, .size_bytes = (uint32_t)sz_a, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, sync_a, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+	/* Non-drain diff scan touching BO B with UNCHANGED host bytes (hash-ABA) MUST still
+	 * force-copy all of BO B because the ranged drain invalidated its hash_valid bits. */
+	struct macnv_vk_push sync_b[2] = {
+		{.va = va_b, .size_bytes = (uint32_t)sz_b, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &s2);
+	CHECK_EQ(s2.copied_bytes, s1.copied_bytes + sz_b);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_b);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz_b);
+
+	/* Second non-drain diff scan on BO B with no changes copies 0 bytes (hash_valid == 1). */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &s3);
+	CHECK_EQ(s3.copied_bytes, s2.copied_bytes);
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+	/* Partial-BO ranged drain: draining only the first 4 pages of BO A leaves the remaining
+	 * pages of BO A invalidated so a subsequent ABA diff scan force-copies only the tail. */
+	const uint64_t head_sz = 4u * 4096u;
+	const uint64_t tail_sz = sz_a - head_sz;
+	struct macnv_vk_push drain_head[2] = {
+		{.va = va_a, .size_bytes = (uint32_t)head_sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_drain,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, drain_head, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)head_sz);
+
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, sync_a, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a + head_sz);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)tail_sz);
+
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, sync_a, 2, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+static void test_mirror_ranged_drain_and_lazy_hash_valid(void)
+{
+	/* (a) Small BOs (< 1024 pages, serial path) and large BOs (>= 1024 pages, parallel pool,
+	 * including a non-64-page-multiple size to exercise tail bitmask words). */
+	ranged_drain_aba_case(16u, 16u);
+	ranged_drain_aba_case(1030u, 1030u);
+
+	/* (b) Unmap BO B -> ranged drain on BO A -> remap BO B -> ABA diff scan on BO B must
+	 * still force-copy BO B via mirror_drain_gen invalidation in mirrors_add(). */
+	{
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t sz = 16u * 4096u;
+		struct macnv_vk_bo_alloc_resp ba = {0}, bb = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &ba,
+		                  NULL),
+		         0);
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &bb,
+		                  NULL),
+		         0);
+
+		const uint64_t va_a = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+		const uint64_t va_b = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+		struct macnv_vk_bind_op mops[2] = {
+			op_map(ba.bo_id, va_a, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+			op_map(bb.bo_id, va_b, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		};
+		CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_bind_op unmap_b = op_plain(MACNV_VK_BIND_UNMAP, va_b, sz);
+		CHECK_EQ(vm_bind(&a, vm, &unmap_b, 1, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_push drain_a[2] = {
+			{.va = va_a,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16),
+		         .size_bytes = 64,
+		         .flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, drain_a, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a);
+
+		/* Remap BO B at a new VA after the drain; its stale hash_valid must be cleared. */
+		const uint64_t va_b2 = MACNV_VK_MIRROR_VA_START + (48ull << 20);
+		struct macnv_vk_bind_op remap_b =
+			op_map(bb.bo_id, va_b2, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+		CHECK_EQ(vm_bind(&a, vm, &remap_b, 1, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_push sync_b[2] = {
+			{.va = va_b2,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_b2);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+	}
+
+	/* (c) Ranged drain -EAGAIN retries: first chan_idle busy, then submit_mirrors ring full
+	 * (-EAGAIN). Retry succeeds cleanly and preserves ABA protection on untouched BO B. */
+	{
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch1 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+		const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t sz = 16u * 4096u;
+		struct macnv_vk_bo_alloc_resp ba = {0}, bb = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &ba,
+		                  NULL),
+		         0);
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &bb,
+		                  NULL),
+		         0);
+		const uint64_t va_a = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+		const uint64_t va_b = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+		struct macnv_vk_bind_op mops[2] = {
+			op_map(ba.bo_id, va_a, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+			op_map(bb.bo_id, va_b, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		};
+		CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+		/* Make sibling ch1 busy on a gate so ranged drain on ch2 defers at chan_idle. */
+		const uint32_t gate = sync_new(&a, vm, 0);
+		(void)exec_stuck(&a, ch1, gate);
+
+		struct macnv_vk_push drain_a[2] = {
+			{.va = va_a,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16),
+		         .size_bytes = 64,
+		         .flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN},
+		};
+		const uint32_t dreq = exec_send(&a, 0, ch2, drain_a, 2, NULL, 0, NULL, 0);
+		CHECK(!readable(&a));
+
+		/* Retire ch1, but inject one -EAGAIN on submit_mirrors. */
+		CHECK_EQ(sync_signal(&a, gate, 1), 0);
+		mvk_gpu_retire();
+		g_mvk.fail_submit = -MACNV_LX_EAGAIN;
+		macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+		CHECK(!readable(&a)); /* still queued after submit_mirrors -EAGAIN */
+
+		/* Next tick succeeds, copying only BO A. */
+		g_mvk.last_nmirrors = 0;
+		macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+		CHECK_EQ(cl_recv(&a, dreq, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		/* Untouched BO B still has hash_valid == 0 -> ABA diff scan force-copies BO B. */
+		struct macnv_vk_push sync_b[2] = {
+			{.va = va_b,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch2, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_b);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+	}
+
+	/* (d) Ranged drain whose requested range intersects NO mirrored mapping (scan_n == 0)
+	 * copies 0 bytes yet still invalidates hash_valid on BO A and BO B. */
+	{
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t sz = 16u * 4096u;
+		struct macnv_vk_bo_alloc_resp ba = {0}, bb = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &ba,
+		                  NULL),
+		         0);
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &bb,
+		                  NULL),
+		         0);
+		const uint64_t va_a = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+		const uint64_t va_b = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+		const uint64_t va_unmapped = MACNV_VK_MIRROR_VA_START + (96ull << 20);
+		struct macnv_vk_bind_op mops[2] = {
+			op_map(ba.bo_id, va_a, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+			op_map(bb.bo_id, va_b, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		};
+		CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+		struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0};
+		macnvd_vk_get_mirror_stats(g_vk, &s0);
+
+		struct macnv_vk_push drain_miss[2] = {
+			{.va = va_unmapped,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16),
+		         .size_bytes = 64,
+		         .flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, drain_miss, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		macnvd_vk_get_mirror_stats(g_vk, &s1);
+		CHECK_EQ(g_mvk.last_nmirrors, 0u);
+		CHECK_EQ(s1.drain_execs, s0.drain_execs + 1u);
+		CHECK_EQ(s1.drain_ranged_scans, s0.drain_ranged_scans);
+		CHECK_EQ(s1.drain_whole_scans, s0.drain_whole_scans);
+		CHECK_EQ(s1.copied_bytes, s0.copied_bytes);
+
+		/* Subsequent ABA diff scans on BO A and BO B must both force-copy. */
+		struct macnv_vk_push sync_a[2] = {
+			{.va = va_a,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_a, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_a);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		struct macnv_vk_push sync_b[2] = {
+			{.va = va_b,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_b);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+	}
+}
+
 int main(void)
 {
 	mvk_init();
@@ -4152,6 +4496,7 @@ int main(void)
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 	test_vk_fault_diagnostics_journal();
 	test_vk_fault_journal_boundaries_and_wraparound();
+	test_mirror_ranged_drain_and_lazy_hash_valid();
 
 	macnvd_vk_destroy(g_vk);
 

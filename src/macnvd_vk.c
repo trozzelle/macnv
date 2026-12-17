@@ -91,6 +91,8 @@ struct vk_bo {
 	void *cpu;                        /* daemon CPU pointer for mirrored GART BOs */
 	void *mirror_drv;                 /* twin VRAM BO for mirrored GART BOs */
 	struct vk_page_hash *page_hashes; /* last committed 128-bit hash per 4 KiB page */
+	uint64_t *hash_valid;             /* 1 bit per 4 KiB page: 1 = page_hashes[p] is valid */
+	uint64_t hash_valid_gen;          /* VM mirror_drain_gen when hash_valid was last synced */
 	uint64_t size;
 	uint32_t map_count;   /* ranges of its VM recorded as mapping it */
 	uint32_t bind_refs;   /* queued binds naming it */
@@ -247,6 +249,7 @@ struct vk_vm {
 	uint32_t nranges, nspare;
 	struct vk_mirror_map *mirrors;
 	uint32_t nmirrors, cap_mirrors;
+	uint64_t mirror_drain_gen;
 	struct macnvd_vk_mirror_stats mirror_stats;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
 	/* Per-VM VA lifetime and recent-exec rings for first-fault correlation diagnostics. */
@@ -817,7 +820,8 @@ static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *b
 
 	snprintf(buf, cap,
 	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
-	         "range_ovf=%llu scan_ms=%llu avg_us=%llu max_us=%llu)",
+	         "range_ovf=%llu scan_ms=%llu avg_us=%llu max_us=%llu drain_ranged=%llu "
+	         "drain_whole=%llu)",
 	         (unsigned long long)(ms->diff_pages_scanned * MACNV_VK_PAGE_BYTES >> 20),
 	         (unsigned long long)(ms->diff_dirty_pages * MACNV_VK_PAGE_BYTES >> 20),
 	         (unsigned long long)ms->diff_zero_dirty_scans,
@@ -825,7 +829,9 @@ static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *b
 	         (unsigned long long)ms->diff_full_vm_scans,
 	         (unsigned long long)ms->range_overflow_scans,
 	         (unsigned long long)(ms->scan_ns / 1000000ull), avg_us,
-	         (unsigned long long)(ms->max_scan_ns / 1000ull));
+	         (unsigned long long)(ms->max_scan_ns / 1000ull),
+	         (unsigned long long)ms->drain_ranged_scans,
+	         (unsigned long long)ms->drain_whole_scans);
 }
 
 static void vm_free(struct vk_vm *v, bool reachable)
@@ -834,16 +840,17 @@ static void vm_free(struct vk_vm *v, bool reachable)
 	if (ms->diff_scans || ms->whole_scans || ms->drain_execs || ms->copied_bytes) {
 		const char *env = getenv("MACNV_VK_MIRROR_STATS");
 		if (env && strcmp(env, "1") == 0) {
-			char scan[160];
+			char scan[256];
 			mirror_scan_summary(ms, scan, sizeof(scan));
 			fprintf(stderr,
 			        "macnvd_vk mirror stats (vm=%u): diff_scans=%llu "
-			        "whole_scans=%llu drain_execs=%llu drain_whole=%llu "
-			        "other_busy_whole=%llu overflow_whole=%llu "
+			        "whole_scans=%llu drain_execs=%llu drain_ranged=%llu "
+			        "drain_whole=%llu other_busy_whole=%llu overflow_whole=%llu "
 			        "copied_bytes=%llu %s\n",
 			        v->id, (unsigned long long)ms->diff_scans,
 			        (unsigned long long)ms->whole_scans,
 			        (unsigned long long)ms->drain_execs,
+			        (unsigned long long)ms->drain_ranged_scans,
 			        (unsigned long long)ms->drain_whole_scans,
 			        (unsigned long long)ms->other_busy_whole_scans,
 			        (unsigned long long)ms->overflow_whole_scans,
@@ -935,9 +942,59 @@ static void mirrors_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 	}
 }
 
+static size_t bo_hash_valid_words(uint64_t bo_size)
+{
+	const size_t npages = (size_t)(bo_size / MACNV_VK_PAGE_BYTES);
+	return (npages + 63u) / 64u;
+}
+
+static bool bo_page_hash_valid(const uint64_t *hash_valid, size_t bo_page)
+{
+	return hash_valid && (hash_valid[bo_page >> 6] & (1ull << (bo_page & 63u))) != 0;
+}
+
+static void bo_hash_valid_set_range(uint64_t *hash_valid, size_t start_page, size_t npages)
+{
+	if (!hash_valid || npages == 0)
+		return;
+	const size_t end_page = start_page + npages;
+	const size_t first_word = start_page >> 6;
+	const size_t last_word = (end_page - 1u) >> 6;
+	const unsigned first_bit = (unsigned)(start_page & 63u);
+	const unsigned last_bit = (unsigned)((end_page - 1u) & 63u);
+	const uint64_t first_mask = ~0ull << first_bit;
+	const uint64_t last_mask = ~0ull >> (63u - last_bit);
+
+	if (first_word == last_word) {
+		hash_valid[first_word] |= first_mask & last_mask;
+		return;
+	}
+	hash_valid[first_word] |= first_mask;
+	if (last_word > first_word + 1u)
+		memset(&hash_valid[first_word + 1u], 0xff,
+		       (last_word - first_word - 1u) * sizeof(*hash_valid));
+	hash_valid[last_word] |= last_mask;
+}
+
+static void bo_invalidate_hash_valid(struct vk_bo *bo, uint64_t gen)
+{
+	if (!bo || !bo->hash_valid || bo->hash_valid_gen == gen)
+		return;
+	memset(bo->hash_valid, 0, bo_hash_valid_words(bo->size) * sizeof(*bo->hash_valid));
+	bo->hash_valid_gen = gen;
+}
+
+static void vm_invalidate_mirror_hashes(struct vk_vm *vm)
+{
+	vm->mirror_drain_gen++;
+	for (uint32_t i = 0; i < vm->nmirrors; i++)
+		bo_invalidate_hash_valid(vm->mirrors[i].bo, vm->mirror_drain_gen);
+}
+
 static void mirrors_add(struct vk_vm *v, uint64_t va, uint64_t size, struct vk_bo *bo,
                         uint64_t bo_offset)
 {
+	bo_invalidate_hash_valid(bo, v->mirror_drain_gen);
 	uint32_t merge_prev = UINT32_MAX;
 	uint32_t merge_next = UINT32_MAX;
 	const uint64_t end = va + size;
@@ -1212,6 +1269,8 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 struct vk_scan_slice {
 	const uint8_t *cpu;
 	const struct vk_page_hash *hashes; /* committed hashes; dirty scans only */
+	const uint64_t *hash_valid;        /* per-BO 1-bit-per-page validity; dirty scans only */
+	size_t bo_page_base;               /* first BO page of this slice; dirty scans only */
 	size_t npages;
 	size_t page_base;     /* first entry in vk->mirror_pending_hashes */
 	size_t word_base;     /* first word in vk->mirror_dirty_bits; dirty scans only */
@@ -1292,7 +1351,9 @@ static void mirror_dirty_unit(const struct vk_mirror_pool *p, size_t unit)
 		for (size_t pg = pbase; pg < pend; pg++) {
 			const struct vk_page_hash h =
 				hash_page_4k(sl->cpu + pg * MACNV_VK_PAGE_BYTES);
-			if (!page_hash_eq(h, sl->hashes[pg])) {
+			const size_t bpg = sl->bo_page_base + pg;
+			if (!bo_page_hash_valid(sl->hash_valid, bpg) ||
+			    !page_hash_eq(h, sl->hashes[pg])) {
 				bits |= 1ull << (pg - pbase);
 				p->pending[sl->page_base + pg] = h;
 			}
@@ -1726,10 +1787,12 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 			const struct vk_mirror_map *m = &maps[i];
 			const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
 			const size_t padded = (((npages + 63u) / 64u) + 7u) & ~(size_t)7u;
+			const size_t bo_page_base = (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES);
 			pool->slice_buf[i] = (struct vk_scan_slice){
 				.cpu = (const uint8_t *)m->bo->cpu + m->bo_offset,
-				.hashes = m->bo->page_hashes +
-			                  (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES),
+				.hashes = m->bo->page_hashes + bo_page_base,
+				.hash_valid = m->bo->hash_valid,
+				.bo_page_base = bo_page_base,
 				.npages = npages,
 				.page_base = pcursor,
 				.word_base = wcursor,
@@ -1762,8 +1825,9 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	for (uint32_t i = 0; i < nmirrors; i++) {
 		const struct vk_mirror_map *m = &maps[i];
 		const uint8_t *cpu = (const uint8_t *)m->bo->cpu + m->bo_offset;
-		const struct vk_page_hash *hashes =
-			m->bo->page_hashes + (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES);
+		const size_t bo_page_base = (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES);
+		const struct vk_page_hash *hashes = m->bo->page_hashes + bo_page_base;
+		const uint64_t *hash_valid = m->bo->hash_valid;
 		const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
 		uint64_t run_off = 0;
 		uint32_t run_len = 0;
@@ -1771,7 +1835,8 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		for (size_t p = 0; p < npages; p++) {
 			const uint64_t off = (uint64_t)p * MACNV_VK_PAGE_BYTES;
 			const struct vk_page_hash h = hash_page_4k(cpu + off);
-			if (!page_hash_eq(h, hashes[p])) {
+			if (!bo_page_hash_valid(hash_valid, bo_page_base + p) ||
+			    !page_hash_eq(h, hashes[p])) {
 				vk->mirror_pending_hashes[page_base + p] = h;
 				if (run_len > 0 && run_off + run_len == off &&
 				    run_len + MACNV_VK_PAGE_BYTES <= VK_MIRROR_MAX_COPY_BYTES) {
@@ -1915,6 +1980,8 @@ static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, ui
 		memcpy(cm->bo->page_hashes + dst_page,
 		       vk->mirror_pending_hashes + cm->pending_page_base,
 		       npages * sizeof(*cm->bo->page_hashes));
+		if (cm->bo->hash_valid)
+			bo_hash_valid_set_range(cm->bo->hash_valid, dst_page, npages);
 		vk->mirror_stats.copied_bytes += cm->size_bytes;
 		if (vm)
 			vm->mirror_stats.copied_bytes += cm->size_bytes;
@@ -2092,6 +2159,8 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
 		       npages * sizeof(*bo->page_hashes));
+		if (bo->hash_valid)
+			bo_hash_valid_set_range(bo->hash_valid, dst_page, npages);
 		vk->mirror_stats.copied_bytes += cm->size_bytes;
 		ch->vm->mirror_stats.copied_bytes += cm->size_bytes;
 	}
@@ -3406,6 +3475,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 					               : -MACNV_LX_EAGAIN;
 				}
 			}
+			vm_invalidate_mirror_hashes(ch->vm);
 		}
 
 		/* If another channel on this VM still has unretired mirror DMAs in flight,
@@ -3426,7 +3496,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		struct vk_mirror_map sub_maps[128];
 
 		enum mirror_scan_scope scope = MIRROR_SCOPE_FULL_VM;
-		if (!want_drain && !other_mirror_busy && nreq_ranges > 0) {
+		if (!other_mirror_busy && nreq_ranges > 0) {
 			uint32_t nsub = UINT32_MAX;
 			if (!ranges_overflow)
 				nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
@@ -3444,8 +3514,13 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			vk->mirror_stats.drain_execs++;
 			ch->vm->mirror_stats.drain_execs++;
 			if (scan_n > 0) {
-				vk->mirror_stats.drain_whole_scans++;
-				ch->vm->mirror_stats.drain_whole_scans++;
+				if (scope == MIRROR_SCOPE_RANGED) {
+					vk->mirror_stats.drain_ranged_scans++;
+					ch->vm->mirror_stats.drain_ranged_scans++;
+				} else {
+					vk->mirror_stats.drain_whole_scans++;
+					ch->vm->mirror_stats.drain_whole_scans++;
+				}
 			}
 		} else if (other_mirror_busy && scan_n > 0) {
 			vk->mirror_stats.other_busy_whole_scans++;
@@ -4020,7 +4095,7 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
 		nretiring++;
 
-	char scan[160];
+	char scan[256];
 	mirror_scan_summary(&vk->mirror_stats, scan, sizeof(scan));
 	fprintf(stderr,
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
@@ -4178,8 +4253,16 @@ static int op_bo_alloc(struct vk_req *r)
 			}
 			if (rc == 0) {
 				const size_t npages = (size_t)(mem.size / MACNV_VK_PAGE_BYTES);
+				const size_t valid_words = bo_hash_valid_words(mem.size);
 				bo->page_hashes = malloc(npages * sizeof(*bo->page_hashes));
-				if (!bo->page_hashes) {
+				bo->hash_valid = bo->page_hashes ? calloc(valid_words,
+				                                          sizeof(*bo->hash_valid))
+				                                 : NULL;
+				if (!bo->page_hashes || !bo->hash_valid) {
+					free(bo->page_hashes);
+					bo->page_hashes = NULL;
+					free(bo->hash_valid);
+					bo->hash_valid = NULL;
 					(void)r->ops->vram_free(r->ops->ctx, bo->mirror_drv);
 					bo->mirror_drv = NULL;
 					rc = -MACNV_LX_ENOMEM;
@@ -4188,6 +4271,8 @@ static int op_bo_alloc(struct vk_req *r)
 					for (size_t p = 0; p < npages; p++)
 						bo->page_hashes[p] =
 							hash_page_4k(cpu + p * MACNV_VK_PAGE_BYTES);
+					bo_hash_valid_set_range(bo->hash_valid, 0, npages);
+					bo->hash_valid_gen = v->mirror_drain_gen;
 				}
 			}
 			if (rc != 0)
@@ -4251,6 +4336,7 @@ static int bo_release(struct macnvd_vk_client *c, struct vk_bo *bo)
 				rc = mrc;
 		}
 	}
+	free(bo->hash_valid);
 	free(bo->page_hashes);
 	free(bo);
 	return rc;
@@ -5153,6 +5239,7 @@ static void client_finish(struct macnvd_vk_client *c)
 			else
 				(void)ops->vram_free(ops->ctx, bo->mirror_drv);
 		}
+		free(bo->hash_valid);
 		free(bo->page_hashes);
 		free(bo);
 	}
