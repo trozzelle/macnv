@@ -1,32 +1,34 @@
 diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
-index d98a376..acd3dbd 100644
+index d98a376..615eea4 100644
 --- a/src/nouveau/vulkan/nvk_buffer.c
 +++ b/src/nouveau/vulkan/nvk_buffer.c
-@@ -175,6 +175,23 @@ nvk_DestroyBuffer(VkDevice device,
+@@ -175,6 +175,25 @@ nvk_DestroyBuffer(VkDevice device,
     if (!buffer)
        return;
  
-+   if ((buffer->vk.usage &
-+        (VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-+         VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) &&
-+       buffer->vk.size > 0 &&
-+       nvk_addr_is_mirrored_gart(buffer->vk.device_address)) {
++   if (buffer->mirror_desc_buf_state != 0) {
 +      simple_mtx_lock(&dev->mirror_desc_buf_mutex);
-+      for (uint32_t i = 0; i < dev->mirror_desc_buf_count; i++) {
-+         if (dev->mirror_desc_bufs[i].addr == buffer->vk.device_address &&
-+             dev->mirror_desc_bufs[i].size == buffer->vk.size) {
-+            dev->mirror_desc_bufs[i] =
-+               dev->mirror_desc_bufs[--dev->mirror_desc_buf_count];
-+            break;
++      if (buffer->mirror_desc_buf_state == 1) {
++         for (uint32_t i = 0; i < dev->mirror_desc_buf_count; i++) {
++            if (dev->mirror_desc_bufs[i].addr == buffer->vk.device_address &&
++                dev->mirror_desc_bufs[i].size == buffer->vk.size) {
++               dev->mirror_desc_bufs[i] =
++                  dev->mirror_desc_bufs[--dev->mirror_desc_buf_count];
++               break;
++            }
 +         }
++      } else if (buffer->mirror_desc_buf_state == 2 &&
++                 dev->mirror_desc_buf_overflow > 0) {
++         dev->mirror_desc_buf_overflow--;
 +      }
++      buffer->mirror_desc_buf_state = 0;
 +      simple_mtx_unlock(&dev->mirror_desc_buf_mutex);
 +   }
 +
     if (buffer->va != NULL)
        nvkmd_va_free(buffer->va);
  
-@@ -203,6 +220,20 @@ nvk_get_buffer_memory_requirements(const struct nvk_physical_device *pdev,
+@@ -203,6 +222,20 @@ nvk_get_buffer_memory_requirements(const struct nvk_physical_device *pdev,
        }
     }
  
@@ -47,23 +49,30 @@ index d98a376..acd3dbd 100644
     pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
        .size = align64(size, alignment),
        .alignment = alignment,
-@@ -330,6 +361,23 @@ nvk_bind_buffer_memory(struct nvk_device *dev,
+@@ -330,6 +363,30 @@ nvk_bind_buffer_memory(struct nvk_device *dev,
        buffer->vk.device_address = mem->mem->va->addr + info->memoryOffset;
     }
  
 +   if (result == VK_SUCCESS &&
++       buffer->mirror_desc_buf_state == 0 &&
 +       (buffer->vk.usage &
 +        (VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
 +         VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) &&
 +       buffer->vk.size > 0 &&
 +       nvk_addr_is_mirrored_gart(buffer->vk.device_address)) {
 +      simple_mtx_lock(&dev->mirror_desc_buf_mutex);
-+      if (dev->mirror_desc_buf_count < ARRAY_SIZE(dev->mirror_desc_bufs)) {
-+         dev->mirror_desc_bufs[dev->mirror_desc_buf_count].addr =
-+            buffer->vk.device_address;
-+         dev->mirror_desc_bufs[dev->mirror_desc_buf_count].size =
-+            buffer->vk.size;
-+         dev->mirror_desc_buf_count++;
++      if (buffer->mirror_desc_buf_state == 0) {
++         if (dev->mirror_desc_buf_count < ARRAY_SIZE(dev->mirror_desc_bufs)) {
++            dev->mirror_desc_bufs[dev->mirror_desc_buf_count].addr =
++               buffer->vk.device_address;
++            dev->mirror_desc_bufs[dev->mirror_desc_buf_count].size =
++               buffer->vk.size;
++            dev->mirror_desc_buf_count++;
++            buffer->mirror_desc_buf_state = 1;
++         } else {
++            dev->mirror_desc_buf_overflow++;
++            buffer->mirror_desc_buf_state = 2;
++         }
 +      }
 +      simple_mtx_unlock(&dev->mirror_desc_buf_mutex);
 +   }
@@ -71,6 +80,20 @@ index d98a376..acd3dbd 100644
     return result;
  }
  
+diff --git a/src/nouveau/vulkan/nvk_buffer.h b/src/nouveau/vulkan/nvk_buffer.h
+index 1e9adec..58f1d00 100644
+--- a/src/nouveau/vulkan/nvk_buffer.h
++++ b/src/nouveau/vulkan/nvk_buffer.h
+@@ -22,6 +22,9 @@ struct nvk_buffer {
+ 
+    /** Reserved VA for sparse buffers, NULL otherwise. */
+    struct nvkmd_va *va;
++
++   /** Mirrored descriptor buffer tracking state: 0=untracked, 1=tracked, 2=overflow. */
++   uint8_t mirror_desc_buf_state;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_buffer, vk.base, VkBuffer,
 diff --git a/src/nouveau/vulkan/nvk_buffer_view.c b/src/nouveau/vulkan/nvk_buffer_view.c
 index a056acb..d339709 100644
 --- a/src/nouveau/vulkan/nvk_buffer_view.c
@@ -205,7 +228,7 @@ index 1903eb0..9123a9d 100644
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_buffer_view, vk.base, VkBufferView,
 diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
-index d9509d5..2103ed5 100644
+index d9509d5..27161c4 100644
 --- a/src/nouveau/vulkan/nvk_cmd_buffer.c
 +++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
 @@ -22,6 +22,7 @@
@@ -1455,7 +1478,7 @@ index d9509d5..2103ed5 100644
                 if (BITSET_TEST(set_layout->dynamic_ubos, j) &&
                     nvk_use_bindless_cbuf(&pdev->info)) {
                    assert((offset & 0xf) == 0);
-@@ -1066,9 +1990,25 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
+@@ -1066,9 +1990,27 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
                                  const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -1469,11 +1492,13 @@ index d9509d5..2103ed5 100644
 +      if (nvk_addr_is_mirrored_gart(addr)) {
 +         uint64_t found_size = 0;
 +         simple_mtx_lock(&dev->mirror_desc_buf_mutex);
-+         for (uint32_t j = 0; j < dev->mirror_desc_buf_count; j++) {
-+            const uint64_t b_addr = dev->mirror_desc_bufs[j].addr;
-+            const uint64_t b_size = dev->mirror_desc_bufs[j].size;
-+            if (addr >= b_addr && addr < b_addr + b_size)
-+               found_size = MAX2(found_size, b_size - (addr - b_addr));
++         if (dev->mirror_desc_buf_overflow == 0) {
++            for (uint32_t j = 0; j < dev->mirror_desc_buf_count; j++) {
++               const uint64_t b_addr = dev->mirror_desc_bufs[j].addr;
++               const uint64_t b_size = dev->mirror_desc_bufs[j].size;
++               if (addr >= b_addr && addr < b_addr + b_size)
++                  found_size = MAX2(found_size, b_size - (addr - b_addr));
++            }
 +         }
 +         simple_mtx_unlock(&dev->mirror_desc_buf_mutex);
 +         nvk_cmd_mark_mirror_range(cmd, addr, found_size);
@@ -1483,7 +1508,7 @@ index d9509d5..2103ed5 100644
  }
  
  static void
-@@ -1114,6 +2054,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
+@@ -1114,6 +2056,7 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
                                        const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -1491,7 +1516,7 @@ index d9509d5..2103ed5 100644
  
     if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors,
-@@ -1148,6 +2089,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
+@@ -1148,6 +2091,7 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
      const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -1499,7 +1524,7 @@ index d9509d5..2103ed5 100644
  
     if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
        nvk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
-@@ -1222,7 +2164,7 @@ nvk_push_descriptor_set(struct nvk_cmd_buffer *cmd,
+@@ -1222,7 +2166,7 @@ nvk_push_descriptor_set(struct nvk_cmd_buffer *cmd,
     struct nvk_descriptor_set_layout *set_layout =
        vk_to_nvk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
  
@@ -1508,7 +1533,7 @@ index d9509d5..2103ed5 100644
                                    info->descriptorWriteCount,
                                    info->pDescriptorWrites);
  
-@@ -1399,7 +2341,7 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
+@@ -1399,7 +2343,7 @@ nvk_CmdPushDescriptorSetWithTemplate2KHR(
     struct nvk_descriptor_set_layout *set_layout =
        vk_to_nvk_descriptor_set_layout(pipeline_layout->set_layouts[set]);
  
@@ -2402,7 +2427,7 @@ index 6d556ef..7e8e612 100644
     /** Link in nvk_cmd_pool::free_bos or nvk_cmd_buffer::bos */
     struct list_head link;
 diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
-index e9d95d7..9718398 100644
+index e9d95d7..269e90f 100644
 --- a/src/nouveau/vulkan/nvk_descriptor_set.c
 +++ b/src/nouveau/vulkan/nvk_descriptor_set.c
 @@ -8,6 +8,7 @@
@@ -2435,7 +2460,7 @@ index e9d95d7..9718398 100644
     w->layout = layout;
     w->set_map = push_set->data;
     w->set_size_B = sizeof(push_set->data);
-@@ -132,6 +136,125 @@ write_desc(struct nvk_descriptor_writer *w, uint32_t binding, uint32_t elem,
+@@ -132,6 +136,128 @@ write_desc(struct nvk_descriptor_writer *w, uint32_t binding, uint32_t elem,
     memcpy(dst, desc_data, desc_size);
  }
  
@@ -2487,7 +2512,10 @@ index e9d95d7..9718398 100644
 +         nvk_dev_mark_mirror_desc(dev, e->addr, e->size, false);
 +      }
 +   }
++   free(set->mirror_entries);
++   set->mirror_entries = NULL;
 +   set->mirror_entry_count = 0;
++   set->mirror_entry_cap = 0;
 +}
 +
 +static void
@@ -2561,7 +2589,7 @@ index e9d95d7..9718398 100644
  static void
  get_sampled_image_view_desc(VkDescriptorType descriptor_type,
                              const VkDescriptorImageInfo *const info,
-@@ -193,6 +316,8 @@ write_sampled_image_view_desc(struct nvk_descriptor_writer *w,
+@@ -193,6 +319,8 @@ write_sampled_image_view_desc(struct nvk_descriptor_writer *w,
     uint8_t plane_count;
     struct nvk_sampled_image_descriptor desc[NVK_MAX_IMAGE_PLANES] = { };
     get_sampled_image_view_desc(descriptor_type, &info, desc, &plane_count);
@@ -2570,7 +2598,7 @@ index e9d95d7..9718398 100644
     write_desc(w, binding, elem, desc, plane_count * sizeof(desc[0]));
  }
  
-@@ -245,6 +370,8 @@ write_storage_image_view_desc(struct nvk_descriptor_writer *w,
+@@ -245,6 +373,8 @@ write_storage_image_view_desc(struct nvk_descriptor_writer *w,
                                const VkDescriptorImageInfo *const info,
                                uint32_t binding, uint32_t elem)
  {
@@ -2579,7 +2607,7 @@ index e9d95d7..9718398 100644
     if (w->pdev->info.cls_eng3d >= MAXWELL_A) {
        struct nvk_storage_image_descriptor desc =
           get_storage_image_view_desc(w->pdev, info);
-@@ -265,6 +392,7 @@ ubo_desc(const struct nvk_physical_device *pdev,
+@@ -265,6 +395,7 @@ ubo_desc(const struct nvk_physical_device *pdev,
     assert(addr_range.address % min_cbuf_alignment == 0);
     assert(addr_range.size <= NVK_MAX_CBUF_SIZE);
  
@@ -2587,7 +2615,7 @@ index e9d95d7..9718398 100644
     addr_range.address = ROUND_DOWN_TO(addr_range.address, min_cbuf_alignment);
     addr_range.size = align(addr_range.size, min_cbuf_alignment);
  
-@@ -295,6 +423,20 @@ write_ubo_desc(struct nvk_descriptor_writer *w,
+@@ -295,6 +426,20 @@ write_ubo_desc(struct nvk_descriptor_writer *w,
     const VkDeviceAddressRangeKHR addr_range =
        vk_device_address_range(&buffer->vk, info->offset, info->range);
  
@@ -2608,7 +2636,7 @@ index e9d95d7..9718398 100644
     const union nvk_buffer_descriptor desc = ubo_desc(w->pdev, addr_range);
     write_desc(w, binding, elem, &desc, sizeof(desc));
  }
-@@ -310,8 +452,17 @@ write_dynamic_ubo_desc(struct nvk_descriptor_writer *w,
+@@ -310,8 +455,17 @@ write_dynamic_ubo_desc(struct nvk_descriptor_writer *w,
  
     const struct nvk_descriptor_set_binding_layout *binding_layout =
        &w->layout->binding[binding];
@@ -2628,7 +2656,7 @@ index e9d95d7..9718398 100644
  }
  
  static union nvk_buffer_descriptor
-@@ -335,6 +486,20 @@ write_ssbo_desc(struct nvk_descriptor_writer *w,
+@@ -335,6 +489,20 @@ write_ssbo_desc(struct nvk_descriptor_writer *w,
     const VkDeviceAddressRangeKHR addr_range =
        vk_device_address_range(&buffer->vk, info->offset, info->range);
  
@@ -2649,7 +2677,7 @@ index e9d95d7..9718398 100644
     const union nvk_buffer_descriptor desc = ssbo_desc(w->pdev, addr_range);
     write_desc(w, binding, elem, &desc, sizeof(desc));
  }
-@@ -350,20 +515,37 @@ write_dynamic_ssbo_desc(struct nvk_descriptor_writer *w,
+@@ -350,20 +518,37 @@ write_dynamic_ssbo_desc(struct nvk_descriptor_writer *w,
  
     const struct nvk_descriptor_set_binding_layout *binding_layout =
        &w->layout->binding[binding];
@@ -2692,7 +2720,7 @@ index e9d95d7..9718398 100644
     }
     return desc;
  }
-@@ -375,17 +557,46 @@ write_buffer_view_desc(struct nvk_descriptor_writer *w,
+@@ -375,17 +560,46 @@ write_buffer_view_desc(struct nvk_descriptor_writer *w,
                         VkDescriptorType descType)
  {
     VK_FROM_HANDLE(nvk_buffer_view, view, bufferView);
@@ -2743,7 +2771,7 @@ index e9d95d7..9718398 100644
        write_desc(w, binding, elem, &desc, sizeof(desc));
     } else {// Kepler
        struct nvk_kepler_storage_buffer_view_descriptor desc = { };
-@@ -406,6 +617,8 @@ write_inline_uniform_data(struct nvk_descriptor_writer *w,
+@@ -406,6 +620,8 @@ write_inline_uniform_data(struct nvk_descriptor_writer *w,
                            uint32_t binding, uint32_t offset)
  {
     assert(w->layout->binding[binding].stride == 1);
@@ -2752,7 +2780,7 @@ index e9d95d7..9718398 100644
     write_desc(w, binding, offset, info->pData, info->dataSize);
  }
  
-@@ -534,6 +747,25 @@ nvk_UpdateDescriptorSets(VkDevice device,
+@@ -534,6 +750,25 @@ nvk_UpdateDescriptorSets(VkDevice device,
                         copy->dstArrayElement + j,
                         src_map, copy_size);
           }
@@ -2778,7 +2806,7 @@ index e9d95d7..9718398 100644
        }
  
        if (vk_descriptor_type_is_dynamic(src_binding_layout->type)) {
-@@ -544,6 +776,9 @@ nvk_UpdateDescriptorSets(VkDevice device,
+@@ -544,6 +779,9 @@ nvk_UpdateDescriptorSets(VkDevice device,
           typed_memcpy(&dst->dynamic_buffers[dst_dyn_start],
                        &src->dynamic_buffers[src_dyn_start],
                        copy->descriptorCount);
@@ -2788,7 +2816,7 @@ index e9d95d7..9718398 100644
        }
     }
  
-@@ -552,6 +787,7 @@ nvk_UpdateDescriptorSets(VkDevice device,
+@@ -552,6 +790,7 @@ nvk_UpdateDescriptorSets(VkDevice device,
  
  void
  nvk_push_descriptor_set_update(struct nvk_device *dev,
@@ -2796,7 +2824,7 @@ index e9d95d7..9718398 100644
                                 struct nvk_push_descriptor_set *push_set,
                                 struct nvk_descriptor_set_layout *layout,
                                 uint32_t write_count,
-@@ -561,7 +797,7 @@ nvk_push_descriptor_set_update(struct nvk_device *dev,
+@@ -561,7 +800,7 @@ nvk_push_descriptor_set_update(struct nvk_device *dev,
  
     assert(layout->non_variable_descriptor_buffer_size < sizeof(push_set->data));
     struct nvk_descriptor_writer w;
@@ -2805,7 +2833,7 @@ index e9d95d7..9718398 100644
  
     for (uint32_t i = 0; i < write_count; i++) {
        const VkWriteDescriptorSet *write = &writes[i];
-@@ -631,6 +867,7 @@ nvk_descriptor_set_destroy(struct nvk_device *dev,
+@@ -631,6 +870,7 @@ nvk_descriptor_set_destroy(struct nvk_device *dev,
                             struct nvk_descriptor_set *set)
  {
     list_del(&set->link);
@@ -2813,7 +2841,7 @@ index e9d95d7..9718398 100644
     if (set->size_B > 0)
        nvk_descriptor_pool_free(pool, set->mem_offset_B, set->size_B);
     vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-@@ -804,13 +1041,21 @@ nvk_descriptor_set_create(struct nvk_device *dev,
+@@ -804,13 +1044,21 @@ nvk_descriptor_set_create(struct nvk_device *dev,
     struct nvk_descriptor_set *set;
     VkResult result;
  
@@ -2837,7 +2865,7 @@ index e9d95d7..9718398 100644
  
     set->pool = pool;
     set->size_B = layout->non_variable_descriptor_buffer_size;
-@@ -1057,6 +1302,9 @@ write_from_template(struct nvk_descriptor_writer *w,
+@@ -1057,6 +1305,9 @@ write_from_template(struct nvk_descriptor_writer *w,
           break;
  
        case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
@@ -2847,7 +2875,7 @@ index e9d95d7..9718398 100644
           write_desc(w,
                      entry->binding,
                      entry->array_element,
-@@ -1091,6 +1339,7 @@ nvk_UpdateDescriptorSetWithTemplate(VkDevice device,
+@@ -1091,6 +1342,7 @@ nvk_UpdateDescriptorSetWithTemplate(VkDevice device,
  void
  nvk_push_descriptor_set_update_template(
     struct nvk_device *dev,
@@ -2855,7 +2883,7 @@ index e9d95d7..9718398 100644
     struct nvk_push_descriptor_set *push_set,
     struct nvk_descriptor_set_layout *layout,
     const struct vk_descriptor_update_template *template,
-@@ -1099,7 +1348,7 @@ nvk_push_descriptor_set_update_template(
+@@ -1099,7 +1351,7 @@ nvk_push_descriptor_set_update_template(
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
  
     struct nvk_descriptor_writer w;
@@ -2864,7 +2892,7 @@ index e9d95d7..9718398 100644
     write_from_template(&w, template, data);
     nvk_descriptor_writer_finish(&w);
  }
-@@ -1167,7 +1416,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
+@@ -1167,7 +1419,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
  
     case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
        struct nvk_edb_buffer_view_descriptor desc =
@@ -2874,7 +2902,7 @@ index e9d95d7..9718398 100644
        assert(sizeof(desc) <= dataSize);
        memcpy(pDescriptor, &desc, sizeof(desc));
        break;
-@@ -1175,7 +1425,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
+@@ -1175,7 +1428,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
  
     case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
        struct nvk_edb_buffer_view_descriptor desc =
@@ -2884,7 +2912,7 @@ index e9d95d7..9718398 100644
        assert(sizeof(desc) <= dataSize);
        memcpy(pDescriptor, &desc, sizeof(desc));
        break;
-@@ -1190,6 +1441,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
+@@ -1190,6 +1444,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
              .size = pDescriptorInfo->data.pUniformBuffer->range,
           };
        }
@@ -2893,7 +2921,7 @@ index e9d95d7..9718398 100644
        union nvk_buffer_descriptor desc = ubo_desc(pdev, addr_range);
        assert(sizeof(desc) <= dataSize);
        memcpy(pDescriptor, &desc, sizeof(desc));
-@@ -1205,6 +1458,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
+@@ -1205,6 +1461,8 @@ nvk_GetDescriptorEXT(VkDevice _device,
              .size = pDescriptorInfo->data.pStorageBuffer->range,
           };
        }
@@ -3390,10 +3418,10 @@ index 257ced8..60c07d0 100644
     vk_free(&dev->vk.alloc, dev);
  }
 diff --git a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
-index 5359e66..4d6f634 100644
+index 5359e66..b13e6a4 100644
 --- a/src/nouveau/vulkan/nvk_device.h
 +++ b/src/nouveau/vulkan/nvk_device.h
-@@ -67,6 +67,22 @@ struct nvk_device {
+@@ -67,6 +67,23 @@ struct nvk_device {
  
     struct nvk_shader *copy_queries;
     struct nvk_shader *copy_indirect;
@@ -3405,6 +3433,7 @@ index 5359e66..4d6f634 100644
 +      uint64_t size;
 +   } mirror_desc_bufs[64];
 +   uint32_t mirror_desc_buf_count;
++   uint32_t mirror_desc_buf_overflow;
 +   bool mirror_multi_queue;
 +   struct nvkmd_mem *mirror_gpu_write_flag;
 +   struct nvkmd_va *mirror_gpu_write_flag_va;
@@ -6211,10 +6240,10 @@ index 0000000..2b1d16b
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..e19b916
+index 0000000..0928455
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1075 @@
+@@ -0,0 +1,1076 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -6559,6 +6588,7 @@ index 0000000..e19b916
 +           " edb_marks=%" PRIu64 " uab_marks=%" PRIu64 "\n",
 +           tag, submits, cmd_only, global_desc, full_scan, overflow,
 +           cmd_bytes, desc_only_bytes, total_bytes, edb_marks, uab_marks);
++   fflush(stderr);
 +}
 +
 +static inline void
