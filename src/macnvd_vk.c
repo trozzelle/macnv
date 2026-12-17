@@ -2342,14 +2342,22 @@ static const struct vk_range *rt_nearest_above(const struct vk_range *n, uint64_
 	return above;
 }
 
-static bool journal_entry_near_va(const struct vk_va_journal_entry *e, uint64_t va)
+bool macnvd_vk_va_range_near(uint64_t range_va, uint64_t range_size, uint64_t va)
 {
-	if (e->op == VK_VA_OP_BO_FREE || e->size == 0)
+	if (range_size == 0)
 		return false;
 	const uint64_t lo = va > 0x10000ull ? va - 0x10000ull : 0ull;
 	const uint64_t hi = va <= UINT64_MAX - 0x10000ull ? va + 0x10000ull : UINT64_MAX;
-	const uint64_t e_end = e->size <= UINT64_MAX - e->va ? e->va + e->size : UINT64_MAX;
-	return e->va <= hi && e_end >= lo;
+	const uint64_t e_end =
+		range_size <= UINT64_MAX - range_va ? range_va + range_size : UINT64_MAX;
+	return range_va <= hi && e_end >= lo;
+}
+
+static bool journal_entry_near_va(const struct vk_va_journal_entry *e, uint64_t va)
+{
+	if (e->op == VK_VA_OP_BO_FREE)
+		return false;
+	return macnvd_vk_va_range_near(e->va, e->size, va);
 }
 
 static void print_va_journal_line(const char *prefix, const struct vk_va_journal_entry *e)

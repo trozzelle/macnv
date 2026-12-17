@@ -147,6 +147,7 @@ typedef struct tinynv_vk_chan {
   /* BAR1-visible channel state (from TINYNV_REGION_PTABLE) and VRAM method buffer. */
   uint64_t notifier_paddr;
   int fault_reported;
+  uint64_t rc_seq_start; /* gsp.rc_event_seq snapshot when this channel was created */
   uint64_t ramfc_paddr;
   uint64_t mthdbuf_paddr;
   uint64_t fifo_paddr; /* 16 KiB: 1024-entry GPFIFO ring (+0) + USERD (+8192) */

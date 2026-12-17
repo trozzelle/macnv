@@ -2677,13 +2677,32 @@ typedef struct {
 	uint32_t free_other_count;
 	uint32_t fault_type0;
 	int empty_debugger_reply;
+	int truncate_free_reply;
 	uint32_t last_num_sms;
+	uint32_t q_rd_block_count;
+	/* Optional delayed event injection on stat_q writePtr polling (for live retry-loop test). */
+	uint32_t delayed_wp_reads;
+	uint32_t delayed_trigger_at;
+	int delayed_armed;
+	tinynv_rc_triggered_t delayed_rce;
 } mock_gsp_fault_t;
+
+static void mock_gsp_stat_push(mock_gsp_fault_t *mg, uint32_t func, const void *payload,
+                               size_t len);
 
 static uint32_t mock_gsp_q_rd32(tinynv_mmio_t *m, uint64_t off)
 {
 	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
 	CHECK(off + 4 <= mg->qmem_size);
+	if (mg->delayed_armed &&
+	    off == mg->gsp->stat_q.base + offsetof(tinynv_msgq_tx_header_t, writePtr)) {
+		mg->delayed_wp_reads++;
+		if (mg->delayed_wp_reads >= mg->delayed_trigger_at) {
+			mg->delayed_armed = 0;
+			mock_gsp_stat_push(mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &mg->delayed_rce,
+			                   sizeof(mg->delayed_rce));
+		}
+	}
 	uint32_t v = 0;
 	memcpy(&v, mg->qmem + off, 4);
 	return v;
@@ -2700,6 +2719,7 @@ static void mock_gsp_q_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, size_
 {
 	mock_gsp_fault_t *mg = (mock_gsp_fault_t *)m->ctx;
 	CHECK(off + n <= mg->qmem_size);
+	mg->q_rd_block_count++;
 	memcpy(dst, mg->qmem + off, n);
 }
 
@@ -2744,6 +2764,33 @@ static void mock_gsp_stat_push(mock_gsp_fault_t *mg, uint32_t func, const void *
 	wp = (wp + elems) % msg_cnt;
 	memcpy(mg->qmem + sq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), &wp, 4);
 	free(rec);
+}
+
+static void mock_gsp_stat_push_raw(mock_gsp_fault_t *mg, uint32_t func, uint32_t raw_mh_len,
+                                   uint8_t pad_byte)
+{
+	tinynv_rpcq_t *sq = &mg->gsp->stat_q;
+	const uint32_t msg_sz = sq->tx.msgSize;
+	const uint32_t msg_cnt = sq->tx.msgCount;
+	uint8_t *slot = malloc(msg_sz);
+	CHECK(slot != NULL);
+	memset(slot, pad_byte, msg_sz);
+	tinynv_msg_element_t *eh = (tinynv_msg_element_t *)slot;
+	memset(eh, 0, sizeof(*eh));
+	eh->elemCount = 1u;
+	tinynv_msg_header_t *mh = (tinynv_msg_header_t *)(slot + sizeof(tinynv_msg_element_t));
+	memset(mh, 0, sizeof(*mh));
+	mh->header_version = TINYNV_MSG_HEADER_VERSION;
+	mh->signature = TINYNV_MSG_SIGNATURE_VALID;
+	mh->function = func;
+	mh->length = raw_mh_len;
+
+	uint32_t wp = 0;
+	memcpy(&wp, mg->qmem + sq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), 4);
+	memcpy(mg->qmem + sq->entries + (uint64_t)wp * msg_sz, slot, msg_sz);
+	wp = (wp + 1u) % msg_cnt;
+	memcpy(mg->qmem + sq->base + offsetof(tinynv_msgq_tx_header_t, writePtr), &wp, 4);
+	free(slot);
 }
 
 static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
@@ -2860,7 +2907,12 @@ static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
 			else
 				mg->free_other_count++;
 			memcpy(buf, &fr, sizeof(fr));
-			mock_gsp_stat_push(mg, mh.function, buf, plen);
+			if (mg->truncate_free_reply)
+				mock_gsp_stat_push_raw(mg, mh.function,
+				                       (uint32_t)sizeof(tinynv_msg_header_t),
+				                       0xeeu);
+			else
+				mock_gsp_stat_push(mg, mh.function, buf, plen);
 		}
 		free(buf);
 	}
@@ -3206,6 +3258,402 @@ static void test_vk_fault_rc_triggered_and_sm_clamp(void)
 	mock_gpu_fini(&m);
 }
 
+static blocks_t leaf_apply_cycles(int mmu_ver, uint64_t w0_out[16])
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+	const uint64_t va = 8ull << 20, pa = 16ull << 20, size = 16ull * 0x1000ull;
+	tinynv_paddr_range_t r = {.paddr = pa, .size = size};
+	blocks_t cost = {0, 0};
+
+	/* Build the leaf table first so only leaf-level pt_apply() operations are counted. */
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, size, &r, 1, 0, TINYNV_PTE_KIND_GENERIC, 1,
+	                              &b) == 0);
+
+	blocks_t before = blocks_now(&m), d;
+	CHECK(tinynv_mm_unmap_range(mm, root, va, size, &b) == 0);
+	d = blocks_since(&m, before);
+	cost.rd += d.rd, cost.wr += d.wr;
+
+	before = blocks_now(&m);
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, size, &r, 1, 0, TINYNV_PTE_KIND_GENERIC, 1,
+	                              &b) == 0);
+	d = blocks_since(&m, before);
+	cost.rd += d.rd, cost.wr += d.wr;
+
+	for (uint32_t i = 0; i < 16u; i++) {
+		int lv = -1;
+		uint64_t w[2] = {0, 0};
+		CHECK(lookup(mm, root, va + (uint64_t)i * 0x1000ull, &lv, w) == TINYNV_PT_PAGE);
+		CHECK(lv == leaf_lv(mm));
+		w0_out[i] = w[0];
+	}
+
+	before = blocks_now(&m);
+	CHECK(tinynv_mm_map_sparse(mm, root, va, size, &b) == 0);
+	d = blocks_since(&m, before);
+	cost.rd += d.rd, cost.wr += d.wr;
+
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+	return cost;
+}
+
+static blocks_t retire_table_cost(int mmu_ver)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+	const uint64_t huge = mm->pte_covers[mm->levels - 3];
+	const uint64_t va = huge;
+	tinynv_paddr_range_t small_r = {.paddr = 16ull << 20, .size = 0x1000ull};
+	/* Populate a dual-level table and leaf table under [va, va + huge). */
+	CHECK(tinynv_mm_map_range_ext(mm, root, va, 0x1000ull, &small_r, 1, 0,
+	                              TINYNV_PTE_KIND_GENERIC, 1, &b) == 0);
+	/* Unmapping the whole covering huge entry retires the dual-level table via pt_retire(). */
+	const blocks_t before = blocks_now(&m);
+	CHECK(tinynv_mm_unmap_range(mm, root, va, huge, &b) == 0);
+	const blocks_t cost = blocks_since(&m, before);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+	return cost;
+}
+
+static void test_vk_fault_preattached_debugger_and_no_cuda_poll(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	/* Arm CUDA compute channel + debugger so any accidental tinynv_gsp_poll() -> fault_report()
+	 * during Vulkan fault handling would flip gsp.fault_reported and hit an unexpected RPC. */
+	m.g->gsp.user_debugger = 0xc1d09999u;
+	m.g->gsp.compute_q.channel = 0xc1d09998u;
+
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 12u);
+
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	vm->rm_client = 0xc1d00001u;
+	vm->rm_device = 0xc1d00002u;
+
+	const uint32_t pre_dbg = 0xc1d00099u;
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	ch->engines = TINYNV_VK_ENGINE_ALL;
+	ch->engine_type = TINYNV_ENGINE_TYPE_GRAPHICS;
+	ch->rm_channel = 0xc1d00010u;
+	ch->rm_obj_3d = 0xc1d00011u;
+	ch->rm_debugger = pre_dbg;
+	ch->fence_seq = 3;
+
+	mg.want_client = vm->rm_client;
+	mg.want_device = vm->rm_device;
+	mg.want_3d_obj = ch->rm_obj_3d;
+	mg.want_channel = ch->rm_channel;
+	mg.alloc_dbg_handle = pre_dbg;
+	mg.fault_type0 = TINYNV_PFAULT_TYPE_PTE;
+
+	/* Queue event 4101 so gsp.err_state becomes 1; Vulkan drain must NOT call fault_report(). */
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+	CHECK(m.g->gsp.err_state == 1);
+	CHECK(m.g->gsp.fault_reported == 0);
+	CHECK(mg.alloc_count == 0u);
+	CHECK(mg.sm_ctrl_count == 1u);
+	CHECK(mg.mmu_ctrl_count == 1u);
+	CHECK(mg.free_dbg_count == 0u);
+
+	tinynv_vk_fault_info_t fi;
+	CHECK(tinynv_vk_vm_fault_info(vm, &fi) == 1);
+	CHECK(fi.mmu_count == 2u);
+
+	/* Sibling copy-only channel (rm_debugger == 0) reuses ch->rm_debugger via vk_pick_debugger(). */
+	tinynv_vk_chan_t *ch_copy = fake_chan(&m, vm, 1);
+	ch_copy->engines = TINYNV_VK_ENGINE_COPY;
+	ch_copy->engine_type = 0xau;
+	ch_copy->rm_channel = 0xc1d00020u;
+	ch_copy->fence_seq = 2;
+	mg.want_channel = ch_copy->rm_channel;
+
+	ch->fault_reported = 0;
+	nv_wr32(&m.g->dev.vram, ch->notifier_paddr + 12, 0u);
+	nv_wr32(&m.g->dev.vram, ch_copy->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_copy->notifier_paddr + 12, 0xffff0002u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm) == 1);
+	CHECK(m.g->gsp.fault_reported == 0);
+	CHECK(mg.alloc_count == 0u);
+	CHECK(mg.sm_ctrl_count == 2u);
+	CHECK(mg.mmu_ctrl_count == 2u);
+	CHECK(mg.free_dbg_count == 0u);
+
+	/* Destroying ch frees its pre-attached ch->rm_debugger via RM FREE. */
+	ch->rm_channel = 0;
+	ch->rm_obj_3d = 0;
+	ch_copy->rm_channel = 0;
+	CHECK(tinynv_vk_chan_destroy(ch_copy, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(mg.free_dbg_count == 0u);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(mg.free_dbg_count == 1u);
+
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+static void test_vk_fault_rc_stale_cross_runlist_and_retry(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+
+	/* 1. Recycled chid stale RC_TRIGGERED rejection (ev->seq <= ch->rc_seq_start). */
+	tinynv_rc_triggered_t rce;
+	memset(&rce, 0, sizeof(rce));
+	rce.nv2080EngineType = TINYNV_ENGINE_TYPE_GRAPHICS;
+	rce.chid = 4u;
+	rce.exceptLevel = 2u;
+	rce.exceptType = 0x1fu;
+	rce.scope = 1u;
+	rce.mmuFaultAddrLo = 0x11110000u;
+	rce.mmuFaultAddrHi = 0x00000001u;
+	rce.mmuFaultType = TINYNV_PFAULT_TYPE_PTE;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+	CHECK(tinynv_gsp_drain_events(m.g) == 0);
+	CHECK(m.g->gsp.rc_event_seq == 1u);
+
+	tinynv_vk_vm_t *vm1 = fake_vm(&m);
+	tinynv_vk_chan_t *ch1 = fake_chan(&m, vm1, 0);
+	ch1->engines = TINYNV_VK_ENGINE_ALL;
+	ch1->engine_type = TINYNV_ENGINE_TYPE_GRAPHICS;
+	ch1->token = (1u << 30) | 4u; /* recycled chid=4 */
+	ch1->rc_seq_start = m.g->gsp.rc_event_seq;
+	ch1->fence_seq = 1;
+	nv_wr32(&m.g->dev.vram, ch1->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch1->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm1) == 1);
+	tinynv_vk_fault_info_t fi;
+	CHECK(tinynv_vk_vm_fault_info(vm1, &fi) == 1);
+	CHECK(fi.rc_have == 0u);
+	CHECK(fi.mmu_count == 0u);
+
+	/* 2. Cross-runlist GR0 vs async COPY1 chid collision rejection. */
+	tinynv_vk_vm_t *vm2 = fake_vm(&m);
+	tinynv_vk_chan_t *ch_ce = fake_chan(&m, vm2, 0);
+	ch_ce->engines = TINYNV_VK_ENGINE_COPY;
+	ch_ce->engine_type = 0xau; /* COPY1 */
+	ch_ce->token = (1u << 30) | (1u << 16) | 4u;
+	ch_ce->rc_seq_start = m.g->gsp.rc_event_seq;
+	ch_ce->fence_seq = 1;
+	rce.nv2080EngineType = TINYNV_ENGINE_TYPE_GRAPHICS;
+	rce.chid = 4u;
+	rce.mmuFaultAddrLo = 0x22220000u;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+	nv_wr32(&m.g->dev.vram, ch_ce->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_ce->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm2) == 1);
+	CHECK(tinynv_vk_vm_fault_info(vm2, &fi) == 1);
+	CHECK(fi.rc_have == 0u);
+	CHECK(fi.mmu_count == 0u);
+
+	/* Reverse: COPY1 event must not match a GR0 channel with the same chid. */
+	tinynv_vk_vm_t *vm3 = fake_vm(&m);
+	tinynv_vk_chan_t *ch_gr = fake_chan(&m, vm3, 0);
+	ch_gr->engines = TINYNV_VK_ENGINE_ALL;
+	ch_gr->engine_type = TINYNV_ENGINE_TYPE_GRAPHICS;
+	ch_gr->token = (1u << 30) | 4u;
+	ch_gr->rc_seq_start = m.g->gsp.rc_event_seq;
+	ch_gr->fence_seq = 1;
+	rce.nv2080EngineType = 0xau; /* COPY1 */
+	rce.chid = 4u;
+	rce.mmuFaultAddrLo = 0x33330000u;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+	nv_wr32(&m.g->dev.vram, ch_gr->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_gr->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm3) == 1);
+	CHECK(tinynv_vk_vm_fault_info(vm3, &fi) == 1);
+	CHECK(fi.rc_have == 0u);
+	CHECK(fi.mmu_count == 0u);
+
+	/* Positive check: GRCE (COPY0 = 0x9) shares the GR0 runlist and matches a GR0 channel. */
+	tinynv_vk_vm_t *vm4 = fake_vm(&m);
+	tinynv_vk_chan_t *ch_grce = fake_chan(&m, vm4, 0);
+	ch_grce->engines = TINYNV_VK_ENGINE_ALL;
+	ch_grce->engine_type = TINYNV_ENGINE_TYPE_GRAPHICS;
+	ch_grce->token = (1u << 30) | 4u;
+	ch_grce->rc_seq_start = m.g->gsp.rc_event_seq;
+	ch_grce->fence_seq = 1;
+	rce.nv2080EngineType = 0x9u; /* COPY0 / GRCE */
+	rce.chid = 4u;
+	rce.mmuFaultAddrLo = 0x44440000u;
+	rce.mmuFaultAddrHi = 0x00000004u;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+	nv_wr32(&m.g->dev.vram, ch_grce->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_grce->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm4) == 1);
+	CHECK(tinynv_vk_vm_fault_info(vm4, &fi) == 1);
+	CHECK(fi.rc_have == 1u);
+	CHECK(fi.rc_chid == 4u);
+	CHECK(fi.rc_engine_type == 0x9u);
+	CHECK(fi.mmu_count == 1u);
+	CHECK(fi.mmu_entries[0].va == 0x0000000444440000ull);
+
+	/* 3. Unrelated concurrent channel event (chid=9) must NOT short-circuit live retry loop
+	 * before the faulting channel's own exact chid=4 event arrives on a subsequent drain. */
+	tinynv_vk_vm_t *vm5 = fake_vm(&m);
+	tinynv_vk_chan_t *ch_live = fake_chan(&m, vm5, 0);
+	ch_live->engines = TINYNV_VK_ENGINE_ALL;
+	ch_live->engine_type = TINYNV_ENGINE_TYPE_GRAPHICS;
+	ch_live->token = (1u << 30) | 4u;
+	ch_live->rc_seq_start = m.g->gsp.rc_event_seq;
+	ch_live->fence_seq = 1;
+
+	/* Queue unrelated chid=9 event up front. */
+	rce.nv2080EngineType = TINYNV_ENGINE_TYPE_GRAPHICS;
+	rce.chid = 9u;
+	rce.mmuFaultAddrLo = 0x99990000u;
+	rce.mmuFaultAddrHi = 0x00000009u;
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+
+	/* Inject exact chid=4 event on the 3rd writePtr read (during the live retry loop). */
+	mg.delayed_rce = rce;
+	mg.delayed_rce.chid = 4u;
+	mg.delayed_rce.mmuFaultAddrLo = 0x55550000u;
+	mg.delayed_rce.mmuFaultAddrHi = 0x00000005u;
+	mg.delayed_wp_reads = 0;
+	mg.delayed_trigger_at = 3u;
+	mg.delayed_armed = 1;
+	m.g->dev.pci->live = 1;
+
+	nv_wr32(&m.g->dev.vram, ch_live->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_live->notifier_paddr + 12, 0xffff0001u);
+
+	CHECK(tinynv_vk_vm_check_fault(vm5) == 1);
+	m.g->dev.pci->live = 0;
+	CHECK(mg.delayed_armed == 0);
+	CHECK(tinynv_vk_vm_fault_info(vm5, &fi) == 1);
+	CHECK(fi.rc_have == 1u);
+	CHECK(fi.rc_chid == 4u);
+	CHECK(fi.mmu_count == 1u);
+	CHECK(fi.mmu_entries[0].va == 0x0000000555550000ull);
+
+	CHECK(tinynv_vk_chan_destroy(ch_live, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm5) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch_grce, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm4) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch_gr, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm3) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch_ce, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm2) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_destroy(ch1, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm1) == TINYNV_OK);
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+static void test_rpc_drain_length_edge_cases(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+
+	mock_gsp_fault_t mg;
+	/* Start at final slot (15 of 16) to test exact 1-slot fill without wrap-around over-read. */
+	setup_mock_gsp_queues(&m, &mg, 15u);
+	const uint64_t ring_len =
+		(uint64_t)m.g->gsp.stat_q.tx.msgSize * m.g->gsp.stat_q.tx.msgCount;
+
+	/* 1. Exact 1-slot payload at final ring slot: must NOT wrap-read 32 bytes from slot 0. */
+	const size_t exact_1slot_plen = m.g->gsp.stat_q.tx.msgSize - sizeof(tinynv_msg_element_t) -
+	                                sizeof(tinynv_msg_header_t);
+	uint8_t *exact_buf = calloc(1, exact_1slot_plen);
+	CHECK(exact_buf != NULL);
+	mock_gsp_stat_push(&mg, 0x9999u, exact_buf, exact_1slot_plen);
+	free(exact_buf);
+	mg.q_rd_block_count = 0;
+	CHECK(tinynv_gsp_drain_events(m.g) == 0);
+	/* Exactly 2 rd_block calls: 1 for mh, 1 for payload (no wrap-around 3rd read). */
+	CHECK(mg.q_rd_block_count == 2u);
+	uint32_t rp = 0;
+	memcpy(&rp, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+	CHECK(rp == 0u);
+
+	/* 2. mh.length == 0: advances rx_off by 1 slot cleanly, 0 payload reads. */
+	mock_gsp_stat_push_raw(&mg, 0x9999u, 0u, 0xaau);
+	mg.q_rd_block_count = 0;
+	CHECK(tinynv_gsp_drain_events(m.g) == 0);
+	CHECK(mg.q_rd_block_count == 1u);
+	memcpy(&rp, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+	CHECK(rp == 1u);
+
+	/* 3. mh.length < 32 (16 bytes): no unsigned underflow, 0 payload reads, err_len == 0. */
+	mock_gsp_stat_push_raw(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, 16u, 0xbbu);
+	mg.q_rd_block_count = 0;
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(mg.q_rd_block_count == 1u);
+	CHECK(m.g->gsp.err_len == 0u);
+	memcpy(&rp, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+	CHECK(rp == 2u);
+	m.g->gsp.err_state = 0;
+
+	/* 4. mh.length == 32 (0-byte payload): 0 payload reads, advances 1 slot. */
+	mock_gsp_stat_push_raw(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED,
+	                       (uint32_t)sizeof(tinynv_msg_header_t), 0xccu);
+	mg.q_rd_block_count = 0;
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(mg.q_rd_block_count == 1u);
+	CHECK(m.g->gsp.err_len == 0u);
+	memcpy(&rp, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+	CHECK(rp == 3u);
+	m.g->gsp.err_state = 0;
+
+	/* 5. Truncated RPC reply (mh.length == 32, payload_len == 0) with 0xee padding:
+	 * *reply_len == 0 so rpc_call() does NOT copy stale padding into head.status. */
+	mg.truncate_free_reply = 1;
+	CHECK(tinynv_gsp_rm_free_as(m.g, 0xc1d00001u, 0xc1d00002u, 0xc1d00055u) == 0);
+	CHECK(m.g->gsp.last_free_status == 0u);
+	mg.truncate_free_reply = 0;
+
+	/* 6. mh.length > ring_len - sizeof(element) (both +1 and == ring_len) rejected. */
+	const uint32_t bad_lens[2] = {
+		(uint32_t)(ring_len - sizeof(tinynv_msg_element_t) + 1u),
+		(uint32_t)ring_len,
+	};
+	for (size_t i = 0; i < 2; i++) {
+		uint32_t rp_before = 0;
+		memcpy(&rp_before, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+		memcpy(mg.qmem + m.g->gsp.stat_q.base + offsetof(tinynv_msgq_tx_header_t, writePtr),
+		       &rp_before, 4);
+		mock_gsp_stat_push_raw(&mg, 0x9999u, bad_lens[i], 0u);
+		CHECK(tinynv_gsp_drain_events(m.g) == 1);
+		CHECK(strstr(tinynv_last_error(), "exceeds") != NULL);
+		uint32_t rp_after = 0;
+		memcpy(&rp_after, mg.qmem + m.g->gsp.stat_q.rx_off, 4);
+		CHECK(rp_after == rp_before); /* did not advance on corrupted record */
+	}
+
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
 static void test_pt_batch_kill_switch(void)
 {
 	const char *saved = getenv("TINYNV_PT_BATCH");
@@ -3215,6 +3663,9 @@ static void test_pt_batch_kill_switch(void)
 		unsetenv("TINYNV_PT_BATCH");
 		tinynv_pt_reload_batch_env();
 		const blocks_t enabled_apply = apply_cycles(ver, 0);
+		uint64_t enabled_leaf_w0[16] = {0}, disabled_leaf_w0[16] = {0};
+		const blocks_t enabled_leaf_apply = leaf_apply_cycles(ver, enabled_leaf_w0);
+		const blocks_t enabled_retire = retire_table_cost(ver);
 		const tinynv_paddr_range_t leaf[2] = {{.paddr = 0x1000000ull, .size = 0x8000ull},
 		                                      {.paddr = 0x3000000ull, .size = 0x8000ull}};
 		const run_t enabled_run = map_run(ver, 0, 0x40000000ull, leaf, 2, 0, 1, 16);
@@ -3222,9 +3673,16 @@ static void test_pt_batch_kill_switch(void)
 		setenv("TINYNV_PT_BATCH", "0", 1);
 		tinynv_pt_reload_batch_env();
 		const blocks_t disabled_apply = apply_cycles(ver, 0);
+		const blocks_t disabled_leaf_apply = leaf_apply_cycles(ver, disabled_leaf_w0);
+		const blocks_t disabled_retire = retire_table_cost(ver);
 		const run_t disabled_run = map_run(ver, 0, 0x40000000ull, leaf, 2, 0, 1, 16);
 
 		CHECK(enabled_apply.rd < disabled_apply.rd);
+		CHECK(enabled_leaf_apply.wr < disabled_leaf_apply.wr);
+		CHECK(enabled_leaf_apply.wr == 3u);
+		CHECK(disabled_leaf_apply.wr == 48u);
+		CHECK(memcmp(enabled_leaf_w0, disabled_leaf_w0, sizeof(enabled_leaf_w0)) == 0);
+		CHECK(enabled_retire.rd < disabled_retire.rd);
 		CHECK(enabled_run.cost.wr == 2u);
 		CHECK(disabled_run.cost.wr == 16u);
 		CHECK(memcmp(enabled_run.w0, disabled_run.w0, sizeof(enabled_run.w0)) == 0);
@@ -3343,6 +3801,9 @@ int main(void)
 	}
 	test_vk_fault_debugger_decode_and_event_4101();
 	test_vk_fault_rc_triggered_and_sm_clamp();
+	test_vk_fault_preattached_debugger_and_no_cuda_poll();
+	test_vk_fault_rc_stale_cross_runlist_and_retry();
+	test_rpc_drain_length_edge_cases();
 	test_pt_batch_kill_switch();
 	printf("test_tinynv_vk: PASS\n");
 

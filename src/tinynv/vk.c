@@ -174,29 +174,49 @@ static uint32_t vk_pick_debugger_obj(const tinynv_vk_chan_t *ch) {
   return comp_fallback;
 }
 
-static const tinynv_gsp_rc_event_t *vk_find_rc_event(const tinynv_gpu_t *g, uint32_t chid, uint32_t seq_after) {
-  const uint32_t total = g->gsp.rc_event_seq;
-  const uint32_t avail = total < TINYNV_GSP_RC_EVENTS ? total : TINYNV_GSP_RC_EVENTS;
+static int vk_rc_engine_matches(const tinynv_vk_chan_t *ch, uint32_t ev_engine_type) {
+  const int is_ce = ev_engine_type >= 0x9u && ev_engine_type <= 0x12u;
+  int is_gr_chan;
+  if (ch->engine_type != 0u) {
+    is_gr_chan = (ch->engine_type == TINYNV_ENGINE_TYPE_GRAPHICS);
+  } else {
+    is_gr_chan = (ch->engines & ~TINYNV_VK_ENGINE_COPY) != 0u;
+  }
+  if (is_gr_chan) {
+    /* GR0 shares its runlist with GRCE (COPY0 = 0x9). */
+    return ev_engine_type == TINYNV_ENGINE_TYPE_GRAPHICS || ev_engine_type == 0x9u;
+  }
+  return is_ce;
+}
+
+static const tinynv_gsp_rc_event_t *vk_find_rc_event(const tinynv_vk_chan_t *ch, uint64_t seq_after,
+                                                     int allow_fallback) {
+  const tinynv_gpu_t *g = ch->vm->gpu;
+  const uint32_t chid = ch->token & 0xfffu;
+  const uint64_t total = g->gsp.rc_event_seq;
+  const uint64_t avail = total < TINYNV_GSP_RC_EVENTS ? total : TINYNV_GSP_RC_EVENTS;
   const tinynv_gsp_rc_event_t *fallback = NULL;
-  for (uint32_t k = 0; k < avail; k++) {
-    const uint32_t seq = total - k;
+  for (uint64_t k = 0; k < avail; k++) {
+    const uint64_t seq = total - k;
+    if (seq <= ch->rc_seq_start) break; /* never attribute events predating this channel */
     const tinynv_gsp_rc_event_t *ev = &g->gsp.rc_events[(seq - 1u) % TINYNV_GSP_RC_EVENTS];
     if (ev->seq != seq) continue;
+    if (!vk_rc_engine_matches(ch, ev->engine_type)) continue;
     if (ev->chid == chid) return ev;
-    if (!fallback && seq > seq_after) fallback = ev;
+    if (allow_fallback && !fallback && seq > seq_after) fallback = ev;
   }
-  return fallback;
+  return allow_fallback ? fallback : NULL;
 }
 
 static void vk_decode_fault_via_debugger(tinynv_vk_chan_t *ch, uint32_t n0, tinynv_vk_fault_info_t *fi) {
   tinynv_gpu_t *g = ch->vm->gpu;
   if (tinynv_is_faithful() || !g->gsp.stat_q.base) return;
 
-  const uint32_t chid = ch->token & 0xfffu;
-  const uint32_t rc_seq_before = g->gsp.rc_event_seq;
+  const uint64_t rc_seq_before = g->gsp.rc_event_seq;
 
-  /* Drain any queued RC_TRIGGERED (4100) / MMU_FAULT_QUEUED (4101) / OS_ERROR_LOG (4102) immediately. */
-  (void)tinynv_gsp_poll(g);
+  /* Drain any queued RC_TRIGGERED (4100) / MMU_FAULT_QUEUED (4101) / OS_ERROR_LOG (4102) immediately
+   * without invoking CUDA's compute-channel fault_report(). */
+  (void)tinynv_gsp_drain_events(g);
 
   uint32_t dbg_handle = vk_pick_debugger(ch);
   int temp_dbg = 0;
@@ -226,9 +246,10 @@ static void vk_decode_fault_via_debugger(tinynv_vk_chan_t *ch, uint32_t n0, tiny
     tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
     int sm_ok = 0;
     if (st) {
-      uint32_t enabled_sms = g->gsp.tpc_count * g->gsp.max_sm_per_tpc;
-      uint32_t sms_to_read =
-          (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL) ? enabled_sms : TINYNV_DEBUG_MAX_SMS_PER_CALL;
+      uint64_t enabled_sms = (uint64_t)g->gsp.tpc_count * (uint64_t)g->gsp.max_sm_per_tpc;
+      uint32_t sms_to_read = (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL)
+                                 ? (uint32_t)enabled_sms
+                                 : TINYNV_DEBUG_MAX_SMS_PER_CALL;
       st->hTargetChannel = ch->rm_channel;
       st->numSMsToRead = sms_to_read;
       int crc = tinynv_gsp_rm_control_as(g, ch->vm->rm_client, dbg_handle,
@@ -305,15 +326,17 @@ static void vk_decode_fault_via_debugger(tinynv_vk_chan_t *ch, uint32_t n0, tiny
 
   /* Correlate with GSP-RM RC_TRIGGERED (event 4100), which carries the exact faulting VA and fault type for all
    * engines (GR, Compute, Copy, PBDMA) even when 0x83de reports 0 entries. If the VRAM error notifier became visible
-   * slightly before GSP-RM enqueued event 4100 on live hardware, wait briefly for it on this one-shot fault path. */
-  const tinynv_gsp_rc_event_t *rce = vk_find_rc_event(g, chid, rc_seq_before);
+   * slightly before GSP-RM enqueued event 4100 on live hardware, wait briefly for an exact chid+engine match on this
+   * one-shot fault path; only fall back to an engine-compatible post-drain event after retries exhaust. */
+  const tinynv_gsp_rc_event_t *rce = vk_find_rc_event(ch, rc_seq_before, 0);
   if (!rce && fi->mmu_count == 0 && g->dev.pci && g->dev.pci->live) {
     for (int tries = 0; tries < 20 && !rce; tries++) {
       vk_sleep_us(1000u);
-      (void)tinynv_gsp_poll(g);
-      rce = vk_find_rc_event(g, chid, rc_seq_before);
+      (void)tinynv_gsp_drain_events(g);
+      rce = vk_find_rc_event(ch, rc_seq_before, 0);
     }
   }
+  if (!rce) rce = vk_find_rc_event(ch, rc_seq_before, 1);
   if (rce) {
     fi->rc_have = 1;
     fi->rc_chid = rce->chid;
@@ -1398,6 +1421,7 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
     goto fail;
   }
   ch->token = (tok.workSubmitToken & 0xfffu) | (ch->runlist << 16) | (1u << 30);
+  ch->rc_seq_start = gsp->rc_event_seq;
 
   tinynv_gpfifo_schedule_t sched;
   memset(&sched, 0, sizeof(sched));

@@ -3954,6 +3954,142 @@ static void test_vk_fault_diagnostics_journal(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+static void test_vk_fault_journal_boundaries_and_wraparound(void)
+{
+	/* 1. journal_entry_near_va() / macnvd_vk_va_range_near() boundary and overflow checks. */
+	CHECK(!macnvd_vk_va_range_near(0ull, 0ull, 0ull));
+	CHECK(!macnvd_vk_va_range_near(UINT64_MAX, 0ull, UINT64_MAX));
+	CHECK(!macnvd_vk_va_range_near(0x100000ull, 0ull, 0x100000ull));
+
+	/* va == 0: window is [0, 0x10000]. */
+	CHECK(macnvd_vk_va_range_near(0ull, 0x1000ull, 0ull));
+	CHECK(macnvd_vk_va_range_near(0x10000ull, 0x1000ull, 0ull));
+	CHECK(!macnvd_vk_va_range_near(0x10001ull, 0x1000ull, 0ull));
+
+	/* va == UINT64_MAX: window is [UINT64_MAX - 0x10000, UINT64_MAX]. */
+	CHECK(macnvd_vk_va_range_near(UINT64_MAX - 0x10000ull, 0x1000ull, UINT64_MAX));
+	CHECK(macnvd_vk_va_range_near(UINT64_MAX - 0x20000ull, 0x10000ull, UINT64_MAX));
+	CHECK(!macnvd_vk_va_range_near(UINT64_MAX - 0x20000ull, 0xffffull, UINT64_MAX));
+	CHECK(!macnvd_vk_va_range_near(0ull, 0x1000ull, UINT64_MAX));
+
+	/* va + size near/at UINT64_MAX overflow must saturate, never wrap to 0. */
+	CHECK(macnvd_vk_va_range_near(UINT64_MAX - 0x1000ull, 0x4000ull, UINT64_MAX));
+	CHECK(macnvd_vk_va_range_near(UINT64_MAX - 0x1000ull, 0x4000ull, UINT64_MAX - 0x11000ull));
+	CHECK(!macnvd_vk_va_range_near(UINT64_MAX - 0x1000ull, 0x4000ull, 0ull));
+	CHECK(!macnvd_vk_va_range_near(UINT64_MAX - 0x1000ull, 0x4000ull, 0x1000ull));
+
+	/* Mid-range exact +/- 64 KiB boundary. */
+	CHECK(macnvd_vk_va_range_near(0x100000ull, 0x1000ull, 0x0f0000ull));
+	CHECK(!macnvd_vk_va_range_near(0x100000ull, 0x1000ull, 0x0effffull));
+	CHECK(macnvd_vk_va_range_near(0x100000ull, 0x1000ull, 0x111000ull));
+	CHECK(!macnvd_vk_va_range_near(0x100000ull, 0x1000ull, 0x111001ull));
+
+	/* 2. End-to-end VA journal (>256 entries) and exec journal (>64 entries) wraparound
+	 * plus boundary fault VAs (0 and UINT64_MAX). */
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t sync = sync_new(&a, vm, 0);
+	const uint32_t bo = bo_new(&a, vm, MACNV_VK_BO_VRAM, 0x1000ull);
+
+	/* Record 270 VA ops (> 256 cap): op #1 at early_va is evicted, op #270 at late_va stays. */
+	const uint64_t early_va = VA(32);
+	const uint64_t mid_va = VA(64);
+	const uint64_t late_va = VA(96);
+	struct macnv_vk_bind_op b_early =
+		op_map(bo, early_va, 0x1000ull, 0, MACNV_VK_PTE_KIND_GENERIC);
+	CHECK_EQ(vm_bind(&a, vm, &b_early, 1, NULL, 0, NULL, 0), 0); /* seq 1 */
+
+	struct macnv_vk_bind_op b_mid = op_map(bo, mid_va, 0x1000ull, 0, MACNV_VK_PTE_KIND_GENERIC);
+	struct macnv_vk_bind_op u_mid = op_plain(MACNV_VK_BIND_UNMAP, mid_va, 0x1000ull);
+	for (uint32_t i = 0; i < 134u; i++) {
+		CHECK_EQ(vm_bind(&a, vm, &b_mid, 1, NULL, 0, NULL, 0), 0);
+		CHECK_EQ(vm_bind(&a, vm, &u_mid, 1, NULL, 0, NULL, 0), 0);
+	} /* seq 2..269 */
+
+	struct macnv_vk_bind_op b_late =
+		op_map(bo, late_va, 0x1000ull, 0, MACNV_VK_PTE_KIND_GENERIC);
+	CHECK_EQ(vm_bind(&a, vm, &b_late, 1, NULL, 0, NULL, 0), 0); /* seq 270 */
+
+	/* Record 72 execs (> 64 cap): exec #1..8 are evicted, exec #9..72 stay. */
+	struct macnv_vk_push p = {.va = late_va, .size_bytes = 64, .flags = 0};
+	for (uint32_t i = 0; i < 71u; i++) {
+		CHECK_EQ(vk_exec(&a, ch, &p, 1, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+	}
+	struct macnv_vk_sync_op sig1 = {.sync_id = sync, .value = 1};
+	CHECK_EQ(vk_exec(&a, ch, &p, 1, NULL, 0, &sig1, 1), 0); /* exec seq 72 */
+	CHECK_EQ(g_mvk.nsubs, 1);
+
+	memset(&g_mvk.fault_info, 0, sizeof(g_mvk.fault_info));
+	g_mvk.has_fault_info = true;
+	g_mvk.fault_info.valid = 1;
+	g_mvk.fault_info.rm_channel = 0xcf000020u;
+	g_mvk.fault_info.engine_mask = MACNV_VK_ENGINE_ALL;
+	g_mvk.fault_info.notifier_info32 = 0x1fu;
+	g_mvk.fault_info.mmu_fault_valid = 1;
+	g_mvk.fault_info.mmu_count = 4;
+	g_mvk.fault_info.mmu_entries[0] =
+		(struct macnvd_vk_fault_entry){.va = 0ull, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.fault_info.mmu_entries[1] = (struct macnvd_vk_fault_entry){
+		.va = UINT64_MAX, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.fault_info.mmu_entries[2] = (struct macnvd_vk_fault_entry){
+		.va = early_va + 0x100ull, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.fault_info.mmu_entries[3] = (struct macnvd_vk_fault_entry){
+		.va = late_va + 0x100ull, .fault_type = 0x2u, .access_type = 0x0u};
+	g_mvk.subs[0].ch->faulted = true;
+
+	int pfd[2];
+	CHECK_EQ(pipe(pfd), 0);
+	fflush(stderr);
+	int saved_stderr = dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	const uint32_t wreq = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &sig1, 1);
+	CHECK_EQ(cl_recv(&a, wreq, MACNV_OP_VK_SYNC_WAIT, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+
+	fflush(stderr);
+	CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+	close(saved_stderr);
+
+	char outbuf[32768];
+	size_t total_read = 0;
+	for (;;) {
+		ssize_t n = read(pfd[0], outbuf + total_read, sizeof(outbuf) - 1u - total_read);
+		if (n <= 0)
+			break;
+		total_read += (size_t)n;
+		if (total_read >= sizeof(outbuf) - 1u)
+			break;
+	}
+	close(pfd[0]);
+	CHECK(total_read > 0);
+	outbuf[total_read] = '\0';
+
+	/* %#018llx omits the 0x prefix for zero, printing 18 zeros. */
+	CHECK(strstr(outbuf, "va=000000000000000000") != NULL);
+	CHECK(strstr(outbuf, "va=0xffffffffffffffff") != NULL);
+	CHECK(strstr(outbuf, "recent VA ops (16 of 270 total, newest-first):") != NULL);
+	CHECK(strstr(outbuf, "va: seq=270 ") != NULL);
+	CHECK(strstr(outbuf, "va: seq=255 ") != NULL);
+	CHECK(strstr(outbuf, "va: seq=254 ") == NULL);
+	/* seq=1 (early_va) was evicted by >256 wraparound; seq=270 (late_va) matched. */
+	CHECK(strstr(outbuf, "match#1: seq=1 ") == NULL);
+	CHECK(strstr(outbuf, "match#1: seq=270 ") != NULL);
+	CHECK(strstr(outbuf, "recent execs (16 of 72 total, newest-first):") != NULL);
+	CHECK(strstr(outbuf, "exec: seq=72 ") != NULL);
+	CHECK(strstr(outbuf, "exec: seq=57 ") != NULL);
+	CHECK(strstr(outbuf, "exec: seq=56 ") == NULL);
+	CHECK(strstr(outbuf, "exec: seq=1 ") == NULL);
+
+	g_mvk.has_fault_info = false;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -4015,6 +4151,7 @@ int main(void)
 	test_mirror_parallel_scan_worker_parity();
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 	test_vk_fault_diagnostics_journal();
+	test_vk_fault_journal_boundaries_and_wraparound();
 
 	macnvd_vk_destroy(g_vk);
 

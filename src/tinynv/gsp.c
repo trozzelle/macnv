@@ -295,24 +295,25 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
     tinynv_msg_header_t mh;
     nv_rd_block(&gsp->queues.view, ring + slot_off + sizeof(tinynv_msg_element_t), &mh, sizeof(mh));
 
-    if (mh.length > ring_len)
+    if ((uint64_t)mh.length + sizeof(tinynv_msg_element_t) > ring_len)
       return tinynv_fail("the status queue record length %u exceeds the %llu byte ring: the memory gsp-rm writes "
                          "has been corrupted", mh.length, (unsigned long long)ring_len);
 
     uint8_t *msg = NULL;
     uint32_t payload_len =
         mh.length > sizeof(tinynv_msg_header_t) ? mh.length - (uint32_t)sizeof(tinynv_msg_header_t) : 0u;
-    if (mh.length) {
-      if (!(msg = malloc(mh.length))) return tinynv_fail("out of memory for a %u byte rpc reply", mh.length);
+    uint32_t read_len = tinynv_is_faithful() ? mh.length : payload_len;
+    if (read_len) {
+      if (!(msg = malloc(read_len))) return tinynv_fail("out of memory for a %u byte rpc reply", read_len);
       uint64_t data_off =
           (slot_off + sizeof(tinynv_msg_element_t) + sizeof(tinynv_msg_header_t)) % ring_len;
       size_t first = (size_t)(ring_len - data_off);
-      if (first > mh.length) first = mh.length;
+      if (first > read_len) first = read_len;
       nv_rd_block(&gsp->queues.view, ring + data_off, msg, first);
-      if (first < mh.length) nv_rd_block(&gsp->queues.view, ring, msg + first, mh.length - first);
+      if (first < read_len) nv_rd_block(&gsp->queues.view, ring, msg + first, read_len - first);
     }
 
-    if (mh.function == TINYNV_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && run_cpu_seq(g, msg, mh.length)) { free(msg); return -1; }
+    if (mh.function == TINYNV_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && run_cpu_seq(g, msg, payload_len)) { free(msg); return -1; }
     else if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && payload_len > 12) {
       size_t max_str = payload_len - 12u;
       if (max_str > 256u) max_str = 256u;
@@ -325,7 +326,7 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
       size_t copy_len = payload_len < sizeof(rce) ? payload_len : sizeof(rce);
       memcpy(&rce, msg, copy_len);
       uint64_t fva = ((uint64_t)rce.mmuFaultAddrHi << 32) | (uint64_t)rce.mmuFaultAddrLo;
-      uint32_t seq = ++gsp->rc_event_seq;
+      uint64_t seq = ++gsp->rc_event_seq;
       tinynv_gsp_rc_event_t *slot = &gsp->rc_events[(seq - 1u) % TINYNV_GSP_RC_EVENTS];
       slot->seq = seq;
       slot->engine_type = rce.nv2080EngineType;
@@ -383,7 +384,7 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
     // is already past it, so the rest of the queue is still there to be read next time.
     if (func == want) {
       if (seen) *seen = 1;
-      if (reply) { *reply = msg; *reply_len = mh.length; } else free(msg);
+      if (reply) { *reply = msg; *reply_len = payload_len; } else free(msg);
       return 0;
     }
     free(msg);
@@ -391,6 +392,14 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
 }
 
 static void fault_report(tinynv_gpu_t *g);
+
+// Drain queued GSP-RM status events without running CUDA's compute-channel fault_report().
+int tinynv_gsp_drain_events(tinynv_gpu_t *g) {
+  int seen = 0;
+  if (!g->gsp.stat_q.base) return 0;               // the queue does not exist before the firmware is up
+  if (rpc_drain(g, 0xffffffffu, &seen, NULL, NULL)) return 1; // a refusal is itself news, and it has been recorded
+  return g->gsp.err_state;
+}
 
 // Read whatever GSP-RM has said and has not been collected. Nothing drains the status queue once the boot is over, so
 // an engine that faults reports it into a queue nobody is reading: the driver sees work that never completes and has no
@@ -563,12 +572,12 @@ static int rpc_call(tinynv_gpu_t *g, uint32_t func, void *head, size_t head_len,
   uint32_t reply_len = 0;
   if (rpc_wait(g, func, 10.0, what, &reply, &reply_len)) return -1;
   // gsp-rm answers with the request echoed back and the parameters filled in, so take them from where they were sent
-  if (params && params_len && reply_len >= head_len + params_len) memcpy(params, reply + head_len, params_len);
+  if (reply && params && params_len && reply_len >= head_len + params_len) memcpy(params, reply + head_len, params_len);
   // The echoed header carries RM's OWN status, and it used to be freed here with the rest of the reply. That status is
   // the only thing on the wire that says WHY a call was refused: the rpc envelope's result stays 0, because the rpc
   // itself worked perfectly - it delivered a refusal. Six wrong guesses at a refused copy object were bought with this
   // silence, and the answer had been arriving in this buffer the whole time.
-  if (reply_len >= head_len) memcpy(head, reply, head_len);
+  if (reply && head_len && reply_len >= head_len) memcpy(head, reply, head_len);
   free(reply);
   return 0;
 }
@@ -880,9 +889,10 @@ static void fault_report(tinynv_gpu_t *g) {
   tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
   if (!st) return;
   st->hTargetChannel = gsp->compute_q.channel;
-  uint32_t enabled_sms = gsp->tpc_count * gsp->max_sm_per_tpc;
-  st->numSMsToRead =
-      (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL) ? enabled_sms : TINYNV_DEBUG_MAX_SMS_PER_CALL;
+  uint64_t enabled_sms = (uint64_t)gsp->tpc_count * (uint64_t)gsp->max_sm_per_tpc;
+  st->numSMsToRead = (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL)
+                         ? (uint32_t)enabled_sms
+                         : TINYNV_DEBUG_MAX_SMS_PER_CALL;
   if (rm_control_as(g, TINYNV_RM_USER_ROOT, gsp->user_debugger, TINYNV_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES, st,
                     sizeof(*st))) {
     // Worth saying rather than swallowing: "the debugger did not answer" is itself a fact about how far gone the

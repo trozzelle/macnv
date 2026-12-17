@@ -233,6 +233,10 @@ void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
  * bytes at page. out[0] and out[1] are its low and high halves. */
 void macnvd_vk_hash_page(const void *page, uint64_t out[2]);
 
+/* Overflow-safe proximity test: whether [range_va, range_va + range_size) overlaps [va - 64 KiB,
+ * va + 64 KiB] (saturated at [0, UINT64_MAX]). */
+bool macnvd_vk_va_range_near(uint64_t range_va, uint64_t range_size, uint64_t va);
+
 /* Log Vulkan device and per-client GART/VRAM BO diagnostics to stderr. */
 void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk);
 
