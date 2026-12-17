@@ -3037,6 +3037,171 @@ static void test_mirror_stats_and_mb_stale_hash_aba(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+/* Runs macnvd_vk_dump_diagnostics() with stderr redirected into buf. */
+static void capture_vk_diagnostics(char *buf, size_t cap)
+{
+	int pfd[2];
+	CHECK_EQ(pipe(pfd), 0);
+	int saved_err = dup(STDERR_FILENO);
+	CHECK(saved_err >= 0);
+	fflush(stderr);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	macnvd_vk_dump_diagnostics(g_vk);
+
+	fflush(stderr);
+	CHECK(dup2(saved_err, STDERR_FILENO) >= 0);
+	close(saved_err);
+	ssize_t n = read(pfd[0], buf, cap - 1u);
+	close(pfd[0]);
+	buf[n > 0 ? n : 0] = '\0';
+}
+
+static void test_mirror_scan_diagnostics(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 4 MiB = 1,024 pages: large enough for the parallel hashing path on macOS. */
+	const uint64_t sz = 4ull << 20;
+	const uint32_t npages = (uint32_t)(sz / 4096u);
+	struct macnv_vk_bo_alloc_resp br = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &br, NULL), 0);
+	uint8_t *host = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (40ull << 20);
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, mva, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+
+	/* Settle the initial shadow hashes, then measure deltas. */
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+
+	struct macnvd_vk_mirror_stats base = {0}, cur = {0}, prev = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &base);
+	prev = base;
+
+	/* 1. Clean full-VM scan: every page hashed, nothing dirty. */
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_scans, prev.diff_scans + 1u);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans);
+	CHECK_EQ(cur.scans, prev.scans + 1u);
+	prev = cur;
+
+	/* 2. Ranged scan over the first 4 pages sees dirty pages 1..2 but not page 700. */
+	host[1 * 4096 + 5] = 0x11;
+	host[2 * 4096 + 5] = 0x22;
+	host[700 * 4096 + 5] = 0x33;
+	struct macnv_vk_push p_range[2] = {
+		{.va = mva, .size_bytes = 4 * 4096, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_range, 2, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 8192u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_scans, prev.diff_scans + 1u);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + 4u);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 2u);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans);
+	prev = cur;
+
+	/* 3. Full-VM scan picks up the page left dirty by the ranged scan. */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva + 700u * 4096u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+	prev = cur;
+
+	/* 4. Ranged scan over clean pages: zero-dirty and ranged. */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_range, 2, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + 4u);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans);
+	prev = cur;
+
+	/* 5. More requested ranges than can be narrowed: falls back to the full VM and is
+	 * counted as a range overflow in addition to a full-VM scan. */
+	enum { OVF_RANGES = 129 };
+	struct macnv_vk_push p_ovf[OVF_RANGES + 1];
+	for (uint32_t i = 0; i < OVF_RANGES; i++)
+		p_ovf[i] = (struct macnv_vk_push){
+			.va = mva, .size_bytes = 4096, .flags = MACNV_VK_PUSH_MIRROR_RANGE};
+	p_ovf[OVF_RANGES] = p_sync;
+	host[3 * 4096 + 9] = 0x44;
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_ovf, OVF_RANGES + 1u, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva + 3u * 4096u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+
+	/* Timing covers exactly the five measured scans. */
+	CHECK_EQ(cur.scans, base.scans + 5u);
+	CHECK(cur.scan_ns > base.scan_ns);
+	CHECK(cur.max_scan_ns > 0u);
+	CHECK(cur.max_scan_ns <= cur.scan_ns);
+
+	/* The diagnostics dump reports the same device-level numbers. */
+	char want[256];
+	snprintf(want, sizeof(want),
+	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
+	         "range_ovf=%llu scan_ms=",
+	         (unsigned long long)(cur.diff_pages_scanned * 4096u >> 20),
+	         (unsigned long long)(cur.diff_dirty_pages * 4096u >> 20),
+	         (unsigned long long)cur.diff_zero_dirty_scans,
+	         (unsigned long long)cur.diff_ranged_scans,
+	         (unsigned long long)cur.diff_full_vm_scans,
+	         (unsigned long long)cur.range_overflow_scans);
+	char buf[4096];
+	capture_vk_diagnostics(buf, sizeof(buf));
+	CHECK(strstr(buf, want) != NULL);
+	CHECK(strstr(buf, " avg_us=") != NULL);
+	CHECK(strstr(buf, " max_us=") != NULL);
+
+	struct macnv_vk_bind_op uop = op_plain(MACNV_VK_BIND_UNMAP, mva, sz);
+	CHECK_EQ(vm_bind(&a, vm, &uop, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br.bo_id), 0);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 static int diag_big_gart_alloc(void *ctx, uint64_t owner, int32_t pid, uint64_t size,
                                struct macnvd_vk_mem *out)
 {
@@ -3275,6 +3440,7 @@ int main(void)
 	test_mirror_bind_no_head_of_line_blocking();
 	test_mirror_chan_destroy_busy_no_leak();
 	test_mirror_stats_and_mb_stale_hash_aba();
+	test_mirror_scan_diagnostics();
 	test_gart_diagnostics_and_disconnect_peak();
 
 	macnvd_vk_destroy(g_vk);

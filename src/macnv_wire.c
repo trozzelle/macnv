@@ -207,6 +207,8 @@ static void close_fds(int *fds, uint32_t nfds)
 	}
 }
 
+/* Set once per socket at creation or accept: Linux suppresses SIGPIPE per send with MSG_NOSIGNAL,
+ * macOS per socket with SO_NOSIGPIPE. */
 static void suppress_sigpipe(int fd)
 {
 #ifdef SO_NOSIGPIPE
@@ -264,7 +266,6 @@ static int send_iov_all(int fd, struct iovec *iov, int iovcnt, void *ctrl, size_
 {
 	int idx = 0;
 
-	suppress_sigpipe(fd);
 	while (idx < iovcnt) {
 		if (deadline && monotonic_ms() >= deadline)
 			return -MACNV_LX_ETIMEDOUT;

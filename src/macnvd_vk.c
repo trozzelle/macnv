@@ -747,24 +747,45 @@ static void ranges_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 	}
 }
 
+/* Concise product summary of dirty-page scan cost, shared by the VM-destroy stats line and the
+ * device diagnostics dump. */
+static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *buf, size_t cap)
+{
+	const unsigned long long avg_us = ms->scans ? ms->scan_ns / ms->scans / 1000ull : 0ull;
+
+	snprintf(buf, cap,
+	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
+	         "range_ovf=%llu scan_ms=%llu avg_us=%llu max_us=%llu)",
+	         (unsigned long long)(ms->diff_pages_scanned * MACNV_VK_PAGE_BYTES >> 20),
+	         (unsigned long long)(ms->diff_dirty_pages * MACNV_VK_PAGE_BYTES >> 20),
+	         (unsigned long long)ms->diff_zero_dirty_scans,
+	         (unsigned long long)ms->diff_ranged_scans,
+	         (unsigned long long)ms->diff_full_vm_scans,
+	         (unsigned long long)ms->range_overflow_scans,
+	         (unsigned long long)(ms->scan_ns / 1000000ull), avg_us,
+	         (unsigned long long)(ms->max_scan_ns / 1000ull));
+}
+
 static void vm_free(struct vk_vm *v, bool reachable)
 {
 	const struct macnvd_vk_mirror_stats *ms = &v->mirror_stats;
 	if (ms->diff_scans || ms->whole_scans || ms->drain_execs || ms->copied_bytes) {
 		const char *env = getenv("MACNV_VK_MIRROR_STATS");
 		if (env && strcmp(env, "1") == 0) {
+			char scan[160];
+			mirror_scan_summary(ms, scan, sizeof(scan));
 			fprintf(stderr,
 			        "macnvd_vk mirror stats (vm=%u): diff_scans=%llu "
 			        "whole_scans=%llu drain_execs=%llu drain_whole=%llu "
 			        "other_busy_whole=%llu overflow_whole=%llu "
-			        "copied_bytes=%llu\n",
+			        "copied_bytes=%llu %s\n",
 			        v->id, (unsigned long long)ms->diff_scans,
 			        (unsigned long long)ms->whole_scans,
 			        (unsigned long long)ms->drain_execs,
 			        (unsigned long long)ms->drain_whole_scans,
 			        (unsigned long long)ms->other_busy_whole_scans,
 			        (unsigned long long)ms->overflow_whole_scans,
-			        (unsigned long long)ms->copied_bytes);
+			        (unsigned long long)ms->copied_bytes, scan);
 		}
 	}
 	rt_free(v->ranges, reachable);
@@ -1161,9 +1182,9 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
 
 /* Read-only dirty-page scan over the supplied mirrored Upload GART mappings.
  * Never mutates bo->page_hashes so -EAGAIN deferral cannot lose dirty pages. */
-static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
-                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
-                               uint32_t *nruns_out)
+static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                            const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
+                            uint32_t *nruns_out)
 {
 	if (nmirrors == 0) {
 		*nruns_out = 0;
@@ -1462,6 +1483,69 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	}
 	*nruns_out = nruns;
 	return 0;
+}
+
+/* How the set of mappings handed to a scan was chosen. */
+enum mirror_scan_scope {
+	MIRROR_SCOPE_FULL_VM,       /* no client ranges: every mirrored mapping of the VM */
+	MIRROR_SCOPE_RANGED,        /* narrowed to client-requested ranges */
+	MIRROR_SCOPE_RANGE_OVERFLOW /* too many ranges to narrow: every mirrored mapping */
+};
+
+static void mirror_stats_add_scan(struct macnvd_vk_mirror_stats *s, bool diff, bool ok,
+                                  enum mirror_scan_scope scope, uint64_t pages, uint64_t dirty,
+                                  uint32_t nruns, uint64_t ns)
+{
+	s->diff_pages_scanned += pages;
+	s->scans++;
+	s->scan_ns += ns;
+	if (ns > s->max_scan_ns)
+		s->max_scan_ns = ns;
+	if (!diff || !ok)
+		return;
+	s->diff_dirty_pages += dirty;
+	if (nruns == 0)
+		s->diff_zero_dirty_scans++;
+	if (scope == MIRROR_SCOPE_RANGED) {
+		s->diff_ranged_scans++;
+	} else {
+		s->diff_full_vm_scans++;
+		if (scope == MIRROR_SCOPE_RANGE_OVERFLOW)
+			s->range_overflow_scans++;
+	}
+}
+
+/* Times one scan and folds its page counts into the device and VM stats once, so the per-page
+ * hashing loops carry no accounting. */
+static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
+                               enum mirror_scan_scope scope, uint32_t *nruns_out)
+{
+	if (nmirrors == 0) {
+		*nruns_out = 0;
+		return 0;
+	}
+
+	uint64_t pages = 0;
+	for (uint32_t i = 0; i < nmirrors; i++)
+		pages += maps[i].size / MACNV_VK_PAGE_BYTES;
+
+	const uint64_t t0 = macnvd_vk_now_ns();
+	int rc = scan_mirror_runs(vk, vm, maps, nmirrors, force_all, nruns_out);
+	const uint64_t t1 = macnvd_vk_now_ns();
+	const uint64_t ns = t1 > t0 ? t1 - t0 : 0;
+
+	uint64_t dirty = 0;
+	if (rc == 0) {
+		for (uint32_t i = 0; i < *nruns_out; i++)
+			dirty += vk->mirror_commits[i].size_bytes / MACNV_VK_PAGE_BYTES;
+	}
+	mirror_stats_add_scan(&vk->mirror_stats, !force_all, rc == 0, scope, pages, dirty,
+	                      rc == 0 ? *nruns_out : 0u, ns);
+	if (vm)
+		mirror_stats_add_scan(&vm->mirror_stats, !force_all, rc == 0, scope, pages, dirty,
+		                      rc == 0 ? *nruns_out : 0u, ns);
+	return rc;
 }
 
 static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t start,
@@ -2487,12 +2571,18 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		uint32_t scan_n = ch->vm->nmirrors;
 		struct vk_mirror_map sub_maps[128];
 
-		if (!want_drain && !other_mirror_busy && nreq_ranges > 0 && !ranges_overflow) {
-			uint32_t nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
-			                                        sub_maps, 128u);
+		enum mirror_scan_scope scope = MIRROR_SCOPE_FULL_VM;
+		if (!want_drain && !other_mirror_busy && nreq_ranges > 0) {
+			uint32_t nsub = UINT32_MAX;
+			if (!ranges_overflow)
+				nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
+				                               sub_maps, 128u);
 			if (nsub != UINT32_MAX) {
 				scan_maps = sub_maps;
 				scan_n = nsub;
+				scope = MIRROR_SCOPE_RANGED;
+			} else {
+				scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 			}
 		}
 
@@ -2510,7 +2600,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 
 		uint32_t nruns = 0;
 		int rc = collect_mirror_runs(vk, ch->vm, scan_maps, scan_n,
-		                             want_drain || other_mirror_busy, &nruns);
+		                             want_drain || other_mirror_busy, scope, &nruns);
 		if (rc != 0) {
 			free(hw_alloc);
 			return rc;
@@ -3068,17 +3158,19 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
 		nretiring++;
 
+	char scan[160];
+	mirror_scan_summary(&vk->mirror_stats, scan, sizeof(scan));
 	fprintf(stderr,
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
 	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
-	        "copied=%llu MiB)\n",
+	        "copied=%llu MiB) %s\n",
 	        nconnected, nretiring, vk->nexports,
 	        (unsigned long long)vk->mirror_stats.diff_scans,
 	        (unsigned long long)vk->mirror_stats.whole_scans,
 	        (unsigned long long)vk->mirror_stats.drain_execs,
 	        (unsigned long long)vk->mirror_stats.other_busy_whole_scans,
 	        (unsigned long long)vk->mirror_stats.overflow_whole_scans,
-	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20));
+	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20), scan);
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
 		dump_client_diag(c, false);
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)

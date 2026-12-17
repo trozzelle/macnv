@@ -110,12 +110,25 @@ static void close_all(int *fds, int n)
 	}
 }
 
+/* Production sockets carry SO_NOSIGPIPE from connect/accept; mirror that on test sockets. */
+static void set_nosigpipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+	const int on = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#else
+	(void)fd;
+#endif
+}
+
 static void make_pair(int sv[2])
 {
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
 		perror("socketpair");
 		exit(2);
 	}
+	set_nosigpipe(sv[0]);
+	set_nosigpipe(sv[1]);
 }
 
 /*
@@ -1072,6 +1085,7 @@ static void *telem_serve(void *arg)
 			s->rc = -1;
 			return NULL;
 		}
+		set_nosigpipe(cfd);
 		struct macnv_msg_hdr h;
 		uint8_t *p = NULL;
 		if (macnv_wire_recv(cfd, &h, &p, NULL, NULL, 0) != 0 ||
@@ -1211,6 +1225,7 @@ static void *info_serve(void *arg)
 			s->rc = -1;
 			return NULL;
 		}
+		set_nosigpipe(cfd);
 		atomic_fetch_add(&s->accepted, 1);
 		int replies = conn == 0 ? 2 : conn == 1 ? 2 : 1;
 		for (int i = 0; i < replies; i++)

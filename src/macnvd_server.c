@@ -728,6 +728,11 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 			int cfd = accept(srv->listen_fd, NULL, NULL);
 			if (cfd >= 0) {
 				(void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+				const int nosigpipe = 1;
+				(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe,
+				                 sizeof(nosigpipe));
+#endif
 				struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
 				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
