@@ -107,6 +107,9 @@ typedef struct tinynv_vk_vm {
   uint64_t chan_slots;
   uint64_t leaked_chan_slots;
   struct tinynv_vk_chan *chans[TINYNV_VK_MAX_CHANS];
+
+  /* First hardware fault captured on any channel of this VM (latched once). */
+  tinynv_vk_fault_info_t fault_info;
 } tinynv_vk_vm_t;
 
 typedef struct tinynv_vk_bo {
@@ -139,10 +142,12 @@ typedef struct tinynv_vk_chan {
   uint32_t rm_obj_2d;
   uint32_t rm_obj_i2m;
   uint32_t rm_obj_copy;
+  uint32_t rm_debugger;
 
   /* BAR1-visible channel state (from TINYNV_REGION_PTABLE) and VRAM method buffer. */
   uint64_t notifier_paddr;
   int fault_reported;
+  uint64_t rc_seq_start; /* gsp.rc_event_seq snapshot when this channel was created */
   uint64_t ramfc_paddr;
   uint64_t mthdbuf_paddr;
   uint64_t fifo_paddr; /* 16 KiB: 1024-entry GPFIFO ring (+0) + USERD (+8192) */
@@ -185,6 +190,7 @@ int tinynv_vk_validate_engines(uint32_t engine_mask);
 /* Whether any open channel with work not yet retired has a GSP-RM fault. Idle channels are not read, so this is cheap
  * to poll. */
 int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm);
+int tinynv_vk_vm_get_fault_info(const tinynv_vk_vm_t *vm, tinynv_vk_fault_info_t *out);
 
 /* A VM whose client semaphore page is its own (sem_cpu NULL) or the caller's: sem_cpu and n_4k_pages 4 KiB pages at
  * sem_iova_4k, TINYNV_VK_SEM_PAGE_BYTES in all. The caller keeps such a page allocated - and where the GPU can reach

@@ -116,6 +116,7 @@ void tinynv_pt_set_entry_kind(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t i
                               int table, uint32_t flags, uint8_t pte_kind, int valid);
 int tinynv_pt_is_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
 int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx);
+void tinynv_pt_reload_batch_env(void);
 
 // The chain of tables a range lives under, root first, creating any that are missing.
 int tinynv_mm_page_tables(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, tinynv_pt_t *out, int *n);

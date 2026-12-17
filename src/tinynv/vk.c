@@ -10,6 +10,7 @@
 #include "nv_structs.h"
 #include "submit.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -120,6 +121,246 @@ int tinynv_vk_vm_sem_alloc(tinynv_vk_vm_t *vm, uint64_t initial_val, uint32_t *s
 
 static int vk_fence_retired(const tinynv_vk_chan_t *ch, uint64_t target);
 
+static void vk_format_engines(uint32_t mask, char *buf, size_t cap) {
+  static const struct {
+    uint32_t bit;
+    const char *name;
+  } bits[] = {
+      {TINYNV_VK_ENGINE_3D, "3d"},
+      {TINYNV_VK_ENGINE_COMPUTE, "comp"},
+      {TINYNV_VK_ENGINE_2D, "2d"},
+      {TINYNV_VK_ENGINE_M2MF, "i2m"},
+      {TINYNV_VK_ENGINE_COPY, "copy"},
+  };
+  size_t pos = 0;
+  for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+    if (!(mask & bits[i].bit)) continue;
+    int n = snprintf(buf + pos, cap - pos, "%s%s", pos ? "+" : "", bits[i].name);
+    if (n < 0) break;
+    if ((size_t)n >= cap - pos) {
+      pos = cap - 1;
+      break;
+    }
+    pos += (size_t)n;
+  }
+  if (!pos) snprintf(buf, cap, "none");
+}
+
+static uint32_t vk_pick_debugger(const tinynv_vk_chan_t *ch) {
+  if (ch->rm_debugger) return ch->rm_debugger;
+  uint64_t mask = ch->vm->chan_slots;
+  while (mask) {
+    uint32_t s = (uint32_t)__builtin_ctzll(mask);
+    mask &= mask - 1;
+    const tinynv_vk_chan_t *och = ch->vm->chans[s];
+    if (och && och->rm_debugger) return och->rm_debugger;
+  }
+  return 0;
+}
+
+static uint32_t vk_pick_debugger_obj(const tinynv_vk_chan_t *ch) {
+  if (ch->rm_obj_3d) return ch->rm_obj_3d;
+  if (ch->rm_obj_compute) return ch->rm_obj_compute;
+  uint32_t comp_fallback = 0;
+  uint64_t mask = ch->vm->chan_slots;
+  while (mask) {
+    uint32_t s = (uint32_t)__builtin_ctzll(mask);
+    mask &= mask - 1;
+    const tinynv_vk_chan_t *och = ch->vm->chans[s];
+    if (!och) continue;
+    if (och->rm_obj_3d) return och->rm_obj_3d;
+    if (och->rm_obj_compute && !comp_fallback) comp_fallback = och->rm_obj_compute;
+  }
+  return comp_fallback;
+}
+
+static int vk_rc_engine_matches(const tinynv_vk_chan_t *ch, uint32_t ev_engine_type) {
+  const int is_ce = ev_engine_type >= 0x9u && ev_engine_type <= 0x12u;
+  int is_gr_chan;
+  if (ch->engine_type != 0u) {
+    is_gr_chan = (ch->engine_type == TINYNV_ENGINE_TYPE_GRAPHICS);
+  } else {
+    is_gr_chan = (ch->engines & ~TINYNV_VK_ENGINE_COPY) != 0u;
+  }
+  if (is_gr_chan) {
+    /* GR0 shares its runlist with GRCE (COPY0 = 0x9). */
+    return ev_engine_type == TINYNV_ENGINE_TYPE_GRAPHICS || ev_engine_type == 0x9u;
+  }
+  return is_ce;
+}
+
+static const tinynv_gsp_rc_event_t *vk_find_rc_event(const tinynv_vk_chan_t *ch, uint64_t seq_after,
+                                                     int allow_fallback) {
+  const tinynv_gpu_t *g = ch->vm->gpu;
+  const uint32_t chid = ch->token & 0xfffu;
+  const uint64_t total = g->gsp.rc_event_seq;
+  const uint64_t avail = total < TINYNV_GSP_RC_EVENTS ? total : TINYNV_GSP_RC_EVENTS;
+  const tinynv_gsp_rc_event_t *fallback = NULL;
+  for (uint64_t k = 0; k < avail; k++) {
+    const uint64_t seq = total - k;
+    if (seq <= ch->rc_seq_start) break; /* never attribute events predating this channel */
+    const tinynv_gsp_rc_event_t *ev = &g->gsp.rc_events[(seq - 1u) % TINYNV_GSP_RC_EVENTS];
+    if (ev->seq != seq) continue;
+    if (!vk_rc_engine_matches(ch, ev->engine_type)) continue;
+    if (ev->chid == chid) return ev;
+    if (allow_fallback && !fallback && seq > seq_after) fallback = ev;
+  }
+  return allow_fallback ? fallback : NULL;
+}
+
+static void vk_decode_fault_via_debugger(tinynv_vk_chan_t *ch, uint32_t n0, tinynv_vk_fault_info_t *fi) {
+  tinynv_gpu_t *g = ch->vm->gpu;
+  if (tinynv_is_faithful() || !g->gsp.stat_q.base) return;
+
+  const uint64_t rc_seq_before = g->gsp.rc_event_seq;
+
+  /* Drain any queued RC_TRIGGERED (4100) / MMU_FAULT_QUEUED (4101) / OS_ERROR_LOG (4102) immediately
+   * without invoking CUDA's compute-channel fault_report(). */
+  (void)tinynv_gsp_drain_events(g);
+
+  uint32_t dbg_handle = vk_pick_debugger(ch);
+  int temp_dbg = 0;
+  if (!dbg_handle) {
+    const uint32_t dbg_obj = vk_pick_debugger_obj(ch);
+    if (dbg_obj) {
+      tinynv_debugger_alloc_t dbg;
+      memset(&dbg, 0, sizeof(dbg));
+      dbg.hAppClient = ch->vm->rm_client;
+      dbg.hClass3dObject = dbg_obj;
+
+      int rc = tinynv_gsp_rm_alloc_as(g, ch->vm->rm_client, ch->vm->rm_device, 0, TINYNV_CLASS_DEBUGGER, &dbg,
+                                      sizeof(dbg), &dbg_handle);
+      if (rc != 0 || g->gsp.last_alloc_status != 0) {
+        fprintf(stderr,
+                "tinynv: Vulkan fault debugger alloc (class %#x on obj %#x) failed (rc=%d rm_status=%#x%s%s)\n",
+                TINYNV_CLASS_DEBUGGER, dbg_obj, rc, g->gsp.last_alloc_status, rc ? ": " : "",
+                rc ? tinynv_last_error() : "");
+        dbg_handle = 0;
+      } else {
+        temp_dbg = 1;
+      }
+    }
+  }
+
+  if (dbg_handle) {
+    tinynv_sm_error_states_t *st = calloc(1, sizeof(*st));
+    int sm_ok = 0;
+    if (st) {
+      uint64_t enabled_sms = (uint64_t)g->gsp.tpc_count * (uint64_t)g->gsp.max_sm_per_tpc;
+      uint32_t sms_to_read = (enabled_sms > 0u && enabled_sms < TINYNV_DEBUG_MAX_SMS_PER_CALL)
+                                 ? (uint32_t)enabled_sms
+                                 : TINYNV_DEBUG_MAX_SMS_PER_CALL;
+      st->hTargetChannel = ch->rm_channel;
+      st->numSMsToRead = sms_to_read;
+      int crc = tinynv_gsp_rm_control_as(g, ch->vm->rm_client, dbg_handle,
+                                         TINYNV_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES, st, sizeof(*st));
+      if (crc != 0 || g->gsp.last_ctrl_status != 0) {
+        fprintf(stderr, "tinynv: Vulkan fault READ_ALL_SM_ERROR_STATES (numSMs=%u) failed (rc=%d rm_status=%#x%s%s)\n",
+                sms_to_read, crc, g->gsp.last_ctrl_status, crc ? ": " : "", crc ? tinynv_last_error() : "");
+      } else {
+        sm_ok = 1;
+        fi->mmu_fault_valid = st->mmuFault.valid;
+        fi->mmu_fault_word = st->mmuFault.faultInfo;
+
+        uint32_t nsm =
+            st->numSMsToRead < TINYNV_DEBUG_MAX_SMS_PER_CALL ? st->numSMsToRead : TINYNV_DEBUG_MAX_SMS_PER_CALL;
+        uint32_t shown = 0;
+        for (uint32_t i = 0; i < nsm; i++) {
+          const tinynv_sm_error_state_t *e = &st->smErrorStateArray[i];
+          if (!e->hwwGlobalEsr && !e->hwwWarpEsr && !e->hwwCgaEsr) continue;
+          if (fi->sm_error_count == 0) {
+            fi->sm_id = i;
+            fi->sm_global_esr = e->hwwGlobalEsr;
+            fi->sm_warp_esr = e->hwwWarpEsr;
+            fi->sm_warp_pc = e->hwwWarpEsrPc64;
+            fi->sm_esr_addr = e->hwwEsrAddr;
+          }
+          fi->sm_error_count++;
+          if (shown < 8u) {
+            fprintf(stderr, "tinynv:   SM %u: global esr %#x, warp esr %#x, cga esr %#x, warp pc %#llx, address %#llx\n",
+                    i, e->hwwGlobalEsr, e->hwwWarpEsr, e->hwwCgaEsr, (unsigned long long)e->hwwWarpEsrPc64,
+                    (unsigned long long)e->hwwEsrAddr);
+            shown++;
+          } else if (shown == 8u) {
+            fprintf(stderr, "tinynv:   (more SMs report errors; showing first 8)\n");
+            shown++;
+          }
+        }
+      }
+      free(st);
+    }
+
+    /* Query MMU fault records even if READ_ALL_SM_ERROR_STATES was refused or mmuFault.valid was 0 on an MMU fault. */
+    if (fi->mmu_fault_valid || n0 == 0x1fu || !sm_ok) {
+      tinynv_mmu_fault_info_t info;
+      memset(&info, 0, sizeof(info));
+      int mrc = tinynv_gsp_rm_control_as(g, ch->vm->rm_client, dbg_handle,
+                                         TINYNV_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO, &info, sizeof(info));
+      if (mrc != 0 || g->gsp.last_ctrl_status != 0) {
+        fprintf(stderr,
+                "tinynv: Vulkan fault READ_MMU_FAULT_INFO failed (rc=%d rm_status=%#x mmu_word=%#x%s%s)\n", mrc,
+                g->gsp.last_ctrl_status, fi->mmu_fault_word, mrc ? ": " : "", mrc ? tinynv_last_error() : "");
+      } else {
+        uint32_t n = info.count;
+        if (n > TINYNV_MMU_FAULT_ENTRIES) n = TINYNV_MMU_FAULT_ENTRIES;
+        if (n > TINYNV_VK_FAULT_MAX_ENTRIES) n = TINYNV_VK_FAULT_MAX_ENTRIES;
+        fi->mmu_count = n;
+        if (n > 0) {
+          fprintf(stderr, "tinynv: Vulkan channel %#x MMU fault via debugger (%u entr%s, mmu_valid=%u word=%#x):\n",
+                  ch->rm_channel, n, n == 1u ? "y" : "ies", fi->mmu_fault_valid, fi->mmu_fault_word);
+          for (uint32_t i = 0; i < n; i++) {
+            fi->mmu_entries[i].va = info.mmuFaultInfoList[i].faultAddress;
+            fi->mmu_entries[i].fault_type = info.mmuFaultInfoList[i].faultType;
+            fi->mmu_entries[i].access_type = info.mmuFaultInfoList[i].accessType;
+            fprintf(stderr, "tinynv:   %#018llx  %s (type=0x%x) %s (access=0x%x)\n",
+                    (unsigned long long)fi->mmu_entries[i].va,
+                    tinynv_gsp_fault_type_name(g, fi->mmu_entries[i].fault_type), fi->mmu_entries[i].fault_type,
+                    tinynv_gsp_fault_access_name(fi->mmu_entries[i].access_type), fi->mmu_entries[i].access_type);
+          }
+        }
+      }
+    }
+    if (temp_dbg)
+      (void)tinynv_gsp_rm_free_as(g, ch->vm->rm_client, ch->vm->rm_device, dbg_handle);
+  }
+
+  /* Correlate with GSP-RM RC_TRIGGERED (event 4100), which carries the exact faulting VA and fault type for all
+   * engines (GR, Compute, Copy, PBDMA) even when 0x83de reports 0 entries. If the VRAM error notifier became visible
+   * slightly before GSP-RM enqueued event 4100 on live hardware, wait briefly for an exact chid+engine match on this
+   * one-shot fault path; only fall back to an engine-compatible post-drain event after retries exhaust. */
+  const tinynv_gsp_rc_event_t *rce = vk_find_rc_event(ch, rc_seq_before, 0);
+  if (!rce && fi->mmu_count == 0 && g->dev.pci && g->dev.pci->live) {
+    for (int tries = 0; tries < 20 && !rce; tries++) {
+      vk_sleep_us(1000u);
+      (void)tinynv_gsp_drain_events(g);
+      rce = vk_find_rc_event(ch, rc_seq_before, 0);
+    }
+  }
+  if (!rce) rce = vk_find_rc_event(ch, rc_seq_before, 1);
+  if (rce) {
+    fi->rc_have = 1;
+    fi->rc_chid = rce->chid;
+    fi->rc_engine_type = rce->engine_type;
+    fi->rc_scope = rce->scope;
+    if (rce->except_type == 0x1fu || rce->mmu_fault_addr != 0) {
+      int dup = 0;
+      for (uint32_t i = 0; i < fi->mmu_count; i++) {
+        if (fi->mmu_entries[i].va == rce->mmu_fault_addr) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && fi->mmu_count < TINYNV_VK_FAULT_MAX_ENTRIES) {
+        uint32_t idx = fi->mmu_count++;
+        fi->mmu_entries[idx].va = rce->mmu_fault_addr;
+        fi->mmu_entries[idx].fault_type = rce->mmu_fault_type;
+        fi->mmu_entries[idx].access_type = TINYNV_VK_FAULT_ACCESS_UNKNOWN;
+      }
+      if (!fi->mmu_fault_valid) fi->mmu_fault_valid = 1;
+    }
+  }
+}
+
 /* skip_idle: a channel whose submitted work has all retired is not read. A faulted channel's trailing fence never
  * completes, so an idle one has nothing a fault could be stopping, and skipping it keeps a poll to host memory: the
  * notifier lives in video memory, one TinyGPU round trip per read. A fault already reported always counts. */
@@ -132,8 +373,27 @@ static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
   if ((n1 >> 16) != 0xffffu) return 0;
   ch->fault_reported = 1;
   uint32_t n0 = nv_rd32(&g->dev.vram, ch->notifier_paddr + 8);
-  fprintf(stderr, "tinynv: Vulkan channel %#x faulted (notifier info32=%#x info16=%#x status=0xffff)\n",
-          ch->rm_channel, n0, n1 & 0xffffu);
+  uint64_t retired = tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot);
+  char eng_buf[32];
+  vk_format_engines(ch->engines, eng_buf, sizeof(eng_buf));
+  fprintf(stderr,
+          "tinynv: Vulkan channel %#x [%s] faulted (notifier info32=%#x [%s] info16=%#x status=0xffff "
+          "fence=%llu retired=%llu)\n",
+          ch->rm_channel, eng_buf, n0, tinynv_gsp_rc_name(n0), n1 & 0xffffu, (unsigned long long)ch->fence_seq,
+          (unsigned long long)retired);
+
+  tinynv_vk_fault_info_t fi;
+  memset(&fi, 0, sizeof(fi));
+  fi.valid = 1;
+  fi.rm_channel = ch->rm_channel;
+  fi.engine_mask = ch->engines;
+  fi.notifier_info32 = n0;
+  fi.notifier_info16 = n1 & 0xffffu;
+  fi.fence_seq = ch->fence_seq;
+  fi.retired_seq = retired;
+
+  vk_decode_fault_via_debugger(ch, n0, &fi);
+  if (!ch->vm->fault_info.valid) ch->vm->fault_info = fi;
   return 1;
 }
 
@@ -146,6 +406,16 @@ int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm) {
     if (vk_chan_faulted(vm->chans[s], 1)) return 1;
   }
   return 0;
+}
+
+int tinynv_vk_vm_get_fault_info(const tinynv_vk_vm_t *vm, tinynv_vk_fault_info_t *out) {
+  if (!out) return 0;
+  if (!vm || !vm->fault_info.valid) {
+    memset(out, 0, sizeof(*out));
+    return 0;
+  }
+  *out = vm->fault_info;
+  return 1;
 }
 
 int tinynv_vk_vm_sem_check(const tinynv_vk_vm_t *vm, uint32_t slot) {
@@ -1120,6 +1390,21 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
       rc = TINYNV_ERR_DRIVER;
       goto fail;
     }
+
+    /* Attach a 0x83de debugger object up front so GSP-RM retains MMU fault entries on this channel.
+     * Best-effort: failure does not abort channel creation. */
+    uint32_t dbg_obj = ch->rm_obj_3d ? ch->rm_obj_3d : ch->rm_obj_compute;
+    if (dbg_obj && !tinynv_is_faithful() && g->gsp.stat_q.base) {
+      tinynv_debugger_alloc_t dbg;
+      memset(&dbg, 0, sizeof(dbg));
+      dbg.hAppClient = cl;
+      dbg.hClass3dObject = dbg_obj;
+      uint32_t dh = 0;
+      if (tinynv_gsp_rm_alloc_as(g, cl, vm->rm_device, 0, TINYNV_CLASS_DEBUGGER, &dbg, sizeof(dbg), &dh) == 0 &&
+          g->gsp.last_alloc_status == 0) {
+        ch->rm_debugger = dh;
+      }
+    }
   }
 
   /* 7. Query work submit token and schedule the TSG. */
@@ -1136,6 +1421,7 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
     goto fail;
   }
   ch->token = (tok.workSubmitToken & 0xfffu) | (ch->runlist << 16) | (1u << 30);
+  ch->rc_seq_start = gsp->rc_event_seq;
 
   tinynv_gpfifo_schedule_t sched;
   memset(&sched, 0, sizeof(sched));
@@ -1172,6 +1458,7 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
    * channel freed. */
   if (drain_ms > 0) (void)tinynv_vk_chan_sync_internal(ch, drain_ms, relax, arg);
 
+  if (ch->rm_debugger) (void)tinynv_gsp_rm_free_as(g, cl, vm->rm_device, ch->rm_debugger);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_copy);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_i2m);
   (void)tinynv_gsp_rm_free_as(g, cl, ch->rm_channel, ch->rm_obj_2d);

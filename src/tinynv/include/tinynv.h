@@ -381,6 +381,41 @@ tinynv_status_t tinynv_vk_chan_sync(tinynv_vk_chan_handle_t chan, int timeout_ms
  * its GSP-RM error notifier set (0xffff), else 0. */
 int tinynv_vk_vm_faulted(tinynv_vk_vm_handle_t vm);
 
+#define TINYNV_VK_FAULT_MAX_ENTRIES 4u
+#define TINYNV_VK_FAULT_ACCESS_UNKNOWN 0xffffffffu
+
+typedef struct {
+  uint64_t va;
+  uint32_t fault_type;
+  uint32_t access_type;
+} tinynv_vk_fault_entry_t;
+
+typedef struct {
+  uint32_t valid;
+  uint32_t rm_channel;
+  uint32_t engine_mask;
+  uint32_t notifier_info32;
+  uint32_t notifier_info16;
+  uint64_t fence_seq;
+  uint64_t retired_seq;
+  uint32_t rc_have;
+  uint32_t rc_chid;
+  uint32_t rc_engine_type;
+  uint32_t rc_scope;
+  uint32_t mmu_fault_valid;
+  uint32_t mmu_fault_word;
+  uint32_t mmu_count;
+  tinynv_vk_fault_entry_t mmu_entries[TINYNV_VK_FAULT_MAX_ENTRIES];
+  uint32_t sm_error_count;
+  uint32_t sm_id;
+  uint32_t sm_global_esr;
+  uint32_t sm_warp_esr;
+  uint64_t sm_warp_pc;
+  uint64_t sm_esr_addr;
+} tinynv_vk_fault_info_t;
+
+int tinynv_vk_vm_fault_info(tinynv_vk_vm_handle_t vm, tinynv_vk_fault_info_t *out);
+
 #ifdef __cplusplus
 }
 #endif
