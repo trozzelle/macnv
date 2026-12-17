@@ -3419,9 +3419,10 @@ static int hash_cmp(const void *pa, const void *pb)
  * changed pages share one. */
 static void test_hash_page_single_bit_flips(void)
 {
+	typedef uint64_t page_hash_t[2];
 	enum { PAGE = 4096, BITS = PAGE * 8 };
 	uint8_t *page = malloc(PAGE);
-	uint64_t (*hashes)[2] = malloc((size_t)BITS * sizeof(*hashes));
+	page_hash_t *hashes = malloc((size_t)BITS * sizeof(*hashes));
 	uint64_t seed = 0x9e3779b97f4a7c15ull;
 
 	CHECK(page && hashes);
