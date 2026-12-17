@@ -28,13 +28,15 @@
 
 /* Client GART BOs are mapped L2-cached (VOL=0 on Ampere/Ada) when the channel class supports
  * NVC56F L2_SYSMEM_INVALIDATE + SET_REFERENCE. Semaphore, fence, scratch DMA, and explicit
- * uncached GART (e.g. PBDMA event heap) pages stay uncached. Set TINYNV_VK_GART_UNCACHED=1 to
- * force uncached GART globally. */
-static int vk_gart_l2_cached(const tinynv_gpu_t *g) {
-  if (!g || g->dev.class_gpfifo != TINYNV_CLASS_GPFIFO_AMPERE) return 0;
+ * uncached GART (e.g. PBDMA event heap) pages stay uncached. Set TINYNV_VK_GART_UNCACHED=1 before a VM is created to
+ * force uncached GART on it. */
+void tinynv_vk_vm_init_policy(tinynv_vk_vm_t *vm) {
   const char *e = getenv("TINYNV_VK_GART_UNCACHED");
-  if (e && e[0] == '1' && e[1] == '\0') return 0;
-  return 1;
+  vm->gart_uncached = e && e[0] == '1' && e[1] == '\0';
+}
+
+static int vk_gart_l2_cached(const tinynv_vk_vm_t *vm) {
+  return vm->gpu && vm->gpu->dev.class_gpfifo == TINYNV_CLASS_GPFIFO_AMPERE && !vm->gart_uncached;
 }
 
 /* Record why, and answer with a status. */
@@ -307,6 +309,7 @@ int tinynv_vk_vm_create(tinynv_gpu_t *g, void *sem_cpu, const uint64_t *sem_iova
   if (!vm) return VK_ERR(TINYNV_ERR_OOM, "out of memory for tinynv_vk_vm_t");
   vm->gpu = g;
   vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
+  tinynv_vk_vm_init_policy(vm);
 
   vm->root_page_table = tinynv_mm_vm_root_alloc(&g->mm);
   if (vm->root_page_table == TINYNV_BAD_ADDR) {
@@ -567,8 +570,9 @@ static int vk_bo_clear(tinynv_vk_bo_t *bo, const tinynv_vk_clear_t *clear, int *
   *leak = 0;
   uint64_t va = tinynv_mm_alloc_va(mm, bo->size, 2ull << 20);
   if (va == TINYNV_BAD_ADDR) return TINYNV_ERR_OOM;
-  int rc = tinynv_mm_map_range(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0) ? TINYNV_ERR_OOM
-                                                                                                 : TINYNV_OK;
+  int rc = tinynv_mm_map_range_fresh(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0)
+               ? TINYNV_ERR_OOM
+               : TINYNV_OK;
   /* A clear that failed part way may have left copies queued or running into the BO through va. Until the copy engine
    * says it is idle neither may be given back - the rule tinynv_free and tinynv_unmap_host_dma keep. */
   if (!rc && clear->zero(clear->arg, va, bo->size)) {
@@ -879,7 +883,7 @@ int tinynv_vk_vm_map_sysmem_internal(tinynv_vk_vm_t *vm, uint64_t va, uint64_t s
   }
 
   const uint32_t pte_flags =
-      TINYNV_PTE_SYSMEM | ((!uncached && vk_gart_l2_cached(vm->gpu)) ? 0u : TINYNV_PTE_UNCACHED);
+      TINYNV_PTE_SYSMEM | ((!uncached && vk_gart_l2_cached(vm)) ? 0u : TINYNV_PTE_UNCACHED);
   rc = vk_mm_status(tinynv_mm_map_range_ext(&vm->gpu->mm, vm->root_page_table, va, size, ranges, (int)nranges,
                                             pte_flags, pte_kind, 1, &vm->pt_budget));
   free(ranges);
@@ -1360,7 +1364,7 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
                     (unsigned long long)va, sz);
   }
 
-  const int l2_sync = vk_gart_l2_cached(ch->vm->gpu) && (npushes > 0 || nmirrors > 0);
+  const int l2_sync = vk_gart_l2_cached(ch->vm) && (npushes > 0 || nmirrors > 0);
   const int has_preamble = (nwaits > 0) || l2_sync;
   const int has_mirrors = nmirrors > 0;
 

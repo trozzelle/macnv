@@ -66,6 +66,9 @@ typedef struct tinynv_vk_vm {
   tinynv_gpu_t *gpu;
   uint64_t root_page_table;
   tinynv_pt_budget_t pt_budget;
+  /* TINYNV_VK_GART_UNCACHED=1 was set when the VM was made: its client GART maps stay uncached and its submits skip the
+   * L2 sync. Read once, by tinynv_vk_vm_init_policy, because every submit asks. */
+  int gart_uncached;
 
   /* Per-VM GSP-RM client object tree. */
   uint32_t rm_client;
@@ -190,6 +193,8 @@ int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm);
  * reach the page, which must never be reused. Otherwise the page is the caller's again. */
 int tinynv_vk_vm_create(tinynv_gpu_t *g, void *sem_cpu, const uint64_t *sem_iova_4k, size_t n_4k_pages,
                         tinynv_vk_vm_t **out, int *sem_quarantined_out);
+/* Read the settings from the environment that a VM keeps for its lifetime (gart_uncached). tinynv_vk_vm_create does it. */
+void tinynv_vk_vm_init_policy(tinynv_vk_vm_t *vm);
 /* Refuses (TINYNV_ERR_INVALID) while a channel is open. TINYNV_ERR_DRIVER means the VM is gone but what it mapped was
  * leaked rather than released: the MMU did not confirm its tear-down, or a channel GSP-RM would not free may still be
  * scheduled on it (leaked_chan_slots). Either way the semaphore page may still be reached and is never reused. */
