@@ -399,10 +399,27 @@ struct captured_gart_map {
 
 #define MAX_CAPTURED_GART_MAPS 128u
 #define MAX_CAPTURED_PUSH_DWORDS 4096u
+#define MAX_CAPTURED_MIRROR_COPIES 128u
 static struct captured_gart_map captured_gart_maps[MAX_CAPTURED_GART_MAPS];
 static uint32_t captured_gart_map_count;
 static uint32_t captured_push_words[MAX_CAPTURED_PUSH_DWORDS];
 static uint32_t captured_push_nwords;
+static struct macnvd_vk_mirror_copy last_mirror_copies[MAX_CAPTURED_MIRROR_COPIES];
+static atomic_uint last_mirror_copy_count;
+static atomic_uint_least64_t last_mirror_copy_bytes;
+
+static bool captured_mirror_covers(uint64_t va)
+{
+	const uint32_t n = atomic_load(&last_mirror_copy_count);
+	const uint32_t cap = n < MAX_CAPTURED_MIRROR_COPIES ? n : MAX_CAPTURED_MIRROR_COPIES;
+	for (uint32_t i = 0; i < cap; i++) {
+		const uint64_t start = last_mirror_copies[i].src_va;
+		const uint64_t len = last_mirror_copies[i].size_bytes;
+		if (va >= start && va - start < len)
+			return true;
+	}
+	return false;
+}
 
 static void record_captured_gart(uint64_t va, uint64_t size, const uint8_t *cpu)
 {
@@ -447,6 +464,19 @@ static int mvk_submit_mirrors_retire_after(void *ctx, void *p, const struct macn
                                            uint32_t nsignals)
 {
 	atomic_store(&last_exec_nsignals, nsignals);
+	{
+		uint64_t total_b = 0;
+		const uint32_t cap = nmirrors < MAX_CAPTURED_MIRROR_COPIES
+		                             ? nmirrors
+		                             : MAX_CAPTURED_MIRROR_COPIES;
+		for (uint32_t i = 0; i < nmirrors; i++) {
+			total_b += mirrors[i].size_bytes;
+			if (i < cap)
+				last_mirror_copies[i] = mirrors[i];
+		}
+		atomic_store(&last_mirror_copy_bytes, total_b);
+		atomic_store(&last_mirror_copy_count, nmirrors);
+	}
 	if (npushes > 0 && pushes) {
 		atomic_store(&last_exec_npushes, npushes);
 		atomic_store(&last_exec_last_push_bytes, pushes[npushes - 1].size_bytes);
@@ -2967,13 +2997,14 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		.queueCount = 1,
 		.pQueuePriorities = &prio,
 	};
-	VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = {
-		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+	VkPhysicalDeviceVulkan12Features vk12_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_TRUE,
 		.bufferDeviceAddress = VK_TRUE,
 	};
 	const VkDeviceCreateInfo dci = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-		.pNext = &bda_feat,
+		.pNext = &vk12_feat,
 		.queueCreateInfoCount = 1,
 		.pQueueCreateInfos = &qci,
 	};
@@ -3520,8 +3551,16 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		.descriptorCount = 1,
 		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
 	};
+	const VkDescriptorBindingFlags stb_bflags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo stb_bfci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindingFlags = &stb_bflags,
+	};
 	const VkDescriptorSetLayoutCreateInfo stb_dslci = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.pNext = &stb_bfci,
+		.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
 		.bindingCount = 1,
 		.pBindings = &stb_bind,
 	};
@@ -3531,6 +3570,7 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	                                      .descriptorCount = 1};
 	const VkDescriptorPoolCreateInfo stb_dpci = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
 		.maxSets = 1,
 		.poolSizeCount = 1,
 		.pPoolSizes = &stb_dps,
@@ -3755,9 +3795,24 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 		failed = 1;
 	}
 
-	/* Descriptor-using submit BEFORE binding stb_bv already sees the eager latch! */
+	/* Non-mutable UNIFORM_TEXEL_BUFFER submit stays unaffected by an unrelated
+	 * STORAGE_TEXEL_BUFFER view, while an UPDATE_AFTER_BIND submit BEFORE binding
+	 * stb_bv already sees the eager latch! */
 	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
 	assert(queue_submit(q, 1, &si_utb_desc, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	atomic_store(&last_exec_push0_flags, 0);
+	assert(queue_submit(q, 1, &si_sh, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	if (atomic_load(&last_exec_push0_flags) & MACNV_VK_PUSH_MIRROR_DRAIN) {
+		fprintf(stderr, "Non-mutable UTB submit unexpectedly triggered MIRROR_DRAIN\n");
+		failed = 1;
+	}
+
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si_desc, fence) == VK_SUCCESS);
 	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
 
 	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
@@ -6220,6 +6275,1625 @@ static int test_gart_oom_reclaim_and_deferred_sweep(PFN_vkGetInstanceProcAddr gi
 	return failed;
 }
 
+static void dirty_pages(uint8_t *base, uint64_t size, uint32_t stamp)
+{
+	for (uint64_t off = 0; off < size; off += 4096u)
+		*(uint32_t *)(base + off) = stamp;
+}
+
+static int test_mirror_range_narrowing(PFN_vkGetInstanceProcAddr gipa)
+{
+	int failed = 0;
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkGetPhysicalDeviceProperties2 get_props2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(
+		instance, "vkGetPhysicalDeviceProperties2");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT,
+	};
+	VkPhysicalDeviceProperties2 props2 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+		.pNext = &db_props,
+	};
+	get_props2(pdev, &props2);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	VkPhysicalDeviceDescriptorBufferFeaturesEXT db_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+		.descriptorBuffer = VK_TRUE,
+	};
+	VkPhysicalDeviceVulkan12Features vk12_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.pNext = &db_feat,
+		.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
+		.bufferDeviceAddress = VK_TRUE,
+	};
+	const char *dev_exts[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.pNext = &vk12_feat,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+		.enabledExtensionCount = 1,
+		.ppEnabledExtensionNames = dev_exts,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+	PFN_vkMapMemory map_mem = (PFN_vkMapMemory)gdpa(dev, "vkMapMemory");
+	PFN_vkUnmapMemory unmap_mem = (PFN_vkUnmapMemory)gdpa(dev, "vkUnmapMemory");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev, "vkDestroyBuffer");
+	PFN_vkBindBufferMemory bind_buf = (PFN_vkBindBufferMemory)gdpa(dev, "vkBindBufferMemory");
+	PFN_vkGetBufferDeviceAddress get_bda =
+		(PFN_vkGetBufferDeviceAddress)gdpa(dev, "vkGetBufferDeviceAddress");
+	PFN_vkCreateDescriptorSetLayout create_dsl =
+		(PFN_vkCreateDescriptorSetLayout)gdpa(dev, "vkCreateDescriptorSetLayout");
+	PFN_vkDestroyDescriptorSetLayout destroy_dsl =
+		(PFN_vkDestroyDescriptorSetLayout)gdpa(dev, "vkDestroyDescriptorSetLayout");
+	PFN_vkCreateDescriptorPool create_dp =
+		(PFN_vkCreateDescriptorPool)gdpa(dev, "vkCreateDescriptorPool");
+	PFN_vkDestroyDescriptorPool destroy_dp =
+		(PFN_vkDestroyDescriptorPool)gdpa(dev, "vkDestroyDescriptorPool");
+	PFN_vkAllocateDescriptorSets alloc_ds =
+		(PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
+	PFN_vkUpdateDescriptorSets update_ds =
+		(PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
+	PFN_vkCreateShaderModule create_sm =
+		(PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
+	PFN_vkDestroyShaderModule destroy_sm =
+		(PFN_vkDestroyShaderModule)gdpa(dev, "vkDestroyShaderModule");
+	PFN_vkCreatePipelineLayout create_pl =
+		(PFN_vkCreatePipelineLayout)gdpa(dev, "vkCreatePipelineLayout");
+	PFN_vkDestroyPipelineLayout destroy_pl =
+		(PFN_vkDestroyPipelineLayout)gdpa(dev, "vkDestroyPipelineLayout");
+	PFN_vkCreateComputePipelines create_cp_pipe =
+		(PFN_vkCreateComputePipelines)gdpa(dev, "vkCreateComputePipelines");
+	PFN_vkDestroyPipeline destroy_pipe = (PFN_vkDestroyPipeline)gdpa(dev, "vkDestroyPipeline");
+	PFN_vkCreateCommandPool create_cp =
+		(PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
+	PFN_vkDestroyCommandPool destroy_cp =
+		(PFN_vkDestroyCommandPool)gdpa(dev, "vkDestroyCommandPool");
+	PFN_vkAllocateCommandBuffers alloc_cb =
+		(PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+	PFN_vkBeginCommandBuffer begin_cb =
+		(PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
+	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+	PFN_vkResetCommandBuffer reset_cb =
+		(PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
+	PFN_vkCmdBindPipeline cmd_bind_pipe = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
+	PFN_vkCmdBindDescriptorSets cmd_bind_ds =
+		(PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
+	PFN_vkCmdPushDescriptorSet cmd_push_ds =
+		(PFN_vkCmdPushDescriptorSet)gdpa(dev, "vkCmdPushDescriptorSet");
+	PFN_vkCmdDispatch cmd_dispatch = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+	PFN_vkGetDescriptorEXT get_desc_ext =
+		(PFN_vkGetDescriptorEXT)gdpa(dev, "vkGetDescriptorEXT");
+	PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_db =
+		(PFN_vkCmdBindDescriptorBuffersEXT)gdpa(dev, "vkCmdBindDescriptorBuffersEXT");
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkCreateFence create_fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+	PFN_vkDestroyFence destroy_fence = (PFN_vkDestroyFence)gdpa(dev, "vkDestroyFence");
+	PFN_vkResetFences reset_fences = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkWaitForFences wait_fences = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	assert(cmd_push_ds && get_desc_ext && cmd_bind_db);
+
+	/* Allocate a 16 MiB mirrored buffer (type 1) and a 64 KiB VRAM buffer (type 0). */
+	const uint64_t mir_size = 16ull << 20;
+	const VkMemoryAllocateFlagsInfo bda_fl = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
+	const VkMemoryAllocateInfo mir_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &bda_fl,
+		.allocationSize = mir_size,
+		.memoryTypeIndex = 1,
+	};
+	VkDeviceMemory mir_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &mir_ai, NULL, &mir_mem) == VK_SUCCESS);
+	void *mir_map = NULL;
+	assert(map_mem(dev, mir_mem, 0, mir_size, 0, &mir_map) == VK_SUCCESS);
+	const VkBufferCreateInfo mir_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = mir_size,
+		.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	};
+	VkBuffer mir_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &mir_bci, NULL, &mir_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, mir_buf, mir_mem, 0) == VK_SUCCESS);
+	const VkDeviceAddress mir_va = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = mir_buf});
+	assert(mir_va >= MACNV_VK_MIRROR_VA_START && mir_va < MACNV_VK_MIRROR_VA_END);
+
+	const VkMemoryAllocateInfo vram_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 65536,
+		.memoryTypeIndex = 0,
+	};
+	VkDeviceMemory vram_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &vram_ai, NULL, &vram_mem) == VK_SUCCESS);
+	const VkBufferCreateInfo vram_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 65536,
+		.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+	};
+	VkBuffer vram_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &vram_bci, NULL, &vram_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, vram_buf, vram_mem, 0) == VK_SUCCESS);
+
+	/* Descriptor set layouts: push, dynamic UBO, static UBO, and UPDATE_AFTER_BIND UBO. */
+	const VkDescriptorSetLayoutBinding b_ubo = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	const VkDescriptorSetLayoutBinding b_dyn_ubo = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	VkDescriptorSetLayout dsl_push = VK_NULL_HANDLE, dsl_dyn = VK_NULL_HANDLE,
+			      dsl_static = VK_NULL_HANDLE, dsl_uab = VK_NULL_HANDLE;
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+				  .bindingCount = 1,
+				  .pBindings = &b_ubo},
+	                  NULL, &dsl_push) == VK_SUCCESS);
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .bindingCount = 1,
+				  .pBindings = &b_dyn_ubo},
+	                  NULL, &dsl_dyn) == VK_SUCCESS);
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .bindingCount = 1,
+				  .pBindings = &b_ubo},
+	                  NULL, &dsl_static) == VK_SUCCESS);
+	const VkDescriptorBindingFlags uab_flag = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_flags_ci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindingFlags = &uab_flag,
+	};
+	assert(create_dsl(
+		       dev,
+		       &(VkDescriptorSetLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			       .pNext = &uab_flags_ci,
+			       .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+			       .bindingCount = 1,
+			       .pBindings = &b_ubo},
+		       NULL, &dsl_uab) == VK_SUCCESS);
+
+	const VkDescriptorPoolSize dp_sizes[] = {
+		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 8},
+		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 4},
+	};
+	VkDescriptorPool dp = VK_NULL_HANDLE;
+	assert(create_dp(dev,
+	                 &(VkDescriptorPoolCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+				 .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+				 .maxSets = 8,
+				 .poolSizeCount = 2,
+				 .pPoolSizes = dp_sizes},
+	                 NULL, &dp) == VK_SUCCESS);
+
+	VkDescriptorSet dyn_set = VK_NULL_HANDLE, set_a = VK_NULL_HANDLE, set_b = VK_NULL_HANDLE,
+			uab_set = VK_NULL_HANDLE;
+	const VkDescriptorSetLayout alloc_layouts[4] = {dsl_dyn, dsl_static, dsl_static, dsl_uab};
+	VkDescriptorSet alloc_sets[4] = {0};
+	assert(alloc_ds(dev,
+	                &(VkDescriptorSetAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = dp,
+				.descriptorSetCount = 4,
+				.pSetLayouts = alloc_layouts},
+	                alloc_sets) == VK_SUCCESS);
+	dyn_set = alloc_sets[0];
+	set_a = alloc_sets[1];
+	set_b = alloc_sets[2];
+	uab_set = alloc_sets[3];
+
+	/* Shader module + pipeline layouts + compute pipelines. */
+	VkShaderModule sm = VK_NULL_HANDLE;
+	assert(create_sm(dev,
+	                 &(VkShaderModuleCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+				 .codeSize = sizeof(nop_comp_spv),
+				 .pCode = nop_comp_spv},
+	                 NULL, &sm) == VK_SUCCESS);
+	VkPipelineLayout pl_push = VK_NULL_HANDLE, pl_dyn = VK_NULL_HANDLE,
+			 pl_static = VK_NULL_HANDLE, pl_uab = VK_NULL_HANDLE,
+			 pl_empty = VK_NULL_HANDLE;
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_push},
+	                 NULL, &pl_push) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_dyn},
+	                 NULL, &pl_dyn) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_static},
+	                 NULL, &pl_static) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_uab},
+	                 NULL, &pl_uab) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO},
+	                 NULL, &pl_empty) == VK_SUCCESS);
+
+	VkPipeline comp_pipe = VK_NULL_HANDLE;
+	const VkComputePipelineCreateInfo pipe_ci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = sm,
+	                  .pName = "main"},
+		.layout = pl_empty,
+	};
+	assert(create_cp_pipe(dev, VK_NULL_HANDLE, 1, &pipe_ci, NULL, &comp_pipe) == VK_SUCCESS);
+
+	VkCommandPool cp = VK_NULL_HANDLE;
+	assert(create_cp(dev,
+	                 &(VkCommandPoolCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+				 .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+				 .queueFamilyIndex = 0},
+	                 NULL, &cp) == VK_SUCCESS);
+	VkCommandBuffer cb = VK_NULL_HANDLE;
+	assert(alloc_cb(dev,
+	                &(VkCommandBufferAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+				.commandPool = cp,
+				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+				.commandBufferCount = 1},
+	                &cb) == VK_SUCCESS);
+	VkQueue q = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &q);
+	VkFence fence = VK_NULL_HANDLE;
+	assert(create_fence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+	                    NULL, &fence) == VK_SUCCESS);
+
+	const VkCommandBufferBeginInfo cbbi = {.sType =
+	                                               VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                         .commandBufferCount = 1,
+	                         .pCommandBuffers = &cb};
+	uint32_t stamp = 1u;
+
+	/* 1. Push descriptor narrowing: 4 KiB @ offset 0, then 4 KiB @ offset 8 MiB. */
+	const VkDescriptorBufferInfo push_bi0 = {.buffer = mir_buf, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet push_w0 = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &push_bi0,
+	};
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_push_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_push, 0, 1, &push_w0);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t push0_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (push0_bytes == 0 || push0_bytes > 262144u || !captured_mirror_covers(mir_va) ||
+	    captured_mirror_covers(mir_va + (8ull << 20))) {
+		fprintf(stderr, "Push desc @0 narrowing failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)push0_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	const VkDescriptorBufferInfo push_bi8 = {
+		.buffer = mir_buf, .offset = 8ull << 20, .range = 4096};
+	const VkWriteDescriptorSet push_w8 = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &push_bi8,
+	};
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_push_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_push, 0, 1, &push_w8);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t push8_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (push8_bytes == 0 || push8_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va + (8ull << 20)) || captured_mirror_covers(mir_va)) {
+		fprintf(stderr, "Push desc @8M narrowing failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)push8_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	/* 2. Dynamic UBO narrowing: offset 0, then dynamicOffset 8 MiB. */
+	const VkDescriptorBufferInfo dyn_bi = {.buffer = mir_buf, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet dyn_w = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = dyn_set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		.pBufferInfo = &dyn_bi,
+	};
+	update_ds(dev, 1, &dyn_w, 0, NULL);
+
+	uint32_t dyn_off = 0u;
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_dyn, 0, 1, &dyn_set, 1, &dyn_off);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t dyn0_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (dyn0_bytes == 0 || dyn0_bytes > 262144u || !captured_mirror_covers(mir_va) ||
+	    captured_mirror_covers(mir_va + (8ull << 20))) {
+		fprintf(stderr, "Dynamic UBO @0 narrowing failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)dyn0_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	dyn_off = 8u << 20;
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_dyn, 0, 1, &dyn_set, 1, &dyn_off);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t dyn8_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (dyn8_bytes == 0 || dyn8_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va + (8ull << 20)) || captured_mirror_covers(mir_va)) {
+		fprintf(stderr, "Dynamic UBO @8M narrowing failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)dyn8_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	/* 3. Non-mutable VkDescriptorSet isolation, overwrite, and VRAM-only skip. */
+	const VkDescriptorBufferInfo set_a_bi0 = {.buffer = mir_buf, .offset = 0, .range = 4096};
+	const VkDescriptorBufferInfo set_b_bi = {.buffer = vram_buf, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet init_sets_w[2] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = set_a,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.pBufferInfo = &set_a_bi0,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = set_b,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.pBufferInfo = &set_b_bi,
+		},
+	};
+	update_ds(dev, 2, init_sets_w, 0, NULL);
+
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static, 0, 1, &set_a, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t seta0_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (seta0_bytes == 0 || seta0_bytes > 262144u || !captured_mirror_covers(mir_va) ||
+	    captured_mirror_covers(mir_va + (8ull << 20))) {
+		fprintf(stderr, "Static set A @0 failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)seta0_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	const VkDescriptorBufferInfo set_a_bi8 = {
+		.buffer = mir_buf, .offset = 8ull << 20, .range = 4096};
+	const VkWriteDescriptorSet set_a_w8 = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = set_a,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &set_a_bi8,
+	};
+	update_ds(dev, 1, &set_a_w8, 0, NULL);
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static, 0, 1, &set_a, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t seta8_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (seta8_bytes == 0 || seta8_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va + (8ull << 20)) || captured_mirror_covers(mir_va)) {
+		fprintf(stderr, "Static set A overwrite @8M failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)seta8_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	atomic_store(&last_exec_push0_flags, 0);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static, 0, 1, &set_b, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t setb_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (setb_bytes != 0 || atomic_load(&last_mirror_copy_count) != 0 ||
+	    (atomic_load(&last_exec_push0_flags) & MACNV_VK_PUSH_MIRROR_SYNC)) {
+		fprintf(stderr,
+		        "VRAM-only set B unexpectedly synced mirror: bytes=%llu count=%u "
+		        "flags=%#x\n",
+		        (unsigned long long)setb_bytes, atomic_load(&last_mirror_copy_count),
+		        atomic_load(&last_exec_push0_flags));
+		failed = 1;
+	}
+
+	/* vkCopyDescriptorSets from set A (@8M) -> set B must propagate mirror tracking. */
+	const VkCopyDescriptorSet copy_a_to_b = {
+		.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+		.srcSet = set_a,
+		.srcBinding = 0,
+		.srcArrayElement = 0,
+		.dstSet = set_b,
+		.dstBinding = 0,
+		.dstArrayElement = 0,
+		.descriptorCount = 1,
+	};
+	update_ds(dev, 0, NULL, 1, &copy_a_to_b);
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static, 0, 1, &set_b, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t copyb_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (copyb_bytes == 0 || copyb_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va + (8ull << 20)) || captured_mirror_covers(mir_va)) {
+		fprintf(stderr, "Copied set B @8M failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)copyb_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	/* 4. UPDATE_AFTER_BIND soundness: bind BEFORE update, update BEFORE submit. */
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_uab, 0, 1, &uab_set, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+
+	const VkDescriptorBufferInfo uab_bi12 = {
+		.buffer = mir_buf, .offset = 12ull << 20, .range = 4096};
+	const VkWriteDescriptorSet uab_w12 = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = uab_set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &uab_bi12,
+	};
+	update_ds(dev, 1, &uab_w12, 0, NULL);
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t uab12_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (uab12_bytes == 0 || uab12_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va + (12ull << 20))) {
+		fprintf(stderr, "UPDATE_AFTER_BIND @12M failed: bytes=%llu cov12M=%d\n",
+		        (unsigned long long)uab12_bytes,
+		        captured_mirror_covers(mir_va + (12ull << 20)));
+		failed = 1;
+	}
+
+	/* 5. VK_EXT_descriptor_buffer isolation + exact sizing.
+	 * Allocate a 64 KiB descriptor buffer and a 4 MiB peer buffer in a second 16 MiB
+	 * mirrored chunk; verify binding the descriptor buffer scans the 64 KiB descriptor
+	 * buffer (128 KiB block) + vkGetDescriptorEXT's 4 MiB UBO + UAB's 12 MiB UBO,
+	 * does NOT scan the peer buffer, and a subsequent push-descriptor submit stays
+	 * isolated from desc_mask. */
+	const uint64_t desc_buf_sz = 65536u;
+	const uint64_t peer_buf_sz = 4ull << 20;
+	VkDeviceMemory desc_mem = VK_NULL_HANDLE, peer_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev,
+	                 &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                         .pNext = &bda_fl,
+	                                         .allocationSize = desc_buf_sz,
+	                                         .memoryTypeIndex = 1},
+	                 NULL, &desc_mem) == VK_SUCCESS);
+	assert(alloc_mem(dev,
+	                 &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                         .pNext = &bda_fl,
+	                                         .allocationSize = peer_buf_sz,
+	                                         .memoryTypeIndex = 1},
+	                 NULL, &peer_mem) == VK_SUCCESS);
+	void *desc_map = NULL, *peer_map = NULL;
+	assert(map_mem(dev, desc_mem, 0, desc_buf_sz, 0, &desc_map) == VK_SUCCESS);
+	assert(map_mem(dev, peer_mem, 0, peer_buf_sz, 0, &peer_map) == VK_SUCCESS);
+
+	VkBuffer desc_buf = VK_NULL_HANDLE, peer_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev,
+	                  &(VkBufferCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				  .size = desc_buf_sz,
+				  .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+	                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+	                  NULL, &desc_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, desc_buf, desc_mem, 0) == VK_SUCCESS);
+	assert(create_buf(dev,
+	                  &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                                        .size = peer_buf_sz,
+	                                        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+	                                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+	                  NULL, &peer_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, peer_buf, peer_mem, 0) == VK_SUCCESS);
+
+	const VkDeviceAddress desc_buf_va = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = desc_buf});
+	const VkDeviceAddress peer_buf_va = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = peer_buf});
+	assert(desc_buf_va >= MACNV_VK_MIRROR_VA_START && desc_buf_va < MACNV_VK_MIRROR_VA_END);
+	assert(peer_buf_va >= MACNV_VK_MIRROR_VA_START && peer_buf_va < MACNV_VK_MIRROR_VA_END);
+
+	const VkDescriptorAddressInfoEXT edb_ubo_addr = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+		.address = mir_va + (4ull << 20),
+		.range = 4096,
+	};
+	const VkDescriptorGetInfoEXT edb_get = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.data.pUniformBuffer = &edb_ubo_addr,
+	};
+	get_desc_ext(dev, &edb_get, db_props.uniformBufferDescriptorSize, desc_map);
+
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	dirty_pages((uint8_t *)desc_map, desc_buf_sz, stamp++);
+	dirty_pages((uint8_t *)peer_map, peer_buf_sz, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	const VkDescriptorBufferBindingInfoEXT dbbi = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+		.address = desc_buf_va,
+		.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+	};
+	cmd_bind_db(cb, 1, &dbbi);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t edb_bytes = atomic_load(&last_mirror_copy_bytes);
+	const uint64_t peer_tail_va = peer_buf_va + (2ull << 20);
+	if (edb_bytes == 0 || edb_bytes > 524288u ||
+	    !captured_mirror_covers(mir_va + (4ull << 20)) ||
+	    !captured_mirror_covers(desc_buf_va) || captured_mirror_covers(peer_tail_va)) {
+		fprintf(stderr,
+		        "Descriptor buffer sizing/desc_mask failed: bytes=%llu cov4M=%d "
+		        "covDB=%d covPeer=%d\n",
+		        (unsigned long long)edb_bytes,
+		        captured_mirror_covers(mir_va + (4ull << 20)),
+		        captured_mirror_covers(desc_buf_va), captured_mirror_covers(peer_tail_va));
+		failed = 1;
+	}
+
+	/* Push-descriptor submit after EDB must NOT pull in EDB/UAB desc_mask. */
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_push_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_push, 0, 1, &push_w0);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t push_iso_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (push_iso_bytes == 0 || push_iso_bytes > 262144u || !captured_mirror_covers(mir_va) ||
+	    captured_mirror_covers(mir_va + (4ull << 20)) ||
+	    captured_mirror_covers(mir_va + (12ull << 20))) {
+		fprintf(stderr,
+		        "Push desc isolation from desc_mask failed: bytes=%llu cov0=%d "
+		        "cov4M=%d cov12M=%d\n",
+		        (unsigned long long)push_iso_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (4ull << 20)),
+		        captured_mirror_covers(mir_va + (12ull << 20)));
+		failed = 1;
+	}
+
+	/* 6. Idle-chunk desc_mask clear: free all mirrored allocations so the single retained
+	 * idle chunk drops to 0 users (clearing its desc_mask), then reallocate and verify
+	 * stale 4 MiB / 12 MiB desc_mask bits are gone. */
+	unmap_mem(dev, desc_mem);
+	unmap_mem(dev, peer_mem);
+	unmap_mem(dev, mir_mem);
+	destroy_buf(dev, desc_buf, NULL);
+	destroy_buf(dev, peer_buf, NULL);
+	destroy_buf(dev, mir_buf, NULL);
+	free_mem(dev, desc_mem, NULL);
+	free_mem(dev, peer_mem, NULL);
+	free_mem(dev, mir_mem, NULL);
+
+	VkDeviceMemory mir_mem2 = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &mir_ai, NULL, &mir_mem2) == VK_SUCCESS);
+	void *mir_map2 = NULL;
+	assert(map_mem(dev, mir_mem2, 0, mir_size, 0, &mir_map2) == VK_SUCCESS);
+	VkBuffer mir_buf2 = VK_NULL_HANDLE;
+	assert(create_buf(dev, &mir_bci, NULL, &mir_buf2) == VK_SUCCESS);
+	assert(bind_buf(dev, mir_buf2, mir_mem2, 0) == VK_SUCCESS);
+	const VkDeviceAddress mir_va2 = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = mir_buf2});
+	assert(mir_va2 >= MACNV_VK_MIRROR_VA_START && mir_va2 < MACNV_VK_MIRROR_VA_END);
+	if (mir_va2 != mir_va) {
+		fprintf(stderr,
+		        "Expected retained idle mirrored chunk reuse (mir_va2=%#llx != %#llx)\n",
+		        (unsigned long long)mir_va2, (unsigned long long)mir_va);
+		failed = 1;
+	}
+
+	const VkDescriptorBufferInfo uab_bi0 = {.buffer = mir_buf2, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet uab_w0 = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = uab_set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &uab_bi0,
+	};
+	update_ds(dev, 1, &uab_w0, 0, NULL);
+	dirty_pages((uint8_t *)mir_map2, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_uab, 0, 1, &uab_set, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t idle_clear_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (idle_clear_bytes == 0 || idle_clear_bytes > 262144u ||
+	    !captured_mirror_covers(mir_va2) || captured_mirror_covers(mir_va2 + (4ull << 20)) ||
+	    captured_mirror_covers(mir_va2 + (12ull << 20))) {
+		fprintf(stderr,
+		        "Idle-chunk desc_mask clear failed: bytes=%llu cov0=%d cov4M=%d "
+		        "cov12M=%d\n",
+		        (unsigned long long)idle_clear_bytes, captured_mirror_covers(mir_va2),
+		        captured_mirror_covers(mir_va2 + (4ull << 20)),
+		        captured_mirror_covers(mir_va2 + (12ull << 20)));
+		failed = 1;
+	}
+
+	printf("Mirror range narrowing offline: push0=%lluB push8M=%lluB dyn0=%lluB dyn8M=%lluB "
+	       "setA0=%lluB setA8M=%lluB setB_vram=%lluB copyB8M=%lluB uab12M=%lluB edb=%lluB "
+	       "pushIso=%lluB idleClear=%lluB: %s\n",
+	       (unsigned long long)push0_bytes, (unsigned long long)push8_bytes,
+	       (unsigned long long)dyn0_bytes, (unsigned long long)dyn8_bytes,
+	       (unsigned long long)seta0_bytes, (unsigned long long)seta8_bytes,
+	       (unsigned long long)setb_bytes, (unsigned long long)copyb_bytes,
+	       (unsigned long long)uab12_bytes, (unsigned long long)edb_bytes,
+	       (unsigned long long)push_iso_bytes, (unsigned long long)idle_clear_bytes,
+	       failed ? "FAIL" : "PASS");
+
+	unmap_mem(dev, mir_mem2);
+	destroy_buf(dev, mir_buf2, NULL);
+	free_mem(dev, mir_mem2, NULL);
+	destroy_buf(dev, vram_buf, NULL);
+	free_mem(dev, vram_mem, NULL);
+	destroy_fence(dev, fence, NULL);
+	destroy_cp(dev, cp, NULL);
+	destroy_pipe(dev, comp_pipe, NULL);
+	destroy_pl(dev, pl_empty, NULL);
+	destroy_pl(dev, pl_uab, NULL);
+	destroy_pl(dev, pl_static, NULL);
+	destroy_pl(dev, pl_dyn, NULL);
+	destroy_pl(dev, pl_push, NULL);
+	destroy_sm(dev, sm, NULL);
+	destroy_dp(dev, dp, NULL);
+	destroy_dsl(dev, dsl_uab, NULL);
+	destroy_dsl(dev, dsl_static, NULL);
+	destroy_dsl(dev, dsl_dyn, NULL);
+	destroy_dsl(dev, dsl_push, NULL);
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after mirror range narrowing test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	return failed;
+}
+
+static int test_mirror_range_narrowing_edge_cases(PFN_vkGetInstanceProcAddr gipa)
+{
+	int failed = 0;
+	mvk_init();
+	g_mvk.gpu_auto = 1;
+	struct macnvd_cuda_device *cuda = NULL;
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &cuda) == 0);
+	struct macnvd_vk_ops vk_ops = g_mvk_ops;
+	vk_ops.get_info = gpu_info;
+	vk_ops.submit = mvk_submit_retire_after;
+	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	struct macnvd_vk_device *vk = NULL;
+	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
+
+	int stop[2];
+	assert(pipe(stop) == 0);
+	const char *path = getenv("MACNV_SOCKET");
+	struct macnvd_server_config cfg = {.socket_path = path,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = stop[0],
+	                                   .vk = vk};
+	struct macnvd_server *srv = NULL;
+	assert(macnvd_server_create(cuda, &cfg, &srv) == 0);
+	pthread_t thread;
+	assert(pthread_create(&thread, NULL, serve, srv) == 0);
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	VkInstance instance = VK_NULL_HANDLE;
+	assert(create_inst(&ci, NULL, &instance) == VK_SUCCESS);
+
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+	PFN_vkDestroyInstance destroy_inst =
+		(PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+	uint32_t pcount = 1;
+	VkPhysicalDevice pdev = VK_NULL_HANDLE;
+	assert(enum_pdevs(instance, &pcount, &pdev) == VK_SUCCESS && pcount == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &prio,
+	};
+	VkPhysicalDeviceDescriptorBufferFeaturesEXT db_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+		.descriptorBuffer = VK_TRUE,
+	};
+	VkPhysicalDeviceVulkan12Features vk12_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.pNext = &db_feat,
+		.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
+		.bufferDeviceAddress = VK_TRUE,
+	};
+	const char *dev_exts[] = {
+		VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
+		VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.pNext = &vk12_feat,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &qci,
+		.enabledExtensionCount = 2,
+		.ppEnabledExtensionNames = dev_exts,
+	};
+	VkDevice dev = VK_NULL_HANDLE;
+	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
+
+	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+	PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)gdpa(dev, "vkFreeMemory");
+	PFN_vkMapMemory map_mem = (PFN_vkMapMemory)gdpa(dev, "vkMapMemory");
+	PFN_vkUnmapMemory unmap_mem = (PFN_vkUnmapMemory)gdpa(dev, "vkUnmapMemory");
+	PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
+	PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)gdpa(dev, "vkDestroyBuffer");
+	PFN_vkBindBufferMemory bind_buf = (PFN_vkBindBufferMemory)gdpa(dev, "vkBindBufferMemory");
+	PFN_vkGetBufferDeviceAddress get_bda =
+		(PFN_vkGetBufferDeviceAddress)gdpa(dev, "vkGetBufferDeviceAddress");
+	PFN_vkCreateDescriptorSetLayout create_dsl =
+		(PFN_vkCreateDescriptorSetLayout)gdpa(dev, "vkCreateDescriptorSetLayout");
+	PFN_vkDestroyDescriptorSetLayout destroy_dsl =
+		(PFN_vkDestroyDescriptorSetLayout)gdpa(dev, "vkDestroyDescriptorSetLayout");
+	PFN_vkCreateDescriptorPool create_dp =
+		(PFN_vkCreateDescriptorPool)gdpa(dev, "vkCreateDescriptorPool");
+	PFN_vkDestroyDescriptorPool destroy_dp =
+		(PFN_vkDestroyDescriptorPool)gdpa(dev, "vkDestroyDescriptorPool");
+	PFN_vkAllocateDescriptorSets alloc_ds =
+		(PFN_vkAllocateDescriptorSets)gdpa(dev, "vkAllocateDescriptorSets");
+	PFN_vkUpdateDescriptorSets update_ds =
+		(PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
+	PFN_vkCreateDescriptorUpdateTemplate create_dut =
+		(PFN_vkCreateDescriptorUpdateTemplate)gdpa(dev, "vkCreateDescriptorUpdateTemplate");
+	PFN_vkDestroyDescriptorUpdateTemplate destroy_dut =
+		(PFN_vkDestroyDescriptorUpdateTemplate)gdpa(dev,
+	                                                    "vkDestroyDescriptorUpdateTemplate");
+	PFN_vkCreateShaderModule create_sm =
+		(PFN_vkCreateShaderModule)gdpa(dev, "vkCreateShaderModule");
+	PFN_vkDestroyShaderModule destroy_sm =
+		(PFN_vkDestroyShaderModule)gdpa(dev, "vkDestroyShaderModule");
+	PFN_vkCreatePipelineLayout create_pl =
+		(PFN_vkCreatePipelineLayout)gdpa(dev, "vkCreatePipelineLayout");
+	PFN_vkDestroyPipelineLayout destroy_pl =
+		(PFN_vkDestroyPipelineLayout)gdpa(dev, "vkDestroyPipelineLayout");
+	PFN_vkCreateComputePipelines create_cp_pipe =
+		(PFN_vkCreateComputePipelines)gdpa(dev, "vkCreateComputePipelines");
+	PFN_vkDestroyPipeline destroy_pipe = (PFN_vkDestroyPipeline)gdpa(dev, "vkDestroyPipeline");
+	PFN_vkCreateCommandPool create_cp =
+		(PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
+	PFN_vkDestroyCommandPool destroy_cp =
+		(PFN_vkDestroyCommandPool)gdpa(dev, "vkDestroyCommandPool");
+	PFN_vkAllocateCommandBuffers alloc_cb =
+		(PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+	PFN_vkBeginCommandBuffer begin_cb =
+		(PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
+	PFN_vkEndCommandBuffer end_cb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+	PFN_vkResetCommandBuffer reset_cb =
+		(PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
+	PFN_vkCmdBindPipeline cmd_bind_pipe = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
+	PFN_vkCmdBindDescriptorSets cmd_bind_ds =
+		(PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
+	PFN_vkCmdPushDescriptorSetWithTemplateKHR cmd_push_ds_tmpl =
+		(PFN_vkCmdPushDescriptorSetWithTemplateKHR)gdpa(
+			dev, "vkCmdPushDescriptorSetWithTemplateKHR");
+	PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_db =
+		(PFN_vkCmdBindDescriptorBuffersEXT)gdpa(dev, "vkCmdBindDescriptorBuffersEXT");
+	PFN_vkCmdDispatch cmd_dispatch = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+	PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
+	PFN_vkCreateFence create_fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+	PFN_vkDestroyFence destroy_fence = (PFN_vkDestroyFence)gdpa(dev, "vkDestroyFence");
+	PFN_vkResetFences reset_fences = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
+	PFN_vkQueueSubmit queue_submit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
+	PFN_vkWaitForFences wait_fences = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
+	PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)gdpa(dev, "vkDestroyDevice");
+	assert(create_dut && destroy_dut && cmd_push_ds_tmpl && cmd_bind_db);
+
+	/* 16 MiB mirrored memory (type 1) and 64 KiB VRAM buffer (type 0). */
+	const uint64_t mir_size = 16ull << 20;
+	const VkMemoryAllocateFlagsInfo bda_fl = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
+	const VkMemoryAllocateInfo mir_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &bda_fl,
+		.allocationSize = mir_size,
+		.memoryTypeIndex = 1,
+	};
+	VkDeviceMemory mir_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &mir_ai, NULL, &mir_mem) == VK_SUCCESS);
+	void *mir_map = NULL;
+	assert(map_mem(dev, mir_mem, 0, mir_size, 0, &mir_map) == VK_SUCCESS);
+
+	const VkBufferCreateInfo mir_bci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = mir_size,
+		.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	};
+	VkBuffer mir_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev, &mir_bci, NULL, &mir_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, mir_buf, mir_mem, 0) == VK_SUCCESS);
+	const VkDeviceAddress mir_va = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = mir_buf});
+	assert(mir_va >= MACNV_VK_MIRROR_VA_START && mir_va < MACNV_VK_MIRROR_VA_END);
+
+	/* 64 KiB buffer placed at [4 MiB + 64 KiB, 4 MiB + 128 KiB), flush against the end
+	 * of 128 KiB block 32 so an unclamped 64 KiB range + 32 KiB dynamicOffset spills
+	 * into block 33 (4 MiB + 128 KiB). */
+	const uint64_t dyn_tail_off = (4ull << 20) + 65536u;
+	const uint64_t dyn_tail_sz = 65536u;
+	VkBuffer dyn_tail_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev,
+	                  &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                                        .size = dyn_tail_sz,
+	                                        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT},
+	                  NULL, &dyn_tail_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, dyn_tail_buf, mir_mem, dyn_tail_off) == VK_SUCCESS);
+
+	VkDeviceMemory vram_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev,
+	                 &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                         .allocationSize = 65536,
+	                                         .memoryTypeIndex = 0},
+	                 NULL, &vram_mem) == VK_SUCCESS);
+	VkBuffer vram_buf = VK_NULL_HANDLE;
+	assert(create_buf(dev,
+	                  &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                                        .size = 65536,
+	                                        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+	                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT},
+	                  NULL, &vram_buf) == VK_SUCCESS);
+	assert(bind_buf(dev, vram_buf, vram_mem, 0) == VK_SUCCESS);
+
+	/* Descriptor set layouts. */
+	const VkDescriptorSetLayoutBinding b_dyn_ubo = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	const VkDescriptorSetLayoutBinding b_ubo = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	const VkDescriptorSetLayoutBinding b_static2[2] = {
+		{.binding = 0,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		{.binding = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+	};
+	const VkDescriptorSetLayoutBinding b_big_ssbo = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.descriptorCount = 66,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	const VkDescriptorBindingFlags uab_flag = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_flags_ci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindingFlags = &uab_flag,
+	};
+
+	VkDescriptorSetLayout dsl_dyn = VK_NULL_HANDLE, dsl_uab = VK_NULL_HANDLE,
+			      dsl_static2 = VK_NULL_HANDLE, dsl_push = VK_NULL_HANDLE,
+			      dsl_big = VK_NULL_HANDLE;
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .bindingCount = 1,
+				  .pBindings = &b_dyn_ubo},
+	                  NULL, &dsl_dyn) == VK_SUCCESS);
+	assert(create_dsl(
+		       dev,
+		       &(VkDescriptorSetLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			       .pNext = &uab_flags_ci,
+			       .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+			       .bindingCount = 1,
+			       .pBindings = &b_ubo},
+		       NULL, &dsl_uab) == VK_SUCCESS);
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .bindingCount = 2,
+				  .pBindings = b_static2},
+	                  NULL, &dsl_static2) == VK_SUCCESS);
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+				  .bindingCount = 1,
+				  .pBindings = &b_ubo},
+	                  NULL, &dsl_push) == VK_SUCCESS);
+	assert(create_dsl(dev,
+	                  &(VkDescriptorSetLayoutCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				  .bindingCount = 1,
+				  .pBindings = &b_big_ssbo},
+	                  NULL, &dsl_big) == VK_SUCCESS);
+
+	const VkDescriptorPoolSize dp_sizes[] = {
+		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 8},
+		{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 4},
+		{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 68},
+	};
+	VkDescriptorPool dp = VK_NULL_HANDLE;
+	assert(create_dp(dev,
+	                 &(VkDescriptorPoolCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+				 .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+				 .maxSets = 8,
+				 .poolSizeCount = 3,
+				 .pPoolSizes = dp_sizes},
+	                 NULL, &dp) == VK_SUCCESS);
+
+	const VkDescriptorSetLayout alloc_layouts[4] = {dsl_dyn, dsl_uab, dsl_static2, dsl_big};
+	VkDescriptorSet alloc_sets[4] = {0};
+	assert(alloc_ds(dev,
+	                &(VkDescriptorSetAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = dp,
+				.descriptorSetCount = 4,
+				.pSetLayouts = alloc_layouts},
+	                alloc_sets) == VK_SUCCESS);
+	VkDescriptorSet dyn_set = alloc_sets[0];
+	VkDescriptorSet uab_set = alloc_sets[1];
+	VkDescriptorSet static_dst = alloc_sets[2];
+	VkDescriptorSet big_set = alloc_sets[3];
+
+	VkShaderModule sm = VK_NULL_HANDLE;
+	assert(create_sm(dev,
+	                 &(VkShaderModuleCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+				 .codeSize = sizeof(nop_comp_spv),
+				 .pCode = nop_comp_spv},
+	                 NULL, &sm) == VK_SUCCESS);
+	VkPipelineLayout pl_dyn = VK_NULL_HANDLE, pl_static2 = VK_NULL_HANDLE,
+			 pl_push = VK_NULL_HANDLE, pl_big = VK_NULL_HANDLE,
+			 pl_empty = VK_NULL_HANDLE;
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_dyn},
+	                 NULL, &pl_dyn) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_static2},
+	                 NULL, &pl_static2) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_push},
+	                 NULL, &pl_push) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+				 .setLayoutCount = 1,
+				 .pSetLayouts = &dsl_big},
+	                 NULL, &pl_big) == VK_SUCCESS);
+	assert(create_pl(dev,
+	                 &(VkPipelineLayoutCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO},
+	                 NULL, &pl_empty) == VK_SUCCESS);
+
+	const VkDescriptorUpdateTemplateEntry push_tmpl_entry = {
+		.dstBinding = 0,
+		.dstArrayElement = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.offset = 0,
+		.stride = sizeof(VkDescriptorBufferInfo),
+	};
+	VkDescriptorUpdateTemplate push_tmpl = VK_NULL_HANDLE;
+	assert(create_dut(dev,
+	                  &(VkDescriptorUpdateTemplateCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+				  .descriptorUpdateEntryCount = 1,
+				  .pDescriptorUpdateEntries = &push_tmpl_entry,
+				  .templateType =
+					  VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+				  .descriptorSetLayout = dsl_push,
+				  .pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE,
+				  .pipelineLayout = pl_push,
+				  .set = 0},
+	                  NULL, &push_tmpl) == VK_SUCCESS);
+
+	VkPipeline comp_pipe = VK_NULL_HANDLE;
+	const VkComputePipelineCreateInfo pipe_ci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = sm,
+	                  .pName = "main"},
+		.layout = pl_empty,
+	};
+	assert(create_cp_pipe(dev, VK_NULL_HANDLE, 1, &pipe_ci, NULL, &comp_pipe) == VK_SUCCESS);
+
+	VkCommandPool cp = VK_NULL_HANDLE;
+	assert(create_cp(dev,
+	                 &(VkCommandPoolCreateInfo){
+				 .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+				 .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+				 .queueFamilyIndex = 0},
+	                 NULL, &cp) == VK_SUCCESS);
+	VkCommandBuffer cb = VK_NULL_HANDLE;
+	assert(alloc_cb(dev,
+	                &(VkCommandBufferAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+				.commandPool = cp,
+				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+				.commandBufferCount = 1},
+	                &cb) == VK_SUCCESS);
+	VkQueue q = VK_NULL_HANDLE;
+	get_queue(dev, 0, 0, &q);
+	VkFence fence = VK_NULL_HANDLE;
+	assert(create_fence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+	                    NULL, &fence) == VK_SUCCESS);
+
+	const VkCommandBufferBeginInfo cbbi = {.sType =
+	                                               VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                         .commandBufferCount = 1,
+	                         .pCommandBuffers = &cb};
+	uint32_t stamp = 100u;
+
+	/* (c) VK_WHOLE_SIZE on UNIFORM_BUFFER_DYNAMIC with nonzero dynamicOffset clamps
+	 * accurately to buf_end without spilling into block 33 (4 MiB + 128 KiB). */
+	const VkDescriptorBufferInfo dyn_whole_bi = {
+		.buffer = dyn_tail_buf, .offset = 0, .range = VK_WHOLE_SIZE};
+	const VkWriteDescriptorSet dyn_whole_w = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = dyn_set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		.pBufferInfo = &dyn_whole_bi,
+	};
+	update_ds(dev, 1, &dyn_whole_w, 0, NULL);
+
+	const uint32_t dyn_off = 32768u;
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_dyn, 0, 1, &dyn_set, 1, &dyn_off);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t dyn_whole_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (dyn_whole_bytes == 0 || dyn_whole_bytes > 131072u ||
+	    !captured_mirror_covers(mir_va + dyn_tail_off + dyn_off) ||
+	    captured_mirror_covers(mir_va + (4ull << 20) + 131072u) ||
+	    captured_mirror_covers(mir_va)) {
+		fprintf(stderr,
+		        "Dynamic UBO VK_WHOLE_SIZE clamp failed: bytes=%llu covTail=%d "
+		        "covNextBlk=%d cov0=%d\n",
+		        (unsigned long long)dyn_whole_bytes,
+		        captured_mirror_covers(mir_va + dyn_tail_off + dyn_off),
+		        captured_mirror_covers(mir_va + (4ull << 20) + 131072u),
+		        captured_mirror_covers(mir_va));
+		failed = 1;
+	}
+
+	/* (b) vkCopyDescriptorSets from a mutable (UPDATE_AFTER_BIND) set into a non-mutable
+	 * set promotes the destination cleanly, preserving existing destination entries and
+	 * scanning the copied UAB range. */
+	const VkDescriptorBufferInfo uab_bi12 = {
+		.buffer = mir_buf, .offset = 12ull << 20, .range = 4096};
+	const VkDescriptorBufferInfo dst_bi1 = {
+		.buffer = mir_buf, .offset = 1ull << 20, .range = 4096};
+	const VkDescriptorBufferInfo vram_bi = {.buffer = vram_buf, .offset = 0, .range = 4096};
+	const VkWriteDescriptorSet copy_setup_w[3] = {
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = uab_set,
+	         .dstBinding = 0,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .pBufferInfo = &uab_bi12},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = static_dst,
+	         .dstBinding = 0,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .pBufferInfo = &dst_bi1},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	         .dstSet = static_dst,
+	         .dstBinding = 1,
+	         .descriptorCount = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .pBufferInfo = &vram_bi},
+	};
+	update_ds(dev, 3, copy_setup_w, 0, NULL);
+
+	const VkCopyDescriptorSet copy_uab_to_static = {
+		.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+		.srcSet = uab_set,
+		.srcBinding = 0,
+		.srcArrayElement = 0,
+		.dstSet = static_dst,
+		.dstBinding = 1,
+		.dstArrayElement = 0,
+		.descriptorCount = 1,
+	};
+	update_ds(dev, 0, NULL, 1, &copy_uab_to_static);
+
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static2, 0, 1, &static_dst, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t copy_uab_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (copy_uab_bytes == 0 || copy_uab_bytes > 524288u ||
+	    !captured_mirror_covers(mir_va + (1ull << 20)) ||
+	    !captured_mirror_covers(mir_va + (12ull << 20)) ||
+	    captured_mirror_covers(mir_va + (14ull << 20))) {
+		fprintf(stderr,
+		        "UAB->static copy promotion failed: bytes=%llu cov1M=%d cov12M=%d "
+		        "cov14M=%d\n",
+		        (unsigned long long)copy_uab_bytes,
+		        captured_mirror_covers(mir_va + (1ull << 20)),
+		        captured_mirror_covers(mir_va + (12ull << 20)),
+		        captured_mirror_covers(mir_va + (14ull << 20)));
+		failed = 1;
+	}
+
+	/* (d) vkCmdPushDescriptorSetWithTemplateKHR narrows to the pushed slice without
+	 * setting uses_global_desc (must not pull in the 1 MiB / 12 MiB desc_mask bits). */
+	const VkDescriptorBufferInfo push_tmpl_bi = {
+		.buffer = mir_buf, .offset = 6ull << 20, .range = 4096};
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_push_ds_tmpl(cb, push_tmpl, pl_push, 0, &push_tmpl_bi);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t tmpl_push_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (tmpl_push_bytes == 0 || tmpl_push_bytes > 131072u ||
+	    !captured_mirror_covers(mir_va + (6ull << 20)) ||
+	    captured_mirror_covers(mir_va + (1ull << 20)) ||
+	    captured_mirror_covers(mir_va + (12ull << 20)) || captured_mirror_covers(mir_va)) {
+		fprintf(stderr,
+		        "Push desc template narrowing failed: bytes=%llu cov6M=%d cov1M=%d "
+		        "cov12M=%d cov0=%d\n",
+		        (unsigned long long)tmpl_push_bytes,
+		        captured_mirror_covers(mir_va + (6ull << 20)),
+		        captured_mirror_covers(mir_va + (1ull << 20)),
+		        captured_mirror_covers(mir_va + (12ull << 20)),
+		        captured_mirror_covers(mir_va));
+		failed = 1;
+	}
+
+	/* (a) >64-entry non-mutable VkDescriptorSet promotion to global desc_mask:
+	 * entries 0..63 are flushed on the 65th write (index 64) and not lost, and
+	 * post-promotion writes (index 65) also mark desc_mask. */
+	VkDescriptorBufferInfo big_bis[66];
+	big_bis[0] = (VkDescriptorBufferInfo){.buffer = mir_buf, .offset = 0, .range = 4096};
+	for (uint32_t i = 1; i < 64u; i++) {
+		big_bis[i] = (VkDescriptorBufferInfo){.buffer = mir_buf,
+		                                      .offset = (2ull << 20) + (uint64_t)i * 4096u,
+		                                      .range = 4096};
+	}
+	big_bis[64] =
+		(VkDescriptorBufferInfo){.buffer = mir_buf, .offset = 8ull << 20, .range = 4096};
+	big_bis[65] =
+		(VkDescriptorBufferInfo){.buffer = mir_buf, .offset = 10ull << 20, .range = 4096};
+	const VkWriteDescriptorSet big_w = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = big_set,
+		.dstBinding = 0,
+		.dstArrayElement = 0,
+		.descriptorCount = 66,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.pBufferInfo = big_bis,
+	};
+	update_ds(dev, 1, &big_w, 0, NULL);
+
+	dirty_pages((uint8_t *)mir_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_big, 0, 1, &big_set, 0, NULL);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t big_promo_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (big_promo_bytes == 0 || big_promo_bytes >= (2ull << 20) ||
+	    !captured_mirror_covers(mir_va) ||
+	    !captured_mirror_covers(mir_va + (2ull << 20) + 4096u) ||
+	    !captured_mirror_covers(mir_va + (8ull << 20)) ||
+	    !captured_mirror_covers(mir_va + (10ull << 20)) ||
+	    captured_mirror_covers(mir_va + (14ull << 20))) {
+		fprintf(stderr,
+		        ">64-entry set promotion failed: bytes=%llu cov0=%d cov2M=%d cov8M=%d "
+		        "cov10M=%d cov14M=%d\n",
+		        (unsigned long long)big_promo_bytes, captured_mirror_covers(mir_va),
+		        captured_mirror_covers(mir_va + (2ull << 20) + 4096u),
+		        captured_mirror_covers(mir_va + (8ull << 20)),
+		        captured_mirror_covers(mir_va + (10ull << 20)),
+		        captured_mirror_covers(mir_va + (14ull << 20)));
+		failed = 1;
+	}
+
+	/* Overwriting an entry on a promoted set after eager mirror_entries free must be safe. */
+	const VkWriteDescriptorSet big_clear_w = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = big_set,
+		.dstBinding = 0,
+		.dstArrayElement = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.pBufferInfo = &vram_bi,
+	};
+	update_ds(dev, 1, &big_clear_w, 0, NULL);
+
+	/* (e) >64 simultaneous mirrored VK_EXT_descriptor_buffers with aliasing:
+	 * fill all 64 tracking slots in a dedicated 16 MiB mirrored chunk, bind a 65th
+	 * 12 MiB descriptor buffer aliasing the smaller 64 KiB tracked buffer at offset 0,
+	 * verify full-chunk fallback while overflow > 0, and verify exact-size recovery
+	 * after destroying the 65th buffer. */
+	VkDeviceMemory db_ovf_mem = VK_NULL_HANDLE;
+	assert(alloc_mem(dev, &mir_ai, NULL, &db_ovf_mem) == VK_SUCCESS);
+	void *db_ovf_map = NULL;
+	assert(map_mem(dev, db_ovf_mem, 0, mir_size, 0, &db_ovf_map) == VK_SUCCESS);
+
+	VkBuffer tracked_dbs[64] = {0};
+	for (uint32_t i = 0; i < 64u; i++) {
+		const uint64_t sz = (i == 0u) ? 65536u : 4096u;
+		const uint64_t off = (uint64_t)i * 4096u;
+		assert(create_buf(
+			       dev,
+			       &(VkBufferCreateInfo){
+				       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				       .size = sz,
+				       .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+		                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+			       NULL, &tracked_dbs[i]) == VK_SUCCESS);
+		assert(bind_buf(dev, tracked_dbs[i], db_ovf_mem, off) == VK_SUCCESS);
+	}
+	const VkDeviceAddress db_ovf_va = get_bda(
+		dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = tracked_dbs[0]});
+	assert(db_ovf_va >= MACNV_VK_MIRROR_VA_START && db_ovf_va < MACNV_VK_MIRROR_VA_END);
+	assert(db_ovf_va + mir_size <= mir_va || db_ovf_va >= mir_va + mir_size);
+
+	const VkDescriptorBufferBindingInfoEXT ovf_dbbi = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+		.address = db_ovf_va,
+		.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+	};
+
+	/* Baseline at exactly 64 tracked descriptor buffers: exact 64 KiB (128 KiB block). */
+	dirty_pages((uint8_t *)db_ovf_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_db(cb, 1, &ovf_dbbi);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t db64_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (db64_bytes == 0 || db64_bytes > 262144u || !captured_mirror_covers(db_ovf_va) ||
+	    captured_mirror_covers(db_ovf_va + (8ull << 20))) {
+		fprintf(stderr,
+		        "64-entry descriptor buffer baseline failed: bytes=%llu cov0=%d cov8M=%d\n",
+		        (unsigned long long)db64_bytes, captured_mirror_covers(db_ovf_va),
+		        captured_mirror_covers(db_ovf_va + (8ull << 20)));
+		failed = 1;
+	}
+
+	/* 65th descriptor buffer (12 MiB) aliasing tracked_dbs[0] (64 KiB) at offset 0. */
+	VkBuffer alias_db_65 = VK_NULL_HANDLE;
+	assert(create_buf(dev,
+	                  &(VkBufferCreateInfo){
+				  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				  .size = 12ull << 20,
+				  .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+	                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+	                  NULL, &alias_db_65) == VK_SUCCESS);
+	assert(bind_buf(dev, alias_db_65, db_ovf_mem, 0) == VK_SUCCESS);
+
+	dirty_pages((uint8_t *)db_ovf_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_db(cb, 1, &ovf_dbbi);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t db65_ovf_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (db65_ovf_bytes < mir_size || !captured_mirror_covers(db_ovf_va) ||
+	    !captured_mirror_covers(db_ovf_va + (8ull << 20)) ||
+	    !captured_mirror_covers(db_ovf_va + (15ull << 20))) {
+		fprintf(stderr,
+		        "65th aliased descriptor buffer overflow fallback failed: bytes=%llu "
+		        "cov0=%d cov8M=%d cov15M=%d\n",
+		        (unsigned long long)db65_ovf_bytes, captured_mirror_covers(db_ovf_va),
+		        captured_mirror_covers(db_ovf_va + (8ull << 20)),
+		        captured_mirror_covers(db_ovf_va + (15ull << 20)));
+		failed = 1;
+	}
+
+	/* Destroy the 65th descriptor buffer and verify recovery to exact 64 KiB sizing. */
+	destroy_buf(dev, alias_db_65, NULL);
+	dirty_pages((uint8_t *)db_ovf_map, mir_size, stamp++);
+	assert(reset_cb(cb, 0) == VK_SUCCESS && begin_cb(cb, &cbbi) == VK_SUCCESS);
+	cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+	cmd_bind_db(cb, 1, &ovf_dbbi);
+	cmd_dispatch(cb, 1, 1, 1);
+	assert(end_cb(cb) == VK_SUCCESS);
+	assert(reset_fences(dev, 1, &fence) == VK_SUCCESS);
+	assert(queue_submit(q, 1, &si, fence) == VK_SUCCESS);
+	assert(wait_fences(dev, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+	const uint64_t db64_rec_bytes = atomic_load(&last_mirror_copy_bytes);
+	if (db64_rec_bytes == 0 || db64_rec_bytes > 262144u || !captured_mirror_covers(db_ovf_va) ||
+	    captured_mirror_covers(db_ovf_va + (8ull << 20)) ||
+	    captured_mirror_covers(db_ovf_va + (15ull << 20))) {
+		fprintf(stderr,
+		        "Descriptor buffer overflow recovery failed: bytes=%llu cov0=%d "
+		        "cov8M=%d cov15M=%d\n",
+		        (unsigned long long)db64_rec_bytes, captured_mirror_covers(db_ovf_va),
+		        captured_mirror_covers(db_ovf_va + (8ull << 20)),
+		        captured_mirror_covers(db_ovf_va + (15ull << 20)));
+		failed = 1;
+	}
+
+	printf("Mirror range narrowing edge cases offline: dynWhole=%lluB copyUab=%lluB "
+	       "tmplPush=%lluB bigPromo=%lluB db64=%lluB db65Ovf=%lluB dbRec=%lluB: %s\n",
+	       (unsigned long long)dyn_whole_bytes, (unsigned long long)copy_uab_bytes,
+	       (unsigned long long)tmpl_push_bytes, (unsigned long long)big_promo_bytes,
+	       (unsigned long long)db64_bytes, (unsigned long long)db65_ovf_bytes,
+	       (unsigned long long)db64_rec_bytes, failed ? "FAIL" : "PASS");
+
+	for (uint32_t i = 0; i < 64u; i++)
+		destroy_buf(dev, tracked_dbs[i], NULL);
+	unmap_mem(dev, db_ovf_mem);
+	free_mem(dev, db_ovf_mem, NULL);
+	destroy_buf(dev, dyn_tail_buf, NULL);
+	destroy_buf(dev, mir_buf, NULL);
+	unmap_mem(dev, mir_mem);
+	free_mem(dev, mir_mem, NULL);
+	destroy_buf(dev, vram_buf, NULL);
+	free_mem(dev, vram_mem, NULL);
+	destroy_fence(dev, fence, NULL);
+	destroy_cp(dev, cp, NULL);
+	destroy_pipe(dev, comp_pipe, NULL);
+	destroy_dut(dev, push_tmpl, NULL);
+	destroy_pl(dev, pl_empty, NULL);
+	destroy_pl(dev, pl_big, NULL);
+	destroy_pl(dev, pl_push, NULL);
+	destroy_pl(dev, pl_static2, NULL);
+	destroy_pl(dev, pl_dyn, NULL);
+	destroy_sm(dev, sm, NULL);
+	destroy_dp(dev, dp, NULL);
+	destroy_dsl(dev, dsl_big, NULL);
+	destroy_dsl(dev, dsl_push, NULL);
+	destroy_dsl(dev, dsl_static2, NULL);
+	destroy_dsl(dev, dsl_uab, NULL);
+	destroy_dsl(dev, dsl_dyn, NULL);
+	destroy_dev(dev, NULL);
+	destroy_inst(instance, NULL);
+	assert(write(stop[1], "x", 1) == 1);
+	assert(pthread_join(thread, NULL) == 0);
+	close(stop[0]);
+	close(stop[1]);
+	macnvd_server_destroy(srv);
+	macnvd_vk_destroy(vk);
+	macnvd_cuda_destroy(cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr,
+		        "Leaked mock resources after mirror range narrowing edge cases test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -6233,19 +7907,20 @@ int main(int argc, char **argv)
 	}
 	PFN_vkGetInstanceProcAddr gipa =
 		(PFN_vkGetInstanceProcAddr)dlsym(handle, "vk_icdGetInstanceProcAddr");
-	int failed = opt_out_failed || !gipa || fork_mapping() || check_surface_extensions(gipa) ||
-	             probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
-	             silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
-	             test_budget_independent_of_device_connection(gipa) ||
-	             test_external_memory_fd(gipa) ||
-	             test_gart_chunk_premap_and_exec_pipeline(gipa) ||
-	             test_noreply_exec_device_loss(gipa) ||
-	             test_vram_descriptors_and_uncached_events(gipa) ||
-	             test_vram_pushbuf_huge_va_wsi_and_drirc(gipa) ||
-	             test_mirrored_gart_split_heaps_and_flags(gipa) ||
-	             test_mirrored_atomic_and_ue5_proxy(gipa) ||
-	             test_faulted_channel_mirrored_chunk_cleanup(gipa) ||
-	             test_gart_oom_reclaim_and_deferred_sweep(gipa);
+	int failed =
+		opt_out_failed || !gipa || fork_mapping() || check_surface_extensions(gipa) ||
+		probe(gipa, 0, 0) || probe(vkGetInstanceProcAddr, 1, 0) ||
+		silent_peer(gipa, NULL, NULL, 0) || busy_cuda(gipa) ||
+		test_budget_independent_of_device_connection(gipa) ||
+		test_external_memory_fd(gipa) || test_gart_chunk_premap_and_exec_pipeline(gipa) ||
+		test_noreply_exec_device_loss(gipa) ||
+		test_vram_descriptors_and_uncached_events(gipa) ||
+		test_vram_pushbuf_huge_va_wsi_and_drirc(gipa) ||
+		test_mirrored_gart_split_heaps_and_flags(gipa) ||
+		test_mirrored_atomic_and_ue5_proxy(gipa) ||
+		test_faulted_channel_mirrored_chunk_cleanup(gipa) ||
+		test_gart_oom_reclaim_and_deferred_sweep(gipa) ||
+		test_mirror_range_narrowing(gipa) || test_mirror_range_narrowing_edge_cases(gipa);
 	dlclose(handle);
 	return failed;
 }
