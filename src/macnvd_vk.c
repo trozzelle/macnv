@@ -1121,10 +1121,11 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
  * macnvd_vk_destroy().
  *
  * A scan publishes one job - its slices and output arrays - and every participant claims
- * cache-line-sized units of it from a shared atomic cursor until none is left, so a slow
- * participant just takes fewer units and no two participants write the same cache line. The
- * caller then waits until every helper has finished the job. Helpers spin briefly for the next
- * job when scans arrive back to back and park otherwise, so an idle daemon spends no CPU here.
+ * fixed-size units of it from a shared atomic cursor until none is left, so a slow participant
+ * just takes fewer units; each unit owns a disjoint slice of dirty_bits[] words and pending[]
+ * entries, so participants never race on the same element. The caller then waits until every
+ * helper has finished the job. Helpers spin briefly for the next job when scans arrive back to
+ * back and park otherwise, so an idle daemon spends no CPU here.
  *
  * Happens-before: the job fields are plain writes ordered before the release store of gen that a
  * helper acquires, and each helper's results are ordered before its release increment of
@@ -1133,7 +1134,7 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 #define VK_MIRROR_PARALLEL_MIN_PAGES 1024u
 #define VK_MIRROR_POOL_MAX_PARTICIPANTS 16u
 #define VK_MIRROR_POOL_DEFAULT_PARTICIPANTS 6u
-/* A dirty-scan unit is one 64-byte cache line of the dirty bitmask: 8 words = 512 pages. */
+/* A dirty-scan unit is 8 words (64 bytes) of the dirty bitmask = 512 pages. */
 #define VK_MIRROR_DIRTY_UNIT_WORDS 8u
 /* A whole-scan unit is a multiple of 8 pages, so it never splits a 128-byte line of hashes. */
 #define VK_MIRROR_WHOLE_UNIT_PAGES 64u

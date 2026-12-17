@@ -171,7 +171,7 @@ struct macnv_wsi_metal {
 	pthread_t worker;
 	macnv_wsi_metal
 		*next_active; /* registry link of presenters bound to a layer (g_active_mu) */
-	bool stats_attached = false; /* holds a reference on the telemetry object (g_active_mu) */
+	bool stats_attached = false; /* counted in g_stats_refs (g_active_mu) */
 
 	std::atomic<uint32_t> inflight;
 	std::atomic<uint64_t> frames_enqueued;
@@ -185,9 +185,9 @@ namespace
 {
 
 /*
- * Process-wide telemetry object (see wsi_metal.h). g_stats_refs counts the presenters holding it
- * and, with g_stats_name, is guarded by g_active_mu. g_stats_shm is only written while holding
- * both g_active_mu and g_stats_publish_mu; every publisher reads it and writes through it under
+ * Process-wide telemetry object (see wsi_metal.h). g_stats_refs counts every live presenter and,
+ * with g_stats_name, is guarded by g_active_mu. g_stats_shm is only written while holding both
+ * g_active_mu and g_stats_publish_mu; every publisher reads it and writes through it under
  * g_stats_publish_mu, so unmapping after clearing it cannot race a publisher.
  */
 pthread_mutex_t g_stats_publish_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -468,7 +468,8 @@ void stats_attach(macnv_wsi_metal *wsi)
 	if (s) {
 		pthread_mutex_lock(&g_stats_publish_mu);
 		const uint32_t gen = __atomic_load_n(&s->generation, __ATOMIC_RELAXED);
-		__atomic_store_n(&s->generation, gen + 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->generation, gen + 1u, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
 		__atomic_store_n(&s->width, wsi->width, __ATOMIC_RELAXED);
 		__atomic_store_n(&s->height, wsi->height, __ATOMIC_RELAXED);
 		__atomic_store_n(&s->present_mode, wsi->mode, __ATOMIC_RELAXED);
@@ -479,9 +480,9 @@ void stats_attach(macnv_wsi_metal *wsi)
 			g_stats_shm = s;
 		}
 		pthread_mutex_unlock(&g_stats_publish_mu);
-		g_stats_refs++;
-		wsi->stats_attached = true;
 	}
+	g_stats_refs++;
+	wsi->stats_attached = true;
 	pthread_mutex_unlock(&g_active_mu);
 }
 

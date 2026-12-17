@@ -80,19 +80,29 @@ struct macnv_wsi_stats {
  * MACNV_WSI_STATS_SHM_FMT (formatted with the process id) that external tools
  * can map read-only to observe presented frame counts and timestamps without
  * any disk I/O or cooperation from the presenting thread. The object is
- * unlinked when the last presenter is destroyed. Setting MACNV_WSI_STATS=0 in
- * the environment before the first presenter is created disables it; creation
- * also continues silently if the object cannot be created.
+ * unlinked when the last presenter is destroyed; if the process is killed
+ * without destroying its presenters, /macnv_wsi_<pid> persists until that pid
+ * is reused by another presenting process or reboot, so external readers should
+ * verify that pid is still alive. Setting MACNV_WSI_STATS=0 in the environment
+ * while no presenter exists disables it; creation also continues silently if
+ * the object cannot be created.
  *
  * The layout is fixed-width and identical on arm64 and x86_64. The counters
- * cover every presenter of the process. frames_presented is stored with
- * release semantics after present_ts_ns[(frames_presented - 1) % ring_size]
- * has been written, so a reader that loads it with acquire semantics sees the
- * timestamps of the most recent min(frames_presented, ring_size) frames.
- * generation is even while the header is stable and odd while width, height
- * and present_mode are being rewritten; it advances by 2 every time a
- * presenter is created. Readers re-read it around those fields, as with a
- * seqlock. Timestamps are CLOCK_MONOTONIC nanoseconds.
+ * cover every presenter of the process. Timestamps are CLOCK_MONOTONIC
+ * nanoseconds.
+ *
+ * Ring reader protocol: frames_presented is stored with release semantics after
+ * present_ts_ns[(frames_presented - 1) % ring_size] has been written. A reader
+ * loads frames_presented with acquire semantics, copies the desired range from
+ * present_ts_ns[], issues an acquire fence, reloads frames_presented as n2, and
+ * discards any copied entries older than n2 - ring_size (when n2 > ring_size)
+ * so a concurrent wrap cannot mix a newer timestamp into the oldest slot.
+ *
+ * Header seqlock protocol: generation is even while the header is stable and
+ * odd while width, height, and present_mode are being rewritten; it advances by
+ * 2 every time a presenter is created. A reader loads generation with acquire
+ * semantics and retries while odd, reads width, height, and present_mode,
+ * issues an acquire fence, reloads generation, and retries if it changed.
  */
 #define MACNV_WSI_STATS_MAGIC 0x4D575349u
 #define MACNV_WSI_STATS_VERSION 1u
