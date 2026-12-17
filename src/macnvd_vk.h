@@ -192,6 +192,10 @@ struct macnvd_vk_mirror_stats {
 void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
                                 struct macnvd_vk_mirror_stats *out);
 
+/* The 128-bit fingerprint the mirror dirty scan keeps per 4 KiB page, of the MACNV_VK_PAGE_BYTES
+ * bytes at page. out[0] and out[1] are its low and high halves. */
+void macnvd_vk_hash_page(const void *page, uint64_t out[2]);
+
 /* Log Vulkan device and per-client GART/VRAM BO diagnostics to stderr. */
 void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk);
 
