@@ -211,6 +211,7 @@ struct macnvd_vk_mirror_stats {
 	uint64_t whole_scans;
 	uint64_t drain_execs;
 	uint64_t drain_whole_scans;
+	uint64_t drain_ranged_scans;
 	uint64_t other_busy_whole_scans;
 	uint64_t overflow_whole_scans;
 	uint64_t copied_bytes;
