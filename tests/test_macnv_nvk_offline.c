@@ -829,8 +829,12 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 	VkExtensionProperties *exts = calloc(ext_count, sizeof(*exts));
 	assert(exts != NULL);
 	assert(enum_exts(pdev, NULL, &ext_count, exts) == VK_SUCCESS);
-	int has_ext_mem_fd = 0, has_dma_buf = 0;
+	int has_ext_mem_fd = 0, has_dma_buf = 0, has_calibrated = 0;
 	for (uint32_t i = 0; i < ext_count; i++) {
+		if (strcmp(exts[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ==
+		            0 ||
+		    strcmp(exts[i].extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0)
+			has_calibrated = 1;
 		if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0)
 			has_ext_mem_fd = 1;
 		if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ==
@@ -841,6 +845,12 @@ static int test_external_memory_fd(PFN_vkGetInstanceProcAddr gipa)
 	if (!has_ext_mem_fd || has_dma_buf) {
 		fprintf(stderr, "Unexpected external memory extensions: fd=%d dma_buf=%d\n",
 		        has_ext_mem_fd, has_dma_buf);
+		failed = 1;
+	}
+	/* Calibrated timestamps need a device clock domain the macnv backend cannot
+	 * provide, so neither extension may be advertised. */
+	if (has_calibrated) {
+		fprintf(stderr, "Calibrated timestamps extension unexpectedly advertised\n");
 		failed = 1;
 	}
 
