@@ -59,11 +59,26 @@ static void entry_write(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx, co
 }
 
 // the lowest level holds pages by definition; above it, an entry says whether it is a page or a table
+static int words_is_page(tinynv_mm_t *mm, int lv, const uint64_t w[2]) { return lv >= mm->levels - 1 || (w[0] & 1); }
+
 int tinynv_pt_is_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
   if (pt->lv >= mm->levels - 1) return 1;
   uint64_t w[2];
   entry_read(mm, pt, idx, w);
   return (int)(w[0] & 1);
+}
+
+// Whether an entry is valid, decoded from words already read. `page` says how to read it: as a page, whose valid bit is
+// VALID, or as a table pointer, which is valid when its aperture is set.
+static int words_valid(tinynv_mm_t *mm, int lv, const uint64_t w[2], int page) {
+  if (mm->dev->mmu_ver == 2) {
+    if (page) return (int)NV_GET_E(w, NV_MMU_VER2_PTE, VALID);
+    return is_dual(mm, lv) ? NV_GET_E(w, NV_MMU_VER2_DUAL_PDE, APERTURE_SMALL) != 0
+                           : NV_GET_E(w, NV_MMU_VER2_PDE, APERTURE) != 0;
+  }
+  if (page) return (int)NV_GET_E(w, NV_MMU_VER3_PTE, VALID);
+  return is_dual(mm, lv) ? NV_GET_E(w, NV_MMU_VER3_DUAL_PDE, APERTURE_SMALL) != 0
+                         : NV_GET_E(w, NV_MMU_VER3_PDE, APERTURE) != 0;
 }
 
 int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
@@ -72,28 +87,30 @@ int tinynv_pt_valid(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
   // The oracle reads this entry three times to answer the same question, because its accessor re-reads inside the test
   // that decides how to decode. In faithful mode so does this, so the streams match operation for operation. Not at the
   // lowest level: there the oracle's test answers "a page" without reading anything, so there is nothing to mirror.
-  if (tinynv_is_faithful() && pt->lv < mm->levels - 1) entry_read(mm, pt, idx, w);
-  if (mm->dev->mmu_ver == 2) {
-    if (tinynv_pt_is_page(mm, pt, idx)) return (int)NV_GET_E(w, NV_MMU_VER2_PTE, VALID);
-    return is_dual(mm, pt->lv) ? NV_GET_E(w, NV_MMU_VER2_DUAL_PDE, APERTURE_SMALL) != 0
-                               : NV_GET_E(w, NV_MMU_VER2_PDE, APERTURE) != 0;
+  if (tinynv_is_faithful()) {
+    if (pt->lv < mm->levels - 1) entry_read(mm, pt, idx, w);
+    return words_valid(mm, pt->lv, w, tinynv_pt_is_page(mm, pt, idx));
   }
-  if (tinynv_pt_is_page(mm, pt, idx)) return (int)NV_GET_E(w, NV_MMU_VER3_PTE, VALID);
-  return is_dual(mm, pt->lv) ? NV_GET_E(w, NV_MMU_VER3_DUAL_PDE, APERTURE_SMALL) != 0
-                             : NV_GET_E(w, NV_MMU_VER3_PDE, APERTURE) != 0;
+  // Otherwise the words already in hand say whether it is a page; asking again would be a third round trip.
+  return words_valid(mm, pt->lv, w, words_is_page(mm, pt->lv, w));
+}
+
+// The table an entry points at, from words already read. The second generation's table pointers are spelled _SYS; the
+// third's are not, and only its lowest level is.
+static uint64_t words_target(tinynv_mm_t *mm, int lv, const uint64_t w[2]) {
+  if (mm->dev->mmu_ver == 2) {
+    if (is_dual(mm, lv)) return NV_GET_E(w, NV_MMU_VER2_DUAL_PDE, ADDRESS_SMALL_SYS) << 12;
+    return NV_GET_E(w, NV_MMU_VER2_PDE, ADDRESS_SYS) << 12;
+  }
+  if (is_dual(mm, lv)) return NV_GET_E(w, NV_MMU_VER3_DUAL_PDE, ADDRESS_SMALL) << 12;
+  return NV_GET_E(w, NV_MMU_VER3_PDE, ADDRESS) << 12;
 }
 
 static uint64_t entry_target(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t idx) {
   uint64_t w[2];
   if (tinynv_is_faithful()) entry_read(mm, pt, idx, w); // the oracle's accessor reads once more than it needs to
   entry_read(mm, pt, idx, w);
-  // The second generation's table pointers are spelled _SYS; the third's are not, and only its lowest level is.
-  if (mm->dev->mmu_ver == 2) {
-    if (is_dual(mm, pt->lv)) return NV_GET_E(w, NV_MMU_VER2_DUAL_PDE, ADDRESS_SMALL_SYS) << 12;
-    return NV_GET_E(w, NV_MMU_VER2_PDE, ADDRESS_SYS) << 12;
-  }
-  if (is_dual(mm, pt->lv)) return NV_GET_E(w, NV_MMU_VER3_DUAL_PDE, ADDRESS_SMALL) << 12;
-  return NV_GET_E(w, NV_MMU_VER3_PDE, ADDRESS) << 12;
+  return words_target(mm, pt->lv, w);
 }
 
 // an entry at this level can cover a whole span only if the level is near the bottom and the physical address lines up
@@ -259,7 +276,18 @@ static int level_down(tinynv_pt_walk_t *c) {
   if (c->depth >= (int)(sizeof(c->stack) / sizeof(*c->stack)))
     return tinynv_fail("the page table walk is deeper than %d levels", c->depth);
 
-  if (!tinynv_pt_valid(mm, &f->pt, f->idx)) {
+  // One read of the entry says whether it is valid, whether it is a page and where it points; a faithful replay keeps
+  // the oracle's separate reads of each.
+  const int faithful = tinynv_is_faithful();
+  uint64_t w[2] = {0, 0};
+  int valid;
+  if (faithful) valid = tinynv_pt_valid(mm, &f->pt, f->idx);
+  else {
+    entry_read(mm, &f->pt, f->idx, w);
+    valid = words_valid(mm, f->pt.lv, w, words_is_page(mm, f->pt.lv, w));
+  }
+  uint64_t made = TINYNV_BAD_ADDR;
+  if (!valid) {
     if (!c->create) return tinynv_fail("virtual address %#llx has no page table at level %d",
                                        (unsigned long long)(c->vaddr + mm->va_base), f->pt.lv);
     // Counted, because a guest can choose the shape that makes this expensive and cannot be billed for it otherwise.
@@ -278,13 +306,17 @@ static int level_down(tinynv_pt_walk_t *c) {
     uint64_t child = tinynv_mm_palloc(mm, PAGE, PAGE, 1, TINYNV_REGION_PTABLE);
     if (child == TINYNV_BAD_ADDR) return -1;
     tinynv_pt_set_entry(mm, &f->pt, f->idx, child, 1, 0, 1);
+    made = child;   // what was just written needs no read back
   }
-  if (tinynv_pt_is_page(mm, &f->pt, f->idx))
-    return tinynv_fail("level %d entry %u is a page where a table was needed", f->pt.lv, f->idx);
+  const int page = faithful ? tinynv_pt_is_page(mm, &f->pt, f->idx)
+                            : made != TINYNV_BAD_ADDR ? f->pt.lv >= mm->levels - 1 : words_is_page(mm, f->pt.lv, w);
+  if (page) return tinynv_fail("level %d entry %u is a page where a table was needed", f->pt.lv, f->idx);
 
   int lv = f->pt.lv + 1;
   tinynv_pt_frame_t *n = &c->stack[c->depth++];
-  n->pt = (tinynv_pt_t){.paddr = entry_target(mm, &f->pt, f->idx), .lv = lv};
+  n->pt = (tinynv_pt_t){.paddr = faithful ? entry_target(mm, &f->pt, f->idx)
+                                          : made != TINYNV_BAD_ADDR ? made : words_target(mm, f->pt.lv, w),
+                        .lv = lv};
   n->idx = pte_index(mm, lv, c->vaddr);
   n->covers = pte_covers(mm, lv);
   return 0;
@@ -435,6 +467,50 @@ static int range_is_mapped(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint6
       if (deeper) return deeper;
     }
   return rc < 0 ? -1 : 0;
+}
+
+// The same question, asked of a table directly. The walk above restarts from the root for every table it recurses into
+// and reads each entry two or three times to decide what it is; over a bus where every read is a round trip that is most
+// of what a mapping costs. This one reads the span of entries a range touches in a table with ONE read, decodes them in
+// memory, and recurses straight into the child's address. What it reports is what the walk reports - a page, wherever
+// the range meets one, with the same level, index and entry, and a table is looked inside rather than counted - except
+// that the address is the first one of the entry inside the range, which is what the walk's was whenever the range
+// started on an entry boundary and a shifted guess when it did not. Not used in a faithful replay, whose recording holds
+// the walk's reads.
+//
+// lo and hi are relative to the start of the address space, as is `base`, where this table's first entry begins.
+static int range_is_mapped_fast(tinynv_mm_t *mm, uint64_t table, int lv, uint64_t base, uint64_t lo, uint64_t hi,
+                                uint64_t *where) {
+  uint64_t covers = pte_covers(mm, lv);
+  uint32_t count = pte_count(mm, lv), step = is_dual(mm, lv) ? 2 : 1;
+  uint32_t first = (uint32_t)((lo - base) / covers), last = (uint32_t)((hi - 1 - base) / covers);
+  if (last >= count) last = count - 1;
+  tinynv_pt_t pt = {.paddr = table, .lv = lv};
+  uint64_t img[PAGE / 8];
+  nv_rd_block(&mm->dev->vram, entry_addr(mm, &pt, first), img, (size_t)(last - first + 1) * step * 8);
+  for (uint32_t i = first; i <= last; i++) {
+    const uint64_t *e = &img[(i - first) * step];
+    uint64_t w[2] = {e[0], step == 2 ? e[1] : 0}, child = 0;
+    int k = entry_decode(mm, lv, w, &child);
+    if (k != TINYNV_PT_PAGE && k != TINYNV_PT_TABLE) continue;
+    uint64_t e_lo = base + (uint64_t)i * covers, e_hi = e_lo + covers;
+    uint64_t c_lo = lo > e_lo ? lo : e_lo, c_hi = hi < e_hi ? hi : e_hi;
+    if (k == TINYNV_PT_PAGE) {
+      if (where) *where = c_lo + mm->va_base;
+      clash_lv = lv; clash_idx = (int)i; clash_entry = w[0];
+      return 1;
+    }
+    int deeper = range_is_mapped_fast(mm, child, lv + 1, e_lo, c_lo, c_hi, where);
+    if (deeper) return deeper;
+  }
+  return 0;
+}
+
+// Is any part of this range mapped? One answer, whichever way it is found.
+static int range_in_use(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, uint64_t *where) {
+  if (tinynv_is_faithful()) return range_is_mapped(mm, root, vaddr, size, where);
+  uint64_t lo = vaddr - mm->va_base;
+  return range_is_mapped_fast(mm, root, 0, 0, lo, lo + size, where);
 }
 
 // Tell the GPU to forget the translations it has cached, and WAIT for it to have done so.
@@ -634,11 +710,23 @@ static int pt_apply(pt_op_t *o, uint64_t table, int lv, uint64_t base, uint64_t 
     return 0;
   }
 
+  // The entries this range touches, in one read when it touches several. Entry i's words are only ever changed by
+  // iteration i, so words read ahead are as current as ones read in turn. Not in a faithful replay, which reads each.
+  const uint32_t step = is_dual(mm, lv) ? 2 : 1;
+  uint64_t span[PAGE / 8];
+  const int batched = !tinynv_is_faithful() && last > first;
+  if (batched) nv_rd_block(&mm->dev->vram, entry_addr(mm, &pt, first), span, (size_t)(last - first + 1) * step * 8);
+
   for (uint32_t i = first; i <= last; i++) {
     uint64_t e_lo = base + (uint64_t)i * covers, e_hi = e_lo + covers;
     uint64_t c_lo = lo > e_lo ? lo : e_lo, c_hi = hi < e_hi ? hi : e_hi;
     uint64_t w[2], child = 0;
-    entry_read(mm, &pt, i, w);
+    if (batched) {
+      w[0] = span[(i - first) * step];
+      w[1] = step == 2 ? span[(i - first) * step + 1] : 0;
+    } else {
+      entry_read(mm, &pt, i, w);
+    }
     int k = entry_decode(mm, lv, w, &child), rc;
 
     if (c_lo == e_lo && c_hi == e_hi && pt_whole(o, lv, e_lo)) {
@@ -704,9 +792,9 @@ static int check_range(tinynv_mm_t *mm, uint64_t vaddr, uint64_t size, const cha
   return 0;
 }
 
-int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
-                            const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
-                            uint8_t pte_kind, int allow_overwrite, tinynv_pt_budget_t *budget) {
+static int map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs,
+                     int npaddrs, uint32_t flags, uint8_t pte_kind, int allow_overwrite, int fresh,
+                     tinynv_pt_budget_t *budget) {
   int rc = check_range(mm, vaddr, size, "mapping");
   if (rc) return rc;
   if (!tinynv_pte_kind_valid(mm->dev->mmu_ver, pte_kind))
@@ -729,8 +817,11 @@ int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint
     return pt_finish(&o, root, rc);
   }
 
+  // A range just handed out by the address allocator holds no page - everything that ever had one unmapped it first -
+  // so there is nothing to find, and looking costs reads. It may still sit under tables an earlier mapping left behind;
+  // the walk below descends into those rather than replacing them. A faithful replay looks regardless.
   uint64_t clash = 0;
-  int busy = range_is_mapped(mm, root, vaddr, size, &clash);
+  int busy = fresh && !tinynv_is_faithful() ? 0 : range_in_use(mm, root, vaddr, size, &clash);
   if (busy < 0) return -1;
   if (busy)
     return tinynv_fail("mapping %#llx+%#llx: %#llx is already mapped by level %d entry %d = %#llx (of %d levels)",
@@ -744,10 +835,21 @@ int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint
   for (int i = 0; i < npaddrs; i++) {
     left = paddrs[i].size;
     off = 0;
-    while ((rc = tinynv_pt_walk_next(&build, &left, &off, paddrs[i].paddr, &run)) > 0)
+    while ((rc = tinynv_pt_walk_next(&build, &left, &off, paddrs[i].paddr, &run)) > 0) {
+      const uint64_t pa = paddrs[i].paddr + run.off;
+      if (!tinynv_is_faithful() && run.entries > 1 && !is_dual(mm, run.pt.lv)) {
+        // single-word entries side by side: one write for the run. A 128 bit entry keeps its two ordered writes.
+        uint64_t img[PAGE / 8], w[2];
+        for (uint32_t e = 0; e < run.entries; e++) {
+          encode_entry(mm, run.pt.lv, pa + (uint64_t)e * run.covers, 0, flags, pte_kind, 1, w);
+          img[e] = w[0];
+        }
+        nv_wr_block(&mm->dev->vram, entry_addr(mm, &run.pt, run.idx), img, (size_t)run.entries * 8);
+        continue;
+      }
       for (uint32_t e = 0; e < run.entries; e++)
-        tinynv_pt_set_entry_kind(mm, &run.pt, run.idx + e, paddrs[i].paddr + run.off + (uint64_t)e * run.covers, 0,
-                                 flags, pte_kind, 1);
+        tinynv_pt_set_entry_kind(mm, &run.pt, run.idx + e, pa + (uint64_t)e * run.covers, 0, flags, pte_kind, 1);
+    }
     if (rc < 0) return -1;
   }
 
@@ -762,9 +864,20 @@ int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint
   return 0;
 }
 
+int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                            const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags,
+                            uint8_t pte_kind, int allow_overwrite, tinynv_pt_budget_t *budget) {
+  return map_range(mm, root, vaddr, size, paddrs, npaddrs, flags, pte_kind, allow_overwrite, 0, budget);
+}
+
 int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
                         const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags) {
-  return tinynv_mm_map_range_ext(mm, root, vaddr, size, paddrs, npaddrs, flags, TINYNV_PTE_KIND_GENERIC, 0, NULL);
+  return map_range(mm, root, vaddr, size, paddrs, npaddrs, flags, TINYNV_PTE_KIND_GENERIC, 0, 0, NULL);
+}
+
+int tinynv_mm_map_range_fresh(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                              const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags) {
+  return map_range(mm, root, vaddr, size, paddrs, npaddrs, flags, TINYNV_PTE_KIND_GENERIC, 0, 1, NULL);
 }
 
 // Sparse at the highest level each part of the range lines up with: a gigabyte on a gigabyte boundary is a couple of

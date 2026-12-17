@@ -42,6 +42,10 @@ static void zero_vram(tinynv_mm_t *mm, uint64_t paddr, uint64_t size) {
   if (paddr + size > mm->dev->vram.size) return;
   // one write for the whole range, not a page at a time. the difference is visible from outside: the backend turns each
   // call into its own transfer, so chunking would put five messages on the wire where the oracle puts one.
+  //
+  // a page table or a fence is one page, and that needs no allocation: the zeros are the same every time.
+  static const uint8_t zero_page[PAGE];
+  if (size <= PAGE) { nv_wr_block(&mm->dev->vram, paddr, zero_page, (size_t)size); return; }
   void *zeros = calloc(1, (size_t)size);
   if (!zeros) { tinynv_fail("out of memory to zero %llu bytes of video memory", (unsigned long long)size); return; }
   nv_wr_block(&mm->dev->vram, paddr, zeros, (size_t)size);

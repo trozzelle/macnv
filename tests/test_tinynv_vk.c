@@ -4,6 +4,7 @@
  */
 #include "dev.h"
 #include "gsp.h"
+#include "internal.h"
 #include "mmu.h"
 #include "nv_regs.h"
 #include "nv_structs.h"
@@ -128,7 +129,9 @@ typedef struct {
 	int stall; /* invalidates never complete: every waiting call times out after a second */
 	uint32_t doorbells, last_token;
 	uint32_t dma_allocs, dma_frees;
-	uint32_t vram_rd32_count, vram_wr_block_count;
+	uint32_t vram_rd32_count, vram_wr_block_count, vram_rd_block_count;
+	uint64_t wr_off[64]; /* where the first 64 block writes since the last reset went */
+	uint32_t wr_off_n;
 	uint32_t vram_rd32_send_count, vram_rd32_recv_count;
 	uint32_t pending_val;
 	int pending_read;
@@ -208,6 +211,7 @@ static void mmu_mock_vram_rd_block(tinynv_mmio_t *m, uint64_t off, void *dst, si
 {
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
+	hw->vram_rd_block_count++;
 	memcpy(dst, hw->vram + off, n);
 }
 
@@ -216,6 +220,8 @@ static void mmu_mock_vram_wr_block(tinynv_mmio_t *m, uint64_t off, const void *s
 	mock_hw_t *hw = (mock_hw_t *)m->ctx;
 	assert(off + n <= hw->vram_size);
 	hw->vram_wr_block_count++;
+	if (hw->wr_off_n < sizeof(hw->wr_off) / sizeof(*hw->wr_off))
+		hw->wr_off[hw->wr_off_n++] = off;
 	memcpy(hw->vram + off, src, n);
 	if (hw->op_log_n < sizeof(hw->op_log))
 		hw->op_log[hw->op_log_n++] = 1u;
@@ -644,6 +650,7 @@ static tinynv_vk_vm_t *fake_vm_with(mock_gpu_t *m, void *sem_cpu, const uint64_t
 	CHECK(vm != NULL);
 	vm->gpu = m->g;
 	vm->pt_budget.limit = TINYNV_VK_PT_BUDGET_TABLES;
+	tinynv_vk_vm_init_policy(vm);
 	vm->root_page_table = tinynv_mm_vm_root_alloc(&m->g->mm);
 	CHECK(vm->root_page_table != TINYNV_BAD_ADDR);
 	CHECK(tinynv_vk_vm_map_sem_pages(vm, sem_cpu, sem_iova,
@@ -2093,17 +2100,30 @@ static void test_gart_l2_cache_and_uncached(void)
 	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, NULL, 0, NULL, 0) == TINYNV_OK);
 	CHECK(ch->put == p1 + 1u);
 
-	/* Opt-out env var forces uncached sysmem and skips L2 sync. */
+	/* The opt-out env var is read when a VM is made: a VM made with it set maps uncached sysmem and skips the L2
+	 * sync, and a VM made before it was set keeps its behaviour. */
 	CHECK(setenv("TINYNV_VK_GART_UNCACHED", "1", 1) == 0);
-	const uint64_t va_optout = TINYNV_VK_VA_START + 0x102000ull;
-	CHECK(tinynv_vk_vm_map_sysmem(vm, va_optout, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
-	CHECK(lookup(&m.g->mm, vm->root_page_table, va_optout, NULL, w) == TINYNV_PT_PAGE);
-	CHECK(pte_aperture(&m.g->mm, w) == 2 && pte_is_uncached(&m.g->mm, w));
-	const uint64_t p2 = ch->put;
-	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 1, NULL, 0) == TINYNV_OK);
-	CHECK(ch->put == p2 + 2u); /* push + fence only, no preamble */
+	tinynv_vk_vm_t *vm_out = fake_vm(&m);
+	tinynv_vk_chan_t *ch_out = fake_chan(&m, vm_out, 0);
 	unsetenv("TINYNV_VK_GART_UNCACHED");
+	CHECK(vm_out->gart_uncached == 1 && vm->gart_uncached == 0);
+	const uint64_t va_optout = TINYNV_VK_VA_START + 0x102000ull;
+	CHECK(tinynv_vk_vm_map_sysmem(vm_out, va_optout, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
+	CHECK(lookup(&m.g->mm, vm_out->root_page_table, va_optout, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(pte_aperture(&m.g->mm, w) == 2 && pte_is_uncached(&m.g->mm, w));
+	const uint64_t p2 = ch_out->put;
+	CHECK(tinynv_vk_submit_nowait(ch_out, NULL, 0, pushes, 1, NULL, 0) == TINYNV_OK);
+	CHECK(ch_out->put == p2 + 2u); /* push + fence only, no preamble */
+	const uint64_t va_still_cached = TINYNV_VK_VA_START + 0x103000ull;
+	CHECK(tinynv_vk_vm_map_sysmem(vm, va_still_cached, 0x1000ull, &page_a, 1, 0) == TINYNV_OK);
+	CHECK(lookup(&m.g->mm, vm->root_page_table, va_still_cached, NULL, w) == TINYNV_PT_PAGE);
+	CHECK(!pte_is_uncached(&m.g->mm, w));
+	const uint64_t p3 = ch->put;
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, pushes, 1, NULL, 0) == TINYNV_OK);
+	CHECK(ch->put == p3 + 3u); /* preamble + push + fence */
 
+	CHECK(tinynv_vk_chan_close_nowait(ch_out) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_out) == TINYNV_OK);
 	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
@@ -2280,6 +2300,364 @@ static void test_mirror_dma_map_failure_cleanup(void)
 	mock_gpu_fini(&m2);
 }
 
+/* --- Page-table round trips. Every read or write of video memory is one message to a card behind Thunderbolt, so the
+ * block counts the mock sees are the cost. The batched paths must produce the tree the faithful (oracle-mirroring)
+ * paths do, in fewer of them. --- */
+
+typedef struct {
+	uint32_t rd, wr;
+} blocks_t;
+
+static blocks_t blocks_since(const mock_gpu_t *m, blocks_t from)
+{
+	return (blocks_t){m->hw.vram_rd_block_count - from.rd, m->hw.vram_wr_block_count - from.wr};
+}
+
+static blocks_t blocks_now(const mock_gpu_t *m)
+{
+	return (blocks_t){m->hw.vram_rd_block_count, m->hw.vram_wr_block_count};
+}
+
+/* Run fn once with faithful mode as asked and put the mode back as it was. */
+#define WITH_FAITHFUL(on, ...)                                                                     \
+	do {                                                                                       \
+		const int was_faithful_ = tinynv_is_faithful();                                    \
+		tinynv_set_faithful(on);                                                           \
+		__VA_ARGS__;                                                                       \
+		tinynv_set_faithful(was_faithful_);                                                \
+	} while (0)
+
+/* Clearing new BOs, as every Vulkan allocation does: a scratch address in the driver's tree, a map, a clear, an
+ * unmap. The scratch address is the same each time, so after the first cycle the tables are all there already and a
+ * cycle should cost no look at what is mapped and no read per entry. Alternating 64 KiB (sixteen leaf entries under a
+ * table) and 2 MiB (a whole table's worth when it descends into the one the small BO left) covers both shapes. */
+static blocks_t bo_clear_cycles(int mmu_ver, int faithful, int cycles)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 0);
+	tinynv_mm_t *mm = &m.g->mm;
+	mock_clear_t mc = {0};
+	const tinynv_vk_clear_t clear = {
+		.zero = mock_clear_zero, .idle = mock_clear_idle, .arg = &mc};
+	const uint64_t sizes[2] = {0x10000ull, 2ull << 20};
+	blocks_t cost = {0, 0};
+	WITH_FAITHFUL(faithful, {
+		for (int i = 0; i < cycles + 2; i++) {
+			const blocks_t before = blocks_now(&m);
+			tinynv_vk_bo_t *bo = NULL;
+			CHECK(tinynv_vk_bo_alloc_cleared(m.g, sizes[i & 1], 0, &clear, &bo) ==
+			      TINYNV_OK);
+			CHECK(mc.bytes == sizes[i & 1]);
+			/* the scratch address is unmapped and reusable again */
+			expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_EMPTY, -1);
+			CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
+			if (i >= 2) { /* the first two cycles build the tables */
+				const blocks_t d = blocks_since(&m, before);
+				cost.rd += d.rd;
+				cost.wr += d.wr;
+			}
+		}
+	});
+	mock_gpu_fini(&m);
+	return cost;
+}
+
+static void test_bo_clear_round_trips(int mmu_ver)
+{
+	const int cycles = 8;
+	const blocks_t faithful = bo_clear_cycles(mmu_ver, 1, cycles);
+	const blocks_t batched = bo_clear_cycles(mmu_ver, 0, cycles);
+	fprintf(stderr,
+	        "bo_clear v%d, %d cycles: faithful %u reads %u writes, batched %u reads %u "
+	        "writes\n",
+	        mmu_ver, cycles, faithful.rd, faithful.wr, batched.rd, batched.wr);
+	/* nothing looks at what is mapped: the walk down the tree and the unmap's visit to each level remain, one read
+	 * apiece, and a cycle costs a few tens of them where it used to cost hundreds */
+	CHECK(batched.rd <= (uint32_t)cycles * 24u);
+	CHECK(batched.rd * 10u < faithful.rd);
+	/* and a 2 MiB BO that lands in the table a small one left writes its 512 leaf entries as one block */
+	CHECK(batched.wr <= (uint32_t)cycles * 4u);
+	CHECK(batched.wr * 4u < faithful.wr);
+}
+
+/* Changing a range that spans several entries of a table reads them together. Four 2 MiB pages under one parent,
+ * unmapped, remapped and made sparse: the dual level costs one read for the four, not two each. */
+static blocks_t apply_cycles(int mmu_ver, int faithful)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	tinynv_pt_budget_t b = {.limit = 64};
+	const uint64_t two_mib = 2ull << 20, va = 8ull << 20, pa = 16ull << 20, size = 4 * two_mib;
+	tinynv_paddr_range_t r = {.paddr = pa, .size = size};
+	blocks_t cost = {0, 0};
+	WITH_FAITHFUL(faithful, {
+		/* the tables exist first, so what follows is only the entries */
+		CHECK(tinynv_mm_map_range_ext(mm, root, va, size, &r, 1, 0, TINYNV_PTE_KIND_GENERIC,
+		                              1, &b) == 0);
+		blocks_t before = blocks_now(&m), d;
+
+		CHECK(tinynv_mm_unmap_range(mm, root, va, size, &b) == 0);
+		d = blocks_since(&m, before);
+		cost.rd += d.rd, cost.wr += d.wr;
+		for (int i = 0; i < 4; i++)
+			expect_kind(mm, root, va + (uint64_t)i * two_mib, TINYNV_PT_EMPTY, -1);
+
+		before = blocks_now(&m);
+		CHECK(tinynv_mm_map_range_ext(mm, root, va, size, &r, 1, 0, TINYNV_PTE_KIND_GENERIC,
+		                              1, &b) == 0);
+		d = blocks_since(&m, before);
+		cost.rd += d.rd, cost.wr += d.wr;
+		for (int i = 0; i < 4; i++)
+			expect_page(mm, root, va + (uint64_t)i * two_mib,
+			            pa + (uint64_t)i * two_mib, dual_lv(mm));
+
+		before = blocks_now(&m);
+		CHECK(tinynv_mm_map_sparse(mm, root, va, size, &b) == 0);
+		d = blocks_since(&m, before);
+		cost.rd += d.rd, cost.wr += d.wr;
+		for (int i = 0; i < 4; i++)
+			expect_kind(mm, root, va + (uint64_t)i * two_mib, TINYNV_PT_SPARSE, -1);
+	});
+	CHECK(tinynv_mm_unmap_all(mm, root, &b) == 0);
+	tinynv_mm_vm_root_free(mm, root);
+	mock_gpu_fini(&m);
+	return cost;
+}
+
+static void test_apply_round_trips(int mmu_ver)
+{
+	const blocks_t faithful = apply_cycles(mmu_ver, 1);
+	const blocks_t batched = apply_cycles(mmu_ver, 0);
+	fprintf(stderr, "apply v%d: faithful %u reads %u writes, batched %u reads %u writes\n",
+	        mmu_ver, faithful.rd, faithful.wr, batched.rd, batched.wr);
+	CHECK(batched.rd < faithful.rd);
+	CHECK(batched.wr == faithful.wr); /* writes of 128 bit entries stay two ordered ones each */
+}
+
+/* What map_range says when it meets something, in a tree prepared one way or another. */
+typedef struct {
+	int rc;
+	char msg[256];
+	uint64_t va;
+	int lv;
+	int idx;
+	uint64_t entry;
+} clash_t;
+
+enum {
+	CLASH_LEAF,
+	CLASH_HUGE_ALIGNED,
+	CLASH_HUGE_UNALIGNED,
+	CLASH_UNDER_TABLE,
+	CLASH_TOP_PAGE,
+	CLASH_STALE_TABLE
+};
+
+static const uint64_t CLASH_BASE = 0x40000000ull;
+
+/* The mapping that should collide, and where the thing it collides with is. */
+static clash_t run_clash(int mmu_ver, int faithful, int sc)
+{
+	clash_t out = {0};
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	const uint64_t two_mib = 2ull << 20, huge = mm->pte_covers[mm->levels - 3];
+	uint64_t root = tinynv_mm_vm_root_alloc(mm);
+	uint64_t at = CLASH_BASE, size = 0x10000ull, hit = 0, pa = 0x4000000ull;
+	tinynv_paddr_range_t held = {.paddr = 0x2000000ull, .size = 0x1000ull}, r;
+	WITH_FAITHFUL(faithful, {
+		switch (sc) {
+		case CLASH_LEAF:
+			hit = CLASH_BASE + 0x5000ull;
+			CHECK(tinynv_mm_map_range(mm, root, hit, 0x1000ull, &held, 1, 0) == 0);
+			break;
+		case CLASH_HUGE_ALIGNED:
+		case CLASH_HUGE_UNALIGNED:
+			hit = CLASH_BASE + two_mib;
+			held = (tinynv_paddr_range_t){.paddr = 8ull << 20, .size = two_mib};
+			CHECK(tinynv_mm_map_range(mm, root, hit, two_mib, &held, 1, 0) == 0);
+			at = sc == CLASH_HUGE_ALIGNED ? CLASH_BASE : CLASH_BASE + 0x1000ull;
+			size = 3 * two_mib - (at - CLASH_BASE);
+			break;
+		case CLASH_UNDER_TABLE:
+			hit = CLASH_BASE + 0x1f000ull;
+			CHECK(tinynv_mm_map_range(mm, root, hit, 0x1000ull, &held, 1, 0) == 0);
+			size = two_mib;
+			pa = 8ull << 20;
+			break;
+		case CLASH_TOP_PAGE:
+			hit = CLASH_BASE + 0x123000ull;
+			held = (tinynv_paddr_range_t){.paddr = huge, .size = huge};
+			CHECK(tinynv_mm_map_range(mm, root, CLASH_BASE, huge, &held, 1, 0) == 0);
+			at = hit;
+			size = 0x1000ull;
+			break;
+		case CLASH_STALE_TABLE: {
+			/* a table an earlier mapping left behind describes nothing: the driver's tree keeps them */
+			uint64_t va = tinynv_mm_alloc_va(mm, two_mib, two_mib);
+			CHECK(va != TINYNV_BAD_ADDR);
+			CHECK(tinynv_mm_map_range(mm, mm->root_page_table, va + 0x1000ull,
+			                          0x1000ull, &held, 1, 0) == 0);
+			CHECK(tinynv_mm_unmap_range(mm, mm->root_page_table, va + 0x1000ull,
+			                            0x1000ull, NULL) == 0);
+			root = mm->root_page_table;
+			at = va;
+			size = two_mib;
+			pa = 8ull << 20;
+			break;
+		}
+		}
+		r = (tinynv_paddr_range_t){.paddr = pa, .size = size};
+		out.rc = tinynv_mm_map_range(mm, root, at, size, &r, 1, 0);
+		snprintf(out.msg, sizeof(out.msg), "%s", tinynv_last_error());
+		if (sc != CLASH_STALE_TABLE) {
+			out.va = hit;
+			uint64_t w[2];
+			CHECK(lookup(mm, root, hit, &out.lv, w) == TINYNV_PT_PAGE);
+			out.entry = w[0];
+			out.idx = (int)(((hit - mm->va_base) / mm->pte_covers[out.lv]) %
+			                mm->pte_cnt[out.lv]);
+		} else {
+			/* the driver's tree keeps its tables, so a mapping lands in the one left there - except in a replay,
+			 * which writes the page over it as the recording does */
+			if (faithful)
+				expect_page(mm, root, at + size - 0x1000ull, pa, dual_lv(mm));
+			else
+				expect_page(mm, root, at + size - 0x1000ull, pa + size - 0x1000ull,
+				            leaf_lv(mm));
+		}
+	});
+	mock_gpu_fini(&m);
+	return out;
+}
+
+static void expect_clash(const clash_t *c, const char *what)
+{
+	char want[160];
+	snprintf(want, sizeof(want), "%#llx is already mapped by level %d entry %d = %#llx",
+	         (unsigned long long)c->va, c->lv, c->idx, (unsigned long long)c->entry);
+	if (c->rc == 0 || !strstr(c->msg, want))
+		fprintf(stderr, "%s: rc %d, said \"%s\", wanted \"%s\"\n", what, c->rc, c->msg,
+		        want);
+	CHECK(c->rc != 0);
+	CHECK(strstr(c->msg, want) != NULL);
+}
+
+/* The look that decides whether a range is free names the exact address, level, index and entry it met - a leaf page,
+ * a 2 MiB page next to empty entries, a page under a table, a page at a level above the 2 MiB one - and a table that
+ * describes nothing is not a collision. Where the range starts on an entry boundary the answer is the one the faithful
+ * walk gives, word for word. */
+static void test_range_collision_reporting(int mmu_ver)
+{
+	for (int sc = CLASH_LEAF; sc <= CLASH_TOP_PAGE; sc++) {
+		const clash_t fast = run_clash(mmu_ver, 0, sc);
+		expect_clash(&fast, "batched");
+		if (sc != CLASH_HUGE_UNALIGNED) {
+			const clash_t slow = run_clash(mmu_ver, 1, sc);
+			expect_clash(&slow, "faithful");
+			CHECK(strcmp(fast.msg, slow.msg) == 0);
+		}
+	}
+	/* The faithful walk's address for an entry past the first is shifted by where the range started, naming an address
+	 * that is not the entry's; the batched look names the first address the entry holds inside the range. */
+	const clash_t unaligned = run_clash(mmu_ver, 0, CLASH_HUGE_UNALIGNED);
+	CHECK(unaligned.va == CLASH_BASE + (2ull << 20));
+	CHECK(unaligned.lv == (mmu_ver == 2 ? 3 : 4));
+	const clash_t stale_fast = run_clash(mmu_ver, 0, CLASH_STALE_TABLE);
+	const clash_t stale_slow = run_clash(mmu_ver, 1, CLASH_STALE_TABLE);
+	CHECK(stale_fast.rc == 0 && stale_slow.rc == 0);
+}
+
+/* A run of entries at one level: what is written, and how many messages it takes. */
+typedef struct {
+	blocks_t cost;
+	uint64_t w0[16], w1[16];
+	uint32_t wr_n;
+	uint64_t wr_off[64];
+} run_t;
+
+static run_t map_run(int mmu_ver, int faithful, uint64_t va, const tinynv_paddr_range_t *r, int nr,
+                     uint32_t flags, int level_back, uint64_t probe_pages)
+{
+	run_t out = {0};
+	mock_gpu_t m;
+	mock_gpu_init(&m, mmu_ver, 1);
+	tinynv_mm_t *mm = &m.g->mm;
+	uint64_t root = tinynv_mm_vm_root_alloc(mm), size = 0;
+	for (int i = 0; i < nr; i++)
+		size += r[i].size;
+	WITH_FAITHFUL(faithful, {
+		/* the tables first, so that what is counted is the entries */
+		tinynv_paddr_range_t one = {.paddr = 0x1000000ull, .size = 0x1000ull};
+		CHECK(tinynv_mm_map_range(mm, root, va + size, 0x1000ull, &one, 1, 0) == 0);
+		CHECK(tinynv_mm_unmap_range(mm, root, va + size, 0x1000ull, NULL) == 0);
+		m.hw.wr_off_n = 0;
+		const blocks_t before = blocks_now(&m);
+		CHECK(tinynv_mm_map_range_ext(mm, root, va, size, r, nr, flags, 0x6, 0, NULL) == 0);
+		out.cost = blocks_since(&m, before);
+		out.wr_n = m.hw.wr_off_n;
+		memcpy(out.wr_off, m.hw.wr_off, sizeof(out.wr_off));
+		for (uint64_t i = 0; i < probe_pages; i++) {
+			int lv;
+			uint64_t w[2];
+			CHECK(lookup(mm, root, va + i * mm->pte_covers[mm->levels - level_back],
+			             &lv, w) == TINYNV_PT_PAGE);
+			CHECK(lv == mm->levels - level_back);
+			out.w0[i] = w[0];
+			out.w1[i] = w[1];
+		}
+	});
+	mock_gpu_fini(&m);
+	return out;
+}
+
+/* Entries side by side at a level of single-word entries are one write for the run; the entries themselves, every
+ * field of them, are the ones the entry-at-a-time path writes, and 128 bit entries keep their two ordered writes. */
+static void test_run_writes_are_identical(int mmu_ver)
+{
+	const uint64_t va = 0x40000000ull;
+
+	/* 16 leaf entries from two physical pieces: two runs, two writes instead of sixteen */
+	const tinynv_paddr_range_t leaf[2] = {{.paddr = 0x1000000ull, .size = 0x8000ull},
+	                                      {.paddr = 0x3000000ull, .size = 0x8000ull}};
+	for (uint32_t flags = 0; flags <= (TINYNV_PTE_SYSMEM | TINYNV_PTE_UNCACHED); flags += 1) {
+		const run_t slow = map_run(mmu_ver, 1, va, leaf, 2, flags, 1, 16);
+		const run_t fast = map_run(mmu_ver, 0, va, leaf, 2, flags, 1, 16);
+		CHECK(slow.cost.wr == 16 && fast.cost.wr == 2);
+		CHECK(memcmp(slow.w0, fast.w0, sizeof(slow.w0)) == 0);
+		CHECK(memcmp(slow.w1, fast.w1, sizeof(slow.w1)) == 0);
+	}
+
+	/* four 2 MiB pages under one parent: 128 bit entries, each its own two writes, first half then the half that
+	 * carries the valid bit, in address order, in both modes */
+	const tinynv_paddr_range_t dual = {.paddr = 16ull << 20, .size = 4 * (2ull << 20)};
+	const run_t slow = map_run(mmu_ver, 1, va, &dual, 1, 0, 2, 4);
+	const run_t fast = map_run(mmu_ver, 0, va, &dual, 1, 0, 2, 4);
+	CHECK(slow.cost.wr == 8 && fast.cost.wr == 8);
+	CHECK(slow.wr_n == 8 && fast.wr_n == 8);
+	CHECK(memcmp(slow.wr_off, fast.wr_off, 8 * sizeof(uint64_t)) == 0);
+	for (int i = 0; i < 4; i++) {
+		CHECK(fast.wr_off[2 * i + 1] == fast.wr_off[2 * i] + 8);
+		if (i)
+			CHECK(fast.wr_off[2 * i] == fast.wr_off[2 * i - 2] + 16);
+	}
+	CHECK(memcmp(slow.w0, fast.w0, sizeof(slow.w0)) == 0);
+	CHECK(memcmp(slow.w1, fast.w1, sizeof(slow.w1)) == 0);
+
+	/* two pages one level above the 2 MiB one: single-word entries again, so one write instead of two */
+	const tinynv_paddr_range_t top = {.paddr = 1ull << 30, .size = 2ull << 29};
+	const run_t top_slow = map_run(mmu_ver, 1, va, &top, 1, 0, 3, 2);
+	const run_t top_fast = map_run(mmu_ver, 0, va, &top, 1, 0, 3, 2);
+	CHECK(top_slow.cost.wr == 2 && top_fast.cost.wr == 1);
+	CHECK(memcmp(top_slow.w0, top_fast.w0, sizeof(top_slow.w0)) == 0);
+	CHECK(memcmp(top_slow.w1, top_fast.w1, sizeof(top_slow.w1)) == 0);
+	fprintf(stderr, "run writes v%d: leaf %u -> %u, dual %u -> %u, top %u -> %u block writes\n",
+	        mmu_ver, 16u, 2u, slow.cost.wr, fast.cost.wr, top_slow.cost.wr, top_fast.cost.wr);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -2375,6 +2753,12 @@ int main(void)
 	test_gart_l2_cache_and_uncached();
 	test_mirror_copies_wfi_tail();
 	test_mirror_dma_map_failure_cleanup();
+	for (int ver = 2; ver <= 3; ver++) {
+		test_bo_clear_round_trips(ver);
+		test_apply_round_trips(ver);
+		test_range_collision_reporting(ver);
+		test_run_writes_are_identical(ver);
+	}
 	printf("test_tinynv_vk: PASS\n");
 
 	return 0;

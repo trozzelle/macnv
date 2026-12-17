@@ -155,6 +155,12 @@ int tinynv_mm_reserve_cpu_region(tinynv_mm_t *mm, uint64_t size);
 
 int tinynv_mm_map_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size, const tinynv_paddr_range_t *paddrs, int npaddrs,
                         uint32_t flags);
+// tinynv_mm_map_range for a range the caller has just taken from tinynv_mm_alloc_va and has not mapped yet. Such a range
+// holds no page - everything that ever had one unmapped it before giving the address back - so the check for an existing
+// mapping, which costs reads, is skipped. Tables an earlier mapping left behind are still reused, never replaced. A
+// faithful replay checks as tinynv_mm_map_range does.
+int tinynv_mm_map_range_fresh(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
+                              const tinynv_paddr_range_t *paddrs, int npaddrs, uint32_t flags);
 // allow_overwrite: replace whatever is there (splitting huge pages and sparse entries the range only partly covers) and
 // wait for the invalidate, rather than refusing a range that is already mapped. See tinynv_pte_kind_valid.
 int tinynv_mm_map_range_ext(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size,
