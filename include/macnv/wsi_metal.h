@@ -75,6 +75,49 @@ struct macnv_wsi_stats {
 };
 
 /*
+ * Process-wide frame telemetry. While at least one presenter exists, the
+ * library publishes a RAM-backed POSIX shared-memory object named
+ * MACNV_WSI_STATS_SHM_FMT (formatted with the process id) that external tools
+ * can map read-only to observe presented frame counts and timestamps without
+ * any disk I/O or cooperation from the presenting thread. The object is
+ * unlinked when the last presenter is destroyed. Setting MACNV_WSI_STATS=0 in
+ * the environment before the first presenter is created disables it; creation
+ * also continues silently if the object cannot be created.
+ *
+ * The layout is fixed-width and identical on arm64 and x86_64. The counters
+ * cover every presenter of the process. frames_presented is stored with
+ * release semantics after present_ts_ns[(frames_presented - 1) % ring_size]
+ * has been written, so a reader that loads it with acquire semantics sees the
+ * timestamps of the most recent min(frames_presented, ring_size) frames.
+ * generation is even while the header is stable and odd while width, height
+ * and present_mode are being rewritten; it advances by 2 every time a
+ * presenter is created. Readers re-read it around those fields, as with a
+ * seqlock. Timestamps are CLOCK_MONOTONIC nanoseconds.
+ */
+#define MACNV_WSI_STATS_MAGIC 0x4D575349u
+#define MACNV_WSI_STATS_VERSION 1u
+#define MACNV_WSI_STATS_RING 1024u
+#define MACNV_WSI_STATS_SHM_FMT "/macnv_wsi_%d"
+
+struct macnv_wsi_stats_shm {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t pid;
+	uint32_t generation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t present_mode; /* enum macnv_wsi_present_mode of the newest presenter */
+	uint32_t ring_size;    /* MACNV_WSI_STATS_RING */
+	uint64_t frames_presented;
+	uint64_t frames_dropped;
+	uint64_t fence_timeouts;
+	uint64_t drawable_misses;
+	uint64_t last_present_ns;
+	uint64_t reserved[7];
+	uint64_t present_ts_ns[MACNV_WSI_STATS_RING];
+};
+
+/*
  * Blocks until the producer's work for fence_token has finished, or until
  * timeout_ns elapses. Returns 0 when signalled, non-zero on timeout/error.
  * Called from the presenter's worker thread.

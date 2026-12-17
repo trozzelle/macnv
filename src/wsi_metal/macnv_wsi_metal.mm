@@ -20,17 +20,44 @@
 #include "macnv/metal.h"
 #include "macnv/wsi_metal.h"
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 
 static_assert(MACNV_WSI_METAL_ABI_VERSION == 1u, "ABI version changed");
+
+/* The telemetry object is read by external tools: its layout is part of the public contract and
+ * must be identical on arm64 and x86_64. */
+static_assert(alignof(macnv_wsi_stats_shm) == 8u, "stats shm alignment");
+static_assert(offsetof(macnv_wsi_stats_shm, magic) == 0u, "stats shm magic offset");
+static_assert(offsetof(macnv_wsi_stats_shm, version) == 4u, "stats shm version offset");
+static_assert(offsetof(macnv_wsi_stats_shm, pid) == 8u, "stats shm pid offset");
+static_assert(offsetof(macnv_wsi_stats_shm, generation) == 12u, "stats shm generation offset");
+static_assert(offsetof(macnv_wsi_stats_shm, width) == 16u, "stats shm width offset");
+static_assert(offsetof(macnv_wsi_stats_shm, height) == 20u, "stats shm height offset");
+static_assert(offsetof(macnv_wsi_stats_shm, present_mode) == 24u, "stats shm mode offset");
+static_assert(offsetof(macnv_wsi_stats_shm, ring_size) == 28u, "stats shm ring_size offset");
+static_assert(offsetof(macnv_wsi_stats_shm, frames_presented) == 32u, "stats shm presented");
+static_assert(offsetof(macnv_wsi_stats_shm, frames_dropped) == 40u, "stats shm dropped");
+static_assert(offsetof(macnv_wsi_stats_shm, fence_timeouts) == 48u, "stats shm timeouts");
+static_assert(offsetof(macnv_wsi_stats_shm, drawable_misses) == 56u, "stats shm misses");
+static_assert(offsetof(macnv_wsi_stats_shm, last_present_ns) == 64u, "stats shm last present");
+static_assert(offsetof(macnv_wsi_stats_shm, reserved) == 72u, "stats shm reserved offset");
+static_assert(offsetof(macnv_wsi_stats_shm, present_ts_ns) == 128u, "stats shm header size");
+static_assert(sizeof(macnv_wsi_stats_shm) == 8320u, "stats shm size");
+static_assert(sizeof(macnv_wsi_stats_shm) <= 16384u, "stats shm must fit one 16 KiB page");
+static_assert(MACNV_WSI_STATS_RING == 1024u, "stats ring size");
 
 namespace
 {
@@ -144,6 +171,7 @@ struct macnv_wsi_metal {
 	pthread_t worker;
 	macnv_wsi_metal
 		*next_active; /* registry link of presenters bound to a layer (g_active_mu) */
+	bool stats_attached = false; /* holds a reference on the telemetry object (g_active_mu) */
 
 	std::atomic<uint32_t> inflight;
 	std::atomic<uint64_t> frames_enqueued;
@@ -155,6 +183,49 @@ struct macnv_wsi_metal {
 
 namespace
 {
+
+/*
+ * Process-wide telemetry object (see wsi_metal.h). g_stats_refs counts the presenters holding it
+ * and, with g_stats_name, is guarded by g_active_mu. g_stats_shm is only written while holding
+ * both g_active_mu and g_stats_publish_mu; every publisher reads it and writes through it under
+ * g_stats_publish_mu, so unmapping after clearing it cannot race a publisher.
+ */
+pthread_mutex_t g_stats_publish_mu = PTHREAD_MUTEX_INITIALIZER;
+macnv_wsi_stats_shm *g_stats_shm = nullptr;
+int g_stats_refs = 0;
+char g_stats_name[32];
+
+uint64_t monotonic_ns()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/* One frame reached the layer. */
+void stats_note_presented()
+{
+	const uint64_t now = monotonic_ns();
+
+	pthread_mutex_lock(&g_stats_publish_mu);
+	if (macnv_wsi_stats_shm *s = g_stats_shm) {
+		const uint64_t n = __atomic_load_n(&s->frames_presented, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->present_ts_ns[n % MACNV_WSI_STATS_RING], now,
+		                 __ATOMIC_RELAXED);
+		__atomic_store_n(&s->last_present_ns, now, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->frames_presented, n + 1u, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&g_stats_publish_mu);
+}
+
+/* Count one dropped frame, fence timeout or drawable miss. */
+void stats_bump(uint64_t macnv_wsi_stats_shm::*counter)
+{
+	pthread_mutex_lock(&g_stats_publish_mu);
+	if (macnv_wsi_stats_shm *s = g_stats_shm)
+		__atomic_fetch_add(&(s->*counter), 1u, __ATOMIC_RELAXED);
+	pthread_mutex_unlock(&g_stats_publish_mu);
+}
 
 void release_frame(macnv_wsi_metal *wsi, uint32_t idx)
 {
@@ -204,6 +275,7 @@ void process_frame(macnv_wsi_metal *wsi, const frame &f)
 {
 	if (wsi->wait_fn && wsi->wait_fn(wsi->cb_ctx, f.token, kFenceTimeoutNs) != 0) {
 		wsi->fence_timeouts.fetch_add(1u, std::memory_order_relaxed);
+		stats_bump(&macnv_wsi_stats_shm::fence_timeouts);
 		release_frame(wsi, f.idx);
 		return;
 	}
@@ -232,12 +304,15 @@ void process_frame(macnv_wsi_metal *wsi, const frame &f)
 					wsi->inflight.fetch_add(1u, std::memory_order_acq_rel);
 					[cmd presentDrawable:drawable];
 					[cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
-					  if ([done status] == MTLCommandBufferStatusCompleted)
+					  if ([done status] == MTLCommandBufferStatusCompleted) {
 						  wsi->frames_presented.fetch_add(
 							  1u, std::memory_order_relaxed);
-					  else
+						  stats_note_presented();
+					  } else {
 						  wsi->drawable_misses.fetch_add(
 							  1u, std::memory_order_relaxed);
+						  stats_bump(&macnv_wsi_stats_shm::drawable_misses);
+					  }
 					  release_frame(wsi, idx);
 					  /* Last access to wsi: destroy polls this counter. */
 					  wsi->inflight.fetch_sub(1u, std::memory_order_acq_rel);
@@ -247,6 +322,7 @@ void process_frame(macnv_wsi_metal *wsi, const frame &f)
 				}
 			} else {
 				wsi->drawable_misses.fetch_add(1u, std::memory_order_relaxed);
+				stats_bump(&macnv_wsi_stats_shm::drawable_misses);
 				release_frame(wsi, f.idx);
 				return;
 			}
@@ -255,6 +331,7 @@ void process_frame(macnv_wsi_metal *wsi, const frame &f)
 
 	if (!submitted) {
 		wsi->drawable_misses.fetch_add(1u, std::memory_order_relaxed);
+		stats_bump(&macnv_wsi_stats_shm::drawable_misses);
 		release_frame(wsi, f.idx);
 	}
 }
@@ -342,6 +419,95 @@ void registry_remove(macnv_wsi_metal *wsi)
 	pthread_mutex_unlock(&g_active_mu);
 }
 
+/* Map a fresh telemetry object for this process; null when it is disabled or unavailable. g_active_mu held. */
+macnv_wsi_stats_shm *stats_map_new()
+{
+	const char *env = std::getenv("MACNV_WSI_STATS");
+	if (env && std::strcmp(env, "0") == 0)
+		return nullptr;
+
+	const int pid = static_cast<int>(getpid());
+	char name[sizeof(g_stats_name)];
+	const int len = std::snprintf(name, sizeof(name), MACNV_WSI_STATS_SHM_FMT, pid);
+	if (len <= 0 || static_cast<size_t>(len) >= sizeof(name))
+		return nullptr;
+
+	/* A leftover object of a previous process with this pid cannot be resized again. */
+	(void)shm_unlink(name);
+	const int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+	if (fd < 0)
+		return nullptr;
+	void *p = MAP_FAILED;
+	if (ftruncate(fd, static_cast<off_t>(sizeof(macnv_wsi_stats_shm))) == 0)
+		p = mmap(nullptr, sizeof(macnv_wsi_stats_shm), PROT_READ | PROT_WRITE, MAP_SHARED,
+		         fd, 0);
+	close(fd);
+	if (p == MAP_FAILED) {
+		(void)shm_unlink(name);
+		return nullptr;
+	}
+
+	auto *s = static_cast<macnv_wsi_stats_shm *>(p);
+	std::memset(s, 0, sizeof(*s));
+	s->version = MACNV_WSI_STATS_VERSION;
+	s->pid = static_cast<uint32_t>(pid);
+	s->ring_size = MACNV_WSI_STATS_RING;
+	std::memcpy(g_stats_name, name, static_cast<size_t>(len) + 1u);
+	return s;
+}
+
+/*
+ * Publish the newest presenter's geometry in the telemetry object, creating the object when it is
+ * the first presenter. Telemetry never fails a create. Must run once creation cannot fail.
+ */
+void stats_attach(macnv_wsi_metal *wsi)
+{
+	pthread_mutex_lock(&g_active_mu);
+	const bool fresh = g_stats_shm == nullptr;
+	macnv_wsi_stats_shm *s = fresh ? stats_map_new() : g_stats_shm;
+	if (s) {
+		pthread_mutex_lock(&g_stats_publish_mu);
+		const uint32_t gen = __atomic_load_n(&s->generation, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->generation, gen + 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->width, wsi->width, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->height, wsi->height, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->present_mode, wsi->mode, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->generation, gen + 2u, __ATOMIC_RELEASE);
+		if (fresh) {
+			/* Readers see a valid object only once the header is complete. */
+			__atomic_store_n(&s->magic, MACNV_WSI_STATS_MAGIC, __ATOMIC_RELEASE);
+			g_stats_shm = s;
+		}
+		pthread_mutex_unlock(&g_stats_publish_mu);
+		g_stats_refs++;
+		wsi->stats_attached = true;
+	}
+	pthread_mutex_unlock(&g_active_mu);
+}
+
+/*
+ * Drop wsi's reference; the last one unpublishes, unmaps and unlinks the object. Call only once no
+ * worker or completion handler of wsi can publish any more (after quiesce()).
+ */
+void stats_detach(macnv_wsi_metal *wsi)
+{
+	pthread_mutex_lock(&g_active_mu);
+	if (wsi->stats_attached) {
+		wsi->stats_attached = false;
+		if (--g_stats_refs == 0) {
+			pthread_mutex_lock(&g_stats_publish_mu);
+			macnv_wsi_stats_shm *s = g_stats_shm;
+			g_stats_shm = nullptr;
+			pthread_mutex_unlock(&g_stats_publish_mu);
+			if (s) {
+				(void)munmap(s, sizeof(*s));
+				(void)shm_unlink(g_stats_name);
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_active_mu);
+}
+
 macnv_wsi_metal *registry_find(CAMetalLayer *layer)
 {
 	macnv_wsi_metal *found = nullptr;
@@ -424,6 +590,7 @@ void teardown(macnv_wsi_metal *wsi)
 {
 	/* 1. Stop the worker, drain producers, wait for the Metal queue and completion handlers. */
 	quiesce(wsi);
+	stats_detach(wsi);
 
 	/* 2. Release textures, pipeline and layer inside an autorelease pool. */
 	@autoreleasepool {
@@ -693,6 +860,7 @@ int macnv_wsi_metal_create(const void *ca_metal_layer, const struct macnv_wsi_im
 	}
 
 	CGColorSpaceRelease(srgb);
+	stats_attach(wsi);
 	registry_add(wsi);
 	*out_wsi = wsi;
 	return 0;
@@ -744,8 +912,10 @@ int macnv_wsi_metal_present(struct macnv_wsi_metal *wsi, uint32_t image_index, u
 		wsi->count++;
 	}
 	wsi->frames_enqueued.fetch_add(1u, std::memory_order_relaxed);
-	if (dropped)
+	if (dropped) {
 		wsi->frames_dropped.fetch_add(1u, std::memory_order_relaxed);
+		stats_bump(&macnv_wsi_stats_shm::frames_dropped);
+	}
 	pthread_cond_signal(&wsi->cv_work);
 	pthread_mutex_unlock(&wsi->mu);
 
