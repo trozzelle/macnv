@@ -177,10 +177,24 @@ struct macnvd_vk_mirror_stats {
 	uint64_t other_busy_whole_scans;
 	uint64_t overflow_whole_scans;
 	uint64_t copied_bytes;
+	/* Dirty-page diff scans (MIRROR_SYNC without drain or busy sibling channels). */
+	uint64_t diff_pages_scanned;    /* 4 KiB pages hashed by every scan */
+	uint64_t diff_dirty_pages;      /* 4 KiB pages emitted into copy runs */
+	uint64_t diff_zero_dirty_scans; /* diff scans that emitted no runs */
+	uint64_t diff_ranged_scans;     /* diff scans narrowed to client-requested ranges */
+	uint64_t diff_full_vm_scans;    /* diff scans over every mirrored mapping of the VM */
+	uint64_t range_overflow_scans;  /* full-VM diff scans forced by too many requested ranges */
+	uint64_t scans;                 /* timed scans (diff and forced whole) */
+	uint64_t scan_ns;               /* total monotonic time spent scanning */
+	uint64_t max_scan_ns;           /* longest single scan */
 };
 
 void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
                                 struct macnvd_vk_mirror_stats *out);
+
+/* The 128-bit fingerprint the mirror dirty scan keeps per 4 KiB page, of the MACNV_VK_PAGE_BYTES
+ * bytes at page. out[0] and out[1] are its low and high halves. */
+void macnvd_vk_hash_page(const void *page, uint64_t out[2]);
 
 /* Log Vulkan device and per-client GART/VRAM BO diagnostics to stderr. */
 void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk);

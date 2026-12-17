@@ -27,6 +27,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +41,7 @@
 #include <arm_neon.h>
 #endif
 #if defined(__APPLE__)
-#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #endif
 
 #ifndef MACNV_VERSION
@@ -268,6 +270,8 @@ struct vk_export {
 	uint64_t size;
 };
 
+struct vk_mirror_pool;
+
 struct macnvd_vk_device {
 	const struct macnvd_vk_ops *ops;
 	struct macnvd_cuda_device *cuda;
@@ -295,6 +299,7 @@ struct macnvd_vk_device {
 	size_t mirror_dirty_words_cap;
 	struct vk_page_hash *mirror_pending_hashes;
 	size_t mirror_pending_pages_cap;
+	struct vk_mirror_pool *mirror_pool; /* created by the first parallel scan */
 	uint64_t mirror_commit_gen;
 	struct macnvd_vk_mirror_stats mirror_stats;
 	uint64_t gart_oom_log_ns;
@@ -747,24 +752,45 @@ static void ranges_remove(struct vk_vm *v, uint64_t va, uint64_t size)
 	}
 }
 
+/* Concise product summary of dirty-page scan cost, shared by the VM-destroy stats line and the
+ * device diagnostics dump. */
+static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *buf, size_t cap)
+{
+	const unsigned long long avg_us = ms->scans ? ms->scan_ns / ms->scans / 1000ull : 0ull;
+
+	snprintf(buf, cap,
+	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
+	         "range_ovf=%llu scan_ms=%llu avg_us=%llu max_us=%llu)",
+	         (unsigned long long)(ms->diff_pages_scanned * MACNV_VK_PAGE_BYTES >> 20),
+	         (unsigned long long)(ms->diff_dirty_pages * MACNV_VK_PAGE_BYTES >> 20),
+	         (unsigned long long)ms->diff_zero_dirty_scans,
+	         (unsigned long long)ms->diff_ranged_scans,
+	         (unsigned long long)ms->diff_full_vm_scans,
+	         (unsigned long long)ms->range_overflow_scans,
+	         (unsigned long long)(ms->scan_ns / 1000000ull), avg_us,
+	         (unsigned long long)(ms->max_scan_ns / 1000ull));
+}
+
 static void vm_free(struct vk_vm *v, bool reachable)
 {
 	const struct macnvd_vk_mirror_stats *ms = &v->mirror_stats;
 	if (ms->diff_scans || ms->whole_scans || ms->drain_execs || ms->copied_bytes) {
 		const char *env = getenv("MACNV_VK_MIRROR_STATS");
 		if (env && strcmp(env, "1") == 0) {
+			char scan[160];
+			mirror_scan_summary(ms, scan, sizeof(scan));
 			fprintf(stderr,
 			        "macnvd_vk mirror stats (vm=%u): diff_scans=%llu "
 			        "whole_scans=%llu drain_execs=%llu drain_whole=%llu "
 			        "other_busy_whole=%llu overflow_whole=%llu "
-			        "copied_bytes=%llu\n",
+			        "copied_bytes=%llu %s\n",
 			        v->id, (unsigned long long)ms->diff_scans,
 			        (unsigned long long)ms->whole_scans,
 			        (unsigned long long)ms->drain_execs,
 			        (unsigned long long)ms->drain_whole_scans,
 			        (unsigned long long)ms->other_busy_whole_scans,
 			        (unsigned long long)ms->overflow_whole_scans,
-			        (unsigned long long)ms->copied_bytes);
+			        (unsigned long long)ms->copied_bytes, scan);
 		}
 	}
 	rt_free(v->ranges, reachable);
@@ -895,10 +921,31 @@ static void mirrors_add(struct vk_vm *v, uint64_t va, uint64_t size, struct vk_b
 	};
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+/* One AES encryption round, AESE then AESMC, as a single asm block so the two instructions stay
+ * adjacent: the core fuses an adjacent AESE/AESMC pair on the same register into one op, and the
+ * intrinsics let the compiler copy the AESE result to a fresh register in between, which
+ * breaks the fusion. */
+static inline __attribute__((always_inline)) uint8x16_t vk_aes_round(uint8x16_t h, uint8x16_t k)
+{
+	__asm__("aese %0.16b, %1.16b\n\taesmc %0.16b, %0.16b" : "+w"(h) : "w"(k));
+	return h;
+}
+
+/* Final round of the reduction: AESE only, no MixColumns. */
+static inline __attribute__((always_inline)) uint8x16_t vk_aes_last_round(uint8x16_t h,
+                                                                          uint8x16_t k)
+{
+	__asm__("aese %0.16b, %1.16b" : "+w"(h) : "w"(k));
+	return h;
+}
+#endif
+
 /* Compute a 128-bit fingerprint of one 4 KiB page using a single sequential read (no shadow
  * buffer DRAM reads). Uses ARMv8-Crypto AES rounds with distinct domain-separated round keys
- * per lane on Apple Silicon arm64 (across up to 8 workers) and a portable 128-bit mixer
- * elsewhere. */
+ * per lane on Apple Silicon arm64 and a portable 128-bit mixer elsewhere. Each 16-byte lane
+ * absorbs its data with one AES round and then a second, keyed round, so the single-round
+ * difference that would cancel a changed block in a plain one-round lane does not cancel here. */
 static struct vk_page_hash hash_page_4k(const uint8_t *p)
 {
 	struct vk_page_hash out;
@@ -931,33 +978,33 @@ static struct vk_page_hash hash_page_4k(const uint8_t *p)
 	const uint8x16_t k3 = vreinterpretq_u8_u64(vld1q_u64(k_lane[3]));
 
 	for (size_t i = 0; i < MACNV_VK_PAGE_BYTES; i += 64u) {
-		h0 = vaesmcq_u8(vaeseq_u8(h0, vld1q_u8(p + i)));
-		h1 = vaesmcq_u8(vaeseq_u8(h1, vld1q_u8(p + i + 16u)));
-		h2 = vaesmcq_u8(vaeseq_u8(h2, vld1q_u8(p + i + 32u)));
-		h3 = vaesmcq_u8(vaeseq_u8(h3, vld1q_u8(p + i + 48u)));
-		h0 = vaesmcq_u8(vaeseq_u8(h0, k0));
-		h1 = vaesmcq_u8(vaeseq_u8(h1, k1));
-		h2 = vaesmcq_u8(vaeseq_u8(h2, k2));
-		h3 = vaesmcq_u8(vaeseq_u8(h3, k3));
+		h0 = vk_aes_round(h0, vld1q_u8(p + i));
+		h1 = vk_aes_round(h1, vld1q_u8(p + i + 16u));
+		h2 = vk_aes_round(h2, vld1q_u8(p + i + 32u));
+		h3 = vk_aes_round(h3, vld1q_u8(p + i + 48u));
+		h0 = vk_aes_round(h0, k0);
+		h1 = vk_aes_round(h1, k1);
+		h2 = vk_aes_round(h2, k2);
+		h3 = vk_aes_round(h3, k3);
 	}
 
 	const uint8x16_t r0 = vreinterpretq_u8_u64(vld1q_u64(k_red[0]));
 	const uint8x16_t r1 = vreinterpretq_u8_u64(vld1q_u64(k_red[1]));
 	const uint8x16_t r2 = vreinterpretq_u8_u64(vld1q_u64(k_red[2]));
 	const uint8x16_t r3 = vreinterpretq_u8_u64(vld1q_u64(k_red[3]));
-	h0 = vaesmcq_u8(vaeseq_u8(h0, r0));
-	h1 = vaesmcq_u8(vaeseq_u8(h1, r1));
-	h2 = vaesmcq_u8(vaeseq_u8(h2, r2));
-	h3 = vaesmcq_u8(vaeseq_u8(h3, r3));
+	h0 = vk_aes_round(h0, r0);
+	h1 = vk_aes_round(h1, r1);
+	h2 = vk_aes_round(h2, r2);
+	h3 = vk_aes_round(h3, r3);
 
-	uint8x16_t acc = vaesmcq_u8(vaeseq_u8(h0, r1));
-	acc = vaesmcq_u8(vaeseq_u8(veorq_u8(acc, h1), r2));
-	acc = vaesmcq_u8(vaeseq_u8(acc, r0));
-	acc = vaesmcq_u8(vaeseq_u8(veorq_u8(acc, h2), r3));
-	acc = vaesmcq_u8(vaeseq_u8(acc, r1));
-	acc = vaesmcq_u8(vaeseq_u8(veorq_u8(acc, h3), r0));
-	acc = vaesmcq_u8(vaeseq_u8(acc, r2));
-	acc = vaeseq_u8(acc, r3);
+	uint8x16_t acc = vk_aes_round(h0, r1);
+	acc = vk_aes_round(veorq_u8(acc, h1), r2);
+	acc = vk_aes_round(acc, r0);
+	acc = vk_aes_round(veorq_u8(acc, h2), r3);
+	acc = vk_aes_round(acc, r1);
+	acc = vk_aes_round(veorq_u8(acc, h3), r0);
+	acc = vk_aes_round(acc, r2);
+	acc = vk_aes_last_round(acc, r3);
 
 	uint64x2_t u = vreinterpretq_u64_u8(acc);
 	out.lo = vgetq_lane_u64(u, 0);
@@ -983,6 +1030,14 @@ static struct vk_page_hash hash_page_4k(const uint8_t *p)
 	out.hi = b ^ (a >> 31);
 #endif
 	return out;
+}
+
+void macnvd_vk_hash_page(const void *page, uint64_t out[2])
+{
+	const struct vk_page_hash h = hash_page_4k(page);
+
+	out[0] = h.lo;
+	out[1] = h.hi;
 }
 
 static bool page_hash_eq(struct vk_page_hash a, struct vk_page_hash b)
@@ -1055,6 +1110,389 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 	return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Mirror hashing worker pool                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Mirror scans of VK_MIRROR_PARALLEL_MIN_PAGES or more pages are hashed by a device-owned pool of
+ * persistent helper threads plus the calling thread. The pool is created by the first such scan
+ * (so no thread exists before the daemon forks and small scans never start any), and joined by
+ * macnvd_vk_destroy().
+ *
+ * A scan publishes one job - its slices and output arrays - and every participant claims
+ * fixed-size units of it from a shared atomic cursor until none is left, so a slow participant
+ * just takes fewer units; each unit owns a disjoint slice of dirty_bits[] words and pending[]
+ * entries, so participants never race on the same element. The caller then waits until every
+ * helper has finished the job. Helpers spin briefly for the next job when scans arrive back to
+ * back and park otherwise, so an idle daemon spends no CPU here.
+ *
+ * Happens-before: the job fields are plain writes ordered before the release store of gen that a
+ * helper acquires, and each helper's results are ordered before its release increment of
+ * done_helpers that the caller acquires, so scan inputs and outputs need no further locking.
+ */
+#define VK_MIRROR_PARALLEL_MIN_PAGES 1024u
+#define VK_MIRROR_POOL_MAX_PARTICIPANTS 16u
+#define VK_MIRROR_POOL_DEFAULT_PARTICIPANTS 6u
+/* A dirty-scan unit is 8 words (64 bytes) of the dirty bitmask = 512 pages. */
+#define VK_MIRROR_DIRTY_UNIT_WORDS 8u
+/* A whole-scan unit is a multiple of 8 pages, so it never splits a 128-byte line of hashes. */
+#define VK_MIRROR_WHOLE_UNIT_PAGES 64u
+/* Scans closer together than this are a burst: helpers spin for the next one instead of parking. */
+#define VK_MIRROR_BURST_GAP_NS 2000000ull
+#define VK_MIRROR_HELPER_SPIN_NS 40000ull
+#define VK_MIRROR_MAIN_SPIN_NS 25000ull
+
+#if defined(__aarch64__)
+#define vk_cpu_relax() __asm__ volatile("yield")
+#elif defined(__x86_64__)
+#define vk_cpu_relax() __asm__ volatile("pause")
+#else
+#define vk_cpu_relax() ((void)0)
+#endif
+
+/* One mirrored mapping of a scan. */
+struct vk_scan_slice {
+	const uint8_t *cpu;
+	const struct vk_page_hash *hashes; /* committed hashes; dirty scans only */
+	size_t npages;
+	size_t page_base;     /* first entry in vk->mirror_pending_hashes */
+	size_t word_base;     /* first word in vk->mirror_dirty_bits; dirty scans only */
+	size_t nwords_padded; /* words reserved there, a multiple of VK_MIRROR_DIRTY_UNIT_WORDS */
+};
+
+enum vk_pool_job {
+	VK_POOL_JOB_DIRTY, /* hash pages, record the changed ones in the dirty bitmask */
+	VK_POOL_JOB_WHOLE  /* hash every page */
+};
+
+struct vk_mirror_pool {
+	pthread_mutex_t mtx;
+	pthread_cond_t work_cond; /* helpers park here */
+	pthread_cond_t done_cond; /* the caller waits here for the helpers */
+	pthread_t threads[VK_MIRROR_POOL_MAX_PARTICIPANTS - 1u];
+	uint32_t nhelpers; /* threads actually started; fixed before the first job */
+
+	atomic_uint gen;          /* job generation, bumped to publish a job */
+	atomic_uint parked;       /* helpers parked or about to park on work_cond */
+	atomic_uint done_helpers; /* helpers finished with the current job */
+	atomic_bool main_waiting; /* the caller is blocked on done_cond */
+	atomic_bool stop;
+	atomic_bool burst_hot; /* the current job followed the previous one closely */
+	atomic_size_t next_unit;
+	uint64_t last_job_end_ns; /* caller only */
+
+	/* the current job */
+	enum vk_pool_job job;
+	size_t total_units;
+	size_t total_pages;
+	const struct vk_scan_slice *slices;
+	size_t nslices;
+	uint64_t *dirty_bits;
+	struct vk_page_hash *pending;
+
+	/* reused by every scan, grown on demand */
+	struct vk_scan_slice *slice_buf;
+	size_t slice_cap;
+};
+
+/* First slice whose [base, base + len) ends after pos, for slices ordered by base. */
+static const struct vk_scan_slice *scan_slice_find(const struct vk_scan_slice *s, size_t n,
+                                                   size_t pos, bool by_word)
+{
+	size_t lo = 0, hi = n;
+
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2u;
+		const size_t end = by_word ? s[mid].word_base + s[mid].nwords_padded
+		                           : s[mid].page_base + s[mid].npages;
+
+		if (end > pos)
+			hi = mid;
+		else
+			lo = mid + 1u;
+	}
+	return &s[lo];
+}
+
+static void mirror_dirty_unit(const struct vk_mirror_pool *p, size_t unit)
+{
+	const size_t w0 = unit * VK_MIRROR_DIRTY_UNIT_WORDS;
+	const struct vk_scan_slice *sl = scan_slice_find(p->slices, p->nslices, w0, true);
+
+	/* Every slice starts and ends on a unit boundary, so the whole unit is inside this one. */
+	for (size_t w = w0; w < w0 + VK_MIRROR_DIRTY_UNIT_WORDS; w++) {
+		const size_t pbase = (w - sl->word_base) * 64u;
+
+		if (pbase >= sl->npages) {
+			p->dirty_bits[w] = 0;
+			continue;
+		}
+		size_t pend = pbase + 64u;
+		if (pend > sl->npages)
+			pend = sl->npages;
+		uint64_t bits = 0;
+		for (size_t pg = pbase; pg < pend; pg++) {
+			const struct vk_page_hash h =
+				hash_page_4k(sl->cpu + pg * MACNV_VK_PAGE_BYTES);
+			if (!page_hash_eq(h, sl->hashes[pg])) {
+				bits |= 1ull << (pg - pbase);
+				p->pending[sl->page_base + pg] = h;
+			}
+		}
+		p->dirty_bits[w] = bits;
+	}
+}
+
+static void mirror_whole_unit(const struct vk_mirror_pool *p, size_t unit)
+{
+	const size_t p0 = unit * VK_MIRROR_WHOLE_UNIT_PAGES;
+	size_t p1 = p0 + VK_MIRROR_WHOLE_UNIT_PAGES;
+
+	if (p1 > p->total_pages)
+		p1 = p->total_pages;
+	const struct vk_scan_slice *end = p->slices + p->nslices;
+	for (const struct vk_scan_slice *sl = scan_slice_find(p->slices, p->nslices, p0, false);
+	     sl < end && sl->page_base < p1; sl++) {
+		const size_t s1 = sl->page_base + sl->npages;
+		const size_t lo = (p0 > sl->page_base ? p0 : sl->page_base) - sl->page_base;
+		const size_t hi = (p1 < s1 ? p1 : s1) - sl->page_base;
+
+		for (size_t pg = lo; pg < hi; pg++)
+			p->pending[sl->page_base + pg] =
+				hash_page_4k(sl->cpu + pg * MACNV_VK_PAGE_BYTES);
+	}
+}
+
+/* Claims and processes units of the current job until none is left. */
+static void mirror_pool_work(struct vk_mirror_pool *p)
+{
+	for (;;) {
+		const size_t unit =
+			atomic_fetch_add_explicit(&p->next_unit, 1, memory_order_relaxed);
+
+		if (unit >= p->total_units)
+			return;
+		if (p->job == VK_POOL_JOB_DIRTY)
+			mirror_dirty_unit(p, unit);
+		else
+			mirror_whole_unit(p, unit);
+	}
+}
+
+/* Returns the generation of the next job after seen, or seen once the pool is stopping. */
+static unsigned mirror_pool_next_job(struct vk_mirror_pool *p, unsigned seen, bool spin)
+{
+	unsigned g;
+
+	if (spin) {
+		const uint64_t deadline = macnvd_vk_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
+
+		do {
+			for (unsigned i = 0; i < 32u; i++) {
+				g = atomic_load_explicit(&p->gen, memory_order_acquire);
+				if (g != seen)
+					return g;
+				if (atomic_load_explicit(&p->stop, memory_order_acquire))
+					return seen;
+				vk_cpu_relax();
+			}
+		} while (macnvd_vk_now_ns() < deadline);
+	}
+
+	/* Park. The publisher stores gen and then loads parked; this side stores parked and then
+	 * loads gen. Both orders are seq_cst so at least one side sees the other and a helper
+	 * cannot sleep through a job. */
+	atomic_fetch_add_explicit(&p->parked, 1u, memory_order_seq_cst);
+	pthread_mutex_lock(&p->mtx);
+	while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen &&
+	       !atomic_load_explicit(&p->stop, memory_order_seq_cst))
+		pthread_cond_wait(&p->work_cond, &p->mtx);
+	pthread_mutex_unlock(&p->mtx);
+	atomic_fetch_sub_explicit(&p->parked, 1u, memory_order_seq_cst);
+	return g;
+}
+
+static void *mirror_helper_main(void *arg)
+{
+	struct vk_mirror_pool *p = arg;
+	unsigned seen = 0;
+	bool spin = false;
+
+#if defined(__APPLE__)
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+	for (;;) {
+		const unsigned g = mirror_pool_next_job(p, seen, spin);
+
+		if (atomic_load_explicit(&p->stop, memory_order_acquire))
+			return NULL;
+		seen = g;
+		spin = atomic_load_explicit(&p->burst_hot, memory_order_relaxed);
+		mirror_pool_work(p);
+		/* The last helper to finish wakes the caller if it gave up spinning. */
+		if (atomic_fetch_add_explicit(&p->done_helpers, 1u, memory_order_seq_cst) + 1u ==
+		            p->nhelpers &&
+		    atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
+			pthread_mutex_lock(&p->mtx);
+			pthread_cond_broadcast(&p->done_cond);
+			pthread_mutex_unlock(&p->mtx);
+		}
+	}
+}
+
+/* Participants (the calling thread plus helpers): MACNV_VK_MIRROR_WORKERS=1..16 when set, else the
+ * performance cores up to VK_MIRROR_POOL_DEFAULT_PARTICIPANTS, so efficiency cores are never
+ * handed a slice that would stall the scan. */
+static uint32_t mirror_pool_participants(void)
+{
+	const char *env = getenv("MACNV_VK_MIRROR_WORKERS");
+	long n = 0;
+
+	if (env && *env) {
+		char *end = NULL;
+		const long v = strtol(env, &end, 10);
+
+		if (*end == '\0' && v >= 1 && v <= (long)VK_MIRROR_POOL_MAX_PARTICIPANTS)
+			return (uint32_t)v;
+	}
+#if defined(__APPLE__)
+	int pcores = 0;
+	size_t len = sizeof(pcores);
+
+	if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &len, NULL, 0) == 0 && pcores > 0)
+		n = pcores;
+#endif
+	if (n <= 0)
+		n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (n > (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS)
+		n = (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS;
+	return n < 1 ? 1u : (uint32_t)n;
+}
+
+static void mirror_pool_destroy(struct vk_mirror_pool *p)
+{
+	if (!p)
+		return;
+	pthread_mutex_lock(&p->mtx);
+	atomic_store_explicit(&p->stop, true, memory_order_seq_cst);
+	pthread_cond_broadcast(&p->work_cond);
+	pthread_mutex_unlock(&p->mtx);
+	for (uint32_t i = 0; i < p->nhelpers; i++)
+		pthread_join(p->threads[i], NULL);
+	pthread_cond_destroy(&p->done_cond);
+	pthread_cond_destroy(&p->work_cond);
+	pthread_mutex_destroy(&p->mtx);
+	free(p->slice_buf);
+	free(p);
+}
+
+static struct vk_mirror_pool *mirror_pool_create(void)
+{
+	struct vk_mirror_pool *p = calloc(1, sizeof(*p));
+
+	if (!p)
+		return NULL;
+	if (pthread_mutex_init(&p->mtx, NULL) != 0) {
+		free(p);
+		return NULL;
+	}
+	if (pthread_cond_init(&p->work_cond, NULL) != 0) {
+		pthread_mutex_destroy(&p->mtx);
+		free(p);
+		return NULL;
+	}
+	if (pthread_cond_init(&p->done_cond, NULL) != 0) {
+		pthread_cond_destroy(&p->work_cond);
+		pthread_mutex_destroy(&p->mtx);
+		free(p);
+		return NULL;
+	}
+	const uint32_t want = mirror_pool_participants() - 1u;
+
+	/* A thread that cannot be started just leaves the pool smaller; the caller always works. */
+	while (p->nhelpers < want &&
+	       pthread_create(&p->threads[p->nhelpers], NULL, mirror_helper_main, p) == 0)
+		p->nhelpers++;
+	return p;
+}
+
+/* The pool, created on first use, with room for nslices slices. */
+static struct vk_mirror_pool *mirror_pool_prepare(struct macnvd_vk_device *vk, size_t nslices)
+{
+	if (!vk->mirror_pool) {
+		vk->mirror_pool = mirror_pool_create();
+		if (!vk->mirror_pool)
+			return NULL;
+	}
+	struct vk_mirror_pool *p = vk->mirror_pool;
+
+	if (nslices > p->slice_cap) {
+		struct vk_scan_slice *s = realloc(p->slice_buf, nslices * sizeof(*s));
+
+		if (!s)
+			return NULL;
+		p->slice_buf = s;
+		p->slice_cap = nslices;
+	}
+	return p;
+}
+
+/* Runs the job described by the fields the caller set on p, and returns once every unit is done. */
+static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size_t total_units)
+{
+	p->job = job;
+	p->total_units = total_units;
+	atomic_store_explicit(&p->next_unit, 0, memory_order_relaxed);
+
+	if (p->nhelpers == 0) {
+		mirror_pool_work(p);
+		return;
+	}
+
+	const uint64_t t0 = macnvd_vk_now_ns();
+
+	atomic_store_explicit(&p->burst_hot,
+	                      p->last_job_end_ns != 0 &&
+	                              t0 - p->last_job_end_ns < VK_MIRROR_BURST_GAP_NS,
+	                      memory_order_relaxed);
+	atomic_store_explicit(&p->done_helpers, 0, memory_order_relaxed);
+	atomic_store_explicit(&p->gen, atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u,
+	                      memory_order_seq_cst);
+	if (atomic_load_explicit(&p->parked, memory_order_seq_cst) > 0) {
+		pthread_mutex_lock(&p->mtx);
+		pthread_cond_broadcast(&p->work_cond);
+		pthread_mutex_unlock(&p->mtx);
+	}
+
+	mirror_pool_work(p);
+
+	/* Spin briefly for helpers still finishing their last unit, then sleep so a helper the
+	 * kernel has descheduled never leaves this thread burning a core. */
+	const uint64_t deadline = macnvd_vk_now_ns() + VK_MIRROR_MAIN_SPIN_NS;
+	bool done = false;
+
+	do {
+		for (unsigned i = 0; i < 16u; i++) {
+			if (atomic_load_explicit(&p->done_helpers, memory_order_acquire) ==
+			    p->nhelpers) {
+				done = true;
+				break;
+			}
+			vk_cpu_relax();
+		}
+	} while (!done && macnvd_vk_now_ns() < deadline);
+	if (!done) {
+		pthread_mutex_lock(&p->mtx);
+		atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
+		while (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) != p->nhelpers)
+			pthread_cond_wait(&p->done_cond, &p->mtx);
+		atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
+		pthread_mutex_unlock(&p->mtx);
+	}
+	p->last_job_end_ns = macnvd_vk_now_ns();
+}
+
 static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
                                  const struct vk_mirror_map *maps, uint32_t nmirrors,
                                  uint32_t *nruns_out)
@@ -1072,65 +1510,32 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	if (rc != 0)
 		return rc;
 
-#if defined(__APPLE__)
 	bool hashed_parallel = false;
-	if (total_pages >= 1024u) {
-		struct whole_slice {
-			const uint8_t *cpu;
-			size_t npages;
-			size_t page_base;
-		};
-		struct whole_slice stack_slices[64];
-		struct whole_slice *slices =
-			nmirrors <= 64u ? stack_slices : malloc((size_t)nmirrors * sizeof(*slices));
-		if (!slices)
+	if (total_pages >= VK_MIRROR_PARALLEL_MIN_PAGES) {
+		struct vk_mirror_pool *pool = mirror_pool_prepare(vk, nmirrors);
+		if (!pool)
 			return -MACNV_LX_ENOMEM;
 
 		size_t pcursor = 0;
 		for (uint32_t i = 0; i < nmirrors; i++) {
 			const struct vk_mirror_map *m = &maps[i];
 			const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
-			slices[i] = (struct whole_slice){
+			pool->slice_buf[i] = (struct vk_scan_slice){
 				.cpu = (const uint8_t *)m->bo->cpu + m->bo_offset,
 				.npages = npages,
 				.page_base = pcursor,
 			};
 			pcursor += npages;
 		}
-
-		/* Partition at 8-page (128-byte cache-line) granularity so workers have zero
-		 * false sharing on mirror_pending_hashes[]. */
-		const size_t total_cl = (total_pages + 7u) / 8u;
-		const size_t nworkers = total_cl < 8u ? total_cl : 8u;
-		struct vk_page_hash *pending = vk->mirror_pending_hashes;
-
-		dispatch_apply(nworkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-		               ^(size_t wid) {
-				 const size_t p0 = ((total_cl * wid) / nworkers) * 8u;
-				 size_t p1 = ((total_cl * (wid + 1u)) / nworkers) * 8u;
-				 if (p1 > total_pages)
-					 p1 = total_pages;
-				 for (uint32_t i = 0; i < nmirrors; i++) {
-					 const struct whole_slice *sl = &slices[i];
-					 const size_t s0 = sl->page_base;
-					 const size_t s1 = s0 + sl->npages;
-					 if (s1 <= p0 || s0 >= p1)
-						 continue;
-					 const size_t lo = (p0 > s0 ? p0 : s0) - s0;
-					 const size_t hi = (p1 < s1 ? p1 : s1) - s0;
-					 for (size_t p = lo; p < hi; p++)
-						 pending[s0 + p] = hash_page_4k(
-							 sl->cpu + p * MACNV_VK_PAGE_BYTES);
-				 }
-			       });
-
-		if (slices != stack_slices)
-			free(slices);
+		pool->slices = pool->slice_buf;
+		pool->nslices = nmirrors;
+		pool->total_pages = total_pages;
+		pool->pending = vk->mirror_pending_hashes;
+		mirror_pool_run(pool, VK_POOL_JOB_WHOLE,
+		                (total_pages + VK_MIRROR_WHOLE_UNIT_PAGES - 1u) /
+		                        VK_MIRROR_WHOLE_UNIT_PAGES);
 		hashed_parallel = true;
 	}
-#else
-	const bool hashed_parallel = false;
-#endif
 
 	size_t page_base = 0;
 	for (uint32_t i = 0; i < nmirrors; i++) {
@@ -1159,11 +1564,65 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	return 0;
 }
 
+/* Turns the dirty bitmask of a parallel scan into copy runs, one or more per run of consecutive
+ * dirty pages (at most VK_MIRROR_MAX_COPY_BYTES each). Returns -ENOSPC once the runs exceed
+ * VK_MIRROR_MAX_RUNS. */
+static int mirror_emit_dirty_runs(struct macnvd_vk_device *vk, const struct vk_mirror_map *maps,
+                                  uint32_t nmirrors, const struct vk_scan_slice *slices,
+                                  const uint64_t *dirty_bits, uint32_t *nruns)
+{
+	for (uint32_t i = 0; i < nmirrors; i++) {
+		const struct vk_mirror_map *m = &maps[i];
+		const struct vk_scan_slice *sl = &slices[i];
+		const size_t nwords = (sl->npages + 63u) / 64u;
+		uint64_t run_off = 0;
+		uint32_t run_len = 0;
+
+		for (size_t w = 0; w < nwords; w++) {
+			uint64_t bits = dirty_bits[sl->word_base + w];
+
+			while (bits) {
+				const unsigned bit = (unsigned)__builtin_ctzll(bits);
+				bits &= bits - 1ull;
+				const uint64_t off =
+					((uint64_t)(w * 64u + bit)) * MACNV_VK_PAGE_BYTES;
+
+				if (run_len > 0 && run_off + run_len == off &&
+				    run_len + MACNV_VK_PAGE_BYTES <= VK_MIRROR_MAX_COPY_BYTES) {
+					run_len += MACNV_VK_PAGE_BYTES;
+					continue;
+				}
+				if (run_len > 0) {
+					int rc = mirror_runs_push(
+						vk, nruns, m->bo, m->bo_offset + run_off,
+						m->va + run_off, run_len,
+						sl->page_base +
+							(size_t)(run_off / MACNV_VK_PAGE_BYTES),
+						VK_MIRROR_MAX_RUNS);
+					if (rc != 0)
+						return rc;
+				}
+				run_off = off;
+				run_len = MACNV_VK_PAGE_BYTES;
+			}
+		}
+		if (run_len > 0) {
+			int rc = mirror_runs_push(
+				vk, nruns, m->bo, m->bo_offset + run_off, m->va + run_off, run_len,
+				sl->page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
+				VK_MIRROR_MAX_RUNS);
+			if (rc != 0)
+				return rc;
+		}
+	}
+	return 0;
+}
+
 /* Read-only dirty-page scan over the supplied mirrored Upload GART mappings.
  * Never mutates bo->page_hashes so -EAGAIN deferral cannot lose dirty pages. */
-static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
-                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
-                               uint32_t *nruns_out)
+static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                            const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
+                            uint32_t *nruns_out)
 {
 	if (nmirrors == 0) {
 		*nruns_out = 0;
@@ -1184,15 +1643,13 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	if (rc != 0)
 		return rc;
 
-#if defined(__APPLE__)
-	if (total_pages >= 1024u) {
-		/* Partition across parallel workers at 64-byte cache-line (512-page = 2 MiB)
-		 * granularity in a flat dirty bitmask so workers have zero locks, zero atomics,
-		 * and zero false sharing. */
+	if (total_pages >= VK_MIRROR_PARALLEL_MIN_PAGES) {
+		/* Flat dirty bitmask in which every mapping owns a whole number of 8-word units
+		 * (512 pages = 2 MiB), so workers claiming one unit at a time write disjoint words. */
 		size_t total_words = 0;
 		for (uint32_t i = 0; i < nmirrors; i++) {
-			size_t npages = (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
-			size_t nwords = (npages + 63u) / 64u;
+			const size_t npages = (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
+			const size_t nwords = (npages + 63u) / 64u;
 			total_words += (nwords + 7u) & ~(size_t)7u;
 		}
 		if (total_words > vk->mirror_dirty_words_cap) {
@@ -1203,28 +1660,16 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 			vk->mirror_dirty_words_cap = total_words;
 		}
 
-		struct mirror_slice {
-			const uint8_t *cpu;
-			const struct vk_page_hash *hashes;
-			size_t npages;
-			size_t page_base;
-			size_t word_base;
-			size_t nwords_padded;
-		};
-		struct mirror_slice stack_slices[64];
-		struct mirror_slice *slices =
-			nmirrors <= 64u ? stack_slices : malloc((size_t)nmirrors * sizeof(*slices));
-		if (!slices)
+		struct vk_mirror_pool *pool = mirror_pool_prepare(vk, nmirrors);
+		if (!pool)
 			return -MACNV_LX_ENOMEM;
-
 		size_t wcursor = 0;
 		size_t pcursor = 0;
 		for (uint32_t i = 0; i < nmirrors; i++) {
 			const struct vk_mirror_map *m = &maps[i];
-			size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
-			size_t nwords = (npages + 63u) / 64u;
-			size_t padded = (nwords + 7u) & ~(size_t)7u;
-			slices[i] = (struct mirror_slice){
+			const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
+			const size_t padded = (((npages + 63u) / 64u) + 7u) & ~(size_t)7u;
+			pool->slice_buf[i] = (struct vk_scan_slice){
 				.cpu = (const uint8_t *)m->bo->cpu + m->bo_offset,
 				.hashes = m->bo->page_hashes +
 			                  (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES),
@@ -1236,155 +1681,25 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 			pcursor += npages;
 			wcursor += padded;
 		}
+		pool->slices = pool->slice_buf;
+		pool->nslices = nmirrors;
+		pool->dirty_bits = vk->mirror_dirty_bits;
+		pool->pending = vk->mirror_pending_hashes;
+		mirror_pool_run(pool, VK_POOL_JOB_DIRTY, total_words / VK_MIRROR_DIRTY_UNIT_WORDS);
 
-		const size_t total_cl = total_words / 8u;
-		const size_t nworkers = total_cl < 8u ? total_cl : 8u;
-		uint64_t *dirty_bits = vk->mirror_dirty_bits;
-		struct vk_page_hash *pending = vk->mirror_pending_hashes;
-
-		dispatch_apply(nworkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-		               ^(size_t wid) {
-				 const size_t w0 = ((total_cl * wid) / nworkers) * 8u;
-				 const size_t w1 = ((total_cl * (wid + 1u)) / nworkers) * 8u;
-				 for (uint32_t i = 0; i < nmirrors; i++) {
-					 const struct mirror_slice *sl = &slices[i];
-					 const size_t s0 = sl->word_base;
-					 const size_t s1 = s0 + sl->nwords_padded;
-					 if (s1 <= w0 || s0 >= w1)
-						 continue;
-					 const size_t lo = w0 > s0 ? w0 : s0;
-					 const size_t hi = w1 < s1 ? w1 : s1;
-					 for (size_t w = lo; w < hi; w++) {
-						 const size_t pbase = (w - s0) * 64u;
-						 if (pbase >= sl->npages) {
-							 dirty_bits[w] = 0;
-							 continue;
-						 }
-						 size_t pend = pbase + 64u;
-						 if (pend > sl->npages)
-							 pend = sl->npages;
-						 uint64_t bits = 0;
-						 for (size_t p = pbase; p < pend; p++) {
-							 const struct vk_page_hash h = hash_page_4k(
-								 sl->cpu + p * MACNV_VK_PAGE_BYTES);
-							 if (!page_hash_eq(h, sl->hashes[p])) {
-								 bits |= 1ull << (p - pbase);
-								 pending[sl->page_base + p] = h;
-							 }
-						 }
-						 dirty_bits[w] = bits;
-					 }
-				 }
-			       });
-
-		for (uint32_t i = 0; i < nmirrors; i++) {
-			const struct vk_mirror_map *m = &maps[i];
-			const struct mirror_slice *sl = &slices[i];
-			const size_t nwords = (sl->npages + 63u) / 64u;
-			uint64_t run_off = 0;
-			uint32_t run_len = 0;
-
-			for (size_t w = 0; w < nwords; w++) {
-				uint64_t bits = dirty_bits[sl->word_base + w];
-				if (bits == 0) {
-					if (run_len > 0) {
-						rc = mirror_runs_push(
-							vk, &nruns, m->bo, m->bo_offset + run_off,
-							m->va + run_off, run_len,
-							sl->page_base +
-								(size_t)(run_off /
-						                         MACNV_VK_PAGE_BYTES),
-							VK_MIRROR_MAX_RUNS);
-						if (rc == -MACNV_LX_ENOSPC) {
-							if (slices != stack_slices)
-								free(slices);
-							vk->mirror_stats.overflow_whole_scans++;
-							if (vm)
-								vm->mirror_stats
-									.overflow_whole_scans++;
-							return collect_whole_mirrors(
-								vk, vm, maps, nmirrors, nruns_out);
-						}
-						if (rc != 0) {
-							if (slices != stack_slices)
-								free(slices);
-							return rc;
-						}
-						run_len = 0;
-					}
-					continue;
-				}
-				while (bits) {
-					unsigned bit = (unsigned)__builtin_ctzll(bits);
-					bits &= bits - 1ull;
-					uint64_t off =
-						((uint64_t)(w * 64u + bit)) * MACNV_VK_PAGE_BYTES;
-					if (run_len > 0 && run_off + run_len == off &&
-					    run_len + MACNV_VK_PAGE_BYTES <=
-					            VK_MIRROR_MAX_COPY_BYTES) {
-						run_len += MACNV_VK_PAGE_BYTES;
-					} else {
-						if (run_len > 0) {
-							rc = mirror_runs_push(
-								vk, &nruns, m->bo,
-								m->bo_offset + run_off,
-								m->va + run_off, run_len,
-								sl->page_base +
-									(size_t)(run_off /
-							                         MACNV_VK_PAGE_BYTES),
-								VK_MIRROR_MAX_RUNS);
-							if (rc == -MACNV_LX_ENOSPC) {
-								if (slices != stack_slices)
-									free(slices);
-								vk->mirror_stats
-									.overflow_whole_scans++;
-								if (vm)
-									vm->mirror_stats
-										.overflow_whole_scans++;
-								return collect_whole_mirrors(
-									vk, vm, maps, nmirrors,
-									nruns_out);
-							}
-							if (rc != 0) {
-								if (slices != stack_slices)
-									free(slices);
-								return rc;
-							}
-						}
-						run_off = off;
-						run_len = MACNV_VK_PAGE_BYTES;
-					}
-				}
-			}
-			if (run_len > 0) {
-				rc = mirror_runs_push(
-					vk, &nruns, m->bo, m->bo_offset + run_off, m->va + run_off,
-					run_len,
-					sl->page_base + (size_t)(run_off / MACNV_VK_PAGE_BYTES),
-					VK_MIRROR_MAX_RUNS);
-				if (rc == -MACNV_LX_ENOSPC) {
-					if (slices != stack_slices)
-						free(slices);
-					vk->mirror_stats.overflow_whole_scans++;
-					if (vm)
-						vm->mirror_stats.overflow_whole_scans++;
-					return collect_whole_mirrors(vk, vm, maps, nmirrors,
-					                             nruns_out);
-				}
-				if (rc != 0) {
-					if (slices != stack_slices)
-						free(slices);
-					return rc;
-				}
-			}
+		rc = mirror_emit_dirty_runs(vk, maps, nmirrors, pool->slice_buf,
+		                            vk->mirror_dirty_bits, &nruns);
+		if (rc == -MACNV_LX_ENOSPC) {
+			vk->mirror_stats.overflow_whole_scans++;
+			if (vm)
+				vm->mirror_stats.overflow_whole_scans++;
+			return collect_whole_mirrors(vk, vm, maps, nmirrors, nruns_out);
 		}
-
-		if (slices != stack_slices)
-			free(slices);
+		if (rc != 0)
+			return rc;
 		*nruns_out = nruns;
 		return 0;
 	}
-#endif
 
 	size_t page_base = 0;
 	for (uint32_t i = 0; i < nmirrors; i++) {
@@ -1462,6 +1777,69 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	}
 	*nruns_out = nruns;
 	return 0;
+}
+
+/* How the set of mappings handed to a scan was chosen. */
+enum mirror_scan_scope {
+	MIRROR_SCOPE_FULL_VM,       /* no client ranges: every mirrored mapping of the VM */
+	MIRROR_SCOPE_RANGED,        /* narrowed to client-requested ranges */
+	MIRROR_SCOPE_RANGE_OVERFLOW /* too many ranges to narrow: every mirrored mapping */
+};
+
+static void mirror_stats_add_scan(struct macnvd_vk_mirror_stats *s, bool diff, bool ok,
+                                  enum mirror_scan_scope scope, uint64_t pages, uint64_t dirty,
+                                  uint32_t nruns, uint64_t ns)
+{
+	s->diff_pages_scanned += pages;
+	s->scans++;
+	s->scan_ns += ns;
+	if (ns > s->max_scan_ns)
+		s->max_scan_ns = ns;
+	if (!diff || !ok)
+		return;
+	s->diff_dirty_pages += dirty;
+	if (nruns == 0)
+		s->diff_zero_dirty_scans++;
+	if (scope == MIRROR_SCOPE_RANGED) {
+		s->diff_ranged_scans++;
+	} else {
+		s->diff_full_vm_scans++;
+		if (scope == MIRROR_SCOPE_RANGE_OVERFLOW)
+			s->range_overflow_scans++;
+	}
+}
+
+/* Times one scan and folds its page counts into the device and VM stats once, so the per-page
+ * hashing loops carry no accounting. */
+static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
+                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
+                               enum mirror_scan_scope scope, uint32_t *nruns_out)
+{
+	if (nmirrors == 0) {
+		*nruns_out = 0;
+		return 0;
+	}
+
+	uint64_t pages = 0;
+	for (uint32_t i = 0; i < nmirrors; i++)
+		pages += maps[i].size / MACNV_VK_PAGE_BYTES;
+
+	const uint64_t t0 = macnvd_vk_now_ns();
+	int rc = scan_mirror_runs(vk, vm, maps, nmirrors, force_all, nruns_out);
+	const uint64_t t1 = macnvd_vk_now_ns();
+	const uint64_t ns = t1 > t0 ? t1 - t0 : 0;
+
+	uint64_t dirty = 0;
+	if (rc == 0) {
+		for (uint32_t i = 0; i < *nruns_out; i++)
+			dirty += vk->mirror_commits[i].size_bytes / MACNV_VK_PAGE_BYTES;
+	}
+	mirror_stats_add_scan(&vk->mirror_stats, !force_all, rc == 0, scope, pages, dirty,
+	                      rc == 0 ? *nruns_out : 0u, ns);
+	if (vm)
+		mirror_stats_add_scan(&vm->mirror_stats, !force_all, rc == 0, scope, pages, dirty,
+		                      rc == 0 ? *nruns_out : 0u, ns);
+	return rc;
 }
 
 static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t start,
@@ -2487,12 +2865,18 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		uint32_t scan_n = ch->vm->nmirrors;
 		struct vk_mirror_map sub_maps[128];
 
-		if (!want_drain && !other_mirror_busy && nreq_ranges > 0 && !ranges_overflow) {
-			uint32_t nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
-			                                        sub_maps, 128u);
+		enum mirror_scan_scope scope = MIRROR_SCOPE_FULL_VM;
+		if (!want_drain && !other_mirror_busy && nreq_ranges > 0) {
+			uint32_t nsub = UINT32_MAX;
+			if (!ranges_overflow)
+				nsub = intersect_mirror_ranges(ch->vm, stack_ranges, nreq_ranges,
+				                               sub_maps, 128u);
 			if (nsub != UINT32_MAX) {
 				scan_maps = sub_maps;
 				scan_n = nsub;
+				scope = MIRROR_SCOPE_RANGED;
+			} else {
+				scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 			}
 		}
 
@@ -2510,7 +2894,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 
 		uint32_t nruns = 0;
 		int rc = collect_mirror_runs(vk, ch->vm, scan_maps, scan_n,
-		                             want_drain || other_mirror_busy, &nruns);
+		                             want_drain || other_mirror_busy, scope, &nruns);
 		if (rc != 0) {
 			free(hw_alloc);
 			return rc;
@@ -3068,17 +3452,19 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
 		nretiring++;
 
+	char scan[160];
+	mirror_scan_summary(&vk->mirror_stats, scan, sizeof(scan));
 	fprintf(stderr,
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
 	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
-	        "copied=%llu MiB)\n",
+	        "copied=%llu MiB) %s\n",
 	        nconnected, nretiring, vk->nexports,
 	        (unsigned long long)vk->mirror_stats.diff_scans,
 	        (unsigned long long)vk->mirror_stats.whole_scans,
 	        (unsigned long long)vk->mirror_stats.drain_execs,
 	        (unsigned long long)vk->mirror_stats.other_busy_whole_scans,
 	        (unsigned long long)vk->mirror_stats.overflow_whole_scans,
-	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20));
+	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20), scan);
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
 		dump_client_diag(c, false);
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
@@ -3979,6 +4365,7 @@ void macnvd_vk_destroy(struct macnvd_vk_device *vk)
 	}
 	free(vk->mirror_runs);
 	free(vk->mirror_commits);
+	mirror_pool_destroy(vk->mirror_pool);
 	free(vk->mirror_dirty_bits);
 	free(vk->mirror_pending_hashes);
 	free(vk);

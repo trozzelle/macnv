@@ -75,6 +75,59 @@ struct macnv_wsi_stats {
 };
 
 /*
+ * Process-wide frame telemetry. While at least one presenter exists, the
+ * library publishes a RAM-backed POSIX shared-memory object named
+ * MACNV_WSI_STATS_SHM_FMT (formatted with the process id) that external tools
+ * can map read-only to observe presented frame counts and timestamps without
+ * any disk I/O or cooperation from the presenting thread. The object is
+ * unlinked when the last presenter is destroyed; if the process is killed
+ * without destroying its presenters, /macnv_wsi_<pid> persists until that pid
+ * is reused by another presenting process or reboot, so external readers should
+ * verify that pid is still alive. Setting MACNV_WSI_STATS=0 in the environment
+ * while no presenter exists disables it; creation also continues silently if
+ * the object cannot be created.
+ *
+ * The layout is fixed-width and identical on arm64 and x86_64. The counters
+ * cover every presenter of the process. Timestamps are CLOCK_MONOTONIC
+ * nanoseconds.
+ *
+ * Ring reader protocol: frames_presented is stored with release semantics after
+ * present_ts_ns[(frames_presented - 1) % ring_size] has been written. A reader
+ * loads frames_presented with acquire semantics, copies the desired range from
+ * present_ts_ns[], issues an acquire fence, reloads frames_presented as n2, and
+ * discards any copied entries at indices <= n2 - ring_size (when n2 >= ring_size)
+ * so an in-flight overwrite of the oldest slot cannot mix a newer timestamp in.
+ *
+ * Header seqlock protocol: generation is even while the header is stable and
+ * odd while width, height, and present_mode are being rewritten; it advances by
+ * 2 every time a presenter is created. A reader loads generation with acquire
+ * semantics and retries while odd, reads width, height, and present_mode,
+ * issues an acquire fence, reloads generation, and retries if it changed.
+ */
+#define MACNV_WSI_STATS_MAGIC 0x4D575349u
+#define MACNV_WSI_STATS_VERSION 1u
+#define MACNV_WSI_STATS_RING 1024u
+#define MACNV_WSI_STATS_SHM_FMT "/macnv_wsi_%d"
+
+struct macnv_wsi_stats_shm {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t pid;
+	uint32_t generation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t present_mode; /* enum macnv_wsi_present_mode of the newest presenter */
+	uint32_t ring_size;    /* MACNV_WSI_STATS_RING */
+	uint64_t frames_presented;
+	uint64_t frames_dropped;
+	uint64_t fence_timeouts;
+	uint64_t drawable_misses;
+	uint64_t last_present_ns;
+	uint64_t reserved[7];
+	uint64_t present_ts_ns[MACNV_WSI_STATS_RING];
+};
+
+/*
  * Blocks until the producer's work for fence_token has finished, or until
  * timeout_ns elapses. Returns 0 when signalled, non-zero on timeout/error.
  * Called from the presenter's worker thread.

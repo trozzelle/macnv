@@ -21,7 +21,7 @@
 #define _GNU_SOURCE
 #endif
 
-#define MVK_SLAB_BYTES (96u << 20)
+#define MVK_SLAB_BYTES (256u << 20)
 #include "macnvd_vk_mock.h"
 
 #include <errno.h>
@@ -30,6 +30,10 @@
 #include <stdint.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <time.h>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+#include <arm_neon.h>
+#endif
 
 static int g_fail;
 
@@ -3037,6 +3041,171 @@ static void test_mirror_stats_and_mb_stale_hash_aba(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+/* Runs macnvd_vk_dump_diagnostics() with stderr redirected into buf. */
+static void capture_vk_diagnostics(char *buf, size_t cap)
+{
+	int pfd[2];
+	CHECK_EQ(pipe(pfd), 0);
+	int saved_err = dup(STDERR_FILENO);
+	CHECK(saved_err >= 0);
+	fflush(stderr);
+	CHECK(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+
+	macnvd_vk_dump_diagnostics(g_vk);
+
+	fflush(stderr);
+	CHECK(dup2(saved_err, STDERR_FILENO) >= 0);
+	close(saved_err);
+	ssize_t n = read(pfd[0], buf, cap - 1u);
+	close(pfd[0]);
+	buf[n > 0 ? n : 0] = '\0';
+}
+
+static void test_mirror_scan_diagnostics(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 4 MiB = 1,024 pages: large enough for the parallel hashing path on macOS. */
+	const uint64_t sz = 4ull << 20;
+	const uint32_t npages = (uint32_t)(sz / 4096u);
+	struct macnv_vk_bo_alloc_resp br = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &br, NULL), 0);
+	uint8_t *host = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (40ull << 20);
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, mva, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+
+	/* Settle the initial shadow hashes, then measure deltas. */
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+
+	struct macnvd_vk_mirror_stats base = {0}, cur = {0}, prev = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &base);
+	prev = base;
+
+	/* 1. Clean full-VM scan: every page hashed, nothing dirty. */
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_scans, prev.diff_scans + 1u);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans);
+	CHECK_EQ(cur.scans, prev.scans + 1u);
+	prev = cur;
+
+	/* 2. Ranged scan over the first 4 pages sees dirty pages 1..2 but not page 700. */
+	host[1 * 4096 + 5] = 0x11;
+	host[2 * 4096 + 5] = 0x22;
+	host[700 * 4096 + 5] = 0x33;
+	struct macnv_vk_push p_range[2] = {
+		{.va = mva, .size_bytes = 4 * 4096, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_range, 2, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 8192u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_scans, prev.diff_scans + 1u);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + 4u);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 2u);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans);
+	prev = cur;
+
+	/* 3. Full-VM scan picks up the page left dirty by the ranged scan. */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva + 700u * 4096u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+	prev = cur;
+
+	/* 4. Ranged scan over clean pages: zero-dirty and ranged. */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_range, 2, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + 4u);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans);
+	prev = cur;
+
+	/* 5. More requested ranges than can be narrowed: falls back to the full VM and is
+	 * counted as a range overflow in addition to a full-VM scan. */
+	enum { OVF_RANGES = 129 };
+	struct macnv_vk_push p_ovf[OVF_RANGES + 1];
+	for (uint32_t i = 0; i < OVF_RANGES; i++)
+		p_ovf[i] = (struct macnv_vk_push){
+			.va = mva, .size_bytes = 4096, .flags = MACNV_VK_PUSH_MIRROR_RANGE};
+	p_ovf[OVF_RANGES] = p_sync;
+	host[3 * 4096 + 9] = 0x44;
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, p_ovf, OVF_RANGES + 1u, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, mva + 3u * 4096u);
+	mvk_gpu_retire();
+	macnvd_vk_get_mirror_stats(g_vk, &cur);
+	CHECK_EQ(cur.diff_pages_scanned, prev.diff_pages_scanned + npages);
+	CHECK_EQ(cur.diff_dirty_pages, prev.diff_dirty_pages + 1u);
+	CHECK_EQ(cur.diff_full_vm_scans, prev.diff_full_vm_scans + 1u);
+	CHECK_EQ(cur.range_overflow_scans, prev.range_overflow_scans + 1u);
+	CHECK_EQ(cur.diff_ranged_scans, prev.diff_ranged_scans);
+	CHECK_EQ(cur.diff_zero_dirty_scans, prev.diff_zero_dirty_scans);
+
+	/* Timing covers exactly the five measured scans. */
+	CHECK_EQ(cur.scans, base.scans + 5u);
+	CHECK(cur.scan_ns > base.scan_ns);
+	CHECK(cur.max_scan_ns > 0u);
+	CHECK(cur.max_scan_ns <= cur.scan_ns);
+
+	/* The diagnostics dump reports the same device-level numbers. */
+	char want[256];
+	snprintf(want, sizeof(want),
+	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
+	         "range_ovf=%llu scan_ms=",
+	         (unsigned long long)(cur.diff_pages_scanned * 4096u >> 20),
+	         (unsigned long long)(cur.diff_dirty_pages * 4096u >> 20),
+	         (unsigned long long)cur.diff_zero_dirty_scans,
+	         (unsigned long long)cur.diff_ranged_scans,
+	         (unsigned long long)cur.diff_full_vm_scans,
+	         (unsigned long long)cur.range_overflow_scans);
+	char buf[4096];
+	capture_vk_diagnostics(buf, sizeof(buf));
+	CHECK(strstr(buf, want) != NULL);
+	CHECK(strstr(buf, " avg_us=") != NULL);
+	CHECK(strstr(buf, " max_us=") != NULL);
+
+	struct macnv_vk_bind_op uop = op_plain(MACNV_VK_BIND_UNMAP, mva, sz);
+	CHECK_EQ(vm_bind(&a, vm, &uop, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(id_op(&a, MACNV_OP_VK_BO_FREE, br.bo_id), 0);
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 static int diag_big_gart_alloc(void *ctx, uint64_t owner, int32_t pid, uint64_t size,
                                struct macnvd_vk_mem *out)
 {
@@ -3221,6 +3390,391 @@ static void test_gart_diagnostics_and_disconnect_peak(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Page fingerprint and parallel mirror scans                                */
+/* ------------------------------------------------------------------------- */
+
+static uint64_t xorshift64(uint64_t *s)
+{
+	uint64_t x = *s;
+
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	return *s = x;
+}
+
+static int hash_cmp(const void *pa, const void *pb)
+{
+	const uint64_t *a = pa, *b = pb;
+
+	if (a[0] != b[0])
+		return a[0] < b[0] ? -1 : 1;
+	if (a[1] != b[1])
+		return a[1] < b[1] ? -1 : 1;
+	return 0;
+}
+
+/* Every single-bit change anywhere in a page changes its fingerprint, and no two of those 32,768
+ * changed pages share one. */
+static void test_hash_page_single_bit_flips(void)
+{
+	typedef uint64_t page_hash_t[2];
+	enum { PAGE = 4096, BITS = PAGE * 8 };
+	uint8_t *page = malloc(PAGE);
+	page_hash_t *hashes = malloc((size_t)BITS * sizeof(*hashes));
+	uint64_t seed = 0x9e3779b97f4a7c15ull;
+
+	CHECK(page && hashes);
+	if (!page || !hashes) {
+		free(page);
+		free(hashes);
+		return;
+	}
+	for (size_t i = 0; i < PAGE; i++)
+		page[i] = (uint8_t)xorshift64(&seed);
+	uint64_t base[2];
+	macnvd_vk_hash_page(page, base);
+
+	for (size_t bit = 0; bit < BITS; bit++) {
+		page[bit / 8u] ^= (uint8_t)(1u << (bit % 8u));
+		macnvd_vk_hash_page(page, hashes[bit]);
+		page[bit / 8u] ^= (uint8_t)(1u << (bit % 8u));
+		CHECK(hashes[bit][0] != base[0] || hashes[bit][1] != base[1]);
+	}
+	uint64_t again[2];
+	macnvd_vk_hash_page(page, again);
+	CHECK(again[0] == base[0] && again[1] == base[1]);
+
+	qsort(hashes, BITS, sizeof(*hashes), hash_cmp);
+	size_t dups = 0;
+	for (size_t i = 1; i < BITS; i++)
+		dups += hash_cmp(hashes[i - 1], hashes[i]) == 0;
+	CHECK_EQ(dups, 0);
+	free(page);
+	free(hashes);
+}
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+/* One unfolded AES round, the whole of a hash lane that absorbs a block with a single round. */
+static uint8x16_t one_round_lane(uint8x16_t h, uint8x16_t block)
+{
+	return vaesmcq_u8(vaeseq_u8(h, block));
+}
+#endif
+
+/* A hash lane that absorbs each block with one AES round collides on a two-block same-lane
+ * differential: change the block at offset 0, then give the block at offset 64 the difference
+ * between the two single-round states, and the lane's state is identical afterwards. The shipped
+ * fingerprint must tell such a page pair apart. */
+static void test_hash_page_rejects_one_round_differential(void)
+{
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+	static const uint64_t k_init0[2] = {0x243f6a8885a308d3ull, 0x13198a2e03707344ull};
+	const uint8x16_t h0 = vreinterpretq_u8_u64(vld1q_u64(k_init0));
+	uint8_t pa[4096], pb[4096];
+	uint64_t seed = 0x2545f4914f6cdd1dull;
+
+	for (unsigned trial = 0; trial < 256; trial++) {
+		uint8_t d0[16], d0b[16], d4[16];
+		for (unsigned i = 0; i < 16; i++) {
+			d0[i] = (uint8_t)xorshift64(&seed);
+			d0b[i] = (uint8_t)xorshift64(&seed);
+			d4[i] = (uint8_t)xorshift64(&seed);
+		}
+		if (trial == 0) { /* the structured case: all-zero base, one changed lane block */
+			memset(d0, 0, sizeof(d0));
+			memset(d4, 0, sizeof(d4));
+			memset(d0b, 0x42, sizeof(d0b));
+		}
+		const uint8x16_t s_a = one_round_lane(h0, vld1q_u8(d0));
+		const uint8x16_t s_b = one_round_lane(h0, vld1q_u8(d0b));
+		const uint8x16_t delta = veorq_u8(s_a, s_b);
+		uint8_t d4b[16];
+		vst1q_u8(d4b, veorq_u8(vld1q_u8(d4), delta));
+
+		memset(pa, 0, sizeof(pa));
+		memset(pb, 0, sizeof(pb));
+		memcpy(pa, d0, 16);
+		memcpy(pa + 64, d4, 16);
+		memcpy(pb, d0b, 16);
+		memcpy(pb + 64, d4b, 16);
+
+		/* The construction really is a one-round collision... */
+		const uint8x16_t end_a = one_round_lane(s_a, vld1q_u8(d4));
+		const uint8x16_t end_b = one_round_lane(s_b, vld1q_u8(d4b));
+		CHECK_EQ(memcmp(&end_a, &end_b, 16), 0);
+		CHECK(memcmp(pa, pb, sizeof(pa)) != 0);
+		/* ...which the shipped fingerprint rejects. */
+		uint64_t ha[2], hb[2];
+		macnvd_vk_hash_page(pa, ha);
+		macnvd_vk_hash_page(pb, hb);
+		CHECK(ha[0] != hb[0] || ha[1] != hb[1]);
+	}
+#endif
+}
+
+struct pscan_result {
+	uint64_t sig;         /* every submitted copy run of every scan, folded */
+	uint64_t dirty_pages; /* pages the scenario changed, from its own model */
+	uint64_t copied_bytes;
+};
+
+static uint64_t pscan_fold(uint64_t h, uint64_t v)
+{
+	return (h ^ v) * 0x100000001b3ull;
+}
+
+/* One MIRROR_SYNC exec (plus MIRROR_DRAIN for a whole scan); returns the bytes it copied. */
+static uint64_t pscan_exec(struct cl *a, uint32_t ch, uint32_t flags, uint64_t *sig)
+{
+	struct macnv_vk_push p = {.va = VA(16), .size_bytes = 64, .flags = flags};
+	const uint64_t before = g_mvk.total_mirror_bytes;
+
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(a, ch, &p, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t n = g_mvk.last_nmirrors;
+	*sig = pscan_fold(*sig, n);
+	for (uint32_t i = 0; i < n && i < 64u; i++) {
+		*sig = pscan_fold(*sig, g_mvk.last_mirrors[i].src_va);
+		*sig = pscan_fold(*sig, g_mvk.last_mirrors[i].size_bytes);
+	}
+	mvk_gpu_retire();
+	return g_mvk.total_mirror_bytes - before;
+}
+
+static void pscan_sleep_ms(long ms)
+{
+	struct timespec ts = {.tv_sec = 0, .tv_nsec = ms * 1000000L};
+
+	nanosleep(&ts, NULL);
+}
+
+/* Four mirrored BOs mapped as 1 + 1 + 2 + 300 mappings (a contiguous one, a short one whose
+ * length is not a multiple of 64 pages, one split with a non-zero BO offset, and 300 two-page
+ * slices) are scanned on vk: bursts of diff scans, gaps long enough for helpers to park, whole
+ * scans and reverts. Every scan's copied bytes are checked against the scenario's own model. */
+static void pscan_scenario(struct macnvd_vk_device *vk, struct pscan_result *res)
+{
+	enum { NBO = 4, NFRAG = 300 };
+	static const uint32_t bo_pages[NBO] = {1024u, 265u, 768u, 600u};
+	struct macnvd_vk_device *const saved = g_vk;
+	uint64_t seed = 0x1234567887654321ull;
+
+	memset(res, 0, sizeof(*res));
+	g_vk = vk;
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	struct macnv_vk_bo_alloc_resp br[NBO];
+	uint8_t *pages[1024u + 265u + 768u + 600u];
+	size_t npages = 0;
+	for (unsigned i = 0; i < NBO; i++) {
+		memset(&br[i], 0, sizeof(br[i]));
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED,
+		                  (uint64_t)bo_pages[i] * 4096u, &br[i], NULL),
+		         0);
+		uint8_t *host = g_mvk.slabs[br[i].slab_id].base + br[i].slab_offset;
+		for (uint32_t p = 0; p < bo_pages[i]; p++)
+			pages[npages++] = host + (size_t)p * 4096u;
+	}
+	const uint64_t va0 = MACNV_VK_MIRROR_VA_START + (64ull << 20);
+	struct macnv_vk_bind_op ops[4];
+	ops[0] = op_map(br[0].bo_id, va0, 1024ull * 4096u, 0, MACNV_VK_PTE_KIND_PITCH);
+	ops[1] = op_map(br[1].bo_id, va0 + (64ull << 20), 265ull * 4096u, 0,
+	                MACNV_VK_PTE_KIND_PITCH);
+	ops[2] = op_map(br[2].bo_id, va0 + (128ull << 20), 400ull * 4096u, 0,
+	                MACNV_VK_PTE_KIND_PITCH);
+	ops[3] = op_map(br[2].bo_id, va0 + (192ull << 20), 368ull * 4096u, 400ull * 4096u,
+	                MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, ops, 4, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_bind_op frag[NFRAG];
+	for (uint32_t i = 0; i < NFRAG; i++)
+		frag[i] = op_map(br[3].bo_id, va0 + (256ull << 20) + (uint64_t)i * 16384u, 8192u,
+		                 (uint64_t)i * 8192u, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, frag, 256, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(vm_bind(&a, vm, frag + 256, NFRAG - 256, NULL, 0, NULL, 0), 0);
+
+	const uint32_t f_sync = MACNV_VK_PUSH_MIRROR_SYNC;
+	const uint32_t f_whole = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN;
+	uint64_t bytes;
+
+	/* Freshly allocated BOs are zero and already hashed: nothing to copy. */
+	bytes = pscan_exec(&a, ch, f_sync, &res->sig);
+	CHECK_EQ(bytes, 0);
+
+	/* Runs that cross a 64-page word and a 512-page cache-line boundary stay whole. */
+	static const uint32_t det_pages[] = {5, 6, 7, 63, 64, 511, 512, 1023};
+	for (size_t i = 0; i < sizeof(det_pages) / sizeof(det_pages[0]); i++)
+		pages[det_pages[i]][17] ^= 0x5a;
+	g_mvk.last_nmirrors = 0;
+	bytes = pscan_exec(&a, ch, f_sync, &res->sig);
+	CHECK_EQ(bytes, 8u * 4096u);
+	CHECK_EQ(g_mvk.last_nmirrors, 4u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va0 + 5u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, 3u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[1].src_va, va0 + 63u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[1].size_bytes, 2u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[2].src_va, va0 + 511u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[2].size_bytes, 2u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[3].src_va, va0 + 1023u * 4096u);
+	CHECK_EQ(g_mvk.last_mirrors[3].size_bytes, 4096u);
+	res->dirty_pages += 8;
+	res->copied_bytes += bytes;
+
+	/* Bursts of random changes, with idle gaps, whole scans and reverts between them. */
+	static uint8_t touched[1024u + 265u + 768u + 600u];
+	uint32_t last_pg = 0, last_off = 0;
+	uint8_t last_val = 0;
+	bool have_last = false;
+	for (unsigned round = 0; round < 40; round++) {
+		if (round % 8u == 7u) {
+			bytes = pscan_exec(&a, ch, f_whole, &res->sig);
+			CHECK_EQ(bytes, (uint64_t)npages * 4096u);
+			res->copied_bytes += bytes;
+			CHECK_EQ(pscan_exec(&a, ch, f_sync, &res->sig), 0);
+			have_last = false;
+			continue;
+		}
+		if (round % 5u == 4u)
+			pscan_sleep_ms(3);
+
+		memset(touched, 0, npages);
+		uint64_t nd = 0;
+		const unsigned want =
+			round % 9u == 0 ? 0u : 1u + (unsigned)(xorshift64(&seed) % 48u);
+		if (have_last) { /* put back what the previous round changed */
+			pages[last_pg][last_off] ^= last_val;
+			touched[last_pg] = 1;
+			nd++;
+			have_last = false;
+		}
+		for (unsigned i = 0; i < want; i++) {
+			const uint32_t pg = (uint32_t)(xorshift64(&seed) % npages);
+			if (touched[pg])
+				continue;
+			const uint32_t off = i % 7u == 0 ? (i % 2u ? 0u : 4095u)
+			                                 : (uint32_t)(xorshift64(&seed) % 4096u);
+			const uint8_t val = (uint8_t)(1u + xorshift64(&seed) % 255u);
+			pages[pg][off] ^= val;
+			touched[pg] = 1;
+			nd++;
+			last_pg = pg;
+			last_off = off;
+			last_val = val;
+			have_last = true;
+		}
+		bytes = pscan_exec(&a, ch, f_sync, &res->sig);
+		CHECK_EQ(bytes, nd * 4096u);
+		res->dirty_pages += nd;
+		res->copied_bytes += bytes;
+	}
+	CHECK_EQ(pscan_exec(&a, ch, f_sync, &res->sig), 0);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+	g_vk = saved;
+}
+
+/* The same scenario on a serial pool, a four-participant pool and the default pool must copy
+ * exactly the same runs, and each must tear down cleanly. */
+static void test_mirror_parallel_scan_worker_parity(void)
+{
+	struct pscan_result serial, multi, dflt;
+	struct macnvd_vk_device *vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	setenv("MACNV_VK_MIRROR_WORKERS", "1", 1);
+	pscan_scenario(vk, &serial);
+	macnvd_vk_destroy(vk);
+
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	setenv("MACNV_VK_MIRROR_WORKERS", "4", 1);
+	pscan_scenario(vk, &multi);
+	macnvd_vk_destroy(vk);
+
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	unsetenv("MACNV_VK_MIRROR_WORKERS");
+	pscan_scenario(vk, &dflt);
+	macnvd_vk_destroy(vk);
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	}
+	CHECK(serial.dirty_pages > 100);
+	CHECK_EQ(multi.sig, serial.sig);
+	CHECK_EQ(dflt.sig, serial.sig);
+	CHECK_EQ(multi.dirty_pages, serial.dirty_pages);
+	CHECK_EQ(dflt.dirty_pages, serial.dirty_pages);
+	CHECK_EQ(multi.copied_bytes, serial.copied_bytes);
+	CHECK_EQ(dflt.copied_bytes, serial.copied_bytes);
+}
+
+/* A parallel diff scan with more dirty runs than one submit may carry falls back to a whole scan
+ * and still commits every hash. */
+static void test_mirror_parallel_dirty_overflow_falls_back_to_whole(void)
+{
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 4,200 single-page mappings with a gap between them cannot coalesce: one run each. */
+	const uint32_t nfrag = 4200u;
+	struct macnv_vk_bo_alloc_resp br = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED,
+	                  (uint64_t)nfrag * 4096u, &br, NULL),
+	         0);
+	uint8_t *host = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	const uint64_t mva = MACNV_VK_MIRROR_VA_START + (8ull << 20);
+	struct macnv_vk_bind_op fops[256];
+	for (uint32_t base_i = 0; base_i < nfrag; base_i += 256u) {
+		const uint32_t batch = nfrag - base_i > 256u ? 256u : nfrag - base_i;
+		for (uint32_t j = 0; j < batch; j++) {
+			const uint32_t idx = base_i + j;
+			fops[j] = op_map(br.bo_id, mva + (uint64_t)idx * 8192u, 4096u,
+			                 (uint64_t)idx * 4096u, MACNV_VK_PTE_KIND_PITCH);
+		}
+		CHECK_EQ(vm_bind(&a, vm, fops, batch, NULL, 0, NULL, 0), 0);
+	}
+	struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+
+	/* Change every page: 4,200 dirty runs, over the cap, so the diff scan becomes a whole one. */
+	for (uint32_t i = 0; i < nfrag; i++)
+		host[(size_t)i * 4096u + 9u] ^= 0x3c;
+	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+	g_mvk.ring_cap = 1;
+	const uint64_t bytes1 = g_mvk.total_mirror_bytes;
+	const uint32_t req = exec_send(&a, 0, ch, &p_sync, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(g_mvk.last_nmirrors, 4096u);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, nfrag - 4096u);
+	CHECK_EQ(g_mvk.total_mirror_bytes - bytes1, (uint64_t)nfrag * 4096u);
+	mvk_gpu_retire();
+	g_mvk.ring_cap = 0;
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.overflow_whole_scans, s0.overflow_whole_scans + 1u);
+
+	/* Hashes were committed: the next scan is clean. */
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch, &p_sync, 1, NULL, 0, NULL, 0), 0);
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+	mvk_gpu_retire();
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -3275,7 +3829,12 @@ int main(void)
 	test_mirror_bind_no_head_of_line_blocking();
 	test_mirror_chan_destroy_busy_no_leak();
 	test_mirror_stats_and_mb_stale_hash_aba();
+	test_mirror_scan_diagnostics();
 	test_gart_diagnostics_and_disconnect_peak();
+	test_hash_page_single_bit_flips();
+	test_hash_page_rejects_one_round_differential();
+	test_mirror_parallel_scan_worker_parity();
+	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 
 	macnvd_vk_destroy(g_vk);
 

@@ -8,7 +8,8 @@
  * pass, rapid create/present/destroy teardown, destroy waiting for producers
  * still inside present(), replacing a live presenter on the same layer (and
  * leaving other layers' presenters alone), re-creating after destroy, and
- * failed creates leaving the layer and its presenter alone.
+ * failed creates leaving the layer and its presenter alone, and the shared-memory frame
+ * telemetry object (publication, frame timestamps, replacement, unlink, opt-out).
  */
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <atomic>
@@ -1163,6 +1165,395 @@ static int test_other_layers_keep_their_presenters(void)
 	return 0;
 }
 
+/* Map the telemetry object read-only like an external profiler. Returns nullptr (errno set) if
+ * the object does not exist. */
+static const macnv_wsi_stats_shm *open_stats_shm(void)
+{
+	char name[32];
+	snprintf(name, sizeof(name), MACNV_WSI_STATS_SHM_FMT, (int)getpid());
+	int fd = shm_open(name, O_RDONLY, 0);
+	if (fd < 0)
+		return nullptr;
+	void *p = mmap(nullptr, sizeof(macnv_wsi_stats_shm), PROT_READ, MAP_SHARED, fd, 0);
+	int saved = errno;
+	close(fd);
+	if (p == MAP_FAILED) {
+		errno = saved;
+		return nullptr;
+	}
+	return static_cast<const macnv_wsi_stats_shm *>(p);
+}
+
+static bool stats_shm_exists(void)
+{
+	char name[32];
+	snprintf(name, sizeof(name), MACNV_WSI_STATS_SHM_FMT, (int)getpid());
+	int fd = shm_open(name, O_RDONLY, 0);
+	if (fd < 0)
+		return false;
+	close(fd);
+	return true;
+}
+
+static uint64_t mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int test_stats_shm_lifecycle(void)
+{
+	/* No earlier presenter may have left the object behind. */
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+
+	CAMetalLayer *layer = make_layer(256, 256);
+	slabs s;
+	CHECK(slabs_alloc(&s, 3, 256, 256, 1024));
+	macnv_wsi_image_desc d[3];
+	fill_descs(d, &s, 256, 256, 1024, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+
+	mock m;
+	mock_init(&m);
+	macnv_wsi_metal *w = nullptr;
+	CHECK(macnv_wsi_metal_create(layer, d, 3, MACNV_WSI_PRESENT_FIFO, mock_wait, mock_release,
+	                             &m, &w) == 0);
+
+	/* (a) Creating a presenter publishes the object. */
+	const macnv_wsi_stats_shm *shm = open_stats_shm();
+	CHECK(shm != nullptr);
+	CHECK(shm->magic == MACNV_WSI_STATS_MAGIC);
+	CHECK(shm->version == MACNV_WSI_STATS_VERSION);
+	CHECK(shm->pid == (uint32_t)getpid());
+	CHECK((shm->generation & 1u) == 0u);
+	CHECK(shm->generation != 0u);
+	CHECK(shm->width == 256u);
+	CHECK(shm->height == 256u);
+	CHECK(shm->present_mode == MACNV_WSI_PRESENT_FIFO);
+	CHECK(shm->ring_size == 1024u);
+	CHECK(shm->ring_size == MACNV_WSI_STATS_RING);
+	const uint64_t base = __atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE);
+	CHECK(base == 0u);
+	CHECK(shm->last_present_ns == 0u);
+
+	/* (b) Presented frames advance the counter and fill the ring in order. */
+	const uint32_t frames = 12;
+	const uint64_t t_before = mono_ns();
+	for (uint32_t i = 0; i < frames; i++) {
+		if (i >= 3u)
+			CHECK(wait_released(&m, i - 2u));
+		CHECK(macnv_wsi_metal_present(w, i % 3u, 5000u + i) == 0);
+	}
+	CHECK(wait_released(&m, frames));
+	const uint64_t t_after = mono_ns();
+
+	const uint64_t presented = __atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE);
+	CHECK(presented == base + frames);
+	uint64_t prev = 0;
+	for (uint32_t i = 0; i < frames; i++) {
+		const uint64_t ts = shm->present_ts_ns[(base + i) % shm->ring_size];
+		CHECK(ts != 0u);
+		CHECK(ts >= prev);
+		CHECK(ts >= t_before && ts <= t_after);
+		prev = ts;
+	}
+	CHECK(shm->last_present_ns == prev);
+	CHECK(shm->frames_dropped == 0u);
+	CHECK(shm->fence_timeouts == 0u);
+	CHECK(shm->drawable_misses == 0u);
+
+	/* (c) Replacing the presenter on the layer keeps the object and bumps the generation. */
+	const uint32_t gen_before = shm->generation;
+	slabs s2;
+	CHECK(slabs_alloc(&s2, 2, 128, 64, 512));
+	macnv_wsi_image_desc d2[2];
+	fill_descs(d2, &s2, 128, 64, 512, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+	mock m2;
+	mock_init(&m2);
+	macnv_wsi_metal *w2 = nullptr;
+	CHECK(macnv_wsi_metal_create(layer, d2, 2, MACNV_WSI_PRESENT_MAILBOX, mock_wait,
+	                             mock_release, &m2, &w2) == 0);
+	CHECK(stats_shm_exists());
+	CHECK(shm->magic == MACNV_WSI_STATS_MAGIC);
+	CHECK(shm->generation == gen_before + 2u);
+	CHECK(shm->width == 128u);
+	CHECK(shm->height == 64u);
+	CHECK(shm->present_mode == MACNV_WSI_PRESENT_MAILBOX);
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == presented);
+
+	CHECK(macnv_wsi_metal_present(w2, 0, 9000u) == 0);
+	CHECK(wait_released(&m2, 1));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == presented + 1u);
+	CHECK(shm->last_present_ns >= prev);
+
+	/* The retired presenter going away must not take the object with it. */
+	macnv_wsi_metal_destroy(w);
+	CHECK(stats_shm_exists());
+	CHECK(shm->generation == gen_before + 2u);
+
+	/* (d) The last presenter unlinks the object. */
+	macnv_wsi_metal_destroy(w2);
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm), sizeof(macnv_wsi_stats_shm));
+
+	/* A later presenter publishes a fresh object. */
+	macnv_wsi_metal *w3 = nullptr;
+	CHECK(macnv_wsi_metal_create(layer, d2, 2, MACNV_WSI_PRESENT_IMMEDIATE, mock_wait,
+	                             mock_release, &m2, &w3) == 0);
+	const macnv_wsi_stats_shm *shm3 = open_stats_shm();
+	CHECK(shm3 != nullptr);
+	CHECK(shm3->magic == MACNV_WSI_STATS_MAGIC);
+	CHECK(shm3->frames_presented == 0u);
+	CHECK(shm3->present_mode == MACNV_WSI_PRESENT_IMMEDIATE);
+	macnv_wsi_metal_destroy(w3);
+	CHECK(!stats_shm_exists());
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm3), sizeof(macnv_wsi_stats_shm));
+
+	mock_fini(&m);
+	mock_fini(&m2);
+	slabs_free(&s);
+	slabs_free(&s2);
+	return 0;
+}
+
+static int test_stats_shm_disabled_by_env(void)
+{
+	CHECK(!stats_shm_exists());
+
+	CAMetalLayer *layer = make_layer(256, 256);
+	slabs s;
+	CHECK(slabs_alloc(&s, 2, 256, 256, 1024));
+	macnv_wsi_image_desc d[2];
+	fill_descs(d, &s, 256, 256, 1024, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+
+	CHECK(setenv("MACNV_WSI_STATS", "0", 1) == 0);
+	mock m;
+	mock_init(&m);
+	macnv_wsi_metal *w = nullptr;
+	int rc = macnv_wsi_metal_create(layer, d, 2, MACNV_WSI_PRESENT_FIFO, mock_wait,
+	                                mock_release, &m, &w);
+	unsetenv("MACNV_WSI_STATS");
+	CHECK(rc == 0);
+
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+
+	/* Presentation, counters and teardown are unaffected. */
+	CHECK(macnv_wsi_metal_present(w, 0, 1u) == 0);
+	CHECK(macnv_wsi_metal_present(w, 1, 2u) == 0);
+	CHECK(wait_released(&m, 2));
+	macnv_wsi_stats st;
+	CHECK(macnv_wsi_metal_get_stats(w, &st) == 0);
+	CHECK(st.frames_presented == 2u);
+	CHECK(!stats_shm_exists());
+	macnv_wsi_metal_destroy(w);
+	CHECK(!stats_shm_exists());
+
+	/* A presenter created while stats are disabled still holds a reference so a later
+	 * presenter that creates the object cannot unlink it while the first is still live. */
+	CAMetalLayer *layer_b = make_layer(256, 256);
+	mock m_a, m_b;
+	mock_init(&m_a);
+	mock_init(&m_b);
+	macnv_wsi_metal *a = nullptr, *b = nullptr;
+	CHECK(setenv("MACNV_WSI_STATS", "0", 1) == 0);
+	rc = macnv_wsi_metal_create(layer, d, 2, MACNV_WSI_PRESENT_FIFO, mock_wait, mock_release,
+	                            &m_a, &a);
+	unsetenv("MACNV_WSI_STATS");
+	CHECK(rc == 0);
+	CHECK(!stats_shm_exists());
+
+	CHECK(macnv_wsi_metal_create(layer_b, d, 2, MACNV_WSI_PRESENT_IMMEDIATE, mock_wait,
+	                             mock_release, &m_b, &b) == 0);
+	const macnv_wsi_stats_shm *shm = open_stats_shm();
+	CHECK(shm != nullptr);
+	CHECK(shm->magic == MACNV_WSI_STATS_MAGIC);
+
+	macnv_wsi_metal_destroy(b);
+	CHECK(stats_shm_exists());
+	CHECK(macnv_wsi_metal_present(a, 0, 10u) == 0);
+	CHECK(wait_released(&m_a, 1));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 1u);
+
+	macnv_wsi_metal_destroy(a);
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm), sizeof(macnv_wsi_stats_shm));
+
+	mock_fini(&m_a);
+	mock_fini(&m_b);
+	mock_fini(&m);
+	slabs_free(&s);
+	return 0;
+}
+
+static int test_stats_shm_mailbox_drop(void)
+{
+	CHECK(!stats_shm_exists());
+
+	CAMetalLayer *layer = make_layer(256, 256);
+	slabs s;
+	CHECK(slabs_alloc(&s, 3, 256, 256, 1024));
+	macnv_wsi_image_desc d[3];
+	fill_descs(d, &s, 256, 256, 1024, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+
+	mock m;
+	mock_init(&m);
+	m.block_enabled = true;
+	m.block_token = 100u;
+
+	macnv_wsi_metal *w = nullptr;
+	CHECK(macnv_wsi_metal_create(layer, d, 3, MACNV_WSI_PRESENT_MAILBOX, mock_wait,
+	                             mock_release, &m, &w) == 0);
+
+	const macnv_wsi_stats_shm *shm = open_stats_shm();
+	CHECK(shm != nullptr);
+	CHECK(__atomic_load_n(&shm->frames_dropped, __ATOMIC_ACQUIRE) == 0u);
+
+	CHECK(macnv_wsi_metal_present(w, 0, 100u) == 0);
+	CHECK(wait_blocked(&m));
+	CHECK(macnv_wsi_metal_present(w, 1, 101u) == 0);
+	CHECK(macnv_wsi_metal_present(w, 2, 102u) == 0);
+	CHECK(wait_released(&m, 1));
+	CHECK(__atomic_load_n(&shm->frames_dropped, __ATOMIC_ACQUIRE) == 1u);
+
+	mock_unblock(&m);
+	CHECK(wait_released(&m, 3));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 2u);
+	CHECK(__atomic_load_n(&shm->frames_dropped, __ATOMIC_ACQUIRE) == 1u);
+
+	macnv_wsi_metal_destroy(w);
+	CHECK(!stats_shm_exists());
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm), sizeof(macnv_wsi_stats_shm));
+	mock_fini(&m);
+	slabs_free(&s);
+	return 0;
+}
+
+static int test_stats_shm_replaces_stale_object(void)
+{
+	CHECK(!stats_shm_exists());
+
+	/* Simulate a stale shm object with a mismatched size left behind under our pid. */
+	char name[32];
+	snprintf(name, sizeof(name), MACNV_WSI_STATS_SHM_FMT, (int)getpid());
+	int stale_fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(stale_fd >= 0);
+	CHECK(ftruncate(stale_fd, 64) == 0);
+	void *stale_p = mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED, stale_fd, 0);
+	CHECK(stale_p != MAP_FAILED);
+	memset(stale_p, 0xA5, 64);
+	munmap(stale_p, 64);
+	close(stale_fd);
+	CHECK(stats_shm_exists());
+
+	CAMetalLayer *layer = make_layer(256, 256);
+	slabs s;
+	CHECK(slabs_alloc(&s, 2, 256, 256, 1024));
+	macnv_wsi_image_desc d[2];
+	fill_descs(d, &s, 256, 256, 1024, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+
+	mock m;
+	mock_init(&m);
+	macnv_wsi_metal *w = nullptr;
+	CHECK(macnv_wsi_metal_create(layer, d, 2, MACNV_WSI_PRESENT_FIFO, mock_wait, mock_release,
+	                             &m, &w) == 0);
+
+	int fd = shm_open(name, O_RDONLY, 0);
+	CHECK(fd >= 0);
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0);
+	CHECK((size_t)st.st_size >= sizeof(macnv_wsi_stats_shm));
+	close(fd);
+
+	const macnv_wsi_stats_shm *shm = open_stats_shm();
+	CHECK(shm != nullptr);
+	CHECK(shm->magic == MACNV_WSI_STATS_MAGIC);
+	CHECK(shm->version == MACNV_WSI_STATS_VERSION);
+	CHECK(shm->pid == (uint32_t)getpid());
+	CHECK((shm->generation & 1u) == 0u && shm->generation != 0u);
+	CHECK(shm->width == 256u && shm->height == 256u);
+	CHECK(shm->present_mode == MACNV_WSI_PRESENT_FIFO);
+	CHECK(shm->ring_size == MACNV_WSI_STATS_RING);
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 0u);
+
+	CHECK(macnv_wsi_metal_present(w, 0, 1u) == 0);
+	CHECK(wait_released(&m, 1));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 1u);
+
+	macnv_wsi_metal_destroy(w);
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm), sizeof(macnv_wsi_stats_shm));
+	mock_fini(&m);
+	slabs_free(&s);
+	return 0;
+}
+
+static int test_stats_shm_two_layers_refcount(void)
+{
+	CHECK(!stats_shm_exists());
+
+	CAMetalLayer *layer_a = make_layer(256, 256);
+	CAMetalLayer *layer_b = make_layer(128, 64);
+	slabs sa, sb;
+	CHECK(slabs_alloc(&sa, 2, 256, 256, 1024));
+	CHECK(slabs_alloc(&sb, 2, 128, 64, 512));
+	macnv_wsi_image_desc da[2], db[2];
+	fill_descs(da, &sa, 256, 256, 1024, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+	fill_descs(db, &sb, 128, 64, 512, MACNV_WSI_FMT_B8G8R8A8_UNORM);
+
+	mock m_a, m_b;
+	mock_init(&m_a);
+	mock_init(&m_b);
+	macnv_wsi_metal *a = nullptr, *b = nullptr;
+	CHECK(macnv_wsi_metal_create(layer_a, da, 2, MACNV_WSI_PRESENT_FIFO, mock_wait,
+	                             mock_release, &m_a, &a) == 0);
+
+	const macnv_wsi_stats_shm *shm = open_stats_shm();
+	CHECK(shm != nullptr);
+	const uint32_t gen_a = __atomic_load_n(&shm->generation, __ATOMIC_ACQUIRE);
+	CHECK((gen_a & 1u) == 0u && gen_a != 0u);
+	CHECK(shm->width == 256u && shm->height == 256u);
+
+	CHECK(macnv_wsi_metal_present(a, 0, 1u) == 0);
+	CHECK(wait_released(&m_a, 1));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 1u);
+
+	CHECK(macnv_wsi_metal_create(layer_b, db, 2, MACNV_WSI_PRESENT_IMMEDIATE, mock_wait,
+	                             mock_release, &m_b, &b) == 0);
+	CHECK(__atomic_load_n(&shm->generation, __ATOMIC_ACQUIRE) == gen_a + 2u);
+	CHECK(shm->width == 128u && shm->height == 64u);
+	CHECK(shm->present_mode == MACNV_WSI_PRESENT_IMMEDIATE);
+
+	CHECK(macnv_wsi_metal_present(b, 0, 2u) == 0);
+	CHECK(wait_released(&m_b, 1));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 2u);
+
+	/* Destroying one presenter decrements the refcount without unlinking the shm. */
+	macnv_wsi_metal_destroy(a);
+	CHECK(stats_shm_exists());
+
+	CHECK(macnv_wsi_metal_present(b, 0, 3u) == 0);
+	CHECK(macnv_wsi_metal_present(b, 1, 4u) == 0);
+	CHECK(wait_released(&m_b, 3));
+	CHECK(__atomic_load_n(&shm->frames_presented, __ATOMIC_ACQUIRE) == 4u);
+
+	/* Destroying the second presenter unlinks the shm. */
+	macnv_wsi_metal_destroy(b);
+	CHECK(!stats_shm_exists());
+	CHECK(errno == ENOENT);
+	munmap(const_cast<macnv_wsi_stats_shm *>(shm), sizeof(macnv_wsi_stats_shm));
+
+	mock_fini(&m_a);
+	mock_fini(&m_b);
+	slabs_free(&sa);
+	slabs_free(&sb);
+	return 0;
+}
+
 static const char *g_filter;
 
 #define RUN(fn)                                                                                    \
@@ -1201,6 +1592,11 @@ int main(int argc, char **argv)
 	RUN(test_failed_create_keeps_layer_and_presenter);
 	RUN(test_recreate_after_destroy_on_same_layer);
 	RUN(test_other_layers_keep_their_presenters);
+	RUN(test_stats_shm_lifecycle);
+	RUN(test_stats_shm_disabled_by_env);
+	RUN(test_stats_shm_mailbox_drop);
+	RUN(test_stats_shm_replaces_stale_object);
+	RUN(test_stats_shm_two_layers_refcount);
 	printf("ALL PASS\n");
 	return 0;
 }
