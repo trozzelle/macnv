@@ -166,6 +166,11 @@ struct macnvd_vk_ops {
 	int (*chan_create)(void *ctx, void *vm, uint32_t engine_mask, void **chan_out);
 	int (*chan_destroy)(void *ctx, void *chan);
 	bool (*chan_idle)(void *ctx, void *chan);
+	/* Optional: zero-BAR1 snapshot of a channel's monotonic fence sequence numbers.
+	 * work_done_out advances before user signals; retired_out advances after user signals.
+	 * Returns true if the snapshot succeeded (NULL or false falls back to chan_idle). */
+	bool (*chan_fence)(void *ctx, void *chan, uint64_t *submitted_out, uint64_t *work_done_out,
+	                   uint64_t *retired_out);
 	/* Never waits: -MACNV_LX_EAGAIN, with nothing submitted, while the channel's ring or scratch
 	 * buffer has no room until earlier work retires. */
 	int (*submit)(void *ctx, void *chan, const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
@@ -212,6 +217,9 @@ struct macnvd_vk_mirror_stats {
 	uint64_t drain_execs;
 	uint64_t drain_whole_scans;
 	uint64_t drain_ranged_scans;
+	uint64_t drain_blocked_self;
+	uint64_t drain_blocked_sibling;
+	uint64_t drain_blocked_waits;
 	uint64_t other_busy_whole_scans;
 	uint64_t overflow_whole_scans;
 	uint64_t copied_bytes;

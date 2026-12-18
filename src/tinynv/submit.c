@@ -137,6 +137,15 @@ int tinynv_cmd_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
   return tinynv_cmd_release_ts(c, addr, value, 0);
 }
 
+int tinynv_cmd_release_no_intr(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
+  return semaphore(c, addr, value,
+                   NV_FLAG(NVC56F_SEM_EXECUTE_PAYLOAD_SIZE, NVC56F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT) |
+                       NV_FLAG(NVC56F_SEM_EXECUTE_OPERATION, NVC56F_SEM_EXECUTE_OPERATION_RELEASE) |
+                       NV_FLAG(NVC56F_SEM_EXECUTE_RELEASE_WFI, NVC56F_SEM_EXECUTE_RELEASE_WFI_EN) |
+                       NV_FLAG(NVC56F_SEM_EXECUTE_RELEASE_TIMESTAMP,
+                               NVC56F_SEM_EXECUTE_RELEASE_TIMESTAMP_DIS));
+}
+
 int tinynv_cmd_l2_sysmem_invalidate(tinynv_cmdbuf_t *c) {
   uint32_t v[4] = {0u, 0u, 0u,
                    NV_FLAG(NVC56F_MEM_OP_D_OPERATION, NVC56F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE)};
@@ -190,6 +199,11 @@ int tinynv_cmd_copy_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value) {
   if (tinynv_cmd_method(c, 4, NVC6B5_SET_SEMAPHORE_A, v, 3)) return -1;
   uint32_t go = NV_FLAG(NVC6B5_LAUNCH_DMA_FLUSH_ENABLE, NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE) |
                 NV_FLAG(NVC6B5_LAUNCH_DMA_SEMAPHORE_TYPE, NVC6B5_LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD_SEMAPHORE);
+  return tinynv_cmd_method(c, 4, NVC6B5_LAUNCH_DMA, &go, 1);
+}
+
+int tinynv_cmd_copy_flush(tinynv_cmdbuf_t *c) {
+  uint32_t go = NV_FLAG(NVC6B5_LAUNCH_DMA_FLUSH_ENABLE, NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE);
   return tinynv_cmd_method(c, 4, NVC6B5_LAUNCH_DMA, &go, 1);
 }
 

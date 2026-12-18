@@ -350,6 +350,10 @@ tinynv_status_t tinynv_vk_chan_open(tinynv_vk_vm_handle_t vm, uint32_t engine_ma
 tinynv_status_t tinynv_vk_chan_close(tinynv_vk_chan_handle_t chan);
 tinynv_status_t tinynv_vk_chan_close_nowait(tinynv_vk_chan_handle_t chan);
 tinynv_status_t tinynv_vk_chan_is_idle(tinynv_vk_chan_handle_t chan);
+// Zero-BAR1 snapshot of a channel's monotonic fence sequence numbers. work_done_out advances before
+// user signals; retired_out advances after user signals (and guards scratch/mirror DMA reuse).
+tinynv_status_t tinynv_vk_chan_fence(tinynv_vk_chan_handle_t chan, uint64_t *submitted_out,
+                                     uint64_t *work_done_out, uint64_t *retired_out);
 
 tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
                                     uint32_t *slot_out);

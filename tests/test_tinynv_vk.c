@@ -679,6 +679,7 @@ static tinynv_vk_chan_t *fake_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t s
 	ch->ramfc_paddr = ch->mthdbuf_paddr = TINYNV_BAD_ADDR;
 	ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
 	ch->fence_slot = slot;
+	ch->work_done_slot = slot + TINYNV_VK_MAX_CHANS;
 	ch->token = 0x40001234u;
 	vm->chan_slots |= 1ull << slot;
 	vm->chans[slot] = ch;
@@ -1011,7 +1012,7 @@ static void test_gpfifo_ring_and_scratch_wrap(void)
 		{.va = 0x10001000ull, .size_bytes = 128, .flags = TINYNV_VK_PUSH_NO_PREFETCH},
 		{.va = 0x10002000ull, .size_bytes = 4, .flags = 0},
 	};
-	const uint32_t per_submit = 1 + 3 + 1, dw = 6 + 3 * 8;
+	const uint32_t per_submit = 1 + 3 + 1, dw = 6 + 6 + 3 * 8;
 	int wrapped = 0;
 	for (uint32_t i = 0; i < 1500; i++) {
 		const int lagging =
@@ -3698,6 +3699,157 @@ static void test_pt_batch_kill_switch(void)
 	tinynv_pt_reload_batch_env();
 }
 
+static void test_chan_dual_fence_and_async_ce_flush(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	m.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+
+	uint32_t sig_slot = 0;
+	CHECK(tinynv_vk_vm_sem_alloc(vm, 0, &sig_slot) == TINYNV_OK);
+	const uint64_t sig_va = tinynv_vk_vm_sem_va(vm, sig_slot);
+	const uint64_t wd_va = tinynv_vk_vm_fence_va(ch->work_done_slot);
+	const uint64_t ret_va = tinynv_vk_vm_fence_va(ch->fence_slot);
+	CHECK(ch->work_done_slot == ch->slot + TINYNV_VK_MAX_CHANS);
+	CHECK(wd_va != ret_va);
+
+	tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 64u, .flags = 0u};
+	tinynv_vk_sem_op_t sig = {.sem_slot = sig_slot, .value = 42u};
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, &sig, 1) == TINYNV_OK);
+
+	/* Preamble is 5 dw (L2_SYSMEM_INVALIDATE); postamble starts at dw 5:
+	 * dw 5..6: SET_REFERENCE (2 dw)
+	 * dw 7..12: work_done_slot 64-bit RELEASE_WFI (6 dw, no NON_STALL_INTERRUPT)
+	 * dw 13..20: user signal release + NON_STALL_INTERRUPT (8 dw)
+	 * dw 21..28: fence_slot release + NON_STALL_INTERRUPT (8 dw) */
+	const uint32_t *scpu = (const uint32_t *)ch->scratch_dma.va;
+	CHECK(scpu[8] == (uint32_t)wd_va && scpu[9] == (uint32_t)(wd_va >> 32));
+	CHECK(scpu[14] == (uint32_t)sig_va && scpu[15] == (uint32_t)(sig_va >> 32));
+	CHECK(scpu[22] == (uint32_t)ret_va && scpu[23] == (uint32_t)(ret_va >> 32));
+
+	uint64_t sub = 99, wd = 99, ret = 99;
+	CHECK(tinynv_vk_chan_fence(ch, &sub, &wd, &ret) == TINYNV_OK);
+	CHECK(sub == 1 && wd == 0 && ret == 0);
+
+	/* Simulating work_done landing before trailing fence_slot updates work_done_out independently. */
+	tinynv_vk_vm_fence_write(vm, ch->work_done_slot, 1);
+	CHECK(tinynv_vk_chan_fence(ch, &sub, &wd, &ret) == TINYNV_OK);
+	CHECK(sub == 1 && wd == 1 && ret == 0);
+	CHECK(tinynv_vk_chan_is_idle(ch) == TINYNV_ERR_NOT_READY);
+
+	/* Signal-free submit (nsignals == 0) uses fence_slot only and advances work_done_out via max(). */
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, 1);
+	CHECK(tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, 2);
+	CHECK(tinynv_vk_chan_fence(ch, &sub, &wd, &ret) == TINYNV_OK);
+	CHECK(sub == 2 && wd == 2 && ret == 2);
+	CHECK(tinynv_vk_chan_is_idle(ch) == TINYNV_OK);
+
+	/* Copy-only channel emits a CE FLUSH_ENABLE tail before SET_REFERENCE and fence release. */
+	tinynv_vk_chan_t *ce = fake_chan(&m, vm, 1);
+	ce->engines = TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_nowait(ce, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	const uint32_t *ce_scpu = (const uint32_t *)ce->scratch_dma.va;
+	/* Preamble is 5 dw; postamble dw 5..6 is subc 4 LAUNCH_DMA FLUSH_ENABLE_TRUE,
+	 * dw 7..8 is subc 4 WFI/SET_REFERENCE, dw 9..10 is subc 0 SET_REFERENCE (l2_sync). */
+	CHECK(ce_scpu[5] == (0x20000000u | (1u << 16) | (4u << 13) | (0x0300u >> 2)));
+	CHECK(ce_scpu[6] == 0x4u);
+	CHECK(ce_scpu[7] == (0x20000000u | (1u << 16) | (4u << 13) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(ce_scpu[8] == 0u);
+	CHECK(ce_scpu[9] == (0x20000000u | (1u << 16) | (NVC56F_SET_REFERENCE >> 2)));
+
+	CHECK(tinynv_vk_chan_close_nowait(ce) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+
+	/* Hopper+ (0xc86f) copy-only channel: the flush tail is LAUNCH_DMA FLUSH_ENABLE_TRUE
+	 * followed by subc 4 NVC86F_WFI instead of SET_REFERENCE. Only Ampere uses GART L2
+	 * sync, so there is no preamble and the postamble starts at dw 0. */
+	mock_gpu_t mh;
+	mock_gpu_init(&mh, 2, 1);
+	mh.g->dev.class_gpfifo = 0xc86fu;
+	tinynv_vk_vm_t *vmh = fake_vm(&mh);
+	tinynv_vk_chan_t *ceh = fake_chan(&mh, vmh, 0);
+	ceh->engines = TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_nowait(ceh, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	const uint32_t *h_scpu = (const uint32_t *)ceh->scratch_dma.va;
+	CHECK(h_scpu[0] == (0x20000000u | (1u << 16) | (4u << 13) | (0x0300u >> 2)));
+	CHECK(h_scpu[1] == (uint32_t)NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO);
+	CHECK(h_scpu[2] == (0x20000000u | (1u << 16) | (4u << 13) | (NVC86F_WFI >> 2)));
+	CHECK(h_scpu[3] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(ceh) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vmh) == TINYNV_OK);
+	mock_gpu_fini(&mh);
+}
+
+static void test_circular_scratch_and_mirror_dma_reclaim(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	m.g->dev.class_gpfifo = TINYNV_CLASS_GPFIFO_AMPERE;
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch = fake_chan(&m, vm, 0);
+	ch->engines = TINYNV_VK_ENGINE_ALL;
+
+	tinynv_vk_push_t push = {.va = 0x10000000ull, .size_bytes = 64u, .flags = 0u};
+	tinynv_vk_mirror_copy_t mirrors[128];
+	for (uint32_t i = 0; i < 128u; i++) {
+		mirrors[i] = (tinynv_vk_mirror_copy_t){
+			.src_va = (128ull << 30) + (uint64_t)i * 4096ull,
+			.dst_va = (192ull << 30) + (uint64_t)i * 4096ull,
+			.size_bytes = 4096u,
+		};
+	}
+
+	/* Phase 1: Healthy pipelined flow (always keeping 2 submits in flight, never idle):
+	 * wraps scratch_dma (>2x 64 KiB), mirror_dma (>6x 256 KiB), and GPFIFO (>4x 1024 entries)
+	 * with zero extra BAR1 gpget reads (exactly 1 gpput fence readback per submit). */
+	for (uint32_t iter = 0; iter < 1200u; iter++) {
+		if (iter == 1u)
+			m.hw.vram_rd32_count = 0;
+		if (ch->fence_seq >= 2u)
+			tinynv_vk_vm_fence_write(vm, ch->fence_slot, ch->fence_seq - 1u);
+		const int with_mirrors = (iter % 3u) == 0;
+		int rc = with_mirrors
+			? tinynv_vk_submit_mirrors_nowait(ch, NULL, 0, mirrors, 128u, &push, 1, NULL, 0)
+			: tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0);
+		CHECK(rc == TINYNV_OK);
+		CHECK(tinynv_vk_chan_is_idle(ch) == TINYNV_ERR_NOT_READY);
+	}
+	CHECK(ch->fence_seq == 1200u);
+	CHECK(m.hw.vram_rd32_count == 1199u);
+
+	/* Phase 2: Backpressure recovery — fill until TINYNV_ERR_NOT_READY, then retire to
+	 * (fence_seq - 1) (still non-idle!) and confirm retry succeeds immediately. */
+	uint32_t backpressure_hits = 0;
+	for (uint32_t iter = 0; iter < 200u; iter++) {
+		const int with_mirrors = (iter % 2u) == 0;
+		int rc = with_mirrors
+			? tinynv_vk_submit_mirrors_nowait(ch, NULL, 0, mirrors, 128u, &push, 1, NULL, 0)
+			: tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0);
+		if (rc == TINYNV_ERR_NOT_READY) {
+			backpressure_hits++;
+			tinynv_vk_vm_fence_write(vm, ch->fence_slot, ch->fence_seq - 1u);
+			rc = with_mirrors
+				? tinynv_vk_submit_mirrors_nowait(ch, NULL, 0, mirrors, 128u, &push, 1, NULL, 0)
+				: tinynv_vk_submit_nowait(ch, NULL, 0, &push, 1, NULL, 0);
+		}
+		CHECK(rc == TINYNV_OK);
+		CHECK(tinynv_vk_chan_is_idle(ch) == TINYNV_ERR_NOT_READY);
+	}
+	CHECK(backpressure_hits > 0u);
+	CHECK(ch->fence_seq == 1400u);
+
+	tinynv_vk_vm_fence_write(vm, ch->fence_slot, ch->fence_seq);
+	CHECK(tinynv_vk_chan_is_idle(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	mock_gpu_fini(&m);
+}
+
 int main(void)
 {
 	test_class_constants_and_rm_free_layout();
@@ -3803,6 +3955,8 @@ int main(void)
 	test_vk_fault_rc_triggered_and_sm_clamp();
 	test_vk_fault_preattached_debugger_and_no_cuda_poll();
 	test_vk_fault_rc_stale_cross_runlist_and_retry();
+	test_chan_dual_fence_and_async_ce_flush();
+	test_circular_scratch_and_mirror_dma_reclaim();
 	test_rpc_drain_length_edge_cases();
 	test_pt_batch_kill_switch();
 	printf("test_tinynv_vk: PASS\n");
