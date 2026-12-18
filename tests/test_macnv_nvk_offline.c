@@ -10588,6 +10588,152 @@ static int test_writer_declared_multi_queue(PFN_vkGetInstanceProcAddr gipa)
 	return failed;
 }
 
+static int check_edb_mem_reqs_mode(PFN_vkGetInstanceProcAddr gipa, bool expect_mirrored)
+{
+	struct wrfx fx;
+	int failed = 0;
+
+	wrfx_open(gipa, &(struct wrfx_opts){0}, &fx);
+
+	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
+		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+			fx.inst, "vkGetPhysicalDeviceMemoryProperties");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(fx.inst, "vkGetDeviceProcAddr");
+	PFN_vkGetBufferMemoryRequirements get_buf_reqs =
+		(PFN_vkGetBufferMemoryRequirements)gdpa(fx.dev, "vkGetBufferMemoryRequirements");
+	PFN_vkGetBufferMemoryRequirements2 get_buf_reqs2 =
+		(PFN_vkGetBufferMemoryRequirements2)gdpa(fx.dev, "vkGetBufferMemoryRequirements2");
+	PFN_vkGetDeviceBufferMemoryRequirements get_dev_buf_reqs =
+		(PFN_vkGetDeviceBufferMemoryRequirements)gdpa(
+			fx.dev, "vkGetDeviceBufferMemoryRequirements");
+	assert(get_mem_props && get_buf_reqs && get_buf_reqs2 && get_dev_buf_reqs);
+
+	VkPhysicalDeviceMemoryProperties mp;
+	get_mem_props(fx.pdev, &mp);
+	uint32_t mir_mask = 0, cached_mask = 0, local_mask = 0;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+		if (f ==
+		    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+			mir_mask |= (1u << i);
+		else if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		               VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+		         (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		          VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+			cached_mask |= (1u << i);
+		else if (f == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+			local_mask |= (1u << i);
+	}
+	assert(mir_mask != 0 && cached_mask != 0 && local_mask != 0);
+
+	/* Descriptor-buffer usages (legacy flags + usage2 extension). */
+	const VkBufferUsageFlags2KHR db_usages[] = {
+		VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+			VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR,
+		VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+			VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR,
+		VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+			VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+	};
+	for (size_t u = 0; u < sizeof(db_usages) / sizeof(db_usages[0]); u++) {
+		const VkBufferUsageFlags2CreateInfoKHR u2 = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+			.usage = db_usages[u],
+		};
+		const VkBufferCreateInfo bci = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.pNext = (u == 2) ? &u2 : NULL,
+			.size = 1u << 20,
+			.usage = (u == 2) ? 0u : (VkBufferUsageFlags)db_usages[u],
+		};
+		VkBuffer buf = VK_NULL_HANDLE;
+		assert(fx.CreateBuffer(fx.dev, &bci, NULL, &buf) == VK_SUCCESS);
+
+		VkMemoryRequirements r1 = {0};
+		get_buf_reqs(fx.dev, buf, &r1);
+		VkMemoryRequirements2 r2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+		get_buf_reqs2(fx.dev,
+		              &(VkBufferMemoryRequirementsInfo2){
+				      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+				      .buffer = buf},
+		              &r2);
+		VkMemoryRequirements2 r3 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+		get_dev_buf_reqs(
+			fx.dev,
+			&(VkDeviceBufferMemoryRequirements){
+				.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+				.pCreateInfo = &bci},
+			&r3);
+		fx.DestroyBuffer(fx.dev, buf, NULL);
+
+		const uint32_t masks[3] = {
+			r1.memoryTypeBits,
+			r2.memoryRequirements.memoryTypeBits,
+			r3.memoryRequirements.memoryTypeBits,
+		};
+		for (int k = 0; k < 3; k++) {
+			const bool has_mir = (masks[k] & mir_mask) != 0;
+			if (has_mir != expect_mirrored || (masks[k] & cached_mask) == 0 ||
+			    (masks[k] & local_mask) == 0) {
+				fprintf(stderr,
+				        "edb_mem_reqs mode=%d usage[%zu] query[%d] mask=0x%x "
+				        "(mir=0x%x cached=0x%x local=0x%x)\n",
+				        expect_mirrored, u, k, masks[k], mir_mask, cached_mask,
+				        local_mask);
+				failed = 1;
+			}
+		}
+	}
+
+	/* Ordinary upload/shader buffers must remain eligible for mirrored Upload GART. */
+	const VkBufferCreateInfo upload_ci = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = 1u << 20,
+		.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+	                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	};
+	VkMemoryRequirements2 ur = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	get_dev_buf_reqs(fx.dev,
+	                 &(VkDeviceBufferMemoryRequirements){
+				 .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+				 .pCreateInfo = &upload_ci},
+	                 &ur);
+	if ((ur.memoryRequirements.memoryTypeBits & mir_mask) == 0) {
+		fprintf(stderr, "edb_mem_reqs: ordinary upload buffer lost mirrored bit (0x%x)\n",
+		        ur.memoryRequirements.memoryTypeBits);
+		failed = 1;
+	}
+
+	failed |= wrfx_close(&fx);
+	return failed;
+}
+
+static int test_edb_unmirrored_memory_requirements(PFN_vkGetInstanceProcAddr gipa)
+{
+	const char *saved = getenv("NVK_MACNV_MIRROR_EDB");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+
+	unsetenv("NVK_MACNV_MIRROR_EDB");
+	int failed = check_edb_mem_reqs_mode(gipa, false);
+
+	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+	failed |= check_edb_mem_reqs_mode(gipa, true);
+
+	if (saved_copy) {
+		setenv("NVK_MACNV_MIRROR_EDB", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("NVK_MACNV_MIRROR_EDB");
+	}
+	printf("EXT_descriptor_buffer unmirrored memory requirements offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -10619,7 +10765,9 @@ int main(int argc, char **argv)
 		test_mirror_per_block_gpu_dirty_disjoint_and_overlap(gipa) ||
 		test_writer_declared_exact_ranges(gipa) ||
 		test_writer_declared_split_emission(gipa) ||
-		test_writer_declared_legacy_daemon(gipa) || test_writer_declared_multi_queue(gipa);
+		test_writer_declared_legacy_daemon(gipa) ||
+		test_writer_declared_multi_queue(gipa) ||
+		test_edb_unmirrored_memory_requirements(gipa);
 	dlclose(handle);
 	return failed;
 }

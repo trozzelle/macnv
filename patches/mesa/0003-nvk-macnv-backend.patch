@@ -1,5 +1,5 @@
 diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
-index d98a376..615eea4 100644
+index d98a376..6720183 100644
 --- a/src/nouveau/vulkan/nvk_buffer.c
 +++ b/src/nouveau/vulkan/nvk_buffer.c
 @@ -175,6 +175,25 @@ nvk_DestroyBuffer(VkDevice device,
@@ -28,16 +28,25 @@ index d98a376..615eea4 100644
     if (buffer->va != NULL)
        nvkmd_va_free(buffer->va);
  
-@@ -203,6 +222,20 @@ nvk_get_buffer_memory_requirements(const struct nvk_physical_device *pdev,
+@@ -203,6 +222,29 @@ nvk_get_buffer_memory_requirements(const struct nvk_physical_device *pdev,
        }
     }
  
 +   /* Sparse and capture-replay buffers reserve VAs outside [128, 160) GiB,
-+    * which the daemon rejects for mirrored Upload GART BOs.
++    * which the daemon rejects for mirrored Upload GART BOs. Descriptor
++    * buffers also omit the mirrored Upload GART type by default so large
++    * bindless heaps read from L2-cached GART instead of being re-hashed whole
++    * on every submit (still leaving DEVICE_LOCAL and HOST_CACHED types valid).
 +    */
++   const VkBufferUsageFlags2KHR desc_buf_usage =
++      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
++      VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
++      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
 +   if (pdev->nvkmd->kmd_info.has_mirror_sync &&
-+       (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-+                        NVK_BUFFER_CREATE_CAPTURE_REPLAY_BITS))) {
++       ((create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
++                         NVK_BUFFER_CREATE_CAPTURE_REPLAY_BITS)) ||
++        (!pdev->nvkmd->kmd_info.mirror_descriptor_buffers &&
++         (usage_flags & desc_buf_usage)))) {
 +      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
 +         if (pdev->mem_types[i].propertyFlags ==
 +             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -49,7 +58,7 @@ index d98a376..615eea4 100644
     pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
        .size = align64(size, alignment),
        .alignment = alignment,
-@@ -330,6 +363,30 @@ nvk_bind_buffer_memory(struct nvk_device *dev,
+@@ -330,6 +372,30 @@ nvk_bind_buffer_memory(struct nvk_device *dev,
        buffer->vk.device_address = mem->mem->va->addr + info->memoryOffset;
     }
  
@@ -8314,10 +8323,10 @@ index 0000000..810fd23
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
 new file mode 100644
-index 0000000..1805e21
+index 0000000..b8393f3
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_pdev.c
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,176 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/os_time.h"
@@ -8452,6 +8461,8 @@ index 0000000..1805e21
 +      else if (!mirror_env || mirror_env[0] == '\0')
 +         mirror_sync = (sm == 86 && i.vram_total_bytes >= (12ull << 30));
 +   }
++   const char *edb_env = getenv("NVK_MACNV_MIRROR_EDB");
++   const bool mirror_edb = mirror_sync && edb_env != NULL && strcmp(edb_env, "1") == 0;
 +   pdev->base = (struct nvkmd_pdev) {
 +      .ops = &nvkmd_macnv_pdev_ops,
 +      .debug_flags = debug,
@@ -8460,6 +8471,10 @@ index 0000000..1805e21
 +      /* Older daemons keep the reader-side gpu_dirty drain path. */
 +      .kmd_info.has_mirror_write_range =
 +         mirror_sync && (i.caps & MACNV_VK_CAP_MIRROR_WRITE_RANGE) != 0,
++      /* Descriptor buffers stay on L2-cached GART by default so large bindless
++       * heaps are not re-hashed whole on every submit; NVK_MACNV_MIRROR_EDB=1
++       * restores mirrored Upload GART eligibility for A/B testing. */
++      .kmd_info.mirror_descriptor_buffers = mirror_edb,
 +      .bind_align_B = 64 * 1024,
 +      /* 0 (older daemon) keeps upstream sysmem heap sizing. */
 +      .gart_size_B = i.gart_total_bytes,
@@ -9319,7 +9334,7 @@ index c6ffb94..619e28f 100644
        return;
  
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 3239bf2..0a96bc2 100644
+index 3239bf2..4325791 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -33,6 +33,49 @@ struct vk_sync_signal;
@@ -9395,17 +9410,19 @@ index 3239bf2..0a96bc2 100644
  };
  
  enum nvkmd_engines {
-@@ -121,6 +173,9 @@ struct nvkmd_info {
+@@ -121,6 +173,11 @@ struct nvkmd_info {
     bool has_map_fixed;
     bool has_overmap;
     bool has_compression;
 +   bool has_mirror_sync;
 +   /** Backend accepts writer-declared 4 KiB mirror write ranges per submit */
 +   bool has_mirror_write_range;
++   /** Keep EXT_descriptor_buffer allocations eligible for mirrored Upload GART */
++   bool mirror_descriptor_buffers;
  };
  
  struct nvkmd_pdev_ops {
-@@ -198,6 +253,83 @@ struct nvkmd_dev_ops {
+@@ -198,6 +255,83 @@ struct nvkmd_dev_ops {
                            struct vk_object_base *log_obj,
                            enum nvkmd_engines engines,
                            struct nvkmd_ctx **ctx_out);
@@ -9489,7 +9506,7 @@ index 3239bf2..0a96bc2 100644
  };
  
  struct nvkmd_dev {
-@@ -309,6 +441,9 @@ struct nvkmd_ctx_exec {
+@@ -309,6 +443,9 @@ struct nvkmd_ctx_exec {
      */
     bool incomplete;
     bool no_prefetch;
@@ -9499,7 +9516,7 @@ index 3239bf2..0a96bc2 100644
  };
  
  struct nvkmd_ctx_bind {
-@@ -354,6 +489,22 @@ struct nvkmd_ctx_ops {
+@@ -354,6 +491,22 @@ struct nvkmd_ctx_ops {
     /* Implies flush() */
     VkResult (*sync)(struct nvkmd_ctx *ctx,
                      struct vk_object_base *log_obj);
@@ -9522,7 +9539,7 @@ index 3239bf2..0a96bc2 100644
  };
  
  struct nvkmd_ctx {
-@@ -629,6 +780,23 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
+@@ -629,6 +782,23 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
     return ctx->ops->flush(ctx, log_obj);
  }
  
