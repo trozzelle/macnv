@@ -6677,6 +6677,7 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 		struct vk_va_interval union_iv[128];
 		uint32_t n_union = 0;
 		bool union_full_vm = (m0_nranges == 0);
+		bool union_had_overflow = false;
 		if (!union_full_vm) {
 			for (uint32_t i = 0; i < x0.hdr.npushes; i++) {
 				if ((x0.pushes[i].flags & MACNV_VK_PUSH_MIRROR_RANGE) == 0)
@@ -6685,6 +6686,7 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 				const uint64_t hi = lo + (uint64_t)x0.pushes[i].size_bytes;
 				if (!vk_va_interval_union_add(union_iv, &n_union, 128u, lo, hi)) {
 					union_full_vm = true;
+					union_had_overflow = true;
 					break;
 				}
 			}
@@ -6749,6 +6751,7 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 						if (!vk_va_interval_union_add(union_iv, &n_union,
 						                              128u, lo, hi)) {
 							union_full_vm = true;
+							union_had_overflow = true;
 							break;
 						}
 					}
@@ -6800,7 +6803,7 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 			} else {
 				scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 			}
-		} else if (m0_nranges > 0) {
+		} else if (union_had_overflow) {
 			scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 		}
 
@@ -6881,14 +6884,15 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 					                    &hdrs[idx + k], payloads[idx + k], -1);
 			} else {
 				/* Hard submit error on M_0: report/latch directly without retrying
-				 * M_0 on hardware, then let followers observe the latched error. */
+				 * M_0 on hardware (replying M_0 delivers rc directly without
+				 * latching; NOREPLY followers ignore c->latched_err by design). */
 				const bool reply0 = !(hdrs[idx].flags & MACNV_FLAG_NOREPLY);
 				if (rc == -MACNV_LX_EIO)
 					vm_check_fault_now(vk, ch->vm, now_ns);
 				report_failure(c, vk->exec_syncs + nw0, x0.hdr.nsignals, reply0,
 				               rc);
 				if (reply0)
-					(void)send_reply(peer_fd, &hdrs[idx], rc, 0, NULL, 0, NULL,
+					(void)send_reply(peer_fd, &hdrs[idx], 0, rc, NULL, 0, NULL,
 					                 0);
 				for (uint32_t k = 1u; k < run_len; k++)
 					macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot,
@@ -6898,11 +6902,16 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 			continue;
 		}
 
+		/* Stamp BO mirror pins against M_0's own hardware fence right after M_0 submits:
+		 * only M_0 executes the daemon's CE mirror DMAs, while followers M_1..M_{last}
+		 * execute zero daemon DMAs and must not over-pin M_0's BOs across unrelated
+		 * followers (e.g. a follower waiting in-band on a host vkSetEvent). */
 		uint64_t copied = 0;
 		if (nruns > 0) {
 			for (uint32_t ri = 0; ri < nruns; ri++)
 				copied += vk->mirror_commits[ri].size_bytes;
 			commit_mirror_runs(vk, ch, 0u, 0, nruns);
+			chan_stamp_mirror_pins(c, ch, vk->mirror_commits, nruns);
 		}
 		const uint8_t eflags0 =
 			(uint8_t)(VK_EXEC_JFLAG_MIRROR_SYNC |
@@ -6944,9 +6953,9 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 			}
 			free(hwk_alloc);
 			if (fk_rc == -MACNV_LX_EAGAIN) {
-				/* Ring filled mid-batch: stamp pins at M_{k-1} below, then hand
-				 * M_k..M_{run_len-1} with unstripped pseudo-pushes to normal
-				 * op_exec so they queue safely onto ch->tail. */
+				/* Ring filled mid-batch: hand M_k..M_{run_len-1} with unstripped
+				 * pseudo-pushes to normal op_exec so they queue safely onto
+				 * ch->tail. */
 				fallback_from = k;
 				break;
 			}
@@ -6957,11 +6966,6 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 			fallback_from = k + 1u;
 			break;
 		}
-
-		/* Stamp BO mirror pins against the last hardware fence submitted in this batch
-		 * so no BO is unpinned while any follower M_1..M_{last} is still in flight. */
-		if (nruns > 0)
-			chan_stamp_mirror_pins(c, ch, vk->mirror_commits, nruns);
 
 		vk->mirror_stats.exec_rxq_total += coalesced_execs;
 		if (coalesced_execs > 1u)

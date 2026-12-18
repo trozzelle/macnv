@@ -5553,21 +5553,20 @@ static void test_exec_batch_coalescing_and_pin_lifetime(void)
 	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va1);
 	CHECK_EQ(g_mvk.last_mirrors[1].src_va, va2 + 2u * 4096u);
 
-	/* Pin lifetime: unmapping b1 must stay blocked until M_3 (the 4th submit) retires! */
+	/* Pin lifetime: b1 stays pinned while M_0 (the only submit running daemon CE mirror DMAs)
+	 * is in flight, and releases immediately once M_0 retires even while trailing followers
+	 * M_1..M_3 are still in flight (prevents over-pinning deadlocks across unrelated
+	 * followers waiting in-band on a host vkSetEvent). */
 	struct macnv_vk_bind_op unmap1 = op_plain(MACNV_VK_BIND_UNMAP, va1, sz);
 	const uint32_t bid = bind_send(&a, vm, &unmap1, 1, NULL, 0, NULL, 0);
 	CHECK(!readable(&a));
-	for (int s = 0; s < 3; s++) {
-		CHECK(mvk_gpu_retire_one(NULL));
-		macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
-		CHECK(!readable(&a)); /* M_3 still in flight -> b1 MUST stay pinned */
-	}
-	CHECK(mvk_gpu_retire_one(NULL));
+	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_0 -> CE mirror DMA complete */
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK(readable(&a));
 	CHECK_EQ(cl_recv(&a, bid, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
 	struct macnv_vk_id_req fq = {.id = b1.bo_id};
 	CHECK_EQ(rpc(&a, MACNV_OP_VK_BO_FREE, &fq, sizeof(fq), NULL, 0), 0);
+	mvk_gpu_retire();
 
 	g_mvk.gpu_auto = 1;
 	cl_close(&a);
@@ -5622,6 +5621,49 @@ static void test_exec_batch_boundaries_and_midbatch_eagain(void)
 	CHECK_EQ(sync_signal(&a, gate, 1), 0);
 	mvk_gpu_retire();
 
+	/* 1b. MIRROR_DRAIN on M_1 must STOP coalescing (drain runs separately). */
+	h1[0] = 0x12;
+	struct macnv_vk_push p_drain[2] = {
+		p_rng,
+		{.va = VA(16),
+	         .size_bytes = 64u,
+	         .flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN},
+	};
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, NULL, 0, NULL, 0, &hdrs[0],
+	                     &payloads[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_drain, 2, NULL, 0, NULL, 0, &hdrs[1],
+	                     &payloads[1]);
+	macnvd_vk_get_mirror_stats(g_vk, &before);
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, hdrs,
+	                            (const uint8_t *const *)payloads, 2u);
+	free(payloads[0]);
+	free(payloads[1]);
+	macnvd_vk_get_mirror_stats(g_vk, &after);
+	CHECK_EQ(after.coalesce_batches - before.coalesce_batches, 0u);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	mvk_gpu_retire();
+
+	/* 1c. MIRROR_WRITE_RANGE on M_1 must STOP coalescing (writer runs separately). */
+	h1[0] = 0x13;
+	struct macnv_vk_push p_wr[2] = {
+		{.va = va1, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		p_sync,
+	};
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, NULL, 0, NULL, 0, &hdrs[0],
+	                     &payloads[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_wr, 2, NULL, 0, NULL, 0, &hdrs[1],
+	                     &payloads[1]);
+	macnvd_vk_get_mirror_stats(g_vk, &before);
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, hdrs,
+	                            (const uint8_t *const *)payloads, 2u);
+	free(payloads[0]);
+	free(payloads[1]);
+	macnvd_vk_get_mirror_stats(g_vk, &after);
+	CHECK_EQ(after.coalesce_batches - before.coalesce_batches, 0u);
+	CHECK_EQ(after.write_range_execs - before.write_range_execs, 1u);
+	mvk_gpu_retire();
+
 	/* 2. Mid-batch -EAGAIN: ring_cap = 2 lets M_0 and M_1 submit coalesced, while M_2 hits
 	 * -EAGAIN and must queue onto ch->tail with unstripped MIRROR_SYNC + MIRROR_RANGE. */
 	g_mvk.ring_cap = 2;
@@ -5650,26 +5692,65 @@ static void test_exec_batch_boundaries_and_midbatch_eagain(void)
 	CHECK_EQ(after.coalesce_scans_saved - before.coalesce_scans_saved, 1u);
 	CHECK_EQ(g_mvk.nsubs, 2);
 
-	/* Pin lifetime on mid-batch -EAGAIN: BO pin stamped at M_1's fence keeps unmapping b1
-	 * deferred after M_0 retires until M_1 also retires, while queued M_2 drains cleanly
-	 * and sees page 1 already synced. */
+	/* Pin lifetime on mid-batch -EAGAIN: b1 stays pinned while M_0 is in flight, releases as
+	 * soon as M_0 retires, and queued M_2 drains cleanly seeing page 1 already synced. */
 	struct macnv_vk_bind_op unmap1 = op_plain(MACNV_VK_BIND_UNMAP, va1, sz);
 	const uint32_t bid = bind_send(&a, vm, &unmap1, 1, NULL, 0, NULL, 0);
 	CHECK(!readable(&a));
 
 	g_mvk.ring_cap = 0;
 	g_mvk.last_nmirrors = 0;
-	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_0; M_1 still in flight */
-	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
-	CHECK(!readable(&a));              /* b1 MUST stay pinned until M_1 retires */
-	CHECK_EQ(g_mvk.nsubs, 2);          /* M_1 + drained M_2 in flight */
-	CHECK_EQ(g_mvk.last_nmirrors, 0u); /* M_2 saw page 1 already synced */
-
-	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_1 -> b1 pin clears */
+	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_0 -> pin clears & M_2 drains */
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK(readable(&a));
 	CHECK_EQ(cl_recv(&a, bid, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
+	CHECK_EQ(g_mvk.nsubs, 2);          /* M_1 + drained M_2 in flight */
+	CHECK_EQ(g_mvk.last_nmirrors, 0u); /* M_2 saw page 1 already synced */
 	mvk_gpu_retire();
+
+	/* 3. Hard submit failure (-EIO) on a replying M_0 head: must reply with exact status
+	 * -MACNV_LX_EIO (and flags=0, not swapped) without retrying on hardware or hanging, and
+	 * wake any waiter blocked on M_0's signal semaphore. */
+	struct macnv_vk_bo_alloc_resp b2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b2, NULL), 0);
+	uint8_t *h2 = g_mvk.slabs[b2.slab_id].base + b2.slab_offset;
+	const uint64_t va2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+	struct macnv_vk_bind_op mop2 = op_map(b2.bo_id, va2, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop2, 1, NULL, 0, NULL, 0), 0);
+	h2[0] = 0x77;
+
+	const uint32_t sig_id = sync_new(&a, vm, 0);
+	struct macnv_vk_sync_op s_op = {.sync_id = sig_id, .value = 1};
+	struct macnv_vk_push p_fail[2] = {
+		{.va = va2, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	struct macnv_msg_hdr fh[2];
+	uint8_t *fp[2];
+	const uint32_t req_fail =
+		build_exec_msg(&a, 0u, ch, p_fail, 2, NULL, 0, &s_op, 1, &fh[0], &fp[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_fail, 2, NULL, 0, NULL, 0, &fh[1],
+	                     &fp[1]);
+
+	g_mvk.fail_submit = -MACNV_LX_EIO;
+	const int subs_before = g_mvk.submits;
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, fh, (const uint8_t *const *)fp,
+	                            2u);
+	free(fp[0]);
+	free(fp[1]);
+	g_mvk.fail_submit = 0;
+
+	/* Replying M_0 MUST receive exact -MACNV_LX_EIO reply immediately (no hang, no status=0)
+	 * and M_0's pin must be unwound cleanly so b2 can unmap/free. */
+	CHECK(readable(&a));
+	CHECK_EQ(cl_recv(&a, req_fail, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), -MACNV_LX_EIO);
+	/* M_0 must not have been retried (only M_1 could submit after M_0 failed). */
+	CHECK_EQ(g_mvk.submits - subs_before, 1);
+	mvk_gpu_retire();
+	struct macnv_vk_bind_op unmap2 = op_plain(MACNV_VK_BIND_UNMAP, va2, sz);
+	CHECK_EQ(vm_bind(&a, vm, &unmap2, 1, NULL, 0, NULL, 0), 0);
+	struct macnv_vk_id_req fq2 = {.id = b2.bo_id};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_BO_FREE, &fq2, sizeof(fq2), NULL, 0), 0);
 
 	g_mvk.gpu_auto = 1;
 	cl_close(&a);

@@ -819,7 +819,8 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 					    nh.version != MACNV_WIRE_VERSION ||
 					    nh.op != MACNV_OP_VK_EXEC ||
 					    (nh.flags & MACNV_FLAG_NOREPLY) == 0 ||
-					    (nh.flags & MACNV_FLAG_HAS_FDS) != 0 ||
+					    (nh.flags &
+					     (MACNV_FLAG_HAS_FDS | MACNV_FLAG_HAS_SLAB_FDS)) != 0 ||
 					    nh.payload_len < sizeof(struct macnv_vk_exec_req) ||
 					    nh.payload_len > MACNV_MAX_PAYLOAD_BYTES ||
 					    (size_t)avail < sizeof(nh) + (size_t)nh.payload_len ||
