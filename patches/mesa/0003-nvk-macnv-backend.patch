@@ -1712,7 +1712,7 @@ index e844b0f..23e201f 100644
                             const VkCopyImageInfo2 *pCopyImageInfo);
  
 diff --git a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
-index 9fe8111..7f683eb 100644
+index 9fe8111..f4d5959 100644
 --- a/src/nouveau/vulkan/nvk_cmd_copy.c
 +++ b/src/nouveau/vulkan/nvk_cmd_copy.c
 @@ -370,6 +370,46 @@ nouveau_copy_rect(struct nvk_cmd_buffer *cmd,
@@ -1785,7 +1785,15 @@ index 9fe8111..7f683eb 100644
     }
  }
  
-@@ -648,6 +695,25 @@ nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
+@@ -603,6 +650,7 @@ nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
+ {
+    VK_FROM_HANDLE(nvk_image, src, pCopyImageToBufferInfo->srcImage);
+    VK_FROM_HANDLE(nvk_buffer, dst, pCopyImageToBufferInfo->dstBuffer);
++   bool wrote_mirrored = false;
+ 
+    for (unsigned r = 0; r < pCopyImageToBufferInfo->regionCount; r++) {
+       const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[r];
+@@ -648,6 +696,23 @@ nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
           nouveau_copy_rect(cmd, &copy2,
                             NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED);
  
@@ -1803,15 +1811,26 @@ index 9fe8111..7f683eb 100644
 +            nouveau_copy_rect(cmd, &mcopy,
 +                              NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED);
 +         }
-+         nvk_cmd_mark_mirror_write(cmd, vk_buffer_address(&dst->vk, 0),
-+                                   dst->vk.size,
-+                                   NVKMD_MIRROR_WRITE_COPY_IMG_TO_BUF);
++         wrote_mirrored = true;
 +      }
 +
        vk_foreach_struct_const(ext, region->pNext) {
           switch (ext->sType) {
           default:
-@@ -914,6 +980,9 @@ nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
+@@ -657,6 +722,12 @@ nvk_cmd_copy_image_to_buffer_ce(struct nvk_cmd_buffer *cmd,
+       }
+    }
+ 
++   if (wrote_mirrored) {
++      nvk_cmd_mark_mirror_write(cmd, vk_buffer_address(&dst->vk, 0),
++                                dst->vk.size,
++                                NVKMD_MIRROR_WRITE_COPY_IMG_TO_BUF);
++   }
++
+    vk_foreach_struct_const(ext, pCopyImageToBufferInfo->pNext) {
+       switch (ext->sType) {
+       default:
+@@ -914,6 +985,9 @@ nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
     P_NV90B5_PITCH_IN(p, max_dim * 4);
     P_NV90B5_PITCH_OUT(p, max_dim * 4);
  
@@ -1821,7 +1840,7 @@ index 9fe8111..7f683eb 100644
     while (size >= 4) {
        struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
  
-@@ -951,6 +1020,12 @@ nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
+@@ -951,6 +1025,12 @@ nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
        dst_addr += dma_size;
        size -= dma_size;
     }
@@ -1834,7 +1853,7 @@ index 9fe8111..7f683eb 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -996,6 +1071,28 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+@@ -996,6 +1076,28 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
        P_INLINE_ARRAY(p, pData, dw_count);
        __push_immd(p, subc, NVA040_SET_RENDER_ENABLE_OVERRIDE,
                    NVA040_SET_RENDER_ENABLE_OVERRIDE_MODE_USE_RENDER_ENABLE);
@@ -1863,7 +1882,7 @@ index 9fe8111..7f683eb 100644
     } else {
        uint64_t data_addr;
        nvk_cmd_buffer_upload_data(cmd, pData, dataSize, 64, &data_addr);
-@@ -1019,5 +1116,30 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+@@ -1019,5 +1121,30 @@ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
           .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
           .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
        });
@@ -2398,58 +2417,56 @@ index 7aca0c2..6347e0c 100644
     result = get_copy_indirect_shader(dev, &shader);
     if (result != VK_SUCCESS) {
 diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
-index 00e5936..602d480 100644
+index 00e5936..e03408c 100644
 --- a/src/nouveau/vulkan/nvk_cmd_meta.c
 +++ b/src/nouveau/vulkan/nvk_cmd_meta.c
-@@ -423,6 +423,13 @@ nvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
- {
-    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
-    VK_FROM_HANDLE(nvk_image, src, pCopyImageToBufferInfo->srcImage);
-+   VK_FROM_HANDLE(nvk_buffer, dst, pCopyImageToBufferInfo->dstBuffer);
-+
-+   if (nvk_addr_is_mirrored_gart(vk_buffer_address(&dst->vk, 0))) {
-+      nvk_cmd_mark_mirror_write(cmd, vk_buffer_address(&dst->vk, 0),
-+                                dst->vk.size,
-+                                NVKMD_MIRROR_WRITE_COPY_IMG_TO_BUF);
-+   }
- 
+@@ -427,6 +427,13 @@ nvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
-@@ -531,6 +538,19 @@ nvk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
-                    const VkCopyBufferInfo2 *pCopyBufferInfo)
- {
-    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
-+   VK_FROM_HANDLE(nvk_buffer, dst, pCopyBufferInfo->dstBuffer);
-+
-+   if (nvk_addr_is_mirrored_gart(vk_buffer_address(&dst->vk, 0))) {
-+      for (uint32_t r = 0; r < pCopyBufferInfo->regionCount; r++) {
-+         const VkBufferCopy2 *reg = &pCopyBufferInfo->pRegions[r];
-+         if (reg->size > 0) {
-+            nvk_cmd_mark_mirror_write(cmd,
-+                                      vk_buffer_address(&dst->vk, reg->dstOffset),
-+                                      reg->size,
-+                                      NVKMD_MIRROR_WRITE_COPY_BUF);
-+         }
+        nvk_meta_image_copy_compute_supported(src)) {
++      VK_FROM_HANDLE(nvk_buffer, dst, pCopyImageToBufferInfo->dstBuffer);
++      if (pCopyImageToBufferInfo->regionCount > 0 &&
++          nvk_addr_is_mirrored_gart(vk_buffer_address(&dst->vk, 0))) {
++         nvk_cmd_mark_mirror_write(cmd, vk_buffer_address(&dst->vk, 0),
++                                   dst->vk.size,
++                                   NVKMD_MIRROR_WRITE_COPY_IMG_TO_BUF);
 +      }
-+   }
+       nvk_cmd_copy_image_to_buffer_meta(cmd, pCopyImageToBufferInfo);
+    } else {
+       nvk_cmd_copy_image_to_buffer_ce(cmd, pCopyImageToBufferInfo);
+@@ -534,6 +541,18 @@ nvk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
  
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
-@@ -563,14 +583,19 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
++      VK_FROM_HANDLE(nvk_buffer, dst, pCopyBufferInfo->dstBuffer);
++      if (nvk_addr_is_mirrored_gart(vk_buffer_address(&dst->vk, 0))) {
++         for (uint32_t r = 0; r < pCopyBufferInfo->regionCount; r++) {
++            const VkBufferCopy2 *reg = &pCopyBufferInfo->pRegions[r];
++            if (reg->size > 0) {
++               nvk_cmd_mark_mirror_write(cmd,
++                                         vk_buffer_address(&dst->vk, reg->dstOffset),
++                                         reg->size,
++                                         NVKMD_MIRROR_WRITE_COPY_BUF);
++            }
++         }
++      }
+       nvk_cmd_copy_buffer_meta(cmd, pCopyBufferInfo);
+    } else {
+       nvk_cmd_copy_buffer_ce(cmd, pCopyBufferInfo);
+@@ -563,14 +582,18 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
                    uint32_t data)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
-+
-+   const uint64_t dst_addr = vk_buffer_address(&dst_buffer->vk, dstOffset);
-+   if (nvk_addr_is_mirrored_gart(dst_addr)) {
-+      const uint64_t fill_size = vk_buffer_range(&dst_buffer->vk, dstOffset, size);
-+      nvk_cmd_mark_mirror_write(cmd, dst_addr, fill_size,
-+                                NVKMD_MIRROR_WRITE_FILL_UPDATE);
-+   }
  
++   const uint64_t dst_addr = vk_buffer_address(&dst_buffer->vk, dstOffset);
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
++      if (nvk_addr_is_mirrored_gart(dst_addr)) {
++         const uint64_t fill_size = vk_buffer_range(&dst_buffer->vk, dstOffset, size);
++         nvk_cmd_mark_mirror_write(cmd, dst_addr, fill_size,
++                                   NVKMD_MIRROR_WRITE_FILL_UPDATE);
++      }
        nvk_cmd_fill_buffer_meta(cmd, dstBuffer, dstOffset, size, data);
     } else {
 -      VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
@@ -3960,7 +3977,7 @@ index af6f89f..d7176fa 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..62de09d 100644
+index 4061705..6f7d9cb 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -3997,7 +4014,7 @@ index 4061705..62de09d 100644
  
  static VkResult
  nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push);
-@@ -205,12 +217,516 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
+@@ -205,12 +217,519 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
     return VK_SUCCESS;
  }
  
@@ -4506,15 +4523,18 @@ index 4061705..62de09d 100644
     VkResult result;
 +   bool submit_writes_mirrored = false;
 +   bool submit_has_ranged_writes = false;
++   bool began_ranged_writes = false;
 +   bool submit_has_non_comm = false;
 +   bool has_mirrored_mem = false;
 +   bool drain_needed = false;
++   uint64_t submit_write_slot_mask[NVKMD_MIRROR_SLOT_WORDS] = { 0 };
++   struct nvkmd_mirror_bits submit_write_block_masks[NVKMD_MIRROR_MAX_SLOTS];
 +
 +   nvk_queue_reclaim_mirror_pins(queue, false);
  
     if (submit->command_buffer_count > 0) {
        nvk_descriptor_table_flush_map(dev, &dev->images);
-@@ -244,9 +760,183 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,10 +763,189 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -4530,11 +4550,9 @@ index 4061705..62de09d 100644
 +   uint32_t drain_evt_flags = 0;
 +   uint64_t submit_slot_mask[NVKMD_MIRROR_SLOT_WORDS] = { 0 };
 +   struct nvkmd_mirror_bits submit_block_masks[NVKMD_MIRROR_MAX_SLOTS];
-+   uint64_t submit_write_slot_mask[NVKMD_MIRROR_SLOT_WORDS] = { 0 };
-+   struct nvkmd_mirror_bits submit_write_block_masks[NVKMD_MIRROR_MAX_SLOTS];
-    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-       struct nvk_cmd_buffer *cmd =
-          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct nvk_cmd_buffer *cmd =
++         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
 +      if (cmd->has_shader_work)
 +         submit_has_shader_work = true;
 +      if (cmd->writes_mirrored_gart) {
@@ -4665,6 +4683,13 @@ index 4061705..62de09d 100644
 +      }
 +   }
 +   const bool drain_armed = want_mirror_drain;
++   if (has_mirrored_mem && submit_has_ranged_writes &&
++       dev->nvkmd->ops->begin_mirror_gpu_dirty) {
++      dev->nvkmd->ops->begin_mirror_gpu_dirty(dev->nvkmd,
++                                              submit_write_slot_mask,
++                                              submit_write_block_masks);
++      began_ranged_writes = true;
++   }
 +   if (submit->command_buffer_count > 0) {
 +      result = nvk_queue_submit_vram_copies(queue, submit, &need_no_prefetch,
 +                                            &want_mirror_sync,
@@ -4675,10 +4700,10 @@ index 4061705..62de09d 100644
 +
 +   bool prev_cb_wrote_mirrored = false;
 +   bool prev_cb_pending_non_comm = false;
-+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-+      struct nvk_cmd_buffer *cmd =
-+         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-+
+    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+       struct nvk_cmd_buffer *cmd =
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+ 
 +      if (prev_cb_wrote_mirrored && has_mirrored_mem &&
 +          (cmd->has_shader_work || cmd->has_global_gpu_write_barrier)) {
 +         result = nvk_queue_submit_mirror_sync(queue, false,
@@ -4695,10 +4720,11 @@ index 4061705..62de09d 100644
 +            goto fail;
 +         prev_cb_pending_non_comm = false;
 +      }
- 
++
        const uint32_t max_execs =
           util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
-@@ -261,8 +951,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+       STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
+@@ -261,8 +959,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
              .incomplete = push->incomplete,
@@ -4713,7 +4739,7 @@ index 4061705..62de09d 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -272,16 +967,141 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,16 +975,148 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
  
        if (result != VK_SUCCESS)
           goto fail;
@@ -4786,10 +4812,11 @@ index 4061705..62de09d 100644
 +            dev->nvkmd->ops->clear_mirror_gpu_dirty(dev->nvkmd, &dirty_snap);
 +         }
 +      }
-+      if (submit_has_ranged_writes && dev->nvkmd->ops->mark_mirror_gpu_dirty) {
-+         dev->nvkmd->ops->mark_mirror_gpu_dirty(dev->nvkmd,
-+                                                submit_write_slot_mask,
-+                                                submit_write_block_masks);
++      if (began_ranged_writes && dev->nvkmd->ops->end_mirror_gpu_dirty) {
++         dev->nvkmd->ops->end_mirror_gpu_dirty(dev->nvkmd,
++                                               submit_write_slot_mask,
++                                               submit_write_block_masks);
++         began_ranged_writes = false;
 +         drain_evt_flags |= NVKMD_MIRROR_EVT_RANGED_WRITE_MARK;
 +      }
 +      if (submit_writes_mirrored ||
@@ -4825,6 +4852,12 @@ index 4061705..62de09d 100644
 +   }
  
  fail:
++   if (began_ranged_writes && dev->nvkmd->ops->end_mirror_gpu_dirty) {
++      dev->nvkmd->ops->end_mirror_gpu_dirty(dev->nvkmd,
++                                            submit_write_slot_mask,
++                                            submit_write_block_masks);
++      began_ranged_writes = false;
++   }
 +   if (result != VK_SUCCESS && has_mirrored_mem) {
 +      if (submit_writes_mirrored || submit_has_ranged_writes ||
 +          submit_has_non_comm || drain_needed)
@@ -4859,7 +4892,7 @@ index 4061705..62de09d 100644
  
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
-@@ -416,6 +1236,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -416,6 +1251,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_alloc;
  
     nvk_queue_state_init(&queue->state);
@@ -4867,7 +4900,7 @@ index 4061705..62de09d 100644
  
     queue->engines =
        nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
-@@ -465,6 +1286,8 @@ fail_exec_ctx:
+@@ -465,6 +1301,8 @@ fail_exec_ctx:
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
  fail_init:
@@ -4876,7 +4909,7 @@ index 4061705..62de09d 100644
     nvk_queue_state_finish(dev, &queue->state);
     vk_queue_finish(&queue->vk);
  fail_alloc:
-@@ -477,16 +1300,22 @@ void
+@@ -477,16 +1315,22 @@ void
  nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
@@ -5288,10 +5321,10 @@ index 6602cd9..8ab9ffc 100644
  
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
-index 0000000..ce87c20
+index 0000000..365e8ee
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,206 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -5367,6 +5400,7 @@ index 0000000..ce87c20
 +      uint64_t gpu_dirty_lo; /* blocks 0..63 written by tracked GPU ops (gpu_dirty_mutex) */
 +      uint64_t gpu_dirty_hi; /* blocks 64..127 written by tracked GPU ops (gpu_dirty_mutex) */
 +      uint32_t gpu_dirty_gen; /* bumped on mark/reset under gpu_dirty_mutex */
++      uint32_t gpu_dirty_inflight; /* active tracked-write submits on slot (gpu_dirty_mutex) */
 +   } mirror_slots[NVKMD_MIRROR_MAX_SLOTS];
 +   uint32_t mirror_slot_overflow;
 +   bool mirror_flag_va_alloc;
@@ -5469,9 +5503,12 @@ index 0000000..ce87c20
 +   struct nvkmd_mirror_dirty_snap *);
 +bool nvkmd_macnv_snapshot_all_mirror_gpu_dirty(struct nvkmd_dev *,
 +                                               struct nvkmd_mirror_dirty_snap *);
-+void nvkmd_macnv_mark_mirror_gpu_dirty(struct nvkmd_dev *,
-+                                       const uint64_t[NVKMD_MIRROR_SLOT_WORDS],
-+                                       const struct nvkmd_mirror_bits *);
++void nvkmd_macnv_begin_mirror_gpu_dirty(struct nvkmd_dev *,
++                                        const uint64_t[NVKMD_MIRROR_SLOT_WORDS],
++                                        const struct nvkmd_mirror_bits *);
++void nvkmd_macnv_end_mirror_gpu_dirty(struct nvkmd_dev *,
++                                      const uint64_t[NVKMD_MIRROR_SLOT_WORDS],
++                                      const struct nvkmd_mirror_bits *);
 +void nvkmd_macnv_clear_mirror_gpu_dirty(struct nvkmd_dev *,
 +                                        const struct nvkmd_mirror_dirty_snap *);
 +void nvkmd_macnv_record_mirror_full_scan(struct nvkmd_dev *);
@@ -6025,10 +6062,10 @@ index 0000000..dd60623
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
 new file mode 100644
-index 0000000..cb1c9db
+index 0000000..a67dd1f
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,441 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -6464,17 +6501,18 @@ index 0000000..cb1c9db
 +   .mark_mirror_cmd = nvkmd_macnv_mark_mirror_cmd,
 +   .collect_mirror_exec_ranges = nvkmd_macnv_collect_mirror_exec_ranges,
 +   .snapshot_all_mirror_gpu_dirty = nvkmd_macnv_snapshot_all_mirror_gpu_dirty,
-+   .mark_mirror_gpu_dirty = nvkmd_macnv_mark_mirror_gpu_dirty,
++   .begin_mirror_gpu_dirty = nvkmd_macnv_begin_mirror_gpu_dirty,
++   .end_mirror_gpu_dirty = nvkmd_macnv_end_mirror_gpu_dirty,
 +   .clear_mirror_gpu_dirty = nvkmd_macnv_clear_mirror_gpu_dirty,
 +   .record_mirror_full_scan = nvkmd_macnv_record_mirror_full_scan,
 +   .record_mirror_drain_event = nvkmd_macnv_record_mirror_drain_event,
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..b030d0b
+index 0000000..810fd23
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1334 @@
+@@ -0,0 +1,1353 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -6508,8 +6546,7 @@ index 0000000..b030d0b
 +   dev->mirror_slots[si].gpu_dirty_gen++;
 +   const uint32_t w = si >> 6;
 +   const uint64_t bit = 1ull << (si & 63u);
-+   const uint64_t cur = __atomic_load_n(&dev->gpu_dirty_slot_mask[w], __ATOMIC_RELAXED);
-+   __atomic_store_n(&dev->gpu_dirty_slot_mask[w], cur & ~bit, __ATOMIC_RELEASE);
++   __atomic_fetch_and(&dev->gpu_dirty_slot_mask[w], ~bit, __ATOMIC_RELEASE);
 +   simple_mtx_unlock(&dev->gpu_dirty_mutex);
 +}
 +
@@ -7242,10 +7279,11 @@ index 0000000..b030d0b
 +   return out->overlap;
 +}
 +
-+void
-+nvkmd_macnv_mark_mirror_gpu_dirty(struct nvkmd_dev *base,
-+                                  const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
-+                                  const struct nvkmd_mirror_bits *block_masks)
++static void
++update_mirror_gpu_dirty(struct nvkmd_dev *base,
++                        const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
++                        const struct nvkmd_mirror_bits *block_masks,
++                        bool begin_write)
 +{
 +   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
 +   uint64_t any = 0;
@@ -7263,18 +7301,38 @@ index 0000000..b030d0b
 +         const struct nvkmd_mirror_bits bm = block_masks[si];
 +         if (!bm.lo && !bm.hi)
 +            continue;
++         if (begin_write) {
++            dev->mirror_slots[si].gpu_dirty_inflight++;
++         } else {
++            assert(dev->mirror_slots[si].gpu_dirty_inflight > 0);
++            dev->mirror_slots[si].gpu_dirty_inflight--;
++         }
 +         if (__atomic_load_n(&dev->mirror_slots[si].base, __ATOMIC_ACQUIRE) == 0)
 +            continue;
 +         dev->mirror_slots[si].gpu_dirty_lo |= bm.lo;
 +         dev->mirror_slots[si].gpu_dirty_hi |= bm.hi;
 +         dev->mirror_slots[si].gpu_dirty_gen++;
-+         const uint64_t cur =
-+            __atomic_load_n(&dev->gpu_dirty_slot_mask[w], __ATOMIC_RELAXED);
-+         __atomic_store_n(&dev->gpu_dirty_slot_mask[w],
-+                          cur | (1ull << bit), __ATOMIC_RELEASE);
++         __atomic_fetch_or(&dev->gpu_dirty_slot_mask[w],
++                           1ull << bit, __ATOMIC_RELEASE);
 +      }
 +   }
 +   simple_mtx_unlock(&dev->gpu_dirty_mutex);
++}
++
++void
++nvkmd_macnv_begin_mirror_gpu_dirty(struct nvkmd_dev *base,
++                                   const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
++                                   const struct nvkmd_mirror_bits *block_masks)
++{
++   update_mirror_gpu_dirty(base, slot_mask, block_masks, true);
++}
++
++void
++nvkmd_macnv_end_mirror_gpu_dirty(struct nvkmd_dev *base,
++                                 const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
++                                 const struct nvkmd_mirror_bits *block_masks)
++{
++   update_mirror_gpu_dirty(base, slot_mask, block_masks, false);
 +}
 +
 +void
@@ -7290,15 +7348,14 @@ index 0000000..b030d0b
 +      while (sm) {
 +         const unsigned bit = u_bit_scan64(&sm);
 +         const uint32_t si = w * 64u + bit;
-+         if (dev->mirror_slots[si].gpu_dirty_gen == snap->gens[si]) {
++         if (dev->mirror_slots[si].gpu_dirty_gen == snap->gens[si] &&
++             dev->mirror_slots[si].gpu_dirty_inflight == 0) {
 +            dev->mirror_slots[si].gpu_dirty_lo &= ~snap->block_masks[si].lo;
 +            dev->mirror_slots[si].gpu_dirty_hi &= ~snap->block_masks[si].hi;
 +            if (dev->mirror_slots[si].gpu_dirty_lo == 0 &&
 +                dev->mirror_slots[si].gpu_dirty_hi == 0) {
-+               const uint64_t cur =
-+                  __atomic_load_n(&dev->gpu_dirty_slot_mask[w], __ATOMIC_RELAXED);
-+               __atomic_store_n(&dev->gpu_dirty_slot_mask[w],
-+                                cur & ~(1ull << bit), __ATOMIC_RELEASE);
++               __atomic_fetch_and(&dev->gpu_dirty_slot_mask[w],
++                                  ~(1ull << bit), __ATOMIC_RELEASE);
 +            }
 +         }
 +      }
@@ -8813,7 +8870,7 @@ index c6ffb94..619e28f 100644
        return;
  
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 3239bf2..91ff8a3 100644
+index 3239bf2..219fe8b 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -33,6 +33,49 @@ struct vk_sync_signal;
@@ -8897,7 +8954,7 @@ index 3239bf2..91ff8a3 100644
  };
  
  struct nvkmd_pdev_ops {
-@@ -198,6 +251,72 @@ struct nvkmd_dev_ops {
+@@ -198,6 +251,77 @@ struct nvkmd_dev_ops {
                            struct vk_object_base *log_obj,
                            enum nvkmd_engines engines,
                            struct nvkmd_ctx **ctx_out);
@@ -8951,10 +9008,15 @@ index 3239bf2..91ff8a3 100644
 +   bool (*snapshot_all_mirror_gpu_dirty)(struct nvkmd_dev *dev,
 +                                         struct nvkmd_mirror_dirty_snap *out);
 +
-+   /** Optional: mark per-block GPU-dirty masks for tracked mirrored writes */
-+   void (*mark_mirror_gpu_dirty)(struct nvkmd_dev *dev,
-+                                 const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
-+                                 const struct nvkmd_mirror_bits *block_masks);
++   /** Optional: begin tracking in-flight per-block GPU-dirty writes before submit */
++   void (*begin_mirror_gpu_dirty)(struct nvkmd_dev *dev,
++                                  const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
++                                  const struct nvkmd_mirror_bits *block_masks);
++
++   /** Optional: finish tracking in-flight per-block GPU-dirty writes after submit */
++   void (*end_mirror_gpu_dirty)(struct nvkmd_dev *dev,
++                                const uint64_t slot_mask[NVKMD_MIRROR_SLOT_WORDS],
++                                const struct nvkmd_mirror_bits *block_masks);
 +
 +   /** Optional: clear drained per-block GPU-dirty masks whose generation matches */
 +   void (*clear_mirror_gpu_dirty)(struct nvkmd_dev *dev,
@@ -8970,7 +9032,7 @@ index 3239bf2..91ff8a3 100644
  };
  
  struct nvkmd_dev {
-@@ -309,6 +428,9 @@ struct nvkmd_ctx_exec {
+@@ -309,6 +433,9 @@ struct nvkmd_ctx_exec {
      */
     bool incomplete;
     bool no_prefetch;

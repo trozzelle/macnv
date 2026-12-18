@@ -2401,6 +2401,197 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		puts("[PASS] mirror Gate 2d: pipelined same-queue atomic hash-ABA");
 	}
 
+	/* --- Gate 2e: Live vk-meta-copy-buffer per-block gpu_dirty + disjoint read + ABA --- */
+	{
+		const VkDeviceSize e_buf_sz = 256ull << 10;
+		struct buffer e_buf_a = make_typed_buffer(
+			dev, &t->memory, e_buf_sz,
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			upload_want, upload_forbid, true);
+		struct buffer e_buf_b = make_typed_buffer(
+			dev, &t->memory, e_buf_sz,
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			upload_want, upload_forbid, true);
+		uint32_t *e_map_a = NULL, *e_map_b = NULL;
+		CHECK(vkMapMemory(dev, e_buf_a.memory, 0, 4096, 0, (void **)&e_map_a));
+		CHECK(vkMapMemory(dev, e_buf_b.memory, 0, 4096, 0, (void **)&e_map_b));
+		const uint64_t e_va_a = vkGetBufferDeviceAddress(
+			dev, &(VkBufferDeviceAddressInfo){
+				     .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+				     .buffer = e_buf_a.handle});
+		const uint64_t e_va_b = vkGetBufferDeviceAddress(
+			dev, &(VkBufferDeviceAddressInfo){
+				     .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+				     .buffer = e_buf_b.handle});
+		if (!e_va_a || !e_va_b || (e_va_a >> 17) == (e_va_b >> 17))
+			FAIL("Gate 2e expected distinct 128 KiB blocks: va_a=%#llx va_b=%#llx",
+			     (unsigned long long)e_va_a, (unsigned long long)e_va_b);
+		if (t->memory.memoryTypeCount == 3u &&
+		    (e_va_a < MACNV_VK_MIRROR_VA_START || e_va_a >= MACNV_VK_MIRROR_VA_END ||
+		     e_va_b < MACNV_VK_MIRROR_VA_START || e_va_b >= MACNV_VK_MIRROR_VA_END))
+			FAIL("Gate 2e buffers outside mirrored window: va_a=%#llx va_b=%#llx",
+			     (unsigned long long)e_va_a, (unsigned long long)e_va_b);
+
+		VkDescriptorPoolSize e_psizes[2] = {
+			{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2},
+			{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2},
+		};
+		VkDescriptorPool e_dp = VK_NULL_HANDLE;
+		CHECK(vkCreateDescriptorPool(
+			dev,
+			&(VkDescriptorPoolCreateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+				.maxSets = 2,
+				.poolSizeCount = 2,
+				.pPoolSizes = e_psizes},
+			NULL, &e_dp));
+		VkDescriptorSetLayout e_dsls[2] = {dsl, dsl};
+		VkDescriptorSet e_dsets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+		CHECK(vkAllocateDescriptorSets(
+			dev,
+			&(VkDescriptorSetAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = e_dp,
+				.descriptorSetCount = 2,
+				.pSetLayouts = e_dsls},
+			e_dsets));
+		VkDescriptorBufferInfo e_dbi_a = {.buffer = e_buf_a.handle, .range = 4096};
+		VkDescriptorBufferInfo e_dbi_b = {.buffer = e_buf_b.handle, .range = 4096};
+		VkWriteDescriptorSet e_writes[4] = {
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = e_dsets[0],
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &e_dbi_a},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = e_dsets[0],
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &dbi_out},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = e_dsets[1],
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &e_dbi_b},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = e_dsets[1],
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &dbi_out},
+		};
+		vkUpdateDescriptorSets(dev, 4, e_writes, 0, NULL);
+
+		/* 1. Prime +64 GiB mirror and daemon hashes for e_buf_a and e_buf_b. */
+		for (uint32_t i = 0; i < 4u; i++) {
+			e_map_a[i] = 0x1a2b3c4du + i;
+			e_map_b[i] = 0x55667788u + i;
+		}
+		for (uint32_t idx = 0; idx < 2u; idx++) {
+			memset(out_map, 0, 16);
+			CHECK(vkResetCommandBuffer(cbs[0], 0));
+			CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+			vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+			vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0,
+			                        1, &e_dsets[idx], 0, NULL);
+			vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			                   sizeof(pc2a), &pc2a);
+			vkCmdDispatch(cbs[0], 1, 1, 1);
+			barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+			        VK_ACCESS_HOST_READ_BIT);
+			CHECK(vkEndCommandBuffer(cbs[0]));
+			CHECK(vkResetFences(dev, 1, &fence));
+			CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+			CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+			const uint32_t want = idx == 0u ? 0x1a2b3c4du : 0x55667788u;
+			for (uint32_t i = 0; i < 4u; i++) {
+				if (out_map[i] != want + i)
+					FAIL("Gate 2e warmup idx=%u word=%u got=%#x want=%#x", idx,
+					     i, out_map[i], want + i);
+			}
+		}
+
+		/* 2. Copy VRAM -> e_buf_b via vkCmdCopyBuffer (runs vk-meta-copy-buffer). */
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdFillBuffer(cbs[0], vram_src.handle, 0, 16, 0xcafebabeu);
+		barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		VkBufferCopy e_cp = {.srcOffset = 0, .dstOffset = 0, .size = 16};
+		vkCmdCopyBuffer(cbs[0], vram_src.handle, e_buf_b.handle, 1, &e_cp);
+		barrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (e_map_b[i] != 0xcafebabeu)
+				FAIL("Gate 2e vkCmdCopyBuffer readback word=%u got=%#x want=%#x", i,
+				     e_map_b[i], 0xcafebabeu);
+		}
+
+		/* 3. Disjoint UBO read of e_buf_a (must see e_buf_a and leave e_buf_b dirty). */
+		memset(out_map, 0, 16);
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &e_dsets[0], 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x1a2b3c4du + i)
+				FAIL("Gate 2e disjoint e_buf_a read word=%u got=%#x want=%#x", i,
+				     out_map[i], 0x1a2b3c4du + i);
+		}
+
+		/* 4. Overwrite e_buf_b on CPU with pre-copy ABA bytes and read via UBO. */
+		for (uint32_t i = 0; i < 4u; i++)
+			e_map_b[i] = 0x55667788u + i;
+		memset(out_map, 0, 16);
+		CHECK(vkResetCommandBuffer(cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(cbs[0], &bi));
+		vkCmdBindPipeline(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &e_dsets[1], 0, NULL);
+		vkCmdPushConstants(cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(cbs[0], 1, 1, 1);
+		barrier(cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si2_a, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x55667788u + i)
+				FAIL("Gate 2e ABA restore mismatch word=%u got=%#x want=%#x", i,
+				     out_map[i], 0x55667788u + i);
+		}
+
+		vkDestroyDescriptorPool(dev, e_dp, NULL);
+		vkUnmapMemory(dev, e_buf_b.memory);
+		vkUnmapMemory(dev, e_buf_a.memory);
+		destroy_typed_buffer(dev, e_buf_b);
+		destroy_typed_buffer(dev, e_buf_a);
+		puts("[PASS] mirror Gate 2e: vk-meta-copy-buffer per-block gpu_dirty disjoint read "
+		     "+ ABA");
+	}
+
 	/* --- Live GA102 SET_RENDER_ENABLE suppression canary --- */
 	if (t->memory.memoryTypeCount == 3u) {
 		struct buffer canary_buf =
