@@ -1608,6 +1608,24 @@ enum vk_pool_job {
 	VK_POOL_JOB_WHOLE  /* hash every page */
 };
 
+#ifndef MACNV_BUILD_ID
+#define MACNV_BUILD_ID "unknown"
+#endif
+
+#if defined(__APPLE__) && (defined(__SANITIZE_ADDRESS__) ||                                        \
+                           (defined(__has_feature) && __has_feature(address_sanitizer)))
+#define VK_MIRROR_POOL_TEST_HOOK 1
+static void (*g_vk_pool_after_gen_hook)(uint32_t helper_idx, void *ctx);
+static void *g_vk_pool_after_gen_ctx;
+
+void macnvd_vk_test_set_pool_after_gen_hook(void (*fn)(uint32_t helper_idx, void *ctx), void *ctx);
+void macnvd_vk_test_set_pool_after_gen_hook(void (*fn)(uint32_t helper_idx, void *ctx), void *ctx)
+{
+	g_vk_pool_after_gen_hook = fn;
+	g_vk_pool_after_gen_ctx = ctx;
+}
+#endif
+
 struct vk_mirror_pool;
 
 struct vk_pool_helper {
@@ -1819,19 +1837,29 @@ static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bo
 	 * sets stop (seq_cst) before exchanging parked->false and signalling wake_sem. If helper
 	 * observes gen!=seen or stop after publishing parked=true, it attempts to reclaim parked:
 	 * if publisher already claimed it, helper waits once to consume the exact signal token so
-	 * wake_sem returns cleanly to count 0 before reuse or dispatch_release(). */
-	atomic_store_explicit(&h->parked, true, memory_order_seq_cst);
-	if ((g = atomic_load_explicit(&h->gen, memory_order_seq_cst)) == seen &&
-	    !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
-		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
-		*woke_from_sem = true;
-		g = atomic_load_explicit(&h->gen, memory_order_acquire);
-	} else if (!atomic_exchange_explicit(&h->parked, false, memory_order_seq_cst)) {
-		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
-		*woke_from_sem = true;
-		g = atomic_load_explicit(&h->gen, memory_order_acquire);
+	 * wake_sem returns cleanly to count 0 before reuse or dispatch_release().
+	 * If the publisher was preempted between bumping gen and exchanging parked->false, this
+	 * helper may have already completed generation `seen` via the spin path and parked for the
+	 * next job; after consuming that delayed token, g == seen and !stop, so loop to re-park
+	 * rather than executing generation `seen` twice. */
+	for (;;) {
+		atomic_store_explicit(&h->parked, true, memory_order_seq_cst);
+		g = atomic_load_explicit(&h->gen, memory_order_seq_cst);
+		if (g == seen && !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
+			dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+			*woke_from_sem = true;
+			g = atomic_load_explicit(&h->gen, memory_order_acquire);
+			if (g != seen || atomic_load_explicit(&p->stop, memory_order_acquire))
+				return g;
+			continue;
+		}
+		if (!atomic_exchange_explicit(&h->parked, false, memory_order_seq_cst)) {
+			dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+			*woke_from_sem = true;
+			g = atomic_load_explicit(&h->gen, memory_order_acquire);
+		}
+		return g;
 	}
-	return g;
 #else
 	if (spin) {
 		const uint64_t deadline = mirror_pool_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
@@ -2097,6 +2125,10 @@ static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size
 	p->active_helpers = want;
 	for (uint32_t i = 0; i < want; i++) {
 		atomic_fetch_add_explicit(&p->helpers[i].gen, 1u, memory_order_seq_cst);
+#ifdef VK_MIRROR_POOL_TEST_HOOK
+		if (g_vk_pool_after_gen_hook)
+			g_vk_pool_after_gen_hook(i, g_vk_pool_after_gen_ctx);
+#endif
 		if (atomic_exchange_explicit(&p->helpers[i].parked, false, memory_order_seq_cst)) {
 			dispatch_semaphore_signal(p->helpers[i].wake_sem);
 			woke++;
@@ -5356,7 +5388,7 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
 	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
 	        "copied=%llu MiB) %s pool(n=%u jobs=%llu wakes=%llu wake_us=%llu gap_us=%llu) "
-	        "rxq(execs=%llu queued=%llu max_b=%llu)\n",
+	        "rxq(execs=%llu queued=%llu max_b=%llu) build=%s\n",
 	        nconnected, nretiring, vk->nexports, (unsigned long long)ms->diff_scans,
 	        (unsigned long long)ms->whole_scans, (unsigned long long)ms->drain_execs,
 	        (unsigned long long)ms->other_busy_whole_scans,
@@ -5364,8 +5396,8 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	        (unsigned long long)(ms->copied_bytes >> 20), scan, pool_n,
 	        (unsigned long long)ms->pool_jobs, (unsigned long long)ms->pool_wakes, wake_us,
 	        gap_us, (unsigned long long)ms->exec_rxq_total,
-	        (unsigned long long)ms->exec_rxq_queued,
-	        (unsigned long long)ms->exec_rxq_max_bytes);
+	        (unsigned long long)ms->exec_rxq_queued, (unsigned long long)ms->exec_rxq_max_bytes,
+	        MACNV_BUILD_ID);
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
 		dump_client_diag(c, false);
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)

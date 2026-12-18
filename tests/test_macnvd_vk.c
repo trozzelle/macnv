@@ -3856,6 +3856,94 @@ static void mirror_pool_back_to_back_stress(const char *workers, uint32_t nscans
 	}
 }
 
+#if defined(__APPLE__) && (defined(__SANITIZE_ADDRESS__) ||                                        \
+                           (defined(__has_feature) && __has_feature(address_sanitizer)))
+extern void macnvd_vk_test_set_pool_after_gen_hook(void (*fn)(uint32_t helper_idx, void *ctx),
+                                                   void *ctx);
+
+static void pool_stale_wake_delay_hook(uint32_t helper_idx, void *ctx)
+{
+	uint32_t *calls = (uint32_t *)ctx;
+
+	if (helper_idx == 0u) {
+		(*calls)++;
+		/* Pause long enough for a spinning helper to pick up the new generation, finish
+		 * the entire job, expire its spin window, and park (parked=true) waiting for the
+		 * next job before the publisher executes exchange(&h->parked, false). */
+		pscan_sleep_ms(3);
+	}
+}
+#endif
+
+/* Deterministic interleaving test for publisher preemption between h->gen++ and
+ * exchange(&h->parked, false): helper must consume the delayed wake_sem token and re-park
+ * instead of executing generation `seen` twice and double-counting done_helpers. */
+static void test_mirror_pool_stale_wake_interleaving(void)
+{
+#if defined(__APPLE__) && (defined(__SANITIZE_ADDRESS__) ||                                        \
+                           (defined(__has_feature) && __has_feature(address_sanitizer)))
+	if (sysconf(_SC_NPROCESSORS_ONLN) <= 1)
+		return;
+	struct macnvd_vk_device *const saved_vk = g_vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+	const char *const worker_modes[] = {"2", "4"};
+
+	for (size_t m = 0; m < sizeof(worker_modes) / sizeof(worker_modes[0]); m++) {
+		setenv("MACNV_VK_MIRROR_WORKERS", worker_modes[m], 1);
+		struct macnvd_vk_device *vk = NULL;
+		CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+		g_vk = vk;
+
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t bo_sz = 4ull << 20; /* 1,024 pages = 2+ units */
+		struct macnv_vk_bo_alloc_resp br = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &br,
+		                  NULL),
+		         0);
+		uint8_t *cpu = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+		struct macnv_vk_bind_op mop = op_map(br.bo_id, MACNV_VK_MIRROR_VA_START, bo_sz, 0,
+		                                     MACNV_VK_PTE_KIND_PITCH);
+		CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+		uint64_t sig = 0;
+		/* Prime burst_hot=true so helper 0 spins immediately after the warm-up job. */
+		(void)pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig);
+		cpu[0] = 0x55;
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+
+		uint32_t hook_calls = 0;
+		macnvd_vk_test_set_pool_after_gen_hook(pool_stale_wake_delay_hook, &hook_calls);
+		for (uint32_t it = 0; it < 8u; it++) {
+			cpu[(size_t)(it + 1u) * MACNV_VK_PAGE_BYTES] = (uint8_t)(0x70u + it);
+			CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+		}
+		macnvd_vk_test_set_pool_after_gen_hook(NULL, NULL);
+		CHECK_EQ(hook_calls, 8u);
+
+		/* Verify helper wakes normally for a post-hook job and tears down cleanly. */
+		cpu[16u * MACNV_VK_PAGE_BYTES] = 0x99;
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+		g_vk = saved_vk;
+		macnvd_vk_destroy(vk);
+	}
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("MACNV_VK_MIRROR_WORKERS");
+	}
+#endif
+}
+
 static void test_mirror_pool_back_to_back_jobs_stress(void)
 {
 	mirror_pool_back_to_back_stress("2", 1500u);
@@ -5564,6 +5652,7 @@ int main(void)
 	test_hash_page_rejects_one_round_differential();
 	test_mirror_parallel_scan_worker_parity();
 	test_mirror_pool_selective_wake_and_rxq_telemetry();
+	test_mirror_pool_stale_wake_interleaving();
 	test_mirror_pool_back_to_back_jobs_stress();
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 	test_vk_fault_diagnostics_journal();
