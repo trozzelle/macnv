@@ -374,6 +374,10 @@ tinynv_status_t tinynv_vk_submit(tinynv_vk_chan_handle_t chan, const tinynv_vk_s
 tinynv_status_t tinynv_vk_submit_nowait(tinynv_vk_chan_handle_t chan, const tinynv_vk_sem_op_t *waits,
                                        uint32_t nwaits, const tinynv_vk_push_t *pushes, uint32_t npushes,
                                        const tinynv_vk_sem_op_t *signals, uint32_t nsignals);
+/* Submit user pushes preceded by Copy Engine mirror copies (src_va -> dst_va) on chan.
+ * After draining the final CE copy, invalidates GLOBAL_DATA | CONSTANT and TEXTURE_DATA_CACHE on
+ * Compute and 3D subchannels. Contract: mirrored destinations hold buffer/data memory only (never
+ * shader code, QMDs, or hardware TIC/TSC descriptor tables). */
 tinynv_status_t tinynv_vk_submit_mirrors_nowait(tinynv_vk_chan_handle_t chan,
                                                const tinynv_vk_sem_op_t *waits, uint32_t nwaits,
                                                const tinynv_vk_mirror_copy_t *mirrors,

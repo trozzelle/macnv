@@ -4138,44 +4138,56 @@ static void xjob_fail(struct macnvd_vk_client *c, const struct vk_xjob *j, int32
 		deferred_reply(c, MACNV_OP_VK_EXEC, j->req_id, err);
 }
 
-/* Build the disjoint intersection of merged client-requested VA ranges with v->mirrors[]. */
-static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
-                                        const struct macnv_vk_push *req_ranges, uint32_t nranges,
-                                        struct vk_mirror_map *out, uint32_t max_out)
+struct vk_va_interval {
+	uint64_t lo;
+	uint64_t hi;
+};
+
+/* Insert [lo, hi) into a sorted disjoint interval array, merging overlapping/adjacent entries.
+ * Returns false on capacity overflow (caller falls back to full-VM scan). */
+static bool vk_va_interval_union_add(struct vk_va_interval *iv, uint32_t *niv_io, uint32_t cap,
+                                     uint64_t lo, uint64_t hi)
 {
-	struct {
-		uint64_t lo, hi;
-	} iv[128];
-	uint32_t niv = nranges <= 128u ? nranges : 128u;
-	if (nranges > 128u)
-		return UINT32_MAX; /* caller falls back to full v->mirrors[] scan */
-
-	for (uint32_t i = 0; i < niv; i++) {
-		iv[i].lo = req_ranges[i].va;
-		iv[i].hi = req_ranges[i].va + (uint64_t)req_ranges[i].size_bytes;
+	if (lo >= hi)
+		return true;
+	uint32_t n = *niv_io;
+	/* Find first interval that could overlap or lie adjacent (iv[first].hi >= lo). */
+	uint32_t first = 0;
+	while (first < n && iv[first].hi < lo)
+		first++;
+	/* Merge with all intervals starting at or before hi. */
+	uint32_t last = first;
+	while (last < n && iv[last].lo <= hi) {
+		if (iv[last].lo < lo)
+			lo = iv[last].lo;
+		if (iv[last].hi > hi)
+			hi = iv[last].hi;
+		last++;
 	}
-	/* Insertion sort by lo (tiny array, typically 2..20 ranges). */
-	for (uint32_t i = 1; i < niv; i++) {
-		uint64_t lo = iv[i].lo, hi = iv[i].hi;
-		uint32_t j = i;
-		while (j > 0 && iv[j - 1u].lo > lo) {
-			iv[j] = iv[j - 1u];
-			j--;
+	if (last > first) {
+		iv[first].lo = lo;
+		iv[first].hi = hi;
+		const uint32_t removed = last - first - 1u;
+		if (removed > 0) {
+			memmove(&iv[first + 1u], &iv[last], (size_t)(n - last) * sizeof(*iv));
+			*niv_io = n - removed;
 		}
-		iv[j].lo = lo;
-		iv[j].hi = hi;
+		return true;
 	}
-	/* Merge overlapping or adjacent intervals so no page is scanned twice. */
-	uint32_t m_iv = 0;
-	for (uint32_t i = 0; i < niv; i++) {
-		if (m_iv > 0 && iv[i].lo <= iv[m_iv - 1u].hi) {
-			if (iv[i].hi > iv[m_iv - 1u].hi)
-				iv[m_iv - 1u].hi = iv[i].hi;
-		} else {
-			iv[m_iv++] = iv[i];
-		}
-	}
+	if (n >= cap)
+		return false;
+	if (first < n)
+		memmove(&iv[first + 1u], &iv[first], (size_t)(n - first) * sizeof(*iv));
+	iv[first].lo = lo;
+	iv[first].hi = hi;
+	*niv_io = n + 1u;
+	return true;
+}
 
+static uint32_t intersect_mirror_intervals(const struct vk_vm *v, const struct vk_va_interval *iv,
+                                           uint32_t m_iv, struct vk_mirror_map *out,
+                                           uint32_t max_out)
+{
 	uint32_t nout = 0;
 	for (uint32_t i = 0; i < v->nmirrors; i++) {
 		const struct vk_mirror_map *m = &v->mirrors[i];
@@ -4200,6 +4212,25 @@ static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
 		}
 	}
 	return nout;
+}
+
+/* Build the disjoint intersection of merged client-requested VA ranges with v->mirrors[]. */
+static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
+                                        const struct macnv_vk_push *req_ranges, uint32_t nranges,
+                                        struct vk_mirror_map *out, uint32_t max_out)
+{
+	struct vk_va_interval iv[128];
+	uint32_t m_iv = 0;
+	if (nranges > 128u)
+		return UINT32_MAX; /* caller falls back to full v->mirrors[] scan */
+
+	for (uint32_t i = 0; i < nranges; i++) {
+		const uint64_t lo = req_ranges[i].va;
+		const uint64_t hi = lo + (uint64_t)req_ranges[i].size_bytes;
+		if (!vk_va_interval_union_add(iv, &m_iv, 128u, lo, hi))
+			return UINT32_MAX;
+	}
+	return intersect_mirror_intervals(v, iv, m_iv, out, max_out);
 }
 
 /* Submit one exec on ch, running transactional 128-bit page-hash mirror sync when requested.
@@ -5388,7 +5419,7 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
 	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
 	        "copied=%llu MiB) %s pool(n=%u jobs=%llu wakes=%llu wake_us=%llu gap_us=%llu) "
-	        "rxq(execs=%llu queued=%llu max_b=%llu) build=%s\n",
+	        "rxq(execs=%llu queued=%llu max_b=%llu) coal(b=%llu ex=%llu saved=%llu) build=%s\n",
 	        nconnected, nretiring, vk->nexports, (unsigned long long)ms->diff_scans,
 	        (unsigned long long)ms->whole_scans, (unsigned long long)ms->drain_execs,
 	        (unsigned long long)ms->other_busy_whole_scans,
@@ -5397,7 +5428,8 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	        (unsigned long long)ms->pool_jobs, (unsigned long long)ms->pool_wakes, wake_us,
 	        gap_us, (unsigned long long)ms->exec_rxq_total,
 	        (unsigned long long)ms->exec_rxq_queued, (unsigned long long)ms->exec_rxq_max_bytes,
-	        MACNV_BUILD_ID);
+	        (unsigned long long)ms->coalesce_batches, (unsigned long long)ms->coalesce_execs,
+	        (unsigned long long)ms->coalesce_scans_saved, MACNV_BUILD_ID);
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
 		dump_client_diag(c, false);
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
@@ -6512,6 +6544,446 @@ void macnvd_vk_handle_fd(struct macnvd_vk_device *vk, int peer_fd, struct macnv_
 	}
 	if (r.schedule)
 		macnvd_vk_tick(vk, macnvd_vk_now_ns());
+}
+
+static bool exec_waits_all_satisfied(const struct macnvd_vk_ops *ops, const struct vk_vm *vm,
+                                     const struct macnvd_vk_sem_op *waits, uint32_t nwaits)
+{
+	for (uint32_t i = 0; i < nwaits; i++) {
+		uint64_t cur = 0;
+		if (ops->sem_read(ops->ctx, vm->drv, waits[i].slot, &cur) != 0)
+			return false;
+		if (cur < waits[i].value)
+			return false;
+	}
+	return true;
+}
+
+static const struct macnv_vk_push *strip_pseudo_pushes(const struct macnv_vk_push *pushes,
+                                                       uint32_t npushes,
+                                                       struct macnv_vk_push stack_hw[128],
+                                                       struct macnv_vk_push **hw_alloc_out,
+                                                       uint32_t *nhw_out)
+{
+	uint32_t npseudo = 0;
+	for (uint32_t i = 0; i < npushes; i++) {
+		if (pushes[i].flags &
+		    (MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_WRITE_RANGE))
+			npseudo++;
+	}
+	*hw_alloc_out = NULL;
+	if (npseudo == 0) {
+		*nhw_out = npushes;
+		return pushes;
+	}
+	const uint32_t nhw = npushes - npseudo;
+	*nhw_out = nhw;
+	if (nhw == 0)
+		return NULL;
+	struct macnv_vk_push *buf = stack_hw;
+	if (nhw > 128u) {
+		buf = malloc((size_t)nhw * sizeof(*buf));
+		if (!buf)
+			return NULL;
+		*hw_alloc_out = buf;
+	}
+	uint32_t hi = 0;
+	for (uint32_t i = 0; i < npushes; i++) {
+		if (pushes[i].flags &
+		    (MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_WRITE_RANGE))
+			continue;
+		buf[hi++] = pushes[i];
+	}
+	return buf;
+}
+
+void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
+                                 struct macnv_client **cuda_slot, struct macnvd_vk_client **slot,
+                                 const struct macnv_msg_hdr *hdrs, const uint8_t *const *payloads,
+                                 uint32_t count)
+{
+	if (!vk || !cuda_slot || !slot || !hdrs || !payloads || count == 0)
+		return;
+	if (count == 1u) {
+		macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[0], payloads[0], -1);
+		return;
+	}
+
+	const struct macnvd_vk_ops *ops = vk->ops;
+	uint32_t idx = 0;
+	while (idx < count) {
+		struct macnvd_vk_client *c = *slot;
+		if (!c || c->latched_err != 0 || !ops->submit_mirrors || count - idx < 2u ||
+		    hdrs[idx].op != MACNV_OP_VK_EXEC) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+
+		struct macnv_vk_exec_view x0;
+		if (macnv_wire_vk_parse_exec(payloads[idx], hdrs[idx].payload_len, &x0) != 0) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+		const uint32_t cidx = find_chan(c, x0.hdr.chan_id);
+		if (cidx == UINT32_MAX) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+		struct vk_chan *ch = c->chans[cidx];
+		if (ch->head != NULL || ch->mb_nruns > 0 || ch->vm->nmirrors == 0 ||
+		    (ch->engines & MACNV_VK_ENGINE_COPY) == 0) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+
+		/* Check M_0 eligibility: must be a plain MIRROR_SYNC reader with satisfied waits. */
+		bool m0_sync = false, m0_drain = false, m0_writes = false;
+		uint32_t m0_nranges = 0;
+		for (uint32_t i = 0; i < x0.hdr.npushes; i++) {
+			const uint32_t fl = x0.pushes[i].flags;
+			if (fl & MACNV_VK_PUSH_MIRROR_RANGE)
+				m0_nranges++;
+			else if (fl & MACNV_VK_PUSH_MIRROR_WRITE_RANGE)
+				m0_writes = true;
+			else {
+				if (fl & MACNV_VK_PUSH_MIRROR_SYNC)
+					m0_sync = true;
+				if (fl & MACNV_VK_PUSH_MIRROR_DRAIN)
+					m0_drain = true;
+			}
+		}
+		const uint32_t nw0 = x0.hdr.nwaits;
+		if (!m0_sync || m0_drain || m0_writes ||
+		    to_sem_ops(c, ch->vm, x0.waits, nw0, vk->sem_waits, vk->exec_syncs) != 0 ||
+		    to_sem_ops(c, ch->vm, x0.signals, x0.hdr.nsignals, vk->sem_signals,
+		               vk->exec_syncs + nw0) != 0 ||
+		    !exec_waits_all_satisfied(ops, ch->vm, vk->sem_waits, nw0)) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+
+		/* Build union of requested VA ranges and extend through compatible NOREPLY
+		 * same-channel followers (no drains, no mirror writes, no unsatisfied waits). */
+		struct vk_va_interval union_iv[128];
+		uint32_t n_union = 0;
+		bool union_full_vm = (m0_nranges == 0);
+		bool union_had_overflow = false;
+		if (!union_full_vm) {
+			for (uint32_t i = 0; i < x0.hdr.npushes; i++) {
+				if ((x0.pushes[i].flags & MACNV_VK_PUSH_MIRROR_RANGE) == 0)
+					continue;
+				const uint64_t lo = x0.pushes[i].va;
+				const uint64_t hi = lo + (uint64_t)x0.pushes[i].size_bytes;
+				if (!vk_va_interval_union_add(union_iv, &n_union, 128u, lo, hi)) {
+					union_full_vm = true;
+					union_had_overflow = true;
+					break;
+				}
+			}
+		}
+
+		enum { VK_COALESCE_MAX = 32 };
+		struct macnv_vk_exec_view views[VK_COALESCE_MAX];
+		bool view_sync[VK_COALESCE_MAX];
+		views[0] = x0;
+		view_sync[0] = true;
+		uint32_t run_len = 1u;
+		uint32_t nsync_execs = 1u;
+		const uint32_t max_run =
+			(count - idx) < VK_COALESCE_MAX ? (count - idx) : VK_COALESCE_MAX;
+
+		for (uint32_t k = 1u; k < max_run; k++) {
+			const uint32_t pos = idx + k;
+			if (hdrs[pos].op != MACNV_OP_VK_EXEC ||
+			    (hdrs[pos].flags & MACNV_FLAG_NOREPLY) == 0)
+				break;
+			struct macnv_vk_exec_view xk;
+			if (macnv_wire_vk_parse_exec(payloads[pos], hdrs[pos].payload_len, &xk) !=
+			            0 ||
+			    xk.hdr.chan_id != ch->id)
+				break;
+			bool ks = false, kd = false, kw = false;
+			uint32_t knr = 0;
+			for (uint32_t i = 0; i < xk.hdr.npushes; i++) {
+				const uint32_t fl = xk.pushes[i].flags;
+				if (fl & MACNV_VK_PUSH_MIRROR_RANGE)
+					knr++;
+				else if (fl & MACNV_VK_PUSH_MIRROR_WRITE_RANGE)
+					kw = true;
+				else {
+					if (fl & MACNV_VK_PUSH_MIRROR_SYNC)
+						ks = true;
+					if (fl & MACNV_VK_PUSH_MIRROR_DRAIN)
+						kd = true;
+				}
+			}
+			if (kd || kw)
+				break;
+			const uint32_t nwk = xk.hdr.nwaits;
+			if (to_sem_ops(c, ch->vm, xk.waits, nwk, vk->sem_waits, vk->exec_syncs) !=
+			            0 ||
+			    to_sem_ops(c, ch->vm, xk.signals, xk.hdr.nsignals, vk->sem_signals,
+			               vk->exec_syncs + nwk) != 0 ||
+			    !exec_waits_all_satisfied(ops, ch->vm, vk->sem_waits, nwk))
+				break;
+
+			if (ks) {
+				if (knr == 0) {
+					union_full_vm = true;
+				} else if (!union_full_vm) {
+					for (uint32_t i = 0; i < xk.hdr.npushes; i++) {
+						if ((xk.pushes[i].flags &
+						     MACNV_VK_PUSH_MIRROR_RANGE) == 0)
+							continue;
+						const uint64_t lo = xk.pushes[i].va;
+						const uint64_t hi =
+							lo + (uint64_t)xk.pushes[i].size_bytes;
+						if (!vk_va_interval_union_add(union_iv, &n_union,
+						                              128u, lo, hi)) {
+							union_full_vm = true;
+							union_had_overflow = true;
+							break;
+						}
+					}
+				}
+				nsync_execs++;
+			}
+			views[run_len] = xk;
+			view_sync[run_len] = ks;
+			run_len++;
+		}
+
+		/* Only coalesce when at least two MIRROR_SYNC execs share the scan. */
+		if (nsync_execs < 2u) {
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx], payloads[idx],
+			                    -1);
+			idx++;
+			continue;
+		}
+
+		/* Refresh epochs & check foreign writers/sibling mirror pins for the union. */
+		const uint64_t now_ns = macnvd_vk_now_ns();
+		const uint32_t arrival_epoch =
+			ch->vm->next_epoch > 0 ? ch->vm->next_epoch - 1u : 0u;
+		vm_refresh_write_epochs(vk, c, ch->vm);
+
+		bool other_mirror_busy = false;
+		for (uint32_t i = 0; i < c->nchans; i++) {
+			struct vk_chan *och = c->chans[i];
+			if (och->vm != ch->vm || och == ch ||
+			    (!och->mirror_inflight && och->mb_nruns == 0))
+				continue;
+			if (!chan_refresh_mirror_pins(vk, och))
+				other_mirror_busy = true;
+		}
+
+		const struct vk_mirror_map *scan_maps = ch->vm->mirrors;
+		uint32_t scan_n = ch->vm->nmirrors;
+		struct vk_mirror_map sub_maps[128];
+		enum mirror_scan_scope scope = MIRROR_SCOPE_FULL_VM;
+		if (!union_full_vm) {
+			uint32_t nsub =
+				n_union > 0 ? intersect_mirror_intervals(ch->vm, union_iv, n_union,
+			                                                 sub_maps, 128u)
+					    : 0u;
+			if (nsub != UINT32_MAX) {
+				scan_maps = sub_maps;
+				scan_n = nsub;
+				scope = MIRROR_SCOPE_RANGED;
+			} else {
+				scope = MIRROR_SCOPE_RANGE_OVERFLOW;
+			}
+		} else if (union_had_overflow) {
+			scope = MIRROR_SCOPE_RANGE_OVERFLOW;
+		}
+
+		/* If a foreign-channel live write overlaps the union, fall back to individual
+		 * execution so exact per-exec epoch blocking/queuing runs cleanly. */
+		if (scan_n > 0) {
+			uint32_t fep = vm_maps_find_foreign_epoch(ch->vm, scan_maps, scan_n, ch->id,
+			                                          arrival_epoch, 0u);
+			if (fep == 0)
+				fep = vm_has_pending_foreign_writer(c, ch, arrival_epoch);
+			if (fep != 0) {
+				for (uint32_t k = 0; k < run_len; k++)
+					macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot,
+					                    &hdrs[idx + k], payloads[idx + k], -1);
+				idx += run_len;
+				continue;
+			}
+		}
+
+		if (other_mirror_busy && scan_n > 0) {
+			vk->mirror_stats.other_busy_whole_scans++;
+			ch->vm->mirror_stats.other_busy_whole_scans++;
+		}
+
+		uint32_t nruns = 0;
+		int scan_rc = collect_mirror_runs(vk, ch->vm, ch->id, 0u, scan_maps, scan_n,
+		                                  other_mirror_busy, scope, &nruns);
+		if (scan_rc != 0 || nruns > VK_MIRROR_MAX_RUNS) {
+			for (uint32_t k = 0; k < run_len; k++)
+				macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx + k],
+				                    payloads[idx + k], -1);
+			idx += run_len;
+			continue;
+		}
+
+		/* Submit M_0 with the coalesced mirror copies. */
+		struct macnv_vk_push stack_hw[128];
+		struct macnv_vk_push *hw_alloc = NULL;
+		uint32_t nhw0 = 0;
+		const struct macnv_vk_push *hw0 =
+			strip_pseudo_pushes(x0.pushes, x0.hdr.npushes, stack_hw, &hw_alloc, &nhw0);
+		if (nhw0 > 0 && !hw0) {
+			for (uint32_t k = 0; k < run_len; k++)
+				macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx + k],
+				                    payloads[idx + k], -1);
+			idx += run_len;
+			continue;
+		}
+		(void)to_sem_ops(c, ch->vm, x0.waits, nw0, vk->sem_waits, vk->exec_syncs);
+		(void)to_sem_ops(c, ch->vm, x0.signals, x0.hdr.nsignals, vk->sem_signals,
+		                 vk->exec_syncs + nw0);
+
+		uint32_t prev_pins = 0;
+		int rc = 0;
+		if (nruns > 0)
+			rc = chan_pin_mirror_commits(ch, vk->mirror_commits, nruns, &prev_pins);
+		if (rc == 0) {
+			if (nruns > 0)
+				rc = ops->submit_mirrors(ops->ctx, ch->drv, vk->sem_waits, nw0,
+				                         vk->mirror_runs, nruns, hw0, nhw0,
+				                         vk->sem_signals, x0.hdr.nsignals);
+			else
+				rc = ops->submit(ops->ctx, ch->drv, vk->sem_waits, nw0, hw0, nhw0,
+				                 vk->sem_signals, x0.hdr.nsignals);
+			if (rc != 0 && nruns > 0)
+				chan_unpin_mirror_bos_from(ch, prev_pins, false);
+		}
+
+		if (rc != 0) {
+			free(hw_alloc);
+			if (rc == -MACNV_LX_EAGAIN || rc == -MACNV_LX_ENOMEM) {
+				/* M_0 was not accepted due to backpressure/OOM: fall back to
+				 * normal single-exec handling so M_0 and all followers queue
+				 * cleanly with unstripped pseudo-pushes and exact reply/latch
+				 * semantics. */
+				for (uint32_t k = 0; k < run_len; k++)
+					macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot,
+					                    &hdrs[idx + k], payloads[idx + k], -1);
+			} else {
+				/* Hard submit error on M_0: report/latch directly without retrying
+				 * M_0 on hardware (replying M_0 delivers rc directly without
+				 * latching; NOREPLY followers ignore c->latched_err by design). */
+				const bool reply0 = !(hdrs[idx].flags & MACNV_FLAG_NOREPLY);
+				if (rc == -MACNV_LX_EIO)
+					vm_check_fault_now(vk, ch->vm, now_ns);
+				report_failure(c, vk->exec_syncs + nw0, x0.hdr.nsignals, reply0,
+				               rc);
+				if (reply0)
+					(void)send_reply(peer_fd, &hdrs[idx], 0, rc, NULL, 0, NULL,
+					                 0);
+				for (uint32_t k = 1u; k < run_len; k++)
+					macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot,
+					                    &hdrs[idx + k], payloads[idx + k], -1);
+			}
+			idx += run_len;
+			continue;
+		}
+
+		/* Stamp BO mirror pins against M_0's own hardware fence right after M_0 submits:
+		 * only M_0 executes the daemon's CE mirror DMAs, while followers M_1..M_{last}
+		 * execute zero daemon DMAs and must not over-pin M_0's BOs across unrelated
+		 * followers (e.g. a follower waiting in-band on a host vkSetEvent). */
+		uint64_t copied = 0;
+		if (nruns > 0) {
+			for (uint32_t ri = 0; ri < nruns; ri++)
+				copied += vk->mirror_commits[ri].size_bytes;
+			commit_mirror_runs(vk, ch, 0u, 0, nruns);
+			chan_stamp_mirror_pins(c, ch, vk->mirror_commits, nruns);
+		}
+		const uint8_t eflags0 =
+			(uint8_t)(VK_EXEC_JFLAG_MIRROR_SYNC |
+		                  (scope != MIRROR_SCOPE_RANGED ? VK_EXEC_JFLAG_FULL_VM : 0u) |
+		                  (other_mirror_busy ? VK_EXEC_JFLAG_OTHER_BUSY : 0u));
+		vm_journal_exec(ch->vm, now_ns, ch, nhw0, n_union, nruns, copied, hw0, eflags0);
+		free(hw_alloc);
+		if (!(hdrs[idx].flags & MACNV_FLAG_NOREPLY))
+			(void)send_reply(peer_fd, &hdrs[idx], 0, 0, NULL, 0, NULL, 0);
+
+		/* Submit NOREPLY followers M_1..M_{run_len-1} with 0 mirror copies. */
+		uint32_t coalesced_execs = 1u;
+		uint32_t saved_scans = 0u;
+		uint32_t fallback_from = run_len;
+		for (uint32_t k = 1u; k < run_len; k++) {
+			const struct macnv_vk_exec_view *xk = &views[k];
+			const uint32_t nwk = xk->hdr.nwaits;
+			struct macnv_vk_push *hwk_alloc = NULL;
+			uint32_t nhwk = 0;
+			const struct macnv_vk_push *hwk = strip_pseudo_pushes(
+				xk->pushes, xk->hdr.npushes, stack_hw, &hwk_alloc, &nhwk);
+			if (nhwk > 0 && !hwk) {
+				fallback_from = k;
+				break;
+			}
+			(void)to_sem_ops(c, ch->vm, xk->waits, nwk, vk->sem_waits, vk->exec_syncs);
+			(void)to_sem_ops(c, ch->vm, xk->signals, xk->hdr.nsignals, vk->sem_signals,
+			                 vk->exec_syncs + nwk);
+			int fk_rc = ops->submit(ops->ctx, ch->drv, vk->sem_waits, nwk, hwk, nhwk,
+			                        vk->sem_signals, xk->hdr.nsignals);
+			if (fk_rc == 0) {
+				vm_journal_exec(ch->vm, now_ns, ch, nhwk, 0, 0, 0, hwk,
+				                view_sync[k] ? VK_EXEC_JFLAG_MIRROR_SYNC : 0u);
+				free(hwk_alloc);
+				coalesced_execs++;
+				if (view_sync[k])
+					saved_scans++;
+				continue;
+			}
+			free(hwk_alloc);
+			if (fk_rc == -MACNV_LX_EAGAIN) {
+				/* Ring filled mid-batch: hand M_k..M_{run_len-1} with unstripped
+				 * pseudo-pushes to normal op_exec so they queue safely onto
+				 * ch->tail. */
+				fallback_from = k;
+				break;
+			}
+			/* Hard submission error on follower M_k. */
+			if (fk_rc == -MACNV_LX_EIO)
+				vm_check_fault_now(vk, ch->vm, now_ns);
+			report_failure(c, vk->exec_syncs + nwk, xk->hdr.nsignals, false, fk_rc);
+			fallback_from = k + 1u;
+			break;
+		}
+
+		vk->mirror_stats.exec_rxq_total += coalesced_execs;
+		if (coalesced_execs > 1u)
+			vk->mirror_stats.exec_rxq_queued += coalesced_execs - 1u;
+		if (saved_scans > 0) {
+			vk->mirror_stats.coalesce_batches++;
+			vk->mirror_stats.coalesce_execs += coalesced_execs;
+			vk->mirror_stats.coalesce_scans_saved += saved_scans;
+			ch->vm->mirror_stats.coalesce_batches++;
+			ch->vm->mirror_stats.coalesce_execs += coalesced_execs;
+			ch->vm->mirror_stats.coalesce_scans_saved += saved_scans;
+		}
+
+		for (uint32_t k = fallback_from; k < run_len; k++)
+			macnvd_vk_handle_fd(vk, peer_fd, cuda_slot, slot, &hdrs[idx + k],
+			                    payloads[idx + k], -1);
+		idx += run_len;
+	}
 }
 
 /* The rest of a disconnected client, once it has no channel left: syncs, then the VMs (what a

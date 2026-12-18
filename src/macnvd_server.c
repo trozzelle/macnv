@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -779,7 +780,101 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 				continue;
 			}
 
-			if (srv->vk && is_vk_op(hdr.op)) {
+			if (srv->vk && hdr.op == MACNV_OP_VK_EXEC && in_nfds == 0 && peer->vk &&
+			    hdr.payload_len >= sizeof(struct macnv_vk_exec_req)) {
+				enum { MACNVD_EXEC_BATCH_MAX = 32 };
+				struct macnv_msg_hdr batch_hdrs[MACNVD_EXEC_BATCH_MAX];
+				uint8_t *batch_payloads[MACNVD_EXEC_BATCH_MAX];
+				uint32_t nbatch = 1u;
+				struct macnv_vk_exec_req first_req;
+				memcpy(&first_req, payload, sizeof(first_req));
+				batch_hdrs[0] = hdr;
+				batch_payloads[0] = payload;
+				payload = NULL;
+
+				/* Zero-delay non-blocking drain of consecutive complete
+				 * same-channel NOREPLY VK_EXEC frames already buffered in the
+				 * socket receive queue. Any non-EXEC, replying, partial, fd-bearing
+				 * or different-channel frame stays untouched in peer->fd in exact
+				 * FIFO order. */
+				bool peer_dead = false;
+				while (nbatch < MACNVD_EXEC_BATCH_MAX) {
+					int avail = 0;
+					const size_t min_peek = sizeof(struct macnv_msg_hdr) +
+					                        sizeof(struct macnv_vk_exec_req);
+					if (ioctl(peer->fd, FIONREAD, &avail) != 0 ||
+					    avail < (int)min_peek)
+						break;
+					uint8_t peek[sizeof(struct macnv_msg_hdr) +
+					             sizeof(struct macnv_vk_exec_req)];
+					ssize_t pn = recv(peer->fd, peek, sizeof(peek),
+					                  MSG_PEEK | MSG_DONTWAIT);
+					if (pn != (ssize_t)sizeof(peek))
+						break;
+					struct macnv_msg_hdr nh;
+					struct macnv_vk_exec_req nr;
+					memcpy(&nh, peek, sizeof(nh));
+					memcpy(&nr, peek + sizeof(nh), sizeof(nr));
+					if (nh.magic != MACNV_WIRE_MAGIC ||
+					    nh.version != MACNV_WIRE_VERSION ||
+					    nh.op != MACNV_OP_VK_EXEC ||
+					    (nh.flags & MACNV_FLAG_NOREPLY) == 0 ||
+					    (nh.flags &
+					     (MACNV_FLAG_HAS_FDS | MACNV_FLAG_HAS_SLAB_FDS)) != 0 ||
+					    nh.payload_len < sizeof(struct macnv_vk_exec_req) ||
+					    nh.payload_len > MACNV_MAX_PAYLOAD_BYTES ||
+					    (size_t)avail < sizeof(nh) + (size_t)nh.payload_len ||
+					    nr.chan_id != first_req.chan_id)
+						break;
+
+					struct macnv_msg_hdr bh;
+					uint8_t *bp = NULL;
+					int bfd = -1;
+					uint32_t bnfds = 0;
+					int brrc = macnv_wire_recv(peer->fd, &bh, &bp, &bfd, &bnfds,
+					                           1u);
+					if (brrc != 0) {
+						peer_dead = true;
+						break;
+					}
+					if (bnfds > 0) {
+						/* Unexpected SCM_RIGHTS fd: dispatch batch first,
+						 * then deliver this message cleanly in order. */
+						macnvd_vk_handle_exec_batch(
+							srv->vk, peer->fd, &peer->client, &peer->vk,
+							batch_hdrs,
+							(const uint8_t *const *)batch_payloads,
+							nbatch);
+						for (uint32_t bi = 0; bi < nbatch; bi++)
+							free(batch_payloads[bi]);
+						nbatch = 0;
+						macnvd_vk_handle_fd(srv->vk, peer->fd,
+						                    &peer->client, &peer->vk, &bh,
+						                    bp, bfd);
+						free(bp);
+						break;
+					}
+					batch_hdrs[nbatch] = bh;
+					batch_payloads[nbatch] = bp;
+					nbatch++;
+				}
+				if (nbatch == 1u) {
+					macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client,
+					                    &peer->vk, &batch_hdrs[0],
+					                    batch_payloads[0], -1);
+				} else if (nbatch > 1u) {
+					macnvd_vk_handle_exec_batch(
+						srv->vk, peer->fd, &peer->client, &peer->vk,
+						batch_hdrs, (const uint8_t *const *)batch_payloads,
+						nbatch);
+				}
+				for (uint32_t bi = 0; bi < nbatch; bi++)
+					free(batch_payloads[bi]);
+				if (peer_dead) {
+					drop_peer(srv, pidx);
+					continue;
+				}
+			} else if (srv->vk && is_vk_op(hdr.op)) {
 				macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client, &peer->vk,
 				                    &hdr, payload, in_fd);
 			} else if (in_nfds > 0) {
