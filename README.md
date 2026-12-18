@@ -5,6 +5,11 @@
 ![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Apple%20Silicon-black.svg)
 ![SIP: Enabled](https://img.shields.io/badge/SIP-enabled-brightgreen.svg)
 
+> [!WARNING]
+> **macnv is in early beta.** Expect some instability as we test, fix bugs, and tune performance.
+>
+> Our initial testing is on the NVIDIA GeForce RTX 3090 (`GA102-300`). If you try macnv on other hardware, please [open an issue](https://github.com/trozzelle/macnv/issues/new) and tell us what worked and what didn’t. [Contributions](CONTRIBUTING.md) are welcome!
+
 **A userspace NVIDIA GPU driver daemon and relocatable CUDA SDK for Apple Silicon Macs over Thunderbolt, with System Integrity Protection enabled.**
 
 macnv runs a persistent multi-client userspace daemon (`macnvd`) on top of the stock, Apple-signed `TinyGPU.app` DriverKit extension. No kernel extension, no patched DriverKit extension, and no SIP changes. On top of the daemon it ships a relocatable SDK: the CUDA Driver API (`libcuda`), CUDA Runtime API (`libcudart`), cuBLAS v2 (`libcublas`), a `macnv-nvcc` compiler driver, and a zero-copy Apple Silicon Metal ↔ NVIDIA memory fabric, all managed by the `macnv` CLI.
