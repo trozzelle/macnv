@@ -5650,13 +5650,25 @@ static void test_exec_batch_boundaries_and_midbatch_eagain(void)
 	CHECK_EQ(after.coalesce_scans_saved - before.coalesce_scans_saved, 1u);
 	CHECK_EQ(g_mvk.nsubs, 2);
 
-	/* Retire M_0 + M_1 and tick -> queued M_2 drains cleanly and sees page 1 already synced. */
-	mvk_gpu_retire();
+	/* Pin lifetime on mid-batch -EAGAIN: BO pin stamped at M_1's fence keeps unmapping b1
+	 * deferred after M_0 retires until M_1 also retires, while queued M_2 drains cleanly
+	 * and sees page 1 already synced. */
+	struct macnv_vk_bind_op unmap1 = op_plain(MACNV_VK_BIND_UNMAP, va1, sz);
+	const uint32_t bid = bind_send(&a, vm, &unmap1, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
 	g_mvk.ring_cap = 0;
 	g_mvk.last_nmirrors = 0;
+	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_0; M_1 still in flight */
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
-	CHECK_EQ(g_mvk.nsubs, 1);
-	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+	CHECK(!readable(&a));              /* b1 MUST stay pinned until M_1 retires */
+	CHECK_EQ(g_mvk.nsubs, 2);          /* M_1 + drained M_2 in flight */
+	CHECK_EQ(g_mvk.last_nmirrors, 0u); /* M_2 saw page 1 already synced */
+
+	CHECK(mvk_gpu_retire_one(NULL)); /* retires M_1 -> b1 pin clears */
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(readable(&a));
+	CHECK_EQ(cl_recv(&a, bid, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
 	mvk_gpu_retire();
 
 	g_mvk.gpu_auto = 1;

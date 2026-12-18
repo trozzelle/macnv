@@ -1682,9 +1682,10 @@ static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t
    * Pre-Hopper GPFIFO channels do not implement NVC86F_WFI and use SET_REFERENCE;
    * Hopper+ (0xc86f+) requires an explicit WFI before NO_WFI cache invalidations. */
   const uint32_t zero = 0u;
-  /* Mirrored Upload GART only holds buffer data (UBOs, SSBOs, texel/vertex/index data), never
-   * NVK's VRAM-resident shader binaries, SKED QMDs, or TIC/TSC descriptor tables: invalidate
-   * GLOBAL_DATA | CONSTANT (0x1010) and texture data caches only, preserving I$/SKED/TIC/TSC. */
+  /* Mirrored Upload GART only holds user buffer data (UBOs, SSBOs, texel/vertex/index data),
+   * never NVK's VRAM-resident shader binaries or TIC/TSC descriptor tables, nor its non-mirrored
+   * command-pool QMD allocations: invalidate GLOBAL_DATA | CONSTANT (0x1010) and texture data
+   * caches only, preserving I$/SKED/TIC/TSC. */
   const uint32_t sh_inval = 0x1010u; /* GLOBAL_DATA | CONSTANT */
   const uint32_t wfi_mthd =
       ch->vm->gpu->dev.class_gpfifo >= 0xc86fu ? NVC86F_WFI : NVC56F_SET_REFERENCE;

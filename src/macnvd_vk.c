@@ -6788,9 +6788,11 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 		uint32_t scan_n = ch->vm->nmirrors;
 		struct vk_mirror_map sub_maps[128];
 		enum mirror_scan_scope scope = MIRROR_SCOPE_FULL_VM;
-		if (!union_full_vm && n_union > 0) {
-			uint32_t nsub = intersect_mirror_intervals(ch->vm, union_iv, n_union,
-			                                           sub_maps, 128u);
+		if (!union_full_vm) {
+			uint32_t nsub =
+				n_union > 0 ? intersect_mirror_intervals(ch->vm, union_iv, n_union,
+			                                                 sub_maps, 128u)
+					    : 0u;
 			if (nsub != UINT32_MAX) {
 				scan_maps = sub_maps;
 				scan_n = nsub;
@@ -6798,7 +6800,7 @@ void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
 			} else {
 				scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 			}
-		} else if (union_full_vm && m0_nranges > 0) {
+		} else if (m0_nranges > 0) {
 			scope = MIRROR_SCOPE_RANGE_OVERFLOW;
 		}
 

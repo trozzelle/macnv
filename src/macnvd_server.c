@@ -857,12 +857,6 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 					batch_payloads[nbatch] = bp;
 					nbatch++;
 				}
-				if (peer_dead) {
-					for (uint32_t bi = 0; bi < nbatch; bi++)
-						free(batch_payloads[bi]);
-					drop_peer(srv, pidx);
-					continue;
-				}
 				if (nbatch == 1u) {
 					macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client,
 					                    &peer->vk, &batch_hdrs[0],
@@ -875,6 +869,10 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 				}
 				for (uint32_t bi = 0; bi < nbatch; bi++)
 					free(batch_payloads[bi]);
+				if (peer_dead) {
+					drop_peer(srv, pidx);
+					continue;
+				}
 			} else if (srv->vk && is_vk_op(hdr.op)) {
 				macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client, &peer->vk,
 				                    &hdr, payload, in_fd);
