@@ -25,7 +25,7 @@
 #define VK_WAIT_DW 6u
 #define VK_SIGNAL_DW 8u
 #define VK_WORK_DONE_DW 6u
-#define VK_CE_FLUSH_DW 2u
+#define VK_CE_FLUSH_DW 4u
 #define VK_L2_INVAL_DW 5u
 #define VK_L2_FLUSH_DW 2u
 
@@ -1866,7 +1866,13 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
   uint32_t *scpu = scratch_cpu + wait_dw;
   uint64_t sva = scratch_va + (uint64_t)wait_dw * 4ull;
   tinynv_cmdbuf_t scb = {.words = scpu, .n = 0, .cap = sig_dw};
-  if (ce_flush && tinynv_cmd_copy_flush(&scb)) return TINYNV_ERR_DRIVER;
+  if (ce_flush) {
+    if (tinynv_cmd_copy_flush(&scb)) return TINYNV_ERR_DRIVER;
+    const uint32_t zero = 0u;
+    const uint32_t wfi_mthd =
+        ch->vm->gpu->dev.class_gpfifo >= 0xc86fu ? NVC86F_WFI : NVC56F_SET_REFERENCE;
+    if (tinynv_cmd_method(&scb, 4, wfi_mthd, &zero, 1)) return TINYNV_ERR_DRIVER;
+  }
   if (l2_sync && tinynv_cmd_l2_flush_sysmem(&scb)) return TINYNV_ERR_DRIVER;
   uint64_t next_seq = ch->fence_seq + 1ull;
   if (emit_work_done && tinynv_cmd_release_no_intr(&scb, tinynv_vk_vm_fence_va(ch->work_done_slot), next_seq))

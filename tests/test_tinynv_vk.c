@@ -3752,10 +3752,13 @@ static void test_chan_dual_fence_and_async_ce_flush(void)
 	ce->engines = TINYNV_VK_ENGINE_COPY;
 	CHECK(tinynv_vk_submit_nowait(ce, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
 	const uint32_t *ce_scpu = (const uint32_t *)ce->scratch_dma.va;
-	/* Preamble is 5 dw; postamble dw 5..6 is subc 4 LAUNCH_DMA (0x0300) FLUSH_ENABLE_TRUE (0x4). */
+	/* Preamble is 5 dw; postamble dw 5..6 is subc 4 LAUNCH_DMA FLUSH_ENABLE_TRUE,
+	 * dw 7..8 is subc 4 WFI/SET_REFERENCE, dw 9..10 is subc 0 SET_REFERENCE (l2_sync). */
 	CHECK(ce_scpu[5] == (0x20000000u | (1u << 16) | (4u << 13) | (0x0300u >> 2)));
 	CHECK(ce_scpu[6] == 0x4u);
-	CHECK(ce_scpu[7] == (0x20000000u | (1u << 16) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(ce_scpu[7] == (0x20000000u | (1u << 16) | (4u << 13) | (NVC56F_SET_REFERENCE >> 2)));
+	CHECK(ce_scpu[8] == 0u);
+	CHECK(ce_scpu[9] == (0x20000000u | (1u << 16) | (NVC56F_SET_REFERENCE >> 2)));
 
 	CHECK(tinynv_vk_chan_close_nowait(ce) == TINYNV_OK);
 	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);

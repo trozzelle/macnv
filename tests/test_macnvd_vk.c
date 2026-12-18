@@ -4715,6 +4715,39 @@ static void test_drain_block_telemetry_and_bounded_poll_timeout(void)
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK_EQ(cl_recv(&a, req_wait2, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 
+	/* 5. SELF -> WAITS transition on the same xjob increments both counters once. */
+	mvk_gpu_retire();
+	const uint32_t sync4 = sync_new(&a, vm, 0);
+	struct macnv_vk_sync_op w4 = {.sync_id = sync4, .value = 3u};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_trans = exec_send(&a, 0, ch1, &p_drain, 1, &w4, 1, NULL, 0);
+	CHECK(!readable(&a));
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_blocked_self - s0.drain_blocked_self, 1u);
+	CHECK_EQ(s1.drain_blocked_waits - s0.drain_blocked_waits, 0u);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a));
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_blocked_waits - s0.drain_blocked_waits, 1u);
+	CHECK_EQ(sync_signal(&a, sync4, 3u), 0);
+	CHECK_EQ(cl_recv(&a, req_trans, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* 6. Ring-full non-drain head: poll_timeout_ms() stays 1 while stuck, returns 0 once
+	 *    an earlier fence retires. */
+	mvk_gpu_retire();
+	g_mvk.ring_cap = 1;
+	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_ring = exec_send(&a, 0, ch1, &p_plain, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	CHECK(mvk_gpu_retire_one(NULL));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_ring, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	g_mvk.ring_cap = 0;
+
 	mvk_gpu_retire();
 	g_mvk.gpu_auto = 1;
 	cl_close(&a);

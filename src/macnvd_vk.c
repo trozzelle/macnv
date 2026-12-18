@@ -122,7 +122,8 @@ struct vk_xjob {
 	uint32_t req_id;
 	bool reply; /* the client waits for its status */
 	uint8_t drain_blk;
-	bool drain_blk_counted;
+	bool has_defer_retired;
+	uint64_t defer_retired_seq;
 	uint64_t queued_ns;
 	uint32_t nwaits, npushes, nsignals;
 	struct macnvd_vk_sem_op *waits;
@@ -3362,7 +3363,8 @@ static int xjob_queue(struct vk_req *r, struct vk_chan *ch, const struct macnv_v
 	j->req_id = r->hdr->req_id;
 	j->reply = reply;
 	j->drain_blk = VK_DRAIN_BLK_NONE;
-	j->drain_blk_counted = false;
+	j->has_defer_retired = false;
+	j->defer_retired_seq = 0;
 	j->queued_ns = 0;
 	j->nwaits = nw;
 	j->npushes = np;
@@ -3483,14 +3485,24 @@ static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
 static void xjob_record_drain_block(struct macnvd_vk_device *vk, struct vk_chan *ch,
                                     struct vk_xjob *j, uint8_t blk, uint64_t now_ns)
 {
-	if (!j || blk == VK_DRAIN_BLK_NONE)
+	if (!j)
 		return;
+	if (blk == VK_DRAIN_BLK_NONE) {
+		j->drain_blk = VK_DRAIN_BLK_NONE;
+		uint64_t retired = 0;
+		if (vk->ops->chan_fence &&
+		    vk->ops->chan_fence(vk->ops->ctx, ch->drv, NULL, NULL, &retired)) {
+			j->defer_retired_seq = retired;
+			j->has_defer_retired = true;
+		}
+		return;
+	}
+	j->has_defer_retired = false;
 	if (j->queued_ns == 0)
 		j->queued_ns = now_ns;
-	j->drain_blk = blk;
-	if (j->drain_blk_counted)
+	if (blk == j->drain_blk)
 		return;
-	j->drain_blk_counted = true;
+	j->drain_blk = blk;
 	if (blk == VK_DRAIN_BLK_SELF) {
 		vk->mirror_stats.drain_blocked_self++;
 		ch->vm->mirror_stats.drain_blocked_self++;
@@ -3977,8 +3989,19 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 		for (uint32_t i = 0; i < c->nchans; i++) {
 			const struct vk_chan *ch = c->chans[i];
 			const struct vk_xjob *j = ch->head;
-			if (!j || j->drain_blk == VK_DRAIN_BLK_NONE)
+			if (!j)
 				continue;
+			if (j->drain_blk == VK_DRAIN_BLK_NONE) {
+				if (vm_is_faulted(vk, ch->vm, now, false))
+					return 0;
+				uint64_t retired = 0;
+				if (j->has_defer_retired && vk->ops->chan_fence &&
+				    vk->ops->chan_fence(vk->ops->ctx, ch->drv, NULL, NULL,
+				                        &retired) &&
+				    retired > j->defer_retired_seq)
+					return 0;
+				continue;
+			}
 			if (xjob_drain_runnable(vk, c, ch, j) ||
 			    vm_is_faulted(vk, ch->vm, now, false))
 				return 0;
