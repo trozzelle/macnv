@@ -6,13 +6,20 @@
  *          bench_window.c -o bench_window.exe -luser32
  *
  * Usage:
- *   bench_window.exe <status-file> <stop-file> <display-number> \
- *                    <hard-timeout-seconds> -- <exe-path> [args...]
+ *   bench_window.exe <status-file> <stop-file> <abort-file> <heartbeat-file> \
+ *                    <display-number> <hard-timeout-seconds> -- <exe-path> [args...]
  *
  * Everything after "--" is passed to the target verbatim (raw command line),
  * so quoting and Unicode are preserved. The controller only ever touches the
  * process it created: it never injects input, never activates windows and
  * never targets any other process.
+ *
+ * stop-file: request a graceful close (WM_CLOSE, then terminate after a grace).
+ * abort-file: terminate the target and its job at once (cancellation).
+ * heartbeat-file: the host rewrites it several times a second. If its content
+ * does not change for HEARTBEAT_STALE_MS (measured on a monotonic clock from
+ * the last observed change) the host is presumed dead and the target is
+ * terminated, including during startup and the close grace.
  *
  * Status file (newline-delimited JSON, flushed after every line):
  *   {"event":"started","pid":N}
@@ -21,7 +28,8 @@
  *   {"event":"error","message":"..."}
  *
  * Exit codes: 0 target ran and exit was reported, 2 bad usage / startup
- * failure (an "error" event is written when the status file is available).
+ * failure (an "error" event is written when the status file is available),
+ * 3 aborted or host heartbeat lost (the target was terminated).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -35,6 +43,7 @@
 #define GRACE_MS 10000
 #define REPOST_MS 2000
 #define MAX_MOVES_PER_WINDOW 10
+#define HEARTBEAT_STALE_MS 1500
 
 static HANDLE g_status = INVALID_HANDLE_VALUE;
 
@@ -286,7 +295,7 @@ int wmain(int argc, wchar_t **argv)
 	const wchar_t *p;
 	wchar_t *cmd = NULL, *cwd = NULL, *end = NULL;
 	wchar_t *slash;
-	int display;
+	int display, reason;
 	unsigned long timeout_s;
 	RECT work;
 	STARTUPINFOW si;
@@ -311,19 +320,31 @@ int wmain(int argc, wchar_t **argv)
 		fputs("cannot open status file\n", stderr);
 		return 2;
 	}
-	display = (int)wcstol(argv[3], &end, 10);
-	if (!*argv[3] || *end || display < 1 || display > 64) {
+	display = (int)wcstol(argv[5], &end, 10);
+	if (!*argv[5] || *end || display < 1 || display > 64) {
 		emit_error(L"invalid display number", 0);
 		return 2;
 	}
-	timeout_s = wcstoul(argv[4], &end, 10);
-	if (!*argv[4] || *end || timeout_s < 1 || timeout_s > 86400) {
+	timeout_s = wcstoul(argv[6], &end, 10);
+	if (!*argv[6] || *end || timeout_s < 1 || timeout_s > 86400) {
 		emit_error(L"invalid hard timeout", 0);
 		return 2;
 	}
-	if (!argv[6][0]) {
+	if (!argv[8][0]) {
 		emit_error(L"empty target path", 0);
 		return 2;
+	}
+
+	g_beat_change = GetTickCount64();
+	if (!read_heartbeat(argv[4], g_beat_change)) {
+		emit_error(L"host heartbeat is missing", 0);
+		return 2;
+	}
+	reason = stop_reason(argv[3], argv[4], GetTickCount64());
+	if (reason) {
+		put_line(reason == 1 ? "{\"event\":\"aborted\",\"reason\":\"abort\"}"
+		                     : "{\"event\":\"aborted\",\"reason\":\"heartbeat\"}");
+		return 3;
 	}
 
 	SetProcessDPIAware(); /* real pixel coordinates */
@@ -333,20 +354,20 @@ int wmain(int argc, wchar_t **argv)
 		return 2;
 	}
 
-	/* Raw target command line: everything after the 6th token ("--"). */
+	/* Raw target command line: everything after the 8th token ("--"). */
 	p = GetCommandLineW();
-	for (int i = 0; i < 6; i++)
+	for (int i = 0; i < 8; i++)
 		p = skip_token(p);
 	len = wcslen(p);
 	cmd = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (len + 1) * sizeof(wchar_t));
 	cwd = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-	                           (wcslen(argv[6]) + 1) * sizeof(wchar_t));
+	                           (wcslen(argv[8]) + 1) * sizeof(wchar_t));
 	if (!cmd || !cwd) {
 		emit_error(L"out of memory", 0);
 		return 2;
 	}
 	wcscpy(cmd, p);
-	wcscpy(cwd, argv[6]);
+	wcscpy(cwd, argv[8]);
 	slash = wcsrchr(cwd, L'\\');
 	if (!slash)
 		slash = wcsrchr(cwd, L'/');
@@ -373,7 +394,13 @@ int wmain(int argc, wchar_t **argv)
 	memset(&si, 0, sizeof si);
 	si.cb = sizeof si;
 	memset(&pi, 0, sizeof pi);
-	if (!CreateProcessW(argv[6], cmd, NULL, NULL, FALSE,
+	reason = stop_reason(argv[3], argv[4], GetTickCount64());
+	if (reason) {
+		put_line(reason == 1 ? "{\"event\":\"aborted\",\"reason\":\"abort\"}"
+		                     : "{\"event\":\"aborted\",\"reason\":\"heartbeat\"}");
+		return 3;
+	}
+	if (!CreateProcessW(argv[8], cmd, NULL, NULL, FALSE,
 	                    CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, NULL, cwd, &si, &pi)) {
 		emit_error(L"cannot start target", GetLastError());
 		return 2;
@@ -396,6 +423,12 @@ int wmain(int argc, wchar_t **argv)
 		now = GetTickCount64();
 		if (w == WAIT_OBJECT_0)
 			break;
+		reason = stop_reason(argv[3], argv[4], now);
+		if (reason) {
+			int rc = kill_target(job, pi.hProcess, reason);
+			CloseHandle(pi.hProcess);
+			return rc;
+		}
 
 		if (!closing &&
 		    (file_exists(argv[2]) || now - t0 >= (ULONGLONG)timeout_s * 1000ULL)) {

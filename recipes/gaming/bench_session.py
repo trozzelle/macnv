@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 
 import bench_capture as telemetry
@@ -206,6 +207,71 @@ def exit_status(event, after_close):
     return {"exit_code": code, "clean_exit": code == 0}
 
 
+# The controller stops its target when the heartbeat file has not changed for
+# 1.5 s, so the beat must be much faster than that.
+BEAT_INTERVAL = 0.25
+# Interrupted cleanup must finish inside the job's 3 s cancellation grace.
+CANCEL_BUDGET = 2.8
+# Time for the controller watchdog to notice a stopped heartbeat.
+STALE_WAIT = 1.9
+
+
+def controller_timeout(args):
+    # Hard deadline for the whole controller lifetime; it must outlast every
+    # bounded wait in a run, including route motion and diagnostic captures.
+    total = args.timeout + 60
+    for step in args.route:
+        total += args.duration + 20 + -(-step.get("ms", 0) // 1000) + 4
+        total += 10  # two daemon diagnostic requests
+        if args.diagnostic:
+            total += args.duration + 30
+    return min(total, 86400)
+
+
+class Heartbeat:
+    """File exclusively owned by one run and refreshed by a background thread.
+
+    The controller treats a value that stops changing as a dead host, so this
+    keeps working only while the host process is alive, even if it is killed
+    with SIGKILL.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+        self.stopped = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.path.unlink(missing_ok=True)
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.count = 0
+        self.beat()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def beat(self):
+        self.count += 1
+        os.pwrite(self.fd, b"%016x\n" % self.count, 0)
+
+    def run(self):
+        # Any failure ends the beat, which makes the controller fail closed.
+        try:
+            while not self.stopped.wait(BEAT_INTERVAL):
+                self.beat()
+        except OSError:
+            pass
+
+    def stop(self):
+        self.stopped.set()
+        if self.thread:
+            self.thread.join()
+            self.thread = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
 class Session:
     def __init__(self, root, exe, out, args, wine, controller, daemon):
         self.root = root
@@ -222,6 +288,9 @@ class Session:
         self.last_event = 0
         self.status = self.drive / "macnv-control/status.jsonl"
         self.stop = self.status.with_name("stop")
+        self.abort = self.status.with_name("abort")
+        self.beat = Heartbeat(self.status.with_name("heartbeat"))
+        self.proc = None
         self.pad = self.status.with_name("pad.bin")
         self.wine_log = out / "wine.log"
         self.offset = 0
@@ -393,13 +462,10 @@ class Session:
             raise RuntimeError("benchmark game is already running")
         self.status.unlink(missing_ok=True)
         self.stop.unlink(missing_ok=True)
+        self.abort.unlink(missing_ok=True)
         self.pad.unlink(missing_ok=True)
         self.pad.write_bytes(bytes(32))
-        self.log = (
-            fixture.restore(self.root, self.args)
-            if self.adapter is sat
-            else self.wine_log
-        )
+        self.log = self.wine_log
         args = self.args
         cmd = [
             args.prefix / "bin/macnv",
@@ -412,60 +478,95 @@ class Session:
             self.controller,
             fixture.winpath(self.status.relative_to(self.drive)),
             fixture.winpath(self.stop.relative_to(self.drive)),
+            fixture.winpath(self.abort.relative_to(self.drive)),
+            fixture.winpath(self.beat.path.relative_to(self.drive)),
             str(args.display),
-            str(args.timeout + (args.duration + 20) * len(args.route) + 60),
+            str(controller_timeout(args)),
             "--",
             self.exe,
             *self.adapter.arguments(api, *args.resolution),
         ]
-        self.prior = front_pid()
-        with self.wine_log.open("wb") as output:
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                env=environment(self.wine, args),
-                start_new_session=True,
-            )
         try:
-            self.wait_ready()
-            self.monitor()
-            server = server_pid(self.bottle)
-            if not server:
-                raise RuntimeError("could not identify the private wineserver")
+            self.beat.start()
             if self.adapter is sat:
-                wine_log = self.wine_log.read_text(errors="replace")
-                if api == "vulkan":
-                    if "driverName: NVK" not in self.log.read_text(errors="replace"):
-                        raise RuntimeError("Vulkan did not report NVK")
-                elif (
-                    not bench_gravity.ready(api, wine_log)
-                    or "Driver : NVK" not in wine_log
-                ):
-                    raise RuntimeError(f"missing translator or NVK evidence for {api}")
-            views = self.measure(server)
-            result = dict(
-                views=views,
-                window=self.window,
-                game_pid=self.pid,
-                daemon_build_id=views["start"]["daemon_build_id"],
-                host_foreground=front_pid() == self.pid,
-                wineserver_pid=server,
-            )
-        except (
-            RuntimeError,
-            OSError,
-            ValueError,
-            subprocess.SubprocessError,
-            KeyboardInterrupt,
-        ) as error:
+                self.log = fixture.restore(self.root, self.args)
+            self.prior = front_pid()
+            with self.wine_log.open("wb") as output:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    env=environment(self.wine, args),
+                    start_new_session=True,
+                )
             try:
                 self.shutdown()
-            except (RuntimeError, OSError, subprocess.SubprocessError) as cleanup:
-                raise RuntimeError(f"{error}; cleanup: {cleanup}") from error
+        except KeyboardInterrupt:
+            # The only signal this process will take landed in cleanup.
+            self.cancel()
             raise
-        result.update(self.shutdown())
-        return result
+        except (RuntimeError, OSError, subprocess.SubprocessError) as cleanup:
+            raise RuntimeError(
+                f"{str(error) or 'interrupted'}; cleanup: {cleanup}"
+            ) from error
+
+    def collect(self):
+        if self.status.exists():
+            shutil.copyfile(self.status, self.out / "window.jsonl")
+        if self.log != self.wine_log and self.log.is_file():
+            shutil.copyfile(self.log, self.out / "FactoryGame.log")
+
+    def cancel(self):
+        """Stop the controller, game and daemon client within the job grace.
+
+        Uses the abort file, which the controller polls every 100 ms and which
+        makes it terminate its own job. If the controller does not obey, the
+        heartbeat is stopped so its watchdog kills the game as well. No process
+        is selected by name or signalled except the controller wrapper's wait.
+        """
+        start = time.monotonic()
+        deadline = start + CANCEL_BUDGET
+        try:
+            pid = self.pid or game_pid(self.exe)
+        except RuntimeError:
+            pid = None
+        try:
+            self.abort.touch()
+        except OSError:
+            self.beat.stop()
+        proc = self.proc
+        try:
+            if proc is None:
+                # Popen may have been interrupted after it forked.
+                self.beat.stop()
+                time.sleep(max(0, start + STALE_WAIT - time.monotonic()))
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self.beat.stop()
+                    proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("controller survived cancellation") from None
+        finally:
+            self.collect()
+        while True:
+            try:
+                alive = game_pid(self.exe)
+            except RuntimeError:
+                alive = True
+            if not alive:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("game process survived cancellation")
+            time.sleep(0.1)
+        if pid:
+            telemetry.check_released(
+                self.daemon,
+                self.args.daemon_log,
+                pid,
+                timeout=max(0.5, deadline - time.monotonic()),
+            )
 
     def shutdown(self):
         offset = self.log.stat().st_size if self.log.exists() else 0
@@ -473,15 +574,12 @@ class Session:
         try:
             rc = self.proc.wait(timeout=25)
         except subprocess.TimeoutExpired:
-            self.proc.terminate()
+            self.cancel()
             raise RuntimeError(
-                "controller did not terminate; refusing further launches"
-            )
+                "controller did not close in time and was terminated"
+            ) from None
         finally:
-            if self.status.exists():
-                shutil.copyfile(self.status, self.out / "window.jsonl")
-            if self.log != self.wine_log and self.log.is_file():
-                shutil.copyfile(self.log, self.out / "FactoryGame.log")
+            self.collect()
         if self.pid:
             telemetry.check_released(self.daemon, self.args.daemon_log, self.pid)
         if rc or not self.status.exists():
