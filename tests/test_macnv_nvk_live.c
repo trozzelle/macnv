@@ -2602,8 +2602,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 			upload_want, upload_forbid, true);
 		struct buffer f_out2 = make_typed_buffer(
-			dev, &t->memory, 4096u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			dev, &t->memory, 4096u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, readback_want,
 			0, false);
 		uint32_t *f_map = NULL, *f_out2_map = NULL;
 		CHECK(vkMapMemory(dev, f_buf.memory, 0, f_buf_sz, 0, (void **)&f_map));
@@ -2646,7 +2645,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		         .pBufferInfo = &f_dbi_p0},
 			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 		         .dstSet = f_dsets[0],
-		         .dstBinding = 1,
+		         .dstBinding = 4,
 		         .descriptorCount = 1,
 		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		         .pBufferInfo = &f_dbi_out1},
@@ -2658,7 +2657,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		         .pBufferInfo = &f_dbi_p0},
 			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 		         .dstSet = f_dsets[1],
-		         .dstBinding = 1,
+		         .dstBinding = 4,
 		         .descriptorCount = 1,
 		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		         .pBufferInfo = &f_dbi_out2},
@@ -2670,7 +2669,7 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		         .pBufferInfo = &f_dbi_p1},
 			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 		         .dstSet = f_dsets[2],
-		         .dstBinding = 1,
+		         .dstBinding = 4,
 		         .descriptorCount = 1,
 		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		         .pBufferInfo = &f_dbi_out1},

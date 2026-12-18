@@ -114,6 +114,7 @@ enum vk_drain_block_kind {
 	VK_DRAIN_BLK_SIBLING = 2,
 	VK_DRAIN_BLK_WAITS = 3,
 	VK_DRAIN_BLK_EPOCH = 4,
+	VK_DRAIN_BLK_WRITER_WAIT = 5,
 };
 
 #define VK_DRAIN_FAST_POLL_NS 250000ull /* bounded sub-ms poll window for GPU-blocked drains */
@@ -175,6 +176,7 @@ struct vk_chan {
 	bool mb_deferred;
 	uint32_t mb_write_epoch_id;
 	uint32_t mb_scan_min_live;
+	uint32_t mb_scan_next_epoch;
 	uint32_t mb_scan_self_pending;
 	uint64_t mb_scan_retired_bits[VK_EPOCH_RING_CAP / 64u];
 	bool mirror_inflight;         /* channel has emitted mirror copies not yet retired */
@@ -1147,6 +1149,15 @@ static bool vm_epoch_alloc_ready(const struct macnvd_vk_device *vk,
 				       (size_t)(bo->size / MACNV_VK_PAGE_BYTES) *
 				               sizeof(*bo->page_epochs));
 		}
+		for (uint32_t i = 0; i < c->nchans; i++) {
+			const struct vk_chan *och = c->chans[i];
+			if (och->vm != vm)
+				continue;
+			for (struct vk_xjob *oj = och->head; oj; oj = oj->next) {
+				oj->arrival_epoch = 0u;
+				oj->wait_epoch_id = 0u;
+			}
+		}
 		memset(vm->epoch_ring, 0, sizeof(vm->epoch_ring));
 		vm->next_epoch = 1u;
 		vm->min_live_epoch = 1u;
@@ -1231,11 +1242,25 @@ static uint32_t vm_maps_find_foreign_epoch(const struct vk_vm *vm, const struct 
 		for (size_t p = 0; p < npages; p++) {
 			const uint32_t raw_ep = bo->page_epochs[start_pg + p];
 			const uint32_t ep_id = raw_ep >> 1;
-			if (ep_id == 0 || ep_id > arrival_epoch || ep_id < vm->min_live_epoch)
+			if (ep_id == 0 || ep_id < vm->min_live_epoch)
 				continue;
-			if (vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id) ==
+			if (vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id) !=
 			    VK_EP_FOREIGN_LIVE)
+				continue;
+			if (ep_id <= arrival_epoch)
 				return ep_id;
+			/* A newer live write from the same foreign channel may have overwritten an
+			 * older still-live write <= arrival_epoch; block on the older epoch if any. */
+			const uint32_t wchan_id =
+				vm->epoch_ring[ep_id & VK_EPOCH_RING_MASK].chan_id;
+			const uint32_t hi = arrival_epoch < vm->next_epoch ? arrival_epoch
+			                                                   : vm->next_epoch - 1u;
+			for (uint32_t ep = vm->min_live_epoch; ep <= hi; ep++) {
+				const struct vk_write_epoch *s =
+					&vm->epoch_ring[ep & VK_EPOCH_RING_MASK];
+				if (s->epoch_id == ep && !s->retired && s->chan_id == wchan_id)
+					return ep;
+			}
 		}
 	}
 	return 0u;
@@ -2526,6 +2551,7 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->mb_waits_sent = false;
 	ch->mb_deferred = false;
 	ch->mb_scan_min_live = 0;
+	ch->mb_scan_next_epoch = 0;
 	ch->mb_scan_self_pending = 0;
 	memset(ch->mb_scan_retired_bits, 0, sizeof(ch->mb_scan_retired_bits));
 	if (!ch->mirror_inflight) {
@@ -2594,6 +2620,7 @@ static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, 
 	ch->mb_deferred = false;
 	/* Freeze pre-scan epoch retirement state for every deferred multi-batch commit. */
 	ch->mb_scan_min_live = ch->vm->min_live_epoch;
+	ch->mb_scan_next_epoch = ch->vm->next_epoch;
 	ch->mb_scan_self_pending = self_pending_id;
 	memset(ch->mb_scan_retired_bits, 0, sizeof(ch->mb_scan_retired_bits));
 	for (uint32_t slot = 0; slot < VK_EPOCH_RING_CAP; slot++) {
@@ -2653,19 +2680,27 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 					enum vk_epoch_status st = VK_EP_RETIRED;
 					if (ep_id != 0 && ep_id != ch->mb_scan_self_pending &&
 					    ep_id >= ch->mb_scan_min_live) {
-						const uint32_t ridx = ep_id & VK_EPOCH_RING_MASK;
-						const struct vk_write_epoch *slot =
-							&ch->vm->epoch_ring[ridx];
-						const bool was_retired =
-							(ch->mb_scan_retired_bits[ridx >> 6] &
-						         (1ull << (ridx & 63u))) != 0;
-						if (slot->epoch_id == ep_id && !was_retired) {
-							if (slot->chan_id == ch->id)
-								st = slot->pending
-								             ? VK_EP_SAME_PENDING
-								             : VK_EP_SAME_LIVE;
-							else
-								st = VK_EP_FOREIGN_LIVE;
+						if (ep_id >= ch->mb_scan_next_epoch) {
+							/* Allocated after stash: keep live. */
+							st = VK_EP_FOREIGN_LIVE;
+						} else {
+							const uint32_t ridx =
+								ep_id & VK_EPOCH_RING_MASK;
+							const struct vk_write_epoch *slot =
+								&ch->vm->epoch_ring[ridx];
+							const bool was_retired =
+								(ch->mb_scan_retired_bits[ridx >> 6] &
+							         (1ull << (ridx & 63u))) != 0;
+							if (!was_retired) {
+								if (slot->epoch_id != ep_id)
+									st = VK_EP_FOREIGN_LIVE;
+								else if (slot->chan_id == ch->id)
+									st = slot->pending
+									             ? VK_EP_SAME_PENDING
+									             : VK_EP_SAME_LIVE;
+								else
+									st = VK_EP_FOREIGN_LIVE;
+							}
 						}
 					}
 					if (st == VK_EP_SAME_LIVE) {
@@ -4003,7 +4038,8 @@ static void xjob_stamp_pending_writes(const struct macnvd_vk_device *vk,
                                       const struct macnvd_vk_client *c, struct vk_chan *ch,
                                       struct vk_xjob *j)
 {
-	if (!j || j->write_epoch_id != 0 || ch->mb_write_epoch_id != 0 || ch->vm->nmirrors == 0)
+	if (!j || j->write_epoch_id != 0 || (ch->mb_write_epoch_id != 0 && ch->head == j) ||
+	    ch->vm->nmirrors == 0)
 		return;
 	struct macnv_vk_push wranges[128];
 	uint32_t nw = 0;
@@ -4155,7 +4191,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 						}
 						if (cur < waits[i].value) {
 							if (drain_blk_out)
-								*drain_blk_out = VK_DRAIN_BLK_WAITS;
+								*drain_blk_out =
+									VK_DRAIN_BLK_WRITER_WAIT;
 							free(hw_alloc);
 							return vm_is_faulted(vk, ch->vm, now_ns,
 							                     true)
@@ -4717,6 +4754,34 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 				}
 				if (now >= j->queued_ns &&
 				    (now - j->queued_ns) < VK_DRAIN_FAST_POLL_NS)
+					return 0;
+				continue;
+			}
+			if (j->drain_blk == VK_DRAIN_BLK_WRITER_WAIT) {
+				if (vm_is_faulted(vk, ch->vm, now, false))
+					return 0;
+				bool sibling_head = false;
+				for (uint32_t k = 0; k < c->nchans; k++) {
+					const struct vk_chan *och = c->chans[k];
+					if (och->vm == ch->vm && och != ch && och->head != NULL) {
+						sibling_head = true;
+						break;
+					}
+				}
+				if (!sibling_head)
+					return 0;
+				bool waits_ready = true;
+				for (uint32_t k = 0; k < j->nwaits; k++) {
+					uint64_t cur = 0;
+					if (vk->ops->sem_read(vk->ops->ctx, ch->vm->drv,
+					                      j->waits[k].slot, &cur) != 0)
+						break;
+					if (cur < j->waits[k].value) {
+						waits_ready = false;
+						break;
+					}
+				}
+				if (waits_ready)
 					return 0;
 				continue;
 			}

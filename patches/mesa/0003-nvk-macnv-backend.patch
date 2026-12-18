@@ -4219,7 +4219,7 @@ index af6f89f..d7176fa 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..de74aea 100644
+index 4061705..93b093e 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -5025,7 +5025,7 @@ index 4061705..de74aea 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -272,16 +1019,157 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,16 +1019,175 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
  
        if (result != VK_SUCCESS)
           goto fail;
@@ -5048,10 +5048,57 @@ index 4061705..de74aea 100644
 +         goto fail;
 +   }
 +
-+   /* Publish this submit's mirror generation bumps before the signal: a
-+    * sibling queue that wakes from wait_pending() on it must already observe
-+    * them when it decides whether it has to drain.
++   /* Publish mirror generation bumps before the signal so a sibling queue
++    * waking from wait_pending() already observes them, while keeping
++    * gpu_dirty completion/clear and last_seen_* updates strictly after the
++    * signal sends the submit to the daemon.
 +    */
++   const bool need_dirty_gen_bump =
++      has_mirrored_mem &&
++      (submit_writes_mirrored ||
++       (submit_has_non_comm &&
++        (dev->mirror_gpu_write_flag == NULL || dev->mirror_multi_queue)));
++   const bool need_non_comm_gen_bump =
++      has_mirrored_mem && submit_has_non_comm &&
++      (dev->mirror_gpu_write_flag == NULL ||
++       dev->mirror_non_comm_flag == NULL ||
++       dev->mirror_multi_queue ||
++       !(queue->engines & NVKMD_ENGINE_COPY));
++   uint64_t nc_gen = 0;
++   if (need_dirty_gen_bump)
++      __atomic_add_fetch(&dev->mirror_dirty_gen, 1u, __ATOMIC_RELEASE);
++   if (need_non_comm_gen_bump)
++      nc_gen = __atomic_add_fetch(&dev->mirror_non_comm_gen, 1u,
++                                  __ATOMIC_RELEASE);
++
++   if (queue->push_stream.needs_flush) {
++      if (queue->push_stream.next_time_point == UINT64_MAX)
++         abort();
++      nvk_mem_stream_sync_maps(dev, &queue->push_stream);
++      STACK_ARRAY(struct vk_sync_signal, signals, submit->signal_count + 1);
++      if (submit->signal_count > 0) {
++         memcpy(signals, submit->signals,
++                submit->signal_count * sizeof(*signals));
++      }
++      signals[submit->signal_count] = (struct vk_sync_signal) {
++         .sync = queue->push_stream.sync,
++         .stage_mask = ~0,
++         .signal_value = queue->push_stream.next_time_point,
++      };
++      result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
++                                submit->signal_count + 1, signals);
++      STACK_ARRAY_FINISH(signals);
++      if (result != VK_SUCCESS)
++         goto fail;
++      queue->push_stream.needs_flush = false;
++      queue->push_stream.next_time_point++;
++   } else {
++      result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
++                                submit->signal_count, submit->signals);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
 +   if (has_mirrored_mem) {
 +      const bool drained_this_submit = drain_armed && !want_mirror_drain;
 +      const bool drain_satisfied = !drain_needed || drained_this_submit;
@@ -5081,10 +5128,12 @@ index 4061705..de74aea 100644
 +         began_ranged_writes = false;
 +         drain_evt_flags |= NVKMD_MIRROR_EVT_RANGED_WRITE_MARK;
 +      }
-+      if (submit_writes_mirrored ||
-+          (submit_has_non_comm &&
-+           (dev->mirror_gpu_write_flag == NULL || dev->mirror_multi_queue))) {
-+         __atomic_add_fetch(&dev->mirror_dirty_gen, 1u, __ATOMIC_RELEASE);
++      if (need_dirty_gen_bump) {
++         /* Re-bump after the signal on multi-queue so any sibling that
++          * consumed the pre-signal bump ahead of this send still drains.
++          */
++         if (dev->mirror_multi_queue)
++            __atomic_add_fetch(&dev->mirror_dirty_gen, 1u, __ATOMIC_RELEASE);
 +         if (submit_cmd_writes_mirrored)
 +            drain_evt_flags |= NVKMD_MIRROR_EVT_BUMP_CMD_WRITE;
 +         if (submit_texel_global_write)
@@ -5094,13 +5143,10 @@ index 4061705..de74aea 100644
 +         if (submit_has_non_comm && dev->mirror_gpu_write_flag == NULL)
 +            drain_evt_flags |= NVKMD_MIRROR_EVT_BUMP_NO_FLAG;
 +      }
-+      if (submit_has_non_comm &&
-+          (dev->mirror_gpu_write_flag == NULL ||
-+           dev->mirror_non_comm_flag == NULL ||
-+           dev->mirror_multi_queue ||
-+           !(queue->engines & NVKMD_ENGINE_COPY))) {
-+         const uint64_t nc_gen =
-+            __atomic_add_fetch(&dev->mirror_non_comm_gen, 1u, __ATOMIC_RELEASE);
++      if (need_non_comm_gen_bump) {
++         if (dev->mirror_multi_queue)
++            nc_gen = __atomic_add_fetch(&dev->mirror_non_comm_gen, 1u,
++                                        __ATOMIC_RELEASE);
 +         drain_evt_flags |= NVKMD_MIRROR_EVT_BUMP_NON_COMM;
 +         if (dev->mirror_gpu_write_flag != NULL &&
 +             (queue->engines & NVKMD_ENGINE_COPY) &&
@@ -5111,34 +5157,6 @@ index 4061705..de74aea 100644
 +         dev->nvkmd->ops->record_mirror_drain_event(dev->nvkmd, drain_evt_flags,
 +                                                    submit_write_reasons);
 +      }
-+   }
-+
-+   if (queue->push_stream.needs_flush) {
-+      if (queue->push_stream.next_time_point == UINT64_MAX)
-+         abort();
-+      nvk_mem_stream_sync_maps(dev, &queue->push_stream);
-+      STACK_ARRAY(struct vk_sync_signal, signals, submit->signal_count + 1);
-+      if (submit->signal_count > 0) {
-+         memcpy(signals, submit->signals,
-+                submit->signal_count * sizeof(*signals));
-+      }
-+      signals[submit->signal_count] = (struct vk_sync_signal) {
-+         .sync = queue->push_stream.sync,
-+         .stage_mask = ~0,
-+         .signal_value = queue->push_stream.next_time_point,
-+      };
-+      result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
-+                                submit->signal_count + 1, signals);
-+      STACK_ARRAY_FINISH(signals);
-+      if (result != VK_SUCCESS)
-+         goto fail;
-+      queue->push_stream.needs_flush = false;
-+      queue->push_stream.next_time_point++;
-+   } else {
-+      result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
-+                                submit->signal_count, submit->signals);
-+      if (result != VK_SUCCESS)
-+         goto fail;
 +   }
  
  fail:
@@ -5187,7 +5205,7 @@ index 4061705..de74aea 100644
  
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
-@@ -416,6 +1304,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -416,6 +1322,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_alloc;
  
     nvk_queue_state_init(&queue->state);
@@ -5195,7 +5213,7 @@ index 4061705..de74aea 100644
  
     queue->engines =
        nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
-@@ -465,6 +1354,8 @@ fail_exec_ctx:
+@@ -465,6 +1372,8 @@ fail_exec_ctx:
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
  fail_init:
@@ -5204,7 +5222,7 @@ index 4061705..de74aea 100644
     nvk_queue_state_finish(dev, &queue->state);
     vk_queue_finish(&queue->vk);
  fail_alloc:
-@@ -477,16 +1368,22 @@ void
+@@ -477,16 +1386,22 @@ void
  nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);

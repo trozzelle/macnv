@@ -5027,8 +5027,27 @@ static void test_writer_same_exec_rw_and_foreign_epoch_blocking(void)
 	CHECK_EQ(cl_recv(&a, req_early, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 	mvk_gpu_retire();
 
-	/* 4. Writer unsatisfied-waits sibling-head guard: while ch2 has a queued head, a writer W on ch1
-	 *    with an unsatisfied wait must defer (VK_DRAIN_BLK_WAITS) rather than overwriting epochs ahead. */
+	/* 4. H1 regression: W1 on ch1 stamps e1 -> R on ch2 blocks (arrival_epoch = e1) -> W2 on
+	 *    ch1 restamps e2 > arrival_epoch while W1 is still live -> R MUST stay blocked until
+	 *    W1 retires (not slip past e1 because e2 > arrival_epoch!). */
+	CHECK_EQ(vk_exec(&a, ch1, p_w0, 2, NULL, 0, NULL, 0), 0);
+	struct mvk_chan *mch1 = g_mvk.subs[g_mvk.nsubs - 1].ch;
+	const uint32_t req_h1 = exec_send(&a, 0, ch2, p_r0, 2, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	/* W2 on ch1 overwrites page 0's epoch with e2 > R->arrival_epoch while W1 is still live. */
+	CHECK_EQ(vk_exec(&a, ch1, p_w0, 2, NULL, 0, NULL, 0), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a)); /* MUST still be blocked on W1! */
+	/* Retire ONLY W1 (first submit on mch1); W2 stays live but > R->arrival_epoch -> R runs! */
+	CHECK(mvk_gpu_retire_one(mch1));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_h1, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+
+	/* 5. Writer unsatisfied-waits sibling-head guard (M3): uses VK_DRAIN_BLK_WRITER_WAIT
+	 *    (does not inflate drain_blocked_waits) and wakes poll_timeout_ms() == 0 as soon as
+	 *    the GPU wait is satisfied even while ch2 is still busy. */
 	g_mvk.ring_cap = 1;
 	CHECK_EQ(vk_exec(&a, ch2, &p_plain, 1, NULL, 0, NULL, 0), 0);
 	const uint32_t req_ch2_q = exec_send(&a, 0, ch2, &p_plain, 1, NULL, 0, NULL, 0);
@@ -5039,13 +5058,19 @@ static void test_writer_same_exec_rw_and_foreign_epoch_blocking(void)
 	const uint32_t req_w_wait = exec_send(&a, 0, ch1, p_w0, 2, &w_unsat, 1, NULL, 0);
 	CHECK(!readable(&a));
 	macnvd_vk_get_mirror_stats(g_vk, &s1);
-	CHECK_EQ(s1.drain_blocked_waits - s0.drain_blocked_waits, 1u);
+	CHECK_EQ(s1.drain_blocked_waits - s0.drain_blocked_waits, 0u);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	/* Satisfy sync_w via ch3 GPU signal while ch2 stays busy -> poll wakes immediately (0)! */
+	CHECK_EQ(vk_exec(&a, ch3, &p_plain, 1, NULL, 0, &w_unsat, 1), 0);
+	struct mvk_chan *mch3 = g_mvk.subs[g_mvk.nsubs - 1].ch;
+	CHECK(mvk_gpu_retire_one(mch3));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_w_wait, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 	g_mvk.ring_cap = 0;
-	CHECK_EQ(sync_signal(&a, sync_w, 5u), 0);
 	mvk_gpu_retire();
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK_EQ(cl_recv(&a, req_ch2_q, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
-	CHECK_EQ(cl_recv(&a, req_w_wait, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 
 	mvk_gpu_retire();
 	g_mvk.gpu_auto = 1;
@@ -5120,7 +5145,29 @@ static void test_writer_pending_remap_cancel_and_chan_release(void)
 	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va);
 	mvk_gpu_retire();
 
-	/* 2. Non-idle chan_release with failed chan_destroy sets leaked_write_barrier quarantine:
+	/* 2. chan_cancel_execs retires a queued PENDING writer when its busy channel times out on
+	 *    destroy, unblocking any sibling reader waiting on that PENDING epoch. */
+	const uint32_t ch_cancel = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	g_mvk.ring_cap = 1;
+	CHECK_EQ(vk_exec(&a, ch_cancel, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_w_cancel = exec_send(&a, 0, ch_cancel, p_w, 2, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	const uint32_t req_r_wait_cancel = exec_send(&a, 0, ch2, p_r, 2, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	struct macnv_vk_id_req dcq = {.id = ch_cancel};
+	const uint32_t req_dc = cl_send(&a, MACNV_OP_VK_CHAN_DESTROY, 0, &dcq, sizeof(dcq));
+	CHECK(!readable(&a));
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 3u * SEC_NS);
+	g_mvk.ring_cap = 0;
+	CHECK_EQ(cl_recv(&a, req_w_cancel, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL),
+	         -MACNV_LX_ECANCELED);
+	CHECK_EQ(cl_recv(&a, req_dc, MACNV_OP_VK_CHAN_DESTROY, NULL, 0, NULL, NULL), 0);
+	/* Pending epoch was retired on cancel -> sibling reader ch2 proceeds on next tick! */
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + 3u * SEC_NS);
+	CHECK_EQ(cl_recv(&a, req_r_wait_cancel, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+
+	/* 3. Non-idle chan_release with failed chan_destroy sets leaked_write_barrier quarantine:
 	 *    subsequent reads on ch2 never seal hash_valid=1 (continue copying even after retire). */
 	const uint32_t ch_bad = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
 	CHECK_EQ(vk_exec(&a, ch_bad, p_w, 2, NULL, 0, NULL, 0), 0);
@@ -5219,6 +5266,71 @@ static void test_writer_range_overflow_and_epoch_ring_cap(void)
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK_EQ(cl_recv(&a, req_2049, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* 3. H2 regression: multi-batch reader (> 4096 disjoint VA mappings) stashed after ring
+	 *    wrap (>= 2048 epochs) must NOT erase a post-stash live epoch written by ch2 during
+	 *    chunk-1 deferral! */
+	mvk_gpu_retire();
+	const uint32_t mb_runs_need = 4100u; /* > VK_MIRROR_MAX_RUNS (4096) -> 2 chunks */
+	const uint64_t mb_bo_sz = (uint64_t)mb_runs_need * MACNV_VK_PAGE_BYTES;
+	struct macnv_vk_bo_alloc_resp mb_b = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, mb_bo_sz, &mb_b,
+	                  NULL),
+	         0);
+	uint8_t *mb_cpu = g_mvk.slabs[mb_b.slab_id].base + mb_b.slab_offset;
+	const uint64_t mb_va = MACNV_VK_MIRROR_VA_START + (64ull << 20);
+	/* Map 4100 separate 4 KiB pages with 4 KiB VA gaps so whole-mirror overflow still produces
+	 * 4100 non-coalescable mirror runs (2 multi-batch chunks: 4096 + 4). */
+	struct macnv_vk_bind_op mb_ops[64];
+	for (uint32_t i = 0; i < mb_runs_need;) {
+		uint32_t batch = mb_runs_need - i;
+		if (batch > 64u)
+			batch = 64u;
+		for (uint32_t k = 0; k < batch; k++) {
+			const uint32_t idx = i + k;
+			mb_ops[k] = op_map(mb_b.bo_id, mb_va + (uint64_t)idx * 2u * MACNV_VK_PAGE_BYTES,
+			                   MACNV_VK_PAGE_BYTES, (uint64_t)idx * MACNV_VK_PAGE_BYTES,
+			                   MACNV_VK_PTE_KIND_PITCH);
+			mb_cpu[(size_t)idx * MACNV_VK_PAGE_BYTES] = 0x55;
+		}
+		CHECK_EQ(vm_bind(&a, vm, mb_ops, batch, NULL, 0, NULL, 0), 0);
+		i += batch;
+	}
+	/* ring_cap = 1 lets chunk 0 (4096 runs) submit and defers chunk 1 (last 4 runs). */
+	g_mvk.ring_cap = 1;
+	const uint32_t req_mb = exec_send(&a, 0, ch1, &p_sync, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	/* While ch1's chunk 1 is deferred (post-ring-wrap! epoch_ring already wrapped past 2048),
+	 * ch2 submits a live write to the last mapped page (inside chunk 1!). */
+	const uint64_t last_pg_va = mb_va + (uint64_t)(mb_runs_need - 1u) * 2u * MACNV_VK_PAGE_BYTES;
+	struct macnv_vk_push p_w_last[2] = {
+		{.va = last_pg_va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = VA(16), .size_bytes = 64, .flags = 0},
+	};
+	g_mvk.ring_cap = 0;
+	CHECK_EQ(vk_exec(&a, ch2, p_w_last, 2, NULL, 0, NULL, 0), 0);
+
+	/* Retire ONLY ch1's chunk 0 so ch1 finishes chunk 1 while ch2's write stays live! */
+	CHECK(mvk_gpu_retire_one(mch1));
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_mb, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* Now a reader on ch1 scanning last_pg_va MUST block on ch2's still-live write epoch
+	 * (proving chunk 1's commit_mb_runs did NOT erase ch2's post-stash epoch!). */
+	struct macnv_vk_push p_r_last[2] = {
+		{.va = last_pg_va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+	};
+	const uint32_t req_h2_blk = exec_send(&a, 0, ch1, p_r_last, 2, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_h2_blk, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 
 	mvk_gpu_retire();
 	g_mvk.gpu_auto = 1;
