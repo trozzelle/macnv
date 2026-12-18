@@ -290,6 +290,62 @@ static int file_exists(const wchar_t *p)
 	return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
 }
 
+static char g_beat[32];
+static DWORD g_beat_len;
+static ULONGLONG g_beat_change;
+
+/* Returns 1 if the heartbeat file was readable and non-empty. A changed
+ * value restarts the staleness clock. */
+static int read_heartbeat(const wchar_t *path, ULONGLONG now)
+{
+	char buf[sizeof g_beat];
+	DWORD n = 0;
+	HANDLE h = CreateFileW(path, GENERIC_READ,
+	                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+	                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return 0;
+	if (!ReadFile(h, buf, sizeof buf, &n, NULL))
+		n = 0;
+	CloseHandle(h);
+	if (!n)
+		return 0;
+	if (n != g_beat_len || memcmp(buf, g_beat, n) != 0) {
+		memcpy(g_beat, buf, n);
+		g_beat_len = n;
+		g_beat_change = now;
+	}
+	return 1;
+}
+
+/* 0 keep running, 1 abort requested, 2 host heartbeat stale. */
+static int stop_reason(const wchar_t *abort_file, const wchar_t *beat_file, ULONGLONG now)
+{
+	if (file_exists(abort_file))
+		return 1;
+	read_heartbeat(beat_file, now);
+	return now - g_beat_change >= HEARTBEAT_STALE_MS ? 2 : 0;
+}
+
+/* Kill only the process this controller created and its job. */
+static int kill_target(HANDLE job, HANDLE process, int reason)
+{
+	char line[128];
+	DWORD code = 1;
+	if (job)
+		TerminateJobObject(job, 1);
+	TerminateProcess(process, 1);
+	WaitForSingleObject(process, 2000);
+	GetExitCodeProcess(process, &code);
+	snprintf(line, sizeof line, "{\"event\":\"aborted\",\"reason\":\"%s\"}",
+	         reason == 1 ? "abort" : "heartbeat");
+	put_line(line);
+	snprintf(line, sizeof line, "{\"event\":\"exit\",\"code\":%lu,\"forced\":true}",
+	         (unsigned long)code);
+	put_line(line);
+	return 3;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
 	const wchar_t *p;
@@ -308,9 +364,10 @@ int wmain(int argc, wchar_t **argv)
 	size_t len;
 	char line[128];
 
-	if (argc < 7 || wcscmp(argv[5], L"--") != 0) {
-		fputs("usage: bench_window.exe <status-file> <stop-file> <display> <timeout-s> "
-		      "-- <exe> [args...]\n",
+	if (argc < 9 || wcscmp(argv[7], L"--") != 0) {
+		fputs("usage: bench_window.exe <status-file> <stop-file> <abort-file> "
+		      "<heartbeat-file> "
+		      "<display> <timeout-s> -- <exe> [args...]\n",
 		      stderr);
 		return 2;
 	}

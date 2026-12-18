@@ -500,6 +500,57 @@ class Session:
                     start_new_session=True,
                 )
             try:
+                self.wait_ready()
+                self.monitor()
+                server = server_pid(self.bottle)
+                if not server:
+                    raise RuntimeError("could not identify the private wineserver")
+                if self.adapter is sat:
+                    wine_log = self.wine_log.read_text(errors="replace")
+                    if api == "vulkan":
+                        if "driverName: NVK" not in self.log.read_text(
+                            errors="replace"
+                        ):
+                            raise RuntimeError("Vulkan did not report NVK")
+                    elif (
+                        not bench_gravity.ready(api, wine_log)
+                        or "Driver : NVK" not in wine_log
+                    ):
+                        raise RuntimeError(
+                            f"missing translator or NVK evidence for {api}"
+                        )
+                views = self.measure(server)
+                result = dict(
+                    views=views,
+                    window=self.window,
+                    game_pid=self.pid,
+                    daemon_build_id=views["start"]["daemon_build_id"],
+                    host_foreground=front_pid() == self.pid,
+                    wineserver_pid=server,
+                )
+            except (
+                RuntimeError,
+                OSError,
+                ValueError,
+                subprocess.SubprocessError,
+                KeyboardInterrupt,
+            ) as error:
+                self.unwind(error)
+                raise
+            try:
+                result.update(self.shutdown())
+            except KeyboardInterrupt:
+                self.cancel()
+                raise
+            return result
+        finally:
+            self.beat.stop()
+
+    def unwind(self, error):
+        try:
+            if isinstance(error, KeyboardInterrupt):
+                self.cancel()
+            else:
                 self.shutdown()
         except KeyboardInterrupt:
             # The only signal this process will take landed in cleanup.
