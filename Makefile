@@ -612,7 +612,7 @@ FORMAT_BASE ?=
 FORMAT_ALL ?= 0
 
 LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh recipes/*/*.sh))
-LINT_PY_FILES := share/macnv/python/macnv_discover.py
+LINT_PY_FILES := share/macnv/python/macnv_discover.py $(wildcard recipes/gaming/bench*.py tests/test_gaming*.py)
 # Vendored src/tinynv keeps its upstream formatting.
 FORMAT_CPP_PATHSPEC := src include tests ':(exclude)src/tinynv'
 FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m

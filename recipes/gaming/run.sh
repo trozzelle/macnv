@@ -21,6 +21,7 @@ Usage: run.sh [--prefix <dir>] [--dry-run] [--crossover] [--bottle <name|path>]
               [--wine <path>] [--dxvk-hud[=<spec>]]
               [run] [--] <exe_or_wine_args...>
        run.sh [--prefix <dir>] [--dry-run] bottle <list|status|enable|disable> [bottle] [options]
+       run.sh [--prefix <dir>] [--dry-run] bench [options]
 
 Launch a Windows Direct3D/Vulkan game on the NVIDIA GPU through macnv exec vulkan, with
 the DXVK and vkd3d-proton DLLs installed by the gaming recipe.
@@ -32,6 +33,10 @@ Modes:
                       disable); see 'run.sh bottle --help'. --prefix and --dry-run given
                       before it are forwarded; --bottle, --crossover and --wine do not
                       apply to it (name the bottle after bottle).
+  bench               profile a CrossOver Preview graphics run on the NVIDIA GPU
+                      (see 'run.sh bench --help'); everything after it goes to the
+                      profiler. --prefix and --dry-run given before it are forwarded;
+                      --bottle, --crossover, --wine and --dxvk-hud do not apply to it.
 
 Options:
   --prefix <dir>      macnv SDK prefix (default: $MACNV_HOME, else the prefix this script
@@ -62,6 +67,12 @@ default_prefix() {
   installed="$(if cd "$SCRIPT_DIR/../../../.." 2>/dev/null; then pwd; fi)"
   if [[ -n "$installed" && -x "$installed/bin/macnv" ]]; then printf '%s\n' "$installed"; return; fi
   printf '%s\n' "$HOME/.local/macnv"
+}
+
+resolve_prefix() {
+  [[ -n "$PREFIX" ]] || PREFIX="$(default_prefix)"
+  case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+  PREFIX="${PREFIX%/}"
 }
 
 PREFIX=""
@@ -102,8 +113,21 @@ while (( $# )); do
     run)
       # `macnv app run gaming` forwards the mode word ahead of the launch arguments.
       if (( ! mode_seen )); then mode_seen=1; shift; else break; fi ;;
-    serve|bench)
-      if (( ! mode_seen )); then usage_error "unsupported mode '$1' (the gaming recipe only provides: run, bottle)"; else break; fi ;;
+    bench)
+      # Profiling: hand the remaining arguments to bench.py. An executable named bench
+      # goes after `run` or `--`.
+      if (( mode_seen )); then break; fi
+      shift
+      [[ -z "$bottle" ]] || usage_error "--bottle does not apply to bench mode"
+      [[ -z "$wine_bin" ]] || usage_error "--wine does not apply to bench mode"
+      (( ! crossover )) || usage_error "--crossover does not apply to bench mode"
+      [[ -z "$hud" ]] || usage_error "--dxvk-hud does not apply to bench mode"
+      resolve_prefix
+      bench_args=(--prefix "$PREFIX")
+      (( ! dry_run )) || bench_args+=(--dry-run)
+      exec python3 -B "$SCRIPT_DIR/bench.py" "${bench_args[@]}" "$@" ;;
+    serve)
+      if (( ! mode_seen )); then usage_error "unsupported mode '$1' (the gaming recipe only provides: run, bench, bottle)"; else break; fi ;;
     --) shift; break ;;
     -h|--help) usage; exit 0 ;;
     -*) usage_error "unknown option: $1" ;;
@@ -113,9 +137,7 @@ done
 
 (( $# > 0 )) || usage_error "missing executable or wine arguments"
 
-[[ -n "$PREFIX" ]] || PREFIX="$(default_prefix)"
-case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-PREFIX="${PREFIX%/}"
+resolve_prefix
 
 MACNV_BIN="$PREFIX/bin/macnv"
 APP_ROOT="$PREFIX/apps/$APP"

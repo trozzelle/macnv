@@ -50,7 +50,7 @@ std::string format_app_list_json(const InstallPaths &paths);
 /* CLI handler: `macnv app <list|install|run|serve|bench|remove> ...` */
 int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args);
 
-/* CLI handler: `macnv gaming <install|bottle|run> ...`, a shortcut for the gaming recipe. */
+/* CLI handler: `macnv gaming <install|bottle|run|bench> ...`, a shortcut for the gaming recipe. */
 int cmd_gaming(const InstallPaths &paths, const std::vector<std::string> &args);
 
 } /* namespace macnv::cli */

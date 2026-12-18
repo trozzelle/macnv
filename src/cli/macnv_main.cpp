@@ -61,7 +61,7 @@ void print_usage(FILE *out)
 	             "\n"
 	             "Apps:\n"
 	             "  app       <list|install|run|serve|bench|bottle|remove> [llama|sd|gaming]\n"
-	             "  gaming    <install|bottle|run> [args...]\n"
+	             "  gaming    <install|bottle|run|bench> [args...]\n"
 	             "                                    Shortcut for the gaming recipe "
 	             "(Wine/CrossOver\n"
 	             "                                    with DXVK and vkd3d-proton on the NVIDIA "
