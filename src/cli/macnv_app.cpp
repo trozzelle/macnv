@@ -38,7 +38,7 @@ void print_app_usage(FILE *out)
 		"  install <app> [options...]  Build the recipe into <prefix>/apps/<app>/\n"
 		"  run     <app> [args...]     Run the app on the NVIDIA GPU\n"
 		"  serve   <app> [args...]     Start the app's server\n"
-		"  bench   <llama|gaming> [...] Run llama-bench / profile a CrossOver graphics run\n"
+		"  bench   <llama|gaming> [...] Run llama-bench or a graphics benchmark\n"
 		"  bottle  gaming <cmd> [...]  Route CrossOver bottles through the NVIDIA GPU\n"
 		"  remove  <app>               Delete <prefix>/apps/<app>/ only\n"
 		"\n"
@@ -253,7 +253,8 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 	if (sub == "bench" && !info->has_bench) {
-		std::fprintf(stderr, "macnv app bench: '%s' has no benchmark (supported: llama, gaming)\n",
+		std::fprintf(stderr,
+		             "macnv app bench: '%s' has no benchmark (supported: llama, gaming)\n",
 		             app.c_str());
 		return 2;
 	}
