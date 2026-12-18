@@ -4432,6 +4432,66 @@ static void test_mirror_ranged_drain_and_lazy_hash_valid(void)
 		cl_close(&a);
 		CHECK_EQ(mvk_live_total(), 0);
 	}
+
+	/* (e) Unmap the ONLY mirrored BO on a VM (vm->nmirrors == 0) -> MIRROR_DRAIN submit ->
+	 * remap BO B -> non-drain ABA diff scan on BO B must still force-copy BO B via
+	 * mirror_drain_gen bump on the nmirrors == 0 early return. */
+	{
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t sz = 16u * 4096u;
+		struct macnv_vk_bo_alloc_resp bb = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &bb,
+		                  NULL),
+		         0);
+
+		const uint64_t va_b = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+		struct macnv_vk_bind_op map_b =
+			op_map(bb.bo_id, va_b, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+		CHECK_EQ(vm_bind(&a, vm, &map_b, 1, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_bind_op unmap_b = op_plain(MACNV_VK_BIND_UNMAP, va_b, sz);
+		CHECK_EQ(vm_bind(&a, vm, &unmap_b, 1, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_push drain_empty = {
+			.va = VA(16),
+			.size_bytes = 64,
+			.flags = MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN,
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, &drain_empty, 1, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+		const uint64_t va_b2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+		struct macnv_vk_bind_op remap_b =
+			op_map(bb.bo_id, va_b2, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+		CHECK_EQ(vm_bind(&a, vm, &remap_b, 1, NULL, 0, NULL, 0), 0);
+
+		struct macnv_vk_push sync_b[2] = {
+			{.va = va_b2,
+		         .size_bytes = (uint32_t)sz,
+		         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+		};
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 1u);
+		CHECK_EQ(g_mvk.last_mirrors[0].src_va, va_b2);
+		CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+		g_mvk.last_nmirrors = 0;
+		CHECK_EQ(vk_exec(&a, ch, sync_b, 2, NULL, 0, NULL, 0), 0);
+		mvk_gpu_retire();
+		CHECK_EQ(g_mvk.last_nmirrors, 0u);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+	}
 }
 
 int main(void)

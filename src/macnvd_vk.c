@@ -3429,6 +3429,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 
 	if (ch->mb_nruns == 0) {
 		if (!want_sync || !ops->submit_mirrors || ch->vm->nmirrors == 0) {
+			if (want_drain && ch->vm->nmirrors == 0)
+				ch->vm->mirror_drain_gen++;
 			int rc0 = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw,
 			                      signals, nsignals);
 			if (rc0 == 0) {
