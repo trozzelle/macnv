@@ -83,7 +83,11 @@ def options():
     )
     p.add_argument("--baseline", type=Path)
     p.add_argument("--candidate", type=Path)
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the requested matrix without touching the bottle or GPU (no effect on compare)",
+    )
     p.add_argument("--json", action="store_true")
     args = p.parse_args()
     args.scene = args.scene or (
@@ -163,10 +167,11 @@ def summary(report):
     return result
 
 
-def compare(baseline, candidate):
-    a, b = (
-        json.loads((path / "report.json").read_text()) for path in (baseline, candidate)
-    )
+def load_report(path):
+    return json.loads((path / "report.json").read_text())
+
+
+def compare(a, b):
     if a["scenario"] != b["scenario"]:
         raise RuntimeError("incompatible scenes, inputs or measurement settings")
     before, after = summary(a), summary(b)
@@ -216,10 +221,16 @@ def daemon_pid(args):
 
 
 def run_matrix(root, args, wine):
+    loader = fixture.loader_path(args.prefix)
     manifest = fixture.validate_fixture(root, args.workload)
     daemon, gpu = daemon_pid(args)
     drive = root / "bottle/drive_c"
     pad = args.workload == "satisfactory"
+    if session.game_pid(manifest["exe"]) or session.server_pid(root / "bottle"):
+        raise RuntimeError("benchmark game or bottle is already running")
+    plugin = drive / Path(manifest["exe"]).parent / "xinput1_4.dll"
+    if pad:
+        fixture.clear_stale_pad(drive, manifest["exe"])
     controller = session.compile_controller(drive, pad)
     started = datetime.datetime.now(datetime.timezone.utc)
     result = (
@@ -247,7 +258,6 @@ def run_matrix(root, args, wine):
     binaries = [
         "lib/libvulkan_nouveau.dylib",
         "lib/libmacnv_wsi_metal.dylib",
-        "apps/gaming/lib/libvulkan.1.dylib",
         "apps/gaming/dxvk/x64/d3d11.dll",
         "apps/gaming/dxvk/x64/dxgi.dll",
         "apps/gaming/vkd3d-proton/x64/d3d12core.dll",
@@ -265,16 +275,18 @@ def run_matrix(root, args, wine):
         "job": os.getenv("MACNV_GPU_JOB_ID"),
         "runtime_sha256": {
             path: fixture.digest(args.prefix / path) for path in binaries
-        },
+        }
+        | {"apps/gaming/lib/libvulkan.1.dylib": fixture.digest(loader)},
         "preview": str(wine),
         "environment": session.environment(wine, args)["CX_ENV"],
     }
     print(f"Benchmark: {result}", file=sys.stderr, flush=True)
-    if pad:
-        # Exclusive create: never replace a game's own XInput implementation.
-        plugin = drive / Path(manifest["exe"]).parent / "xinput1_4.dll"
-        os.link(drive / "macnv-control/pad.dll", plugin)
+    linked = False
     try:
+        if pad:
+            # Exclusive create: never replace a game's own XInput implementation.
+            os.link(drive / "macnv-control/pad.dll", plugin)
+            linked = True
         for i in range(args.repeat):
             for api in args.apis:
                 label = f"{i + 1:02d}-{api}"
@@ -313,8 +325,8 @@ def run_matrix(root, args, wine):
         report["error"] = str(err) or "interrupted"
         print(f"benchmark failed: {report['error']}", file=sys.stderr)
     finally:
-        if pad:
-            plugin.unlink()
+        if linked:
+            plugin.unlink(missing_ok=True)
         partial = result / "report.partial"
         partial.write_text(json.dumps(report, indent=2) + "\n")
         partial.rename(result / "report.json")
@@ -327,11 +339,11 @@ def main(args):
             p if p.is_dir() else fixture.BASE / "results" / p
             for p in (args.baseline, args.candidate)
         )
-        comparison = compare(base, candidate)
-        failures = {
-            key: json.loads((path / "report.json").read_text())["exit_failures"]
-            for key, path in (("baseline", base), ("candidate", candidate))
-        }
+        reports = load_report(base), load_report(candidate)
+        comparison = compare(*reports)
+        failures = dict(
+            zip(("baseline", "candidate"), (r["exit_failures"] for r in reports))
+        )
         return {
             "ok": not any(failures.values()),
             "measurements_ok": True,
@@ -388,12 +400,19 @@ def main(args):
         return run_matrix(root, args, wine)
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+
+
 def interrupted(signum, frame):
+    # Cleanup must finish inside the job's cancellation grace: ignore repeats.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupted)
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, interrupted)
     args = options()
     try:
         report = main(args)

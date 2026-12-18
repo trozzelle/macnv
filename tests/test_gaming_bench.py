@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -143,19 +145,83 @@ class GameTests(unittest.TestCase):
                 ],
             }
             (a / "report.json").write_text(json.dumps(data))
+            data = json.loads((a / "report.json").read_text())
+            first = json.loads(json.dumps(data))
             data["runs"][0]["views"]["start"]["fps"] = 25
             data["runs"][0]["daemon_build_id"] = "b"
             (b / "report.json").write_text(json.dumps(data))
-            self.assertEqual(bench.compare(a, b)["dx11"]["start"]["fps_change_pct"], 25)
-            data["scenario"]["save_sha256"] = "save2"
-            (b / "report.json").write_text(json.dumps(data))
+            second = bench.load_report(b)
+            self.assertEqual(
+                bench.compare(first, second)["dx11"]["start"]["fps_change_pct"], 25
+            )
+            second["scenario"]["save_sha256"] = "save2"
             with self.assertRaises(RuntimeError):
-                bench.compare(a, b)
-            data["scenario"]["save_sha256"] = "save1"
-            data["runs"][0]["measurements_ok"] = False
-            (b / "report.json").write_text(json.dumps(data))
+                bench.compare(first, second)
+            second["scenario"]["save_sha256"] = "save1"
+            second["runs"][0]["measurements_ok"] = False
             with self.assertRaises(RuntimeError):
-                bench.compare(a, b)
+                bench.compare(first, second)
+
+    def pad_fixture(self, tmp):
+        drive = Path(tmp) / "drive_c"
+        (drive / "macnv-control").mkdir(parents=True)
+        (drive / "macnv-abc/Game").mkdir(parents=True)
+        pad = drive / "macnv-control/pad.dll"
+        pad.write_bytes(b"pad")
+        return drive, pad, drive / "macnv-abc/Game/xinput1_4.dll"
+
+    def test_stale_benchmark_pad_link_is_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive, pad, plugin = self.pad_fixture(tmp)
+            fixture.clear_stale_pad(drive, "macnv-abc/Game/Game.exe")
+            os.link(pad, plugin)
+            fixture.clear_stale_pad(drive, "macnv-abc/Game/Game.exe")
+            self.assertFalse(plugin.exists())
+            self.assertTrue(pad.exists())
+
+    def test_unrelated_or_linked_xinput_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive, pad, plugin = self.pad_fixture(tmp)
+            exe = "macnv-abc/Game/Game.exe"
+            plugin.write_bytes(b"pad")  # same content, different inode
+            with self.assertRaises(RuntimeError):
+                fixture.clear_stale_pad(drive, exe)
+            self.assertTrue(plugin.exists())
+            plugin.unlink()
+            plugin.symlink_to(pad)
+            with self.assertRaises(RuntimeError):
+                fixture.clear_stale_pad(drive, exe)
+            self.assertTrue(plugin.is_symlink())
+            plugin.unlink()
+            plugin.write_bytes(b"game")
+            pad.unlink()
+            with self.assertRaises(RuntimeError):
+                fixture.clear_stale_pad(drive, exe)
+            self.assertEqual(plugin.read_bytes(), b"game")
+
+    def test_missing_loader_fails_before_results_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            with self.assertRaises(RuntimeError):
+                fixture.loader_path(prefix)
+            lib = prefix / "apps/gaming/lib"
+            lib.mkdir(parents=True)
+            (lib / "libvulkan.1.dylib").write_bytes(b"\xcf\xfa\xed\xfe thin")
+            with self.assertRaises(RuntimeError):
+                fixture.loader_path(prefix)
+            (lib / "libvulkan.1.dylib").write_bytes(b"\xca\xfe\xba\xbe....")
+            self.assertEqual(fixture.loader_path(prefix), lib / "libvulkan.1.dylib")
+
+    def test_first_stop_signal_ignores_the_rest(self):
+        old = {s: signal.getsignal(s) for s in bench.STOP_SIGNALS}
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                bench.interrupted(signal.SIGTERM, None)
+            for sig in bench.STOP_SIGNALS:
+                self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
+        finally:
+            for sig, handler in old.items():
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
