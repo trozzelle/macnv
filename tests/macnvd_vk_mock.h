@@ -56,6 +56,7 @@ struct mvk_call {
 /* One submit, not yet retired. */
 struct mvk_sub {
 	struct mvk_chan *ch;
+	uint64_t seq;
 	uint32_t nwaits, nsignals;
 	struct macnvd_vk_sem_op waits[4], signals[4];
 };
@@ -98,6 +99,7 @@ struct mvk {
 	bool has_vram_free_override;
 	bool has_fault_info;
 	struct macnvd_vk_fault_info fault_info;
+	bool disable_chan_fence;
 };
 
 static struct mvk g_mvk;
@@ -482,6 +484,9 @@ struct mvk_chan {
 	struct mvk_vm *vm;
 	struct mvk_chan *next;
 	int inflight; /* its submits not yet retired */
+	uint64_t submitted_seq;
+	uint64_t work_done_seq;
+	uint64_t retired_seq;
 	bool faulted;
 };
 
@@ -497,6 +502,9 @@ static int mvk_chan_create(void *ctx, void *vm, uint32_t mask, void **out)
 	ch->next = ch->vm->chans;
 	ch->vm->chans = ch;
 	ch->inflight = 0;
+	ch->submitted_seq = 0;
+	ch->work_done_seq = 0;
+	ch->retired_seq = 0;
 	ch->faulted = false;
 	ch->vm->nchans++;
 	*out = ch;
@@ -529,9 +537,13 @@ static inline void mvk_gpu_retire(void)
 				first = g_mvk.subs[j].ch != s->ch;
 			if (!first || !mvk_sub_ready(s))
 				continue;
+			if (s->seq > s->ch->work_done_seq)
+				s->ch->work_done_seq = s->seq;
 			for (uint32_t k = 0; k < s->nsignals; k++)
 				__atomic_store_n(&s->ch->vm->sem[s->signals[k].slot],
 				                 s->signals[k].value, __ATOMIC_RELEASE);
+			if (s->seq > s->ch->retired_seq)
+				s->ch->retired_seq = s->seq;
 			s->ch->inflight--;
 			memmove(s, s + 1, (size_t)(g_mvk.nsubs - i - 1) * sizeof(*s));
 			g_mvk.nsubs--;
@@ -539,6 +551,33 @@ static inline void mvk_gpu_retire(void)
 			progress = 1;
 		}
 	}
+}
+
+/* Retire at most one oldest ready submit (across all channels, or only on `only_ch`). */
+static inline bool mvk_gpu_retire_one(struct mvk_chan *only_ch)
+{
+	for (int i = 0; i < g_mvk.nsubs; i++) {
+		struct mvk_sub *s = &g_mvk.subs[i];
+		if (only_ch && s->ch != only_ch)
+			continue;
+		int first = 1;
+		for (int j = 0; j < i && first; j++)
+			first = g_mvk.subs[j].ch != s->ch;
+		if (!first || !mvk_sub_ready(s))
+			continue;
+		if (s->seq > s->ch->work_done_seq)
+			s->ch->work_done_seq = s->seq;
+		for (uint32_t k = 0; k < s->nsignals; k++)
+			__atomic_store_n(&s->ch->vm->sem[s->signals[k].slot], s->signals[k].value,
+			                 __ATOMIC_RELEASE);
+		if (s->seq > s->ch->retired_seq)
+			s->ch->retired_seq = s->seq;
+		s->ch->inflight--;
+		memmove(s, s + 1, (size_t)(g_mvk.nsubs - i - 1) * sizeof(*s));
+		g_mvk.nsubs--;
+		return true;
+	}
+	return false;
 }
 
 static int mvk_chan_destroy(void *ctx, void *p)
@@ -578,6 +617,25 @@ static bool mvk_chan_idle(void *ctx, void *p)
 	if (g_mvk.gpu_auto)
 		mvk_gpu_retire();
 	return ch->inflight == 0;
+}
+
+static bool mvk_chan_fence(void *ctx, void *p, uint64_t *submitted_out, uint64_t *work_done_out,
+                           uint64_t *retired_out)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (g_mvk.disable_chan_fence)
+		return false;
+	if (g_mvk.gpu_auto)
+		mvk_gpu_retire();
+	if (submitted_out)
+		*submitted_out = ch->submitted_seq;
+	if (work_done_out)
+		*work_done_out = ch->work_done_seq;
+	if (retired_out)
+		*retired_out = ch->retired_seq;
+	return true;
 }
 
 static bool mvk_vm_faulted(void *ctx, void *p)
@@ -640,6 +698,7 @@ static int mvk_submit(void *ctx, void *p, const struct macnvd_vk_sem_op *waits, 
 		g_mvk.last_signals[i] = signals[i];
 	struct mvk_sub *s = &g_mvk.subs[g_mvk.nsubs++];
 	s->ch = ch;
+	s->seq = ++ch->submitted_seq;
 	s->nwaits = nwaits < 4u ? nwaits : 4u;
 	s->nsignals = nsignals < 4u ? nsignals : 4u;
 	memcpy(s->waits, waits, s->nwaits * sizeof(*waits));
@@ -694,6 +753,7 @@ static const struct macnvd_vk_ops g_mvk_ops = {
 	.chan_create = mvk_chan_create,
 	.chan_destroy = mvk_chan_destroy,
 	.chan_idle = mvk_chan_idle,
+	.chan_fence = mvk_chan_fence,
 	.submit = mvk_submit,
 	.submit_mirrors = mvk_submit_mirrors,
 	.vm_faulted = mvk_vm_faulted,

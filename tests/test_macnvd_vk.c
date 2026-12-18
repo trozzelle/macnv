@@ -4494,6 +4494,233 @@ static void test_mirror_ranged_drain_and_lazy_hash_valid(void)
 	}
 }
 
+static void test_mirror_pin_max_fence_and_partial_retire(void)
+{
+	struct cl a;
+	cl_open(&a);
+	g_mvk.gpu_auto = 0;
+
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint64_t sz = 16u * 4096u;
+	struct macnv_vk_bo_alloc_resp b1 = {0}, b2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b1, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b2, NULL), 0);
+	uint8_t *h1 = g_mvk.slabs[b1.slab_id].base + b1.slab_offset;
+	uint8_t *h2 = g_mvk.slabs[b2.slab_id].base + b2.slab_offset;
+
+	const uint64_t va1 = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	const uint64_t va2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+	struct macnv_vk_bind_op mops[2] = {
+		op_map(b1.bo_id, va1, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		op_map(b2.bo_id, va2, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+	};
+	CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+	const struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64u, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+
+	/* Exec 1 (seq=1): dirty bo1 only -> bo1 pinned at seq=1. */
+	h1[0] = 0x11;
+	struct macnv_vk_push e1[2] = {
+		{.va = va1, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	CHECK_EQ(vk_exec(&a, ch, e1, 2, NULL, 0, NULL, 0), 0);
+
+	/* Exec 2 (seq=2): dirty bo1 + bo2 -> deduplicated bo1 pin MUST advance to seq=2! */
+	h1[0] = 0x22;
+	h2[0] = 0x33;
+	struct macnv_vk_push e2[3] = {
+		{.va = va1, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = va2, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	CHECK_EQ(vk_exec(&a, ch, e2, 3, NULL, 0, NULL, 0), 0);
+
+	/* Exec 3 (seq=3): dirty bo2 only -> bo2 pin advances to seq=3; bo1 remains at seq=2. */
+	h2[0] = 0x44;
+	struct macnv_vk_push e3[2] = {
+		{.va = va2, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	CHECK_EQ(vk_exec(&a, ch, e3, 2, NULL, 0, NULL, 0), 0);
+
+	/* Queue unmap of bo1: must defer while bo1's seq=2 copy is still in flight. */
+	struct macnv_vk_bind_op unmap1 = op_plain(MACNV_VK_BIND_UNMAP, va1, sz);
+	const uint32_t bid = bind_send(&a, vm, &unmap1, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+
+	/* Retire ONLY exec 1 (seq=1): bo1 must STAY pinned because exec 2 (seq=2) still uses it! */
+	CHECK(mvk_gpu_retire_one(NULL));
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(!readable(&a));
+
+	/* Retire ONLY exec 2 (seq=2): channel is STILL busy (exec 3 seq=3 in flight!), yet bo1's
+	 * pin must release and allow unmap1 + BO_FREE(bo1) to complete without chan_idle()! */
+	CHECK(mvk_gpu_retire_one(NULL));
+	CHECK_EQ(g_mvk.nsubs, 1); /* exec 3 still in flight */
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(readable(&a));
+	CHECK_EQ(cl_recv(&a, bid, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
+	struct macnv_vk_id_req fq = {.id = b1.bo_id};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_BO_FREE, &fq, sizeof(fq), NULL, 0), 0);
+
+	/* Retire exec 3 and confirm clean teardown. */
+	CHECK(mvk_gpu_retire_one(NULL));
+	CHECK_EQ(g_mvk.nsubs, 0);
+	g_mvk.gpu_auto = 1;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+static void test_other_mirror_busy_preserves_ranged_scope(void)
+{
+	struct cl a;
+	cl_open(&a);
+	g_mvk.gpu_auto = 0;
+
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch1 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint64_t sz = 16u * 4096u;
+	struct macnv_vk_bo_alloc_resp b1 = {0}, b2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b1, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b2, NULL), 0);
+	uint8_t *h1 = g_mvk.slabs[b1.slab_id].base + b1.slab_offset;
+
+	const uint64_t va1 = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	const uint64_t va2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+	struct macnv_vk_bind_op mops[2] = {
+		op_map(b1.bo_id, va1, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		op_map(b2.bo_id, va2, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+	};
+	CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+	const struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64u, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+
+	/* ch1 submits mirror copy on bo1 and stays unretired (ch1->mirror_inflight == true). */
+	h1[0] = 0x77;
+	struct macnv_vk_push e1[2] = {
+		{.va = va1, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	CHECK_EQ(vk_exec(&a, ch1, e1, 2, NULL, 0, NULL, 0), 0);
+
+	/* ch2 submits MIRROR_SYNC with MIRROR_RANGE(bo2) while ch1 is busy: must force-copy ONLY
+	 * bo2 (requested scope preserved), never bo1! */
+	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+	struct macnv_vk_push e2[2] = {
+		{.va = va2, .size_bytes = (uint32_t)sz, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	g_mvk.last_nmirrors = 0;
+	CHECK_EQ(vk_exec(&a, ch2, e2, 2, NULL, 0, NULL, 0), 0);
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.other_busy_whole_scans, s0.other_busy_whole_scans + 1u);
+	CHECK_EQ(g_mvk.last_nmirrors, 1u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va2);
+	CHECK_EQ(g_mvk.last_mirrors[0].size_bytes, (uint32_t)sz);
+
+	mvk_gpu_retire();
+	g_mvk.gpu_auto = 1;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+static void test_drain_block_telemetry_and_bounded_poll_timeout(void)
+{
+	struct cl a;
+	cl_open(&a);
+	g_mvk.gpu_auto = 0;
+
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch1 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t sync = sync_new(&a, vm, 0);
+	const uint64_t sz = 4096u;
+	struct macnv_vk_bo_alloc_resp b = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b, NULL), 0);
+	const uint64_t va = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	struct macnv_vk_bind_op mop = op_map(b.bo_id, va, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0};
+	macnvd_vk_get_mirror_stats(g_vk, &s0);
+
+	struct macnv_vk_push p_plain = {.va = VA(16), .size_bytes = 64u, .flags = 0u};
+	struct macnv_vk_push p_drain = {.va = VA(16),
+	                                .size_bytes = 64u,
+	                                .flags = MACNV_VK_PUSH_MIRROR_SYNC |
+	                                         MACNV_VK_PUSH_MIRROR_DRAIN};
+
+	/* 1. Self-busy drain: counted once in drain_blocked_self, returns 0 ms within 250 us,
+	 *    decays to 1 ms after 250 us, then returns 0 ms once ch1 retires. */
+	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_self = exec_send(&a, 0, ch1, &p_drain, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_blocked_self - s0.drain_blocked_self, 1u);
+
+	struct timespec ts = {.tv_sec = 0, .tv_nsec = 400000L};
+	nanosleep(&ts, NULL);
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+
+	mvk_gpu_retire();
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_self, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+
+	/* 2. Sibling-busy drain on ch2 while ch1 is busy -> drain_blocked_sibling == +1. */
+	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_sib = exec_send(&a, 0, ch2, &p_drain, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_blocked_sibling - s0.drain_blocked_sibling, 1u);
+	mvk_gpu_retire();
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_sib, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+	mvk_gpu_retire();
+
+	/* 3. Unsatisfied explicit wait -> drain_blocked_waits == +1 and poll_timeout_ms() == 1
+	 *    (never fast-polls 0 ms on unsatisfied waits). Host sync_signal triggers tick and
+	 *    completes req_wait immediately. */
+	struct macnv_vk_sync_op w = {.sync_id = sync, .value = 5u};
+	const uint32_t req_wait = exec_send(&a, 0, ch1, &p_drain, 1, &w, 1, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	macnvd_vk_get_mirror_stats(g_vk, &s1);
+	CHECK_EQ(s1.drain_blocked_waits - s0.drain_blocked_waits, 1u);
+
+	CHECK_EQ(sync_signal(&a, sync, 5u), 0);
+	CHECK(readable(&a));
+	CHECK_EQ(cl_recv(&a, req_wait, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* 4. GPU-signaled wait becoming ready makes poll_timeout_ms() return 0 before tick(). */
+	mvk_gpu_retire();
+	const uint32_t sync3 = sync_new(&a, vm, 0);
+	struct macnv_vk_sync_op w3 = {.sync_id = sync3, .value = 9u};
+	const uint32_t req_wait2 = exec_send(&a, 0, ch1, &p_drain, 1, &w3, 1, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	/* Simulate external GPU write reaching sync3 without calling op_sync_signal: */
+	CHECK_EQ(vk_exec(&a, ch2, &p_plain, 1, NULL, 0, &w3, 1), 0);
+	mvk_gpu_retire();
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_wait2, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	mvk_gpu_retire();
+	g_mvk.gpu_auto = 1;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 int main(void)
 {
 	mvk_init();
@@ -4557,6 +4784,9 @@ int main(void)
 	test_vk_fault_diagnostics_journal();
 	test_vk_fault_journal_boundaries_and_wraparound();
 	test_mirror_ranged_drain_and_lazy_hash_valid();
+	test_mirror_pin_max_fence_and_partial_retire();
+	test_other_mirror_busy_preserves_ranged_scope();
+	test_drain_block_telemetry_and_bounded_poll_timeout();
 
 	macnvd_vk_destroy(g_vk);
 
