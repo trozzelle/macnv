@@ -11,6 +11,7 @@ import signal
 from statistics import median, pstdev
 import subprocess
 import sys
+import time
 import uuid
 
 import bench_fixture as fixture
@@ -226,8 +227,15 @@ def run_matrix(root, args, wine):
     daemon, gpu = daemon_pid(args)
     drive = root / "bottle/drive_c"
     pad = args.workload == "satisfactory"
-    if session.game_pid(manifest["exe"]) or session.server_pid(root / "bottle"):
-        raise RuntimeError("benchmark game or bottle is already running")
+    if session.game_pid(fixture.winpath(manifest["exe"])):
+        raise RuntimeError("benchmark game is already running")
+    # A private wineserver lingers briefly after a clean exit; wait for it.
+    for _ in range(20):
+        if not session.server_pid(root / "bottle"):
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("benchmark bottle still has a running wineserver")
     plugin = drive / Path(manifest["exe"]).parent / "xinput1_4.dll"
     if pad:
         fixture.clear_stale_pad(drive, manifest["exe"])
