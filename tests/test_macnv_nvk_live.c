@@ -2601,9 +2601,9 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 			upload_want, upload_forbid, true);
-		struct buffer f_out2 = make_typed_buffer(
-			dev, &t->memory, 4096u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, readback_want,
-			0, false);
+		struct buffer f_out2 = make_typed_buffer(dev, &t->memory, 4096u,
+		                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		                                         readback_want, 0, false);
 		uint32_t *f_map = NULL, *f_out2_map = NULL;
 		CHECK(vkMapMemory(dev, f_buf.memory, 0, f_buf_sz, 0, (void **)&f_map));
 		CHECK(vkMapMemory(dev, f_out2.memory, 0, 4096u, 0, (void **)&f_out2_map));
@@ -2631,7 +2631,8 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 				.descriptorSetCount = 3,
 				.pSetLayouts = f_dsls},
 			f_dsets));
-		VkDescriptorBufferInfo f_dbi_p0 = {.buffer = f_buf.handle, .offset = 0, .range = 4096};
+		VkDescriptorBufferInfo f_dbi_p0 = {
+			.buffer = f_buf.handle, .offset = 0, .range = 4096};
 		VkDescriptorBufferInfo f_dbi_p1 = {
 			.buffer = f_buf.handle, .offset = 4096, .range = 4096};
 		VkDescriptorBufferInfo f_dbi_out1 = {.buffer = out_buf.handle, .range = 4096};
@@ -2785,10 +2786,10 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		CHECK(vkQueueSubmit(q, 1, &f_si_r2, fence));
 		/* Release W now that both R1 & R2 have been queued while W was live! */
 		CHECK(vkSignalSemaphore(
-			dev, &(VkSemaphoreSignalInfo){
-				     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-				     .semaphore = f_sem,
-				     .value = 1u}));
+			dev,
+			&(VkSemaphoreSignalInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+		                                 .semaphore = f_sem,
+		                                 .value = 1u}));
 		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
 		for (uint32_t i = 0; i < 4u; i++) {
 			if (out_map[i] != 0xdeadbeefu || f_out2_map[i] != 0xdeadbeefu)
@@ -2855,18 +2856,17 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		VkDeviceMemory f_img_mem = VK_NULL_HANDLE;
 		CHECK(vkCreateImage(
 			dev,
-			&(VkImageCreateInfo){
-				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-				.imageType = VK_IMAGE_TYPE_2D,
-				.format = VK_FORMAT_R8G8B8A8_UNORM,
-				.extent = {.width = 4, .height = 4, .depth = 1},
-				.mipLevels = 1,
-				.arrayLayers = 1,
-				.samples = VK_SAMPLE_COUNT_1_BIT,
-				.tiling = VK_IMAGE_TILING_OPTIMAL,
-				.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-					 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-				.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED},
+			&(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		                             .imageType = VK_IMAGE_TYPE_2D,
+		                             .format = VK_FORMAT_R8G8B8A8_UNORM,
+		                             .extent = {.width = 4, .height = 4, .depth = 1},
+		                             .mipLevels = 1,
+		                             .arrayLayers = 1,
+		                             .samples = VK_SAMPLE_COUNT_1_BIT,
+		                             .tiling = VK_IMAGE_TILING_OPTIMAL,
+		                             .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+		                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED},
 			NULL, &f_img));
 		VkMemoryRequirements f_ireq = {0};
 		vkGetImageMemoryRequirements(dev, f_img, &f_ireq);
@@ -2874,10 +2874,9 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 			&t->memory, f_ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
 		CHECK(vkAllocateMemory(
 			dev,
-			&(VkMemoryAllocateInfo){
-				.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-				.allocationSize = f_ireq.size,
-				.memoryTypeIndex = f_imem_idx},
+			&(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		                                .allocationSize = f_ireq.size,
+		                                .memoryTypeIndex = f_imem_idx},
 			NULL, &f_img_mem));
 		CHECK(vkBindImageMemory(dev, f_img, f_img_mem, 0));
 
@@ -2905,28 +2904,26 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		CHECK(vkBeginCommandBuffer(f_cbs[1], &bi));
 		VkImageSubresourceRange f_isr = {
 			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
-		VkImageMemoryBarrier f_imb1 = {
-			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask = 0,
-			.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.image = f_img,
-			.subresourceRange = f_isr};
+		VkImageMemoryBarrier f_imb1 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		                               .srcAccessMask = 0,
+		                               .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		                               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                               .image = f_img,
+		                               .subresourceRange = f_isr};
 		vkCmdPipelineBarrier(f_cbs[1], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 		                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
 		                     &f_imb1);
 		VkClearColorValue f_cc = {.float32 = {1.0f, 0.0f, 1.0f, 1.0f}};
 		vkCmdClearColorImage(f_cbs[1], f_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &f_cc,
 		                     1, &f_isr);
-		VkImageMemoryBarrier f_imb2 = {
-			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			.image = f_img,
-			.subresourceRange = f_isr};
+		VkImageMemoryBarrier f_imb2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+		                               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                               .image = f_img,
+		                               .subresourceRange = f_isr};
 		vkCmdPipelineBarrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT,
 		                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
 		                     &f_imb2);
@@ -2981,13 +2978,12 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		/* Bind UBO at offset 256 (same 4 KiB page!) and offset 0 to verify both halves. */
 		VkDescriptorBufferInfo f_dbi_sub = {
 			.buffer = f_buf.handle, .offset = 256, .range = 256};
-		VkWriteDescriptorSet f_wsub = {
-			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = f_dsets[1],
-			.dstBinding = 0,
-			.descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.pBufferInfo = &f_dbi_sub};
+		VkWriteDescriptorSet f_wsub = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		                               .dstSet = f_dsets[1],
+		                               .dstBinding = 0,
+		                               .descriptorCount = 1,
+		                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		                               .pBufferInfo = &f_dbi_sub};
 		vkUpdateDescriptorSets(dev, 1, &f_wsub, 0, NULL);
 		memset(out_map, 0, 16);
 		memset(f_out2_map, 0, 16);

@@ -4798,7 +4798,8 @@ static void test_writer_declared_ep_copied_live_and_parallel(void)
 	const uint32_t ch_comp = chan_new(&a, vm, MACNV_VK_ENGINE_COMPUTE);
 	const uint64_t bo_sz = 2u * MACNV_VK_PAGE_BYTES;
 	struct macnv_vk_bo_alloc_resp b = {0};
-	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL),
+	         0);
 	uint8_t *cpu = g_mvk.slabs[b.slab_id].base + b.slab_offset;
 	const uint64_t va = MACNV_VK_MIRROR_VA_START + (16ull << 20);
 	struct macnv_vk_bind_op mop = op_map(b.bo_id, va, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
@@ -4808,7 +4809,9 @@ static void test_writer_declared_ep_copied_live_and_parallel(void)
 
 	/* 2. Pure compute channel (no ENGINE_COPY) accepts MIRROR_WRITE_RANGE without -EINVAL or CE copies. */
 	struct macnv_vk_push p_comp_w[2] = {
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = 0},
 	};
 	g_mvk.last_nmirrors = 99;
@@ -4826,7 +4829,9 @@ static void test_writer_declared_ep_copied_live_and_parallel(void)
 	struct macnvd_vk_mirror_stats s0 = {0}, s1 = {0};
 	macnvd_vk_get_mirror_stats(g_vk, &s0);
 	struct macnv_vk_push p_w0[2] = {
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = 0},
 	};
 	CHECK_EQ(vk_exec(&a, ch_copy, p_w0, 2, NULL, 0, NULL, 0), 0);
@@ -4880,7 +4885,8 @@ static void test_writer_declared_ep_copied_live_and_parallel(void)
 	                  NULL),
 	         0);
 	const uint64_t big_va = MACNV_VK_MIRROR_VA_START + (32ull << 20);
-	struct macnv_vk_bind_op bmop = op_map(big_b.bo_id, big_va, big_sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	struct macnv_vk_bind_op bmop =
+		op_map(big_b.bo_id, big_va, big_sz, 0, MACNV_VK_PTE_KIND_PITCH);
 	CHECK_EQ(vm_bind(&a, vm, &bmop, 1, NULL, 0, NULL, 0), 0);
 
 	/* Declare 4 written pages inside the 4 MiB BO while live. */
@@ -4937,7 +4943,8 @@ static void test_writer_same_exec_rw_and_foreign_epoch_blocking(void)
 	const uint32_t ch3 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
 	const uint64_t bo_sz = 2u * MACNV_VK_PAGE_BYTES;
 	struct macnv_vk_bo_alloc_resp b = {0};
-	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL),
+	         0);
 	uint8_t *cpu = g_mvk.slabs[b.slab_id].base + b.slab_offset;
 	const uint64_t va = MACNV_VK_MIRROR_VA_START + (16ull << 20);
 	struct macnv_vk_bind_op mop = op_map(b.bo_id, va, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
@@ -4949,7 +4956,9 @@ static void test_writer_same_exec_rw_and_foreign_epoch_blocking(void)
 	cpu[0] = 0x11;
 	struct macnv_vk_push p_rw[3] = {
 		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
 	};
 	g_mvk.last_nmirrors = 0;
@@ -4971,7 +4980,9 @@ static void test_writer_same_exec_rw_and_foreign_epoch_blocking(void)
 
 	/* 2. Foreign-channel live-epoch blocking: W on ch1 writes page 0. */
 	struct macnv_vk_push p_w0[2] = {
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = 0},
 	};
 	CHECK_EQ(vk_exec(&a, ch1, p_w0, 2, NULL, 0, NULL, 0), 0);
@@ -5108,7 +5119,9 @@ static void test_writer_pending_remap_cancel_and_chan_release(void)
 	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
 	struct mvk_chan *mch1 = g_mvk.subs[g_mvk.nsubs - 1].ch;
 	struct macnv_vk_push p_w[2] = {
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = 0},
 	};
 	const uint32_t req_w = exec_send(&a, 0, ch1, p_w, 2, NULL, 0, NULL, 0);
@@ -5206,7 +5219,8 @@ static void test_writer_range_overflow_and_epoch_ring_cap(void)
 	const uint32_t ch2 = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
 	const uint64_t bo_sz = 2u * MACNV_VK_PAGE_BYTES;
 	struct macnv_vk_bo_alloc_resp b = {0};
-	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &b, NULL),
+	         0);
 	const uint64_t va = MACNV_VK_MIRROR_VA_START + (16ull << 20);
 	struct macnv_vk_bind_op mop = op_map(b.bo_id, va, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
 	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
@@ -5242,7 +5256,9 @@ static void test_writer_range_overflow_and_epoch_ring_cap(void)
 	 *    next_epoch - min_live_epoch == 2048 (ring saturated!). Submit #2049 must defer
 	 *    (-EAGAIN) and proceed cleanly as soon as ch1's pinned epoch #1 retires. */
 	struct macnv_vk_push p_w0[2] = {
-		{.va = va, .size_bytes = MACNV_VK_PAGE_BYTES, .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = va,
+	         .size_bytes = MACNV_VK_PAGE_BYTES,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = VA(16), .size_bytes = 64, .flags = 0},
 	};
 	struct macnv_vk_push p_w1[2] = {
@@ -5288,9 +5304,10 @@ static void test_writer_range_overflow_and_epoch_ring_cap(void)
 			batch = 64u;
 		for (uint32_t k = 0; k < batch; k++) {
 			const uint32_t idx = i + k;
-			mb_ops[k] = op_map(mb_b.bo_id, mb_va + (uint64_t)idx * 2u * MACNV_VK_PAGE_BYTES,
-			                   MACNV_VK_PAGE_BYTES, (uint64_t)idx * MACNV_VK_PAGE_BYTES,
-			                   MACNV_VK_PTE_KIND_PITCH);
+			mb_ops[k] =
+				op_map(mb_b.bo_id, mb_va + (uint64_t)idx * 2u * MACNV_VK_PAGE_BYTES,
+			               MACNV_VK_PAGE_BYTES, (uint64_t)idx * MACNV_VK_PAGE_BYTES,
+			               MACNV_VK_PTE_KIND_PITCH);
 			mb_cpu[(size_t)idx * MACNV_VK_PAGE_BYTES] = 0x55;
 		}
 		CHECK_EQ(vm_bind(&a, vm, mb_ops, batch, NULL, 0, NULL, 0), 0);
@@ -5303,7 +5320,8 @@ static void test_writer_range_overflow_and_epoch_ring_cap(void)
 
 	/* While ch1's chunk 1 is deferred (post-ring-wrap! epoch_ring already wrapped past 2048),
 	 * ch2 submits a live write to the last mapped page (inside chunk 1!). */
-	const uint64_t last_pg_va = mb_va + (uint64_t)(mb_runs_need - 1u) * 2u * MACNV_VK_PAGE_BYTES;
+	const uint64_t last_pg_va =
+		mb_va + (uint64_t)(mb_runs_need - 1u) * 2u * MACNV_VK_PAGE_BYTES;
 	struct macnv_vk_push p_w_last[2] = {
 		{.va = last_pg_va,
 	         .size_bytes = MACNV_VK_PAGE_BYTES,

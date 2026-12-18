@@ -4219,7 +4219,7 @@ index af6f89f..d7176fa 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..93b093e 100644
+index 4061705..0ccf13e 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -4783,7 +4783,7 @@ index 4061705..93b093e 100644
  
     if (submit->command_buffer_count > 0) {
        nvk_descriptor_table_flush_map(dev, &dev->images);
-@@ -244,10 +770,226 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,9 +770,229 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -4799,9 +4799,9 @@ index 4061705..93b093e 100644
 +   uint32_t drain_evt_flags = 0;
 +   uint64_t submit_slot_mask[NVKMD_MIRROR_SLOT_WORDS] = { 0 };
 +   struct nvkmd_mirror_bits submit_block_masks[NVKMD_MIRROR_MAX_SLOTS];
-+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-+      struct nvk_cmd_buffer *cmd =
-+         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+       struct nvk_cmd_buffer *cmd =
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
 +      if (cmd->has_shader_work)
 +         submit_has_shader_work = true;
 +      if (cmd->writes_mirrored_gart) {
@@ -4886,10 +4886,14 @@ index 4061705..93b093e 100644
 +            w_addrs[r] = submit_write_ranges[r].addr;
 +            w_sizes[r] = submit_write_ranges[r].size;
 +         }
-+         if (nvkmd_ctx_set_mirror_write_ranges(queue->exec_ctx, w_addrs,
-+                                               w_sizes, nsubmit_write_ranges))
-+            staged_write_ranges = true;
-+         else
++         result = nvkmd_ctx_set_mirror_write_ranges(queue->exec_ctx,
++                                                    &queue->vk.base,
++                                                    w_addrs, w_sizes,
++                                                    nsubmit_write_ranges,
++                                                    &staged_write_ranges);
++         if (result != VK_SUCCESS)
++            goto fail;
++         if (!staged_write_ranges)
 +            submit_writes_mirrored = true;
 +      }
 +   }
@@ -4986,10 +4990,10 @@ index 4061705..93b093e 100644
 +
 +   bool prev_cb_wrote_mirrored = false;
 +   bool prev_cb_pending_non_comm = false;
-    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-       struct nvk_cmd_buffer *cmd =
-          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
- 
++   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
++      struct nvk_cmd_buffer *cmd =
++         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
++
 +      if (prev_cb_wrote_mirrored && has_mirrored_mem &&
 +          (cmd->has_shader_work || cmd->has_global_gpu_write_barrier)) {
 +         result = nvk_queue_submit_mirror_sync(queue, false,
@@ -5006,11 +5010,10 @@ index 4061705..93b093e 100644
 +            goto fail;
 +         prev_cb_pending_non_comm = false;
 +      }
-+
+ 
        const uint32_t max_execs =
           util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
-       STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
-@@ -261,8 +1003,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -261,8 +1007,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
              .incomplete = push->incomplete,
@@ -5025,7 +5028,7 @@ index 4061705..93b093e 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -272,16 +1019,175 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,16 +1023,176 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
  
        if (result != VK_SUCCESS)
           goto fail;
@@ -5164,7 +5167,8 @@ index 4061705..93b093e 100644
 +    * into has been sent (or failed) by now.
 +    */
 +   if (staged_write_ranges)
-+      (void)nvkmd_ctx_set_mirror_write_ranges(queue->exec_ctx, NULL, NULL, 0);
++      (void)nvkmd_ctx_set_mirror_write_ranges(queue->exec_ctx, &queue->vk.base,
++                                              NULL, NULL, 0, NULL);
 +   if (began_ranged_writes && dev->nvkmd->ops->end_mirror_gpu_dirty) {
 +      dev->nvkmd->ops->end_mirror_gpu_dirty(dev->nvkmd,
 +                                            submit_write_slot_mask,
@@ -5205,7 +5209,7 @@ index 4061705..93b093e 100644
  
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
-@@ -416,6 +1322,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -416,6 +1327,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_alloc;
  
     nvk_queue_state_init(&queue->state);
@@ -5213,7 +5217,7 @@ index 4061705..93b093e 100644
  
     queue->engines =
        nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
-@@ -465,6 +1372,8 @@ fail_exec_ctx:
+@@ -465,6 +1377,8 @@ fail_exec_ctx:
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
  fail_init:
@@ -5222,7 +5226,7 @@ index 4061705..93b093e 100644
     nvk_queue_state_finish(dev, &queue->state);
     vk_queue_finish(&queue->vk);
  fail_alloc:
-@@ -477,16 +1386,22 @@ void
+@@ -477,16 +1391,22 @@ void
  nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
@@ -5851,10 +5855,10 @@ index 0000000..40a8243
 +                              uint64_t, struct nvkmd_va **);
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
 new file mode 100644
-index 0000000..3657f63
+index 0000000..2866647
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_ctx.c
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,639 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +
@@ -6225,17 +6229,21 @@ index 0000000..3657f63
 +   return macnv_sync_wait(nvkmd_macnv_dev(base->dev), &ctx->done, ctx->done.value);
 +}
 +
-+static bool
-+ctx_set_mirror_write_ranges(struct nvkmd_ctx *base, const uint64_t *addrs,
-+                            const uint32_t *sizes, uint32_t count)
++static VkResult
++ctx_set_mirror_write_ranges(struct nvkmd_ctx *base,
++                            struct vk_object_base *log_obj,
++                            const uint64_t *addrs, const uint32_t *sizes,
++                            uint32_t count, bool *staged_out)
 +{
 +   struct nvkmd_macnv_ctx *ctx = macnv_ctx(base);
 +   const uint32_t limit = MIN2(nvkmd_macnv_dev(base->dev)->max_push,
 +                               MACNV_VK_MAX_PUSHES);
 +   ctx->npending_write_ranges = 0;
 +   ctx->pending_write_ranges_overflow = false;
++   if (staged_out)
++      *staged_out = false;
 +   if (count == 0)
-+      return true;
++      return VK_SUCCESS;
 +
 +   /* The ranges ride at the head of every request, so they must always leave
 +    * room for the pushes. Otherwise the caller falls back to a whole-VM drain.
@@ -6243,13 +6251,16 @@ index 0000000..3657f63
 +   if (!ctx->chan_id || count > ARRAY_SIZE(ctx->pending_write_ranges) ||
 +       count > limit / 4) {
 +      ctx->pending_write_ranges_overflow = true;
-+      return false;
++      return VK_SUCCESS;
 +   }
 +
-+   /* Pushes already accumulated for an earlier submit cannot carry them. */
-+   if (ctx->nops && submit(ctx, 0, NULL) != VK_SUCCESS) {
-+      ctx->pending_write_ranges_overflow = true;
-+      return false;
++   /* Pushes already accumulated for an earlier submit cannot carry them. A
++    * failed flush is a real submission error, not a capacity fallback.
++    */
++   if (ctx->nops > 0) {
++      VkResult res = submit(ctx, 0, NULL);
++      if (res != VK_SUCCESS)
++         return res;
 +   }
 +
 +   for (uint32_t i = 0; i < count; i++) {
@@ -6262,7 +6273,9 @@ index 0000000..3657f63
 +      };
 +   }
 +   ctx->npending_write_ranges = count;
-+   return true;
++   if (staged_out)
++      *staged_out = true;
++   return VK_SUCCESS;
 +}
 +
 +static VkResult
@@ -9306,7 +9319,7 @@ index c6ffb94..619e28f 100644
        return;
  
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 3239bf2..358d09f 100644
+index 3239bf2..0a96bc2 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -33,6 +33,49 @@ struct vk_sync_signal;
@@ -9486,7 +9499,7 @@ index 3239bf2..358d09f 100644
  };
  
  struct nvkmd_ctx_bind {
-@@ -354,6 +489,18 @@ struct nvkmd_ctx_ops {
+@@ -354,6 +489,22 @@ struct nvkmd_ctx_ops {
     /* Implies flush() */
     VkResult (*sync)(struct nvkmd_ctx *ctx,
                      struct vk_object_base *log_obj);
@@ -9494,30 +9507,40 @@ index 3239bf2..358d09f 100644
 +   /* Optional: declare the exact 4 KiB mirror write ranges (addrs[i] and
 +    * sizes[i] page aligned, within the mirrored Upload GART range) of the
 +    * submit being assembled. They accompany every exec request that carries
-+    * hardware pushes until replaced or cleared with count == 0. Returns
-+    * false when the backend cannot carry them; the caller must then fall
-+    * back to whole-VM mirror invalidation.
++    * hardware pushes until replaced or cleared with count == 0. *staged_out
++    * (when non-NULL) reports whether the backend accepted them; when it did
++    * not (capacity), the caller must fall back to whole-VM mirror
++    * invalidation. A failure to flush pushes already queued for an earlier
++    * submit is returned as the VkResult error.
 +    */
-+   bool (*set_mirror_write_ranges)(struct nvkmd_ctx *ctx,
-+                                   const uint64_t *addrs,
-+                                   const uint32_t *sizes,
-+                                   uint32_t count);
++   VkResult (*set_mirror_write_ranges)(struct nvkmd_ctx *ctx,
++                                       struct vk_object_base *log_obj,
++                                       const uint64_t *addrs,
++                                       const uint32_t *sizes,
++                                       uint32_t count,
++                                       bool *staged_out);
  };
  
  struct nvkmd_ctx {
-@@ -629,6 +776,17 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
+@@ -629,6 +780,23 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
     return ctx->ops->flush(ctx, log_obj);
  }
  
-+static inline bool
++static inline VkResult
 +nvkmd_ctx_set_mirror_write_ranges(struct nvkmd_ctx *ctx,
++                                  struct vk_object_base *log_obj,
 +                                  const uint64_t *addrs,
 +                                  const uint32_t *sizes,
-+                                  uint32_t count)
++                                  uint32_t count,
++                                  bool *staged_out)
 +{
-+   if (ctx->ops->set_mirror_write_ranges == NULL)
-+      return count == 0;
-+   return ctx->ops->set_mirror_write_ranges(ctx, addrs, sizes, count);
++   if (ctx->ops->set_mirror_write_ranges == NULL) {
++      if (staged_out)
++         *staged_out = false;
++      return VK_SUCCESS;
++   }
++   return ctx->ops->set_mirror_write_ranges(ctx, log_obj, addrs, sizes, count,
++                                            staged_out);
 +}
 +
  static inline VkResult MUST_CHECK

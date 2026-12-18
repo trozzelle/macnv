@@ -662,7 +662,7 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 
 /* VK_INFO capability flags */
 #define MACNV_VK_CAP_MIRROR_SYNC (1u << 0) /* daemon supports GART_MIRRORED & PUSH_MIRROR_SYNC */
-#define MACNV_VK_CAP_MIRROR_WRITE_RANGE \
+#define MACNV_VK_CAP_MIRROR_WRITE_RANGE                                                            \
 	(1u << 1) /* daemon supports PUSH_MIRROR_WRITE_RANGE per-page epochs */
 
 /* VK_VM_BIND op kinds */
@@ -692,9 +692,8 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_slab_info_resp) == 40,
 #define MACNV_VK_PUSH_MIRROR_SYNC (1u << 1)  /* sync mirrored Upload GART before pushes */
 #define MACNV_VK_PUSH_MIRROR_DRAIN (1u << 2) /* wait channel idle before scanning mirrors */
 #define MACNV_VK_PUSH_MIRROR_RANGE (1u << 3) /* pseudo-push: [va, va+size_bytes) scan scope */
-#define MACNV_VK_PUSH_MIRROR_WRITE_RANGE \
+#define MACNV_VK_PUSH_MIRROR_WRITE_RANGE                                                           \
 	(1u << 4) /* pseudo-push: [va, va+size_bytes) GPU write invalidation */
-
 
 /* VK_SYNC_WAIT flags: without WAIT_ANY every entry must be reached */
 #define MACNV_VK_WAIT_ANY (1u << 0)

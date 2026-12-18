@@ -1590,8 +1590,7 @@ static void test_vk_exec(void)
 	      v.pushes[0].size_bytes == 256u * 1024u &&
 	      v.pushes[1].flags == MACNV_VK_PUSH_MIRROR_WRITE_RANGE &&
 	      v.pushes[1].va == MACNV_VK_MIRROR_VA_START + 4096u &&
-	      v.pushes[1].size_bytes == 8192u &&
-	      v.pushes[2].flags == MACNV_VK_PUSH_MIRROR_SYNC);
+	      v.pushes[1].size_bytes == 8192u && v.pushes[2].flags == MACNV_VK_PUSH_MIRROR_SYNC);
 	free(buf);
 
 	const struct macnv_vk_push bad_pushes[] = {

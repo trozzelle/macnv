@@ -120,8 +120,8 @@ enum vk_drain_block_kind {
 #define VK_DRAIN_FAST_POLL_NS 250000ull /* bounded sub-ms poll window for GPU-blocked drains */
 #define VK_EPOCH_RING_CAP 2048u         /* power of two */
 #define VK_EPOCH_RING_MASK (VK_EPOCH_RING_CAP - 1u)
-#define VK_EPOCH_MAX_ID 0x7fffffffu     /* 31-bit non-wrapping epoch IDs */
-#define VK_EP_COPIED_LIVE_BIT 1u        /* bit 0 of page_epochs[p]: provisional live copy done */
+#define VK_EPOCH_MAX_ID 0x7fffffffu /* 31-bit non-wrapping epoch IDs */
+#define VK_EP_COPIED_LIVE_BIT 1u    /* bit 0 of page_epochs[p]: provisional live copy done */
 
 enum vk_epoch_status {
 	VK_EP_RETIRED = 0,
@@ -295,8 +295,8 @@ struct vk_vm {
 	struct vk_mirror_map *mirrors;
 	uint32_t nmirrors, cap_mirrors;
 	uint64_t mirror_drain_gen;
-	uint32_t next_epoch;     /* monotonic 31-bit epoch counter, starts at 1 */
-	uint32_t min_live_epoch; /* oldest possibly-live epoch; < min_live_epoch is retired */
+	uint32_t next_epoch;       /* monotonic 31-bit epoch counter, starts at 1 */
+	uint32_t min_live_epoch;   /* oldest possibly-live epoch; < min_live_epoch is retired */
 	bool leaked_write_barrier; /* set if non-idle channel destroy failed */
 	struct vk_write_epoch epoch_ring[VK_EPOCH_RING_CAP];
 	struct macnvd_vk_mirror_stats mirror_stats;
@@ -885,8 +885,7 @@ static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *b
 	         (unsigned long long)ms->drain_blocked_self,
 	         (unsigned long long)ms->drain_blocked_sibling,
 	         (unsigned long long)ms->drain_blocked_waits,
-	         (unsigned long long)ms->write_range_execs,
-	         (unsigned long long)ms->ep_live_skips,
+	         (unsigned long long)ms->write_range_execs, (unsigned long long)ms->ep_live_skips,
 	         (unsigned long long)ms->epoch_foreign_blocks);
 }
 
@@ -1137,7 +1136,8 @@ static bool vm_epoch_alloc_ready(const struct macnvd_vk_device *vk,
 		const struct macnvd_vk_ops *ops = vk->ops;
 		for (uint32_t i = 0; i < c->nchans; i++) {
 			const struct vk_chan *och = c->chans[i];
-			if (och->vm == vm && (och->mb_nruns > 0 || !ops->chan_idle(ops->ctx, och->drv)))
+			if (och->vm == vm &&
+			    (och->mb_nruns > 0 || !ops->chan_idle(ops->ctx, och->drv)))
 				return false;
 		}
 		for (uint32_t i = 0; i < c->bos.cap; i++) {
@@ -1261,6 +1261,9 @@ static uint32_t vm_maps_find_foreign_epoch(const struct vk_vm *vm, const struct 
 				if (s->epoch_id == ep && !s->retired && s->chan_id == wchan_id)
 					return ep;
 			}
+			/* Foreign epochs allocated after arrival_epoch are ignored when that channel
+			 * has no older live epoch: blocking on them could deadlock cyclically if a
+			 * later writer GPU-waits on this queued reader's signal. */
 		}
 	}
 	return 0u;
@@ -1670,10 +1673,11 @@ static void mirror_dirty_unit(struct vk_mirror_pool *p, size_t unit)
 				dirty = !page_hash_eq(h, sl->hashes[pg]);
 			} else {
 				const uint32_t raw_ep = sl->page_epochs ? sl->page_epochs[bpg] : 0u;
-				const enum vk_epoch_status st = vm_epoch_status(
-					p->epoch_vm, raw_ep, p->epoch_chan_id,
-					p->epoch_self_pending);
-				if (st == VK_EP_SAME_LIVE && (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
+				const enum vk_epoch_status st =
+					vm_epoch_status(p->epoch_vm, raw_ep, p->epoch_chan_id,
+				                        p->epoch_self_pending);
+				if (st == VK_EP_SAME_LIVE &&
+				    (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
 					if (page_hash_eq(h, sl->hashes[pg]))
 						local_skips++;
 					else
@@ -2190,7 +2194,8 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint3
 				const uint32_t raw_ep = page_epochs ? page_epochs[bpg] : 0u;
 				const enum vk_epoch_status st =
 					vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id);
-				if (st == VK_EP_SAME_LIVE && (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
+				if (st == VK_EP_SAME_LIVE &&
+				    (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
 					if (page_hash_eq(h, hashes[p]))
 						serial_skips++;
 					else
@@ -2689,7 +2694,8 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 							const struct vk_write_epoch *slot =
 								&ch->vm->epoch_ring[ridx];
 							const bool was_retired =
-								(ch->mb_scan_retired_bits[ridx >> 6] &
+								(ch->mb_scan_retired_bits[ridx >>
+							                                  6] &
 							         (1ull << (ridx & 63u))) != 0;
 							if (!was_retired) {
 								if (slot->epoch_id != ep_id)
@@ -3996,9 +4002,9 @@ static void submit_exec_stamp_writes(struct macnvd_vk_device *vk, struct vk_chan
 	}
 
 	uint64_t sub_seq = 0;
-	const bool have_fence =
-		ops->chan_fence && ops->chan_fence(ops->ctx, ch->drv, &sub_seq, NULL, NULL) &&
-		sub_seq > 0;
+	const bool have_fence = ops->chan_fence &&
+	                        ops->chan_fence(ops->ctx, ch->drv, &sub_seq, NULL, NULL) &&
+	                        sub_seq > 0;
 	if (!have_fence) {
 		if (ep_id != 0)
 			vm_epoch_retire_id(vm, ep_id);
@@ -4150,7 +4156,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 	const bool has_writes = (nwrite_ranges > 0 || write_ranges_overflow);
 	const uint32_t arrival_epoch =
 		cur_job ? cur_job->arrival_epoch
-		        : (ch->vm->next_epoch > 0 ? ch->vm->next_epoch - 1u : 0u);
+			: (ch->vm->next_epoch > 0 ? ch->vm->next_epoch - 1u : 0u);
 	const uint32_t self_pending_id = cur_job ? cur_job->write_epoch_id : 0u;
 
 	if (ch->mb_nruns == 0) {
@@ -4163,10 +4169,9 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 				if (drain_blk_out)
 					*drain_blk_out = VK_DRAIN_BLK_EPOCH;
 				if (wait_epoch_out)
-					*wait_epoch_out =
-						ch->vm->next_epoch >= VK_EPOCH_MAX_ID
-							? 0u
-							: ch->vm->min_live_epoch;
+					*wait_epoch_out = ch->vm->next_epoch >= VK_EPOCH_MAX_ID
+					                          ? 0u
+					                          : ch->vm->min_live_epoch;
 				free(hw_alloc);
 				return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
 				                                               : -MACNV_LX_EAGAIN;
@@ -4337,8 +4342,8 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		/* Block reader on live foreign-channel writes covering scan_maps (or pending
 		 * foreign writers arriving before us) so unordered CE copies cannot clobber VRAM. */
 		if (!want_drain && scan_n > 0) {
-			uint32_t fep = vm_maps_find_foreign_epoch(
-				ch->vm, scan_maps, scan_n, ch->id, arrival_epoch, self_pending_id);
+			uint32_t fep = vm_maps_find_foreign_epoch(ch->vm, scan_maps, scan_n, ch->id,
+			                                          arrival_epoch, self_pending_id);
 			if (fep == 0)
 				fep = vm_has_pending_foreign_writer(c, ch, arrival_epoch);
 			if (fep != 0) {

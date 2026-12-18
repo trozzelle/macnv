@@ -1163,7 +1163,6 @@ static bool vk_push_ok(const struct macnv_vk_push *p)
 		       (uint64_t)p->size_bytes <= MACNV_VK_MIRROR_VA_END - p->va;
 	}
 
-
 	const uint32_t allowed =
 		MACNV_VK_PUSH_NO_PREFETCH | MACNV_VK_PUSH_MIRROR_SYNC | MACNV_VK_PUSH_MIRROR_DRAIN;
 

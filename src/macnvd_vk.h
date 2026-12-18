@@ -220,9 +220,10 @@ struct macnvd_vk_mirror_stats {
 	uint64_t drain_blocked_self;
 	uint64_t drain_blocked_sibling;
 	uint64_t drain_blocked_waits;
-	uint64_t write_range_execs;    /* execs carrying MACNV_VK_PUSH_MIRROR_WRITE_RANGE */
-	uint64_t ep_live_skips;        /* 4 KiB pages skipped via EP_COPIED_LIVE while W is live */
-	uint64_t epoch_foreign_blocks; /* execs deferred on foreign-channel live write or ring cap */
+	uint64_t write_range_execs; /* execs carrying MACNV_VK_PUSH_MIRROR_WRITE_RANGE */
+	uint64_t ep_live_skips;     /* 4 KiB pages skipped via EP_COPIED_LIVE while W is live */
+	uint64_t
+		epoch_foreign_blocks; /* execs deferred on foreign-channel live write or ring cap */
 	uint64_t other_busy_whole_scans;
 	uint64_t overflow_whole_scans;
 	uint64_t copied_bytes;
