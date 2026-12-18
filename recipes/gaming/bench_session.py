@@ -539,6 +539,11 @@ class Session:
                 raise
             try:
                 result.update(self.shutdown())
+                if self.adapter is sat:
+                    settings = self.drive / sat.SAVED / sat.SETTINGS
+                    result["saved_render_scale"] = sat.saved_scale(
+                        settings, args.render_scale
+                    )
             except KeyboardInterrupt:
                 self.cancel()
                 raise

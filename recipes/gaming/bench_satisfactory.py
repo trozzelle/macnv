@@ -59,6 +59,16 @@ def ready(api, log):
     )
 
 
+def saved_scale(path, requested):
+    # The game can apply a preset after loading mFloatValues and persists
+    # the result only at shutdown. This is not an internal pixel count.
+    match = re.search(r'\("r\.screenpercentage",\s*([0-9.]+)\)', path.read_text(), re.I)
+    actual = float(match[1]) if match else None
+    if actual != requested:
+        raise RuntimeError(f"game saved render scale {actual}, requested {requested}")
+    return actual
+
+
 def settings(seed, width, height, scale):
     section = "[/Script/FactoryGame.FGGameUserSettings]\n"
     head, found, rest = seed.partition(section)

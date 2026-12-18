@@ -200,7 +200,8 @@ def restore(root, args):
     saved = root / "bottle/drive_c" / sat.SAVED
     config = saved / sat.SETTINGS
     game_save = saved / "SaveGames/common" / f"{sat.SAVE}.sav"
-    for target in [config, game_save, config.with_name("Engine.ini")]:
+    scalability = config.with_name("Scalability.ini")
+    for target in [config, game_save, config.with_name("Engine.ini"), scalability]:
         inside(saved, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
@@ -210,6 +211,14 @@ def restore(root, args):
             (root / "seed.ini").read_text(encoding="utf-8-sig"),
             *args.resolution,
             args.render_scale,
+        )
+    )
+    # A saved quality preset can overwrite the requested screen percentage
+    # on startup. Override that one key regardless of the selected tier.
+    scalability.write_text(
+        "".join(
+            f"[TSRPreset@{tier}]\nr.ScreenPercentage={args.render_scale}\n"
+            for tier in (0, 1, 2, 3, "Cine")
         )
     )
     config.with_name("Engine.ini").write_text(

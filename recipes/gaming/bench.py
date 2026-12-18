@@ -263,6 +263,8 @@ def run_matrix(root, args, wine):
         )
     }
     scenario.update(gpu=gpu, seeds=manifest["seeds"], exe_sha256=manifest["exe_sha256"])
+    if pad:
+        scenario["scale_control"] = "scalability-and-saved-setting"
     binaries = [
         "lib/libvulkan_nouveau.dylib",
         "lib/libmacnv_wsi_metal.dylib",

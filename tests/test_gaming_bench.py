@@ -78,6 +78,26 @@ class GameTests(unittest.TestCase):
             self.assertIn(value, text)
         self.assertNotIn("ResolutionSizeX=1024", text)
 
+    def test_restore_overrides_scalability_and_detects_game_reset(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seed.sav").write_bytes(b"save")
+            (root / "seed.ini").write_text(
+                '[/Script/FactoryGame.FGGameUserSettings]\nmIntValues=(("sg.TSRPreset", 1))\n'
+            )
+            for scale in [50, 100]:
+                args = SimpleNamespace(resolution=(1280, 800), render_scale=scale)
+                fixture.restore(root, args)
+                config = root / "bottle/drive_c" / sat.SAVED / sat.SETTINGS
+                presets = config.with_name("Scalability.ini").read_text()
+                self.assertIn(f"[TSRPreset@1]\nr.ScreenPercentage={scale}\n", presets)
+                self.assertEqual(sat.saved_scale(config, scale), scale)
+                config.write_text('mFloatValues=(("r.screenpercentage", 75.000000))\n')
+                with self.assertRaisesRegex(RuntimeError, "75"):
+                    sat.saved_scale(config, scale)
+
     def test_reject_unmanaged_or_linked_bottle_before_any_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp)
