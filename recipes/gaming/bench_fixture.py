@@ -69,6 +69,49 @@ def validate_fixture(root, workload):
     return manifest
 
 
+def loader_path(prefix):
+    """The installed universal Khronos loader; never fall back to MoltenVK."""
+    path = prefix / "apps/gaming/lib/libvulkan.1.dylib"
+    try:
+        with path.open("rb") as f:
+            magic = f.read(4)
+    except OSError:
+        magic = b""
+    if magic not in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        raise RuntimeError(
+            f"install the gaming recipe with its universal Vulkan loader (not --no-vulkan-loader): {path}"
+        )
+    return path
+
+
+def clear_stale_pad(drive, exe):
+    """Remove a leftover benchmark xinput1_4.dll link, and only that link.
+
+    It must be a regular file sharing an inode with the private macnv-control/pad.dll.
+    Anything else is a game or unknown DLL and is never touched.
+    """
+    plugin = drive / Path(exe).parent / "xinput1_4.dll"
+    pad = drive / "macnv-control/pad.dll"
+    try:
+        found = plugin.lstat()
+    except FileNotFoundError:
+        return
+    try:
+        mine = pad.lstat()
+    except FileNotFoundError:
+        mine = None
+    if not (
+        stat.S_ISREG(found.st_mode)
+        and mine
+        and stat.S_ISREG(mine.st_mode)
+        and os.path.samestat(found, mine)
+    ):
+        raise RuntimeError(
+            f"refusing to replace an unrecognized xinput1_4.dll: {plugin}"
+        )
+    plugin.unlink()
+
+
 def prepare(root, args, wine):
     if root.exists():
         raise RuntimeError(f"fixture already exists; choose a new --scene: {root}")
