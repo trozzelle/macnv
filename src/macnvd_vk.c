@@ -1618,9 +1618,15 @@ struct vk_pool_helper {
 	dispatch_semaphore_t wake_sem;
 	atomic_uint gen;
 	atomic_bool parked;
-	uint8_t pad[64];
+	/* Keep neighbouring helpers' hot fields (gen/parked) on separate 128-byte Apple Silicon
+	 * cache lines. The pool is calloc()ed, so pad by size rather than by alignment. */
+	uint8_t pad[96];
 #endif
 };
+#if defined(__APPLE__)
+_Static_assert(sizeof(struct vk_pool_helper) >= 128,
+               "vk_pool_helper must span a 128-byte Apple Silicon cache line");
+#endif
 
 struct vk_mirror_pool {
 #if defined(__APPLE__)
@@ -1636,9 +1642,13 @@ struct vk_mirror_pool {
 	struct vk_pool_helper helpers[VK_MIRROR_POOL_MAX_PARTICIPANTS - 1u];
 	uint32_t nhelpers;       /* threads actually started; fixed before the first job */
 	uint32_t active_helpers; /* helpers woken for the current job */
+	uint32_t job_gen;        /* monotonic non-zero id of the current multi-unit job */
 
 	atomic_uint done_helpers; /* helpers finished with the current job */
-	atomic_bool main_waiting; /* caller is parked or about to park on done_sem/done_cond */
+	/* 0 = caller is not waiting; job_gen = caller is parked or about to park on
+	 * done_sem/done_cond for exactly that job. A helper only wakes a caller waiting for the
+	 * job it finished, so a late wakeup can never leak into a later job. */
+	atomic_uint main_waiting_gen;
 	atomic_bool stop;
 	atomic_bool burst_hot; /* the current job followed the previous one closely */
 	atomic_size_t next_unit;
@@ -1755,9 +1765,11 @@ static void mirror_whole_unit(const struct vk_mirror_pool *p, size_t unit)
 }
 
 /* Claims and processes units of the current job until none is left. */
-static void mirror_pool_work(struct vk_mirror_pool *p, bool is_helper)
+static void mirror_pool_work(struct vk_mirror_pool *p, bool woke_from_sem)
 {
-	if (is_helper &&
+	/* Only a helper that really slept and was woken for this job measures the wake latency;
+	 * one already spinning for the next job would report a bogus near-zero claim time. */
+	if (woke_from_sem &&
 	    atomic_load_explicit(&p->first_helper_claim_ns, memory_order_relaxed) == 0) {
 		uint64_t expected = 0;
 		(void)atomic_compare_exchange_strong_explicit(
@@ -1777,12 +1789,15 @@ static void mirror_pool_work(struct vk_mirror_pool *p, bool is_helper)
 	}
 }
 
-/* Returns the generation of the next job after seen, or seen once the pool is stopping. */
-static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bool spin)
+/* Returns the generation of the next job after seen, or seen once the pool is stopping.
+ * *woke_from_sem is set when the helper slept and was woken, not when it caught the job spinning. */
+static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bool spin,
+                                     bool *woke_from_sem)
 {
 	struct vk_mirror_pool *p = h->pool;
 	unsigned g;
 
+	*woke_from_sem = false;
 #if defined(__APPLE__)
 	if (spin) {
 		const uint64_t deadline = mirror_pool_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
@@ -1809,9 +1824,11 @@ static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bo
 	if ((g = atomic_load_explicit(&h->gen, memory_order_seq_cst)) == seen &&
 	    !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
 		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+		*woke_from_sem = true;
 		g = atomic_load_explicit(&h->gen, memory_order_acquire);
 	} else if (!atomic_exchange_explicit(&h->parked, false, memory_order_seq_cst)) {
 		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+		*woke_from_sem = true;
 		g = atomic_load_explicit(&h->gen, memory_order_acquire);
 	}
 	return g;
@@ -1834,8 +1851,10 @@ static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bo
 	atomic_fetch_add_explicit(&p->parked, 1u, memory_order_seq_cst);
 	pthread_mutex_lock(&p->mtx);
 	while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen &&
-	       !atomic_load_explicit(&p->stop, memory_order_seq_cst))
+	       !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
 		pthread_cond_wait(&p->work_cond, &p->mtx);
+		*woke_from_sem = true;
+	}
 	pthread_mutex_unlock(&p->mtx);
 	atomic_fetch_sub_explicit(&p->parked, 1u, memory_order_seq_cst);
 	return g;
@@ -1853,21 +1872,34 @@ static void *mirror_helper_main(void *arg)
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
 	for (;;) {
-		const unsigned g = mirror_pool_next_job(h, seen, spin);
+		bool woke_from_sem;
+		const unsigned g = mirror_pool_next_job(h, seen, spin, &woke_from_sem);
 
 		if (atomic_load_explicit(&p->stop, memory_order_acquire))
 			return NULL;
 		seen = g;
 		spin = atomic_load_explicit(&p->burst_hot, memory_order_relaxed);
-		mirror_pool_work(p, true);
-		/* The last helper to finish wakes the caller if it gave up spinning. */
+		/* Snapshot the job identity now: it is ordered after the gen acquire and before this
+		 * helper's done_helpers increment, after which the caller may finish the job and
+		 * rewrite these fields for the next one. */
+		const uint32_t active = p->active_helpers;
+		const uint32_t jgen = p->job_gen;
+
+		mirror_pool_work(p, woke_from_sem);
+		/* The last helper to finish wakes the caller if it gave up spinning, but only if the
+		 * caller is waiting for this very job. */
 		if (atomic_fetch_add_explicit(&p->done_helpers, 1u, memory_order_seq_cst) + 1u ==
-		    p->active_helpers) {
+		    active) {
 #if defined(__APPLE__)
-			if (atomic_exchange_explicit(&p->main_waiting, false, memory_order_seq_cst))
+			uint32_t expected = jgen;
+
+			if (atomic_compare_exchange_strong_explicit(&p->main_waiting_gen, &expected,
+			                                            0u, memory_order_seq_cst,
+			                                            memory_order_relaxed))
 				dispatch_semaphore_signal(p->done_sem);
 #else
-			if (atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
+			if (atomic_load_explicit(&p->main_waiting_gen, memory_order_seq_cst) ==
+			    jgen) {
 				pthread_mutex_lock(&p->mtx);
 				pthread_mutex_unlock(&p->mtx);
 				pthread_cond_broadcast(&p->done_cond);
@@ -2045,6 +2077,9 @@ static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size
 		return;
 	}
 
+	if (++p->job_gen == 0u)
+		p->job_gen = 1u;
+	const uint32_t jgen = p->job_gen;
 	const uint64_t t0 = mirror_pool_now_ns();
 	const uint64_t gap_ns =
 		p->last_job_end_ns != 0 && t0 > p->last_job_end_ns ? t0 - p->last_job_end_ns : 0;
@@ -2079,6 +2114,8 @@ static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size
 	}
 #endif
 
+	const uint32_t active = p->active_helpers;
+
 	mirror_pool_work(p, false);
 
 	/* Spin briefly for helpers still finishing their last unit, then sleep so a helper the
@@ -2089,7 +2126,7 @@ static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size
 	do {
 		for (unsigned i = 0; i < 16u; i++) {
 			if (atomic_load_explicit(&p->done_helpers, memory_order_acquire) ==
-			    p->active_helpers) {
+			    active) {
 				done = true;
 				break;
 			}
@@ -2098,21 +2135,31 @@ static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size
 	} while (!done && mirror_pool_now_ns() < deadline);
 	if (!done) {
 #if defined(__APPLE__)
-		atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
-		if (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) !=
-		    p->active_helpers) {
-			dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
-		} else if (!atomic_exchange_explicit(&p->main_waiting, false,
-		                                     memory_order_seq_cst)) {
-			dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
+		/* Dekker handshake with the last helper: publish "waiting for jgen" (seq_cst), then
+		 * re-check done_helpers. Whichever side claims main_waiting_gen (jgen -> 0) owns the
+		 * single done_sem token: the helper signals it, or this thread reclaims it and
+		 * never sleeps. If the helper claimed it, consume that token so done_sem returns
+		 * to 0 and the next job cannot see a stale wakeup. */
+		while (atomic_load_explicit(&p->done_helpers, memory_order_acquire) != active) {
+			atomic_store_explicit(&p->main_waiting_gen, jgen, memory_order_seq_cst);
+			if (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) !=
+			    active) {
+				dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
+			} else {
+				uint32_t expected = jgen;
+
+				if (!atomic_compare_exchange_strong_explicit(
+					    &p->main_waiting_gen, &expected, 0u,
+					    memory_order_seq_cst, memory_order_relaxed))
+					dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
+			}
 		}
 #else
 		pthread_mutex_lock(&p->mtx);
-		atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
-		while (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) !=
-		       p->active_helpers)
+		atomic_store_explicit(&p->main_waiting_gen, jgen, memory_order_seq_cst);
+		while (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) != active)
 			pthread_cond_wait(&p->done_cond, &p->mtx);
-		atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
+		atomic_store_explicit(&p->main_waiting_gen, 0u, memory_order_relaxed);
 		pthread_mutex_unlock(&p->mtx);
 #endif
 	}
@@ -5948,8 +5995,16 @@ static int op_exec(struct vk_req *r)
 	uint32_t idx;
 	int rc;
 
+	if ((rc = take_latch(r)) != 0)
+		return rc;
+	if ((rc = macnv_wire_vk_parse_exec(r->in, r->in_len, &x)) != 0)
+		return rc;
+	if ((idx = find_chan(c, x.hdr.chan_id)) == UINT32_MAX)
+		return -MACNV_LX_EINVAL;
+	/* Sample the client's socket backlog only for an exec that is going to be processed. */
 	if (c->fd >= 0) {
 		int avail = 0;
+
 		if (ioctl(c->fd, FIONREAD, &avail) == 0) {
 			vk->mirror_stats.exec_rxq_total++;
 			if (avail > 0) {
@@ -5959,12 +6014,6 @@ static int op_exec(struct vk_req *r)
 			}
 		}
 	}
-	if ((rc = take_latch(r)) != 0)
-		return rc;
-	if ((rc = macnv_wire_vk_parse_exec(r->in, r->in_len, &x)) != 0)
-		return rc;
-	if ((idx = find_chan(c, x.hdr.chan_id)) == UINT32_MAX)
-		return -MACNV_LX_EINVAL;
 	ch = c->chans[idx];
 	const uint32_t nw = x.hdr.nwaits;
 	if ((rc = to_sem_ops(c, ch->vm, x.waits, nw, vk->sem_waits, vk->exec_syncs)) != 0 ||
