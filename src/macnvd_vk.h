@@ -247,6 +247,10 @@ struct macnvd_vk_mirror_stats {
 	uint64_t exec_rxq_total;   /* VK_EXEC requests checked with FIONREAD */
 	uint64_t exec_rxq_queued;  /* VK_EXEC requests with bytes already buffered in peer->fd */
 	uint64_t exec_rxq_max_bytes; /* peak FIONREAD byte depth observed at VK_EXEC */
+	/* Zero-delay same-channel VK_EXEC socket-drain coalescing diagnostics. */
+	uint64_t coalesce_batches;     /* multi-sync coalesced VK_EXEC batches executed */
+	uint64_t coalesce_execs;       /* total VK_EXECs executed inside coalesced batches */
+	uint64_t coalesce_scans_saved; /* redundant mirror scans avoided via coalescing */
 };
 
 void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,
@@ -278,6 +282,16 @@ void macnvd_vk_handle(struct macnvd_vk_device *vk, int peer_fd, struct macnv_cli
 void macnvd_vk_handle_fd(struct macnvd_vk_device *vk, int peer_fd, struct macnv_client **cuda_slot,
                          struct macnvd_vk_client **slot, const struct macnv_msg_hdr *hdr,
                          const uint8_t *payload, int in_fd);
+
+/* Serve a burst of consecutive MACNV_OP_VK_EXEC requests already received in order from peer_fd
+ * (hdrs[0..count-1], payloads[0..count-1], none carrying SCM_RIGHTS fds). Coalesces compatible
+ * same-channel read-only MIRROR_SYNC execs into a single mirror scan and preamble copy without
+ * delaying or reordering any request; incompatible requests fall back cleanly to single-exec
+ * dispatch in exact arrival order. */
+void macnvd_vk_handle_exec_batch(struct macnvd_vk_device *vk, int peer_fd,
+                                 struct macnv_client **cuda_slot, struct macnvd_vk_client **slot,
+                                 const struct macnv_msg_hdr *hdrs, const uint8_t *const *payloads,
+                                 uint32_t count);
 
 /* Pollable kqueue fd that fires POLLIN when any exported OPAQUE_FD has been closed by all
  * holders (or -1 if unavailable). */

@@ -5444,8 +5444,226 @@ static void test_writer_pending_remap_cancel_and_chan_release(void)
 	CHECK_EQ(mvk_live_total(), 0);
 }
 
-/* > 128 write ranges overflow fallback (full-VM invalidation) and VK_EPOCH_RING_CAP (2048)
- * ring saturation backpressure (-EAGAIN until oldest epoch retires). */
+static uint32_t build_exec_msg(struct cl *c, uint32_t hdr_flags, uint32_t ch_id,
+                               const struct macnv_vk_push *pushes, uint32_t npushes,
+                               const struct macnv_vk_sync_op *waits, uint32_t nwaits,
+                               const struct macnv_vk_sync_op *sigs, uint32_t nsigs,
+                               struct macnv_msg_hdr *hdr_out, uint8_t **payload_out)
+{
+	struct macnv_vk_exec_req req = {
+		.chan_id = ch_id,
+		.npushes = npushes,
+		.nwaits = nwaits,
+		.nsignals = nsigs,
+	};
+	uint8_t *buf = NULL;
+	uint32_t len = 0;
+	CHECK_EQ(macnv_wire_vk_pack_exec(&req, pushes, waits, sigs, &buf, &len), 0);
+	memset(hdr_out, 0, sizeof(*hdr_out));
+	hdr_out->magic = MACNV_WIRE_MAGIC;
+	hdr_out->version = MACNV_WIRE_VERSION;
+	hdr_out->op = MACNV_OP_VK_EXEC;
+	hdr_out->flags = hdr_flags;
+	hdr_out->req_id = ++c->req;
+	hdr_out->payload_len = len;
+	*payload_out = buf;
+	return hdr_out->req_id;
+}
+
+/* Verify that consecutive same-channel MIRROR_SYNC execs (including an interleaved non-sync exec)
+ * coalesce into a single mirror scan and single preamble copy, unioning ranges and stamping BO
+ * mirror pins to the final follower's fence (not M_0's fence). */
+static void test_exec_batch_coalescing_and_pin_lifetime(void)
+{
+	struct cl a;
+	cl_open(&a);
+	g_mvk.gpu_auto = 0;
+
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint64_t sz = 16u * 4096u;
+	struct macnv_vk_bo_alloc_resp b1 = {0}, b2 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b1, NULL), 0);
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b2, NULL), 0);
+	uint8_t *h1 = g_mvk.slabs[b1.slab_id].base + b1.slab_offset;
+	uint8_t *h2 = g_mvk.slabs[b2.slab_id].base + b2.slab_offset;
+
+	const uint64_t va1 = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	const uint64_t va2 = MACNV_VK_MIRROR_VA_START + (32ull << 20);
+	struct macnv_vk_bind_op mops[2] = {
+		op_map(b1.bo_id, va1, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+		op_map(b2.bo_id, va2, sz, 0, MACNV_VK_PTE_KIND_PITCH),
+	};
+	CHECK_EQ(vm_bind(&a, vm, mops, 2, NULL, 0, NULL, 0), 0);
+
+	/* Dirty page 0 of b1 (covered by M_0) and page 2 of b2 (covered by M_2 and M_3). */
+	h1[0] = 0x51;
+	h2[2u * 4096u] = 0x73;
+
+	const struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64u, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	const struct macnv_vk_push p_plain = {.va = VA(20), .size_bytes = 64u, .flags = 0u};
+
+	struct macnv_vk_push p0[2] = {
+		{.va = va1, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	struct macnv_vk_push p1[1] = {p_plain};
+	struct macnv_vk_push p2[2] = {
+		{.va = va2 + 2u * 4096u, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	struct macnv_vk_push p3[2] = {
+		{.va = va1, .size_bytes = 8192u, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+
+	struct macnv_msg_hdr hdrs[4];
+	uint8_t *payloads[4];
+	const uint32_t req0 =
+		build_exec_msg(&a, 0u, ch, p0, 2, NULL, 0, NULL, 0, &hdrs[0], &payloads[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p1, 1, NULL, 0, NULL, 0, &hdrs[1],
+	                     &payloads[1]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p2, 2, NULL, 0, NULL, 0, &hdrs[2],
+	                     &payloads[2]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p3, 2, NULL, 0, NULL, 0, &hdrs[3],
+	                     &payloads[3]);
+
+	struct macnvd_vk_mirror_stats before, after;
+	macnvd_vk_get_mirror_stats(g_vk, &before);
+	g_mvk.last_nmirrors = 0;
+
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, hdrs,
+	                            (const uint8_t *const *)payloads, 4u);
+	for (int i = 0; i < 4; i++)
+		free(payloads[i]);
+
+	/* M_0 owed a reply and must have received status 0. */
+	CHECK_EQ(cl_recv(&a, req0, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* Exactly 1 diff scan ran for the 3 MIRROR_SYNC execs (2 scans saved), and both dirty
+	 * pages (va1+0 and va2+8192) were copied in M_0's preamble while all 4 execs submitted. */
+	macnvd_vk_get_mirror_stats(g_vk, &after);
+	CHECK_EQ(after.diff_scans - before.diff_scans, 1u);
+	CHECK_EQ(after.coalesce_batches - before.coalesce_batches, 1u);
+	CHECK_EQ(after.coalesce_execs - before.coalesce_execs, 4u);
+	CHECK_EQ(after.coalesce_scans_saved - before.coalesce_scans_saved, 2u);
+	CHECK_EQ(g_mvk.nsubs, 4);
+	CHECK_EQ(g_mvk.last_nmirrors, 2u);
+	CHECK_EQ(g_mvk.last_mirrors[0].src_va, va1);
+	CHECK_EQ(g_mvk.last_mirrors[1].src_va, va2 + 2u * 4096u);
+
+	/* Pin lifetime: unmapping b1 must stay blocked until M_3 (the 4th submit) retires! */
+	struct macnv_vk_bind_op unmap1 = op_plain(MACNV_VK_BIND_UNMAP, va1, sz);
+	const uint32_t bid = bind_send(&a, vm, &unmap1, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	for (int s = 0; s < 3; s++) {
+		CHECK(mvk_gpu_retire_one(NULL));
+		macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+		CHECK(!readable(&a)); /* M_3 still in flight -> b1 MUST stay pinned */
+	}
+	CHECK(mvk_gpu_retire_one(NULL));
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK(readable(&a));
+	CHECK_EQ(cl_recv(&a, bid, MACNV_OP_VK_VM_BIND, NULL, 0, NULL, NULL), 0);
+	struct macnv_vk_id_req fq = {.id = b1.bo_id};
+	CHECK_EQ(rpc(&a, MACNV_OP_VK_BO_FREE, &fq, sizeof(fq), NULL, 0), 0);
+
+	g_mvk.gpu_auto = 1;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
+/* Verify hard coalescing boundaries (drain, write range, unsatisfied wait) and mid-batch -EAGAIN
+ * fallback (stamping pins to M_{k-1} and queuing M_k with unstripped pseudo-pushes). */
+static void test_exec_batch_boundaries_and_midbatch_eagain(void)
+{
+	struct cl a;
+	cl_open(&a);
+	g_mvk.gpu_auto = 0;
+
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+	const uint32_t gate = sync_new(&a, vm, 0);
+	const uint64_t sz = 16u * 4096u;
+	struct macnv_vk_bo_alloc_resp b1 = {0};
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, sz, &b1, NULL), 0);
+	uint8_t *h1 = g_mvk.slabs[b1.slab_id].base + b1.slab_offset;
+	const uint64_t va1 = MACNV_VK_MIRROR_VA_START + (16ull << 20);
+	struct macnv_vk_bind_op mop = op_map(b1.bo_id, va1, sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	const struct macnv_vk_push p_sync = {
+		.va = VA(16), .size_bytes = 64u, .flags = MACNV_VK_PUSH_MIRROR_SYNC};
+	const struct macnv_vk_push p_rng = {
+		.va = va1, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_RANGE};
+
+	/* 1. Unsatisfied wait on M_1 must STOP coalescing so M_1 is NOT hoisted ahead of gate. */
+	h1[0] = 0x11;
+	struct macnv_vk_push p_m0[2] = {p_rng, p_sync};
+	struct macnv_vk_sync_op w_gate = {.sync_id = gate, .value = 1};
+	struct macnv_msg_hdr hdrs[2];
+	uint8_t *payloads[2];
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, NULL, 0, NULL, 0, &hdrs[0],
+	                     &payloads[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, &w_gate, 1, NULL, 0, &hdrs[1],
+	                     &payloads[1]);
+
+	struct macnvd_vk_mirror_stats before, after;
+	macnvd_vk_get_mirror_stats(g_vk, &before);
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, hdrs,
+	                            (const uint8_t *const *)payloads, 2u);
+	free(payloads[0]);
+	free(payloads[1]);
+	macnvd_vk_get_mirror_stats(g_vk, &after);
+	/* Must NOT coalesce across unsatisfied wait on M_1 -> 2 separate diff scans, 0 saved. */
+	CHECK_EQ(after.coalesce_batches - before.coalesce_batches, 0u);
+	CHECK_EQ(after.diff_scans - before.diff_scans, 2u);
+	CHECK_EQ(sync_signal(&a, gate, 1), 0);
+	mvk_gpu_retire();
+
+	/* 2. Mid-batch -EAGAIN: ring_cap = 2 lets M_0 and M_1 submit coalesced, while M_2 hits
+	 * -EAGAIN and must queue onto ch->tail with unstripped MIRROR_SYNC + MIRROR_RANGE. */
+	g_mvk.ring_cap = 2;
+	h1[0] = 0x22;
+	h1[4096u] = 0x33;
+	struct macnv_vk_push p_m2[2] = {
+		{.va = va1 + 4096u, .size_bytes = 4096u, .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		p_sync,
+	};
+	struct macnv_msg_hdr bh[3];
+	uint8_t *bp[3];
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, NULL, 0, NULL, 0, &bh[0], &bp[0]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m0, 2, NULL, 0, NULL, 0, &bh[1], &bp[1]);
+	(void)build_exec_msg(&a, MACNV_FLAG_NOREPLY, ch, p_m2, 2, NULL, 0, NULL, 0, &bh[2], &bp[2]);
+
+	macnvd_vk_get_mirror_stats(g_vk, &before);
+	macnvd_vk_handle_exec_batch(g_vk, a.sv[1], &a.cc, &a.vc, bh, (const uint8_t *const *)bp,
+	                            3u);
+	for (int i = 0; i < 3; i++)
+		free(bp[i]);
+
+	macnvd_vk_get_mirror_stats(g_vk, &after);
+	/* M_0 + M_1 coalesced (1 scan saved); M_2 queued on ch->tail. */
+	CHECK_EQ(after.coalesce_batches - before.coalesce_batches, 1u);
+	CHECK_EQ(after.coalesce_execs - before.coalesce_execs, 2u);
+	CHECK_EQ(after.coalesce_scans_saved - before.coalesce_scans_saved, 1u);
+	CHECK_EQ(g_mvk.nsubs, 2);
+
+	/* Retire M_0 + M_1 and tick -> queued M_2 drains cleanly and sees page 1 already synced. */
+	mvk_gpu_retire();
+	g_mvk.ring_cap = 0;
+	g_mvk.last_nmirrors = 0;
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(g_mvk.nsubs, 1);
+	CHECK_EQ(g_mvk.last_nmirrors, 0u);
+	mvk_gpu_retire();
+
+	g_mvk.gpu_auto = 1;
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+}
+
 static void test_writer_range_overflow_and_epoch_ring_cap(void)
 {
 	struct cl a;
@@ -5665,6 +5883,8 @@ int main(void)
 	test_writer_same_exec_rw_and_foreign_epoch_blocking();
 	test_writer_pending_remap_cancel_and_chan_release();
 	test_writer_range_overflow_and_epoch_ring_cap();
+	test_exec_batch_coalescing_and_pin_lifetime();
+	test_exec_batch_boundaries_and_midbatch_eagain();
 
 	macnvd_vk_destroy(g_vk);
 

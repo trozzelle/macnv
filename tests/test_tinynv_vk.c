@@ -2214,10 +2214,13 @@ static void test_mirror_copies_wfi_tail(void)
 	cha->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
 	CHECK(tinynv_vk_submit_mirrors_nowait(cha, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
 	      TINYNV_OK);
-	CHECK(cha->mirror_pos == 31u);
+	CHECK(cha->mirror_pos == 21u);
 	const uint32_t *mwa = (const uint32_t *)cha->mirror_dma.va;
 	CHECK(mwa[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC56F_SET_REFERENCE >> 2)));
 	CHECK(mwa[12] == 0u);
+	/* Compute + 3D shader cache invalidations must target GLOBAL_DATA|CONSTANT (0x1010) only. */
+	CHECK(mwa[14] == 0x1010u);
+	CHECK(mwa[18] == 0x1010u);
 	CHECK(tinynv_vk_chan_close_nowait(cha) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vma) == TINYNV_OK);
 	mock_gpu_fini(&ma);
@@ -2231,10 +2234,12 @@ static void test_mirror_copies_wfi_tail(void)
 	chb->engines = TINYNV_VK_ENGINE_3D | TINYNV_VK_ENGINE_COMPUTE | TINYNV_VK_ENGINE_COPY;
 	CHECK(tinynv_vk_submit_mirrors_nowait(chb, NULL, 0, &copy, 1, NULL, 0, NULL, 0) ==
 	      TINYNV_OK);
-	CHECK(chb->mirror_pos == 31u);
+	CHECK(chb->mirror_pos == 21u);
 	const uint32_t *mwb = (const uint32_t *)chb->mirror_dma.va;
 	CHECK(mwb[11] == ((2u << 28) | (1u << 16) | (4u << 13) | (NVC86F_WFI >> 2)));
 	CHECK(mwb[12] == 0u);
+	CHECK(mwb[14] == 0x1010u);
+	CHECK(mwb[18] == 0x1010u);
 	CHECK(tinynv_vk_chan_close_nowait(chb) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vmb) == TINYNV_OK);
 	mock_gpu_fini(&mb);

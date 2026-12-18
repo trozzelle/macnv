@@ -1658,7 +1658,7 @@ static int vk_ring_try_alloc_dw(uint32_t pos, uint32_t tail, uint32_t used_count
 
 #define VK_MIRROR_DMA_BYTES (256u * 1024u)
 #define VK_MIRROR_COPY_DW   11u
-#define VK_MIRROR_TAIL_DW   20u
+#define VK_MIRROR_TAIL_DW   10u
 
 static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t cap_dw,
                                  const tinynv_vk_mirror_copy_t *mirrors, uint32_t nmirrors,
@@ -1682,24 +1682,21 @@ static int vk_emit_mirror_copies(tinynv_vk_chan_t *ch, uint32_t *words, uint32_t
    * Pre-Hopper GPFIFO channels do not implement NVC86F_WFI and use SET_REFERENCE;
    * Hopper+ (0xc86f+) requires an explicit WFI before NO_WFI cache invalidations. */
   const uint32_t zero = 0u;
-  const uint32_t sh_inval = 0x1011u; /* INSTRUCTION | GLOBAL_DATA | CONSTANT */
+  /* Mirrored Upload GART only holds buffer data (UBOs, SSBOs, texel/vertex/index data), never
+   * NVK's VRAM-resident shader binaries, SKED QMDs, or TIC/TSC descriptor tables: invalidate
+   * GLOBAL_DATA | CONSTANT (0x1010) and texture data caches only, preserving I$/SKED/TIC/TSC. */
+  const uint32_t sh_inval = 0x1010u; /* GLOBAL_DATA | CONSTANT */
   const uint32_t wfi_mthd =
       ch->vm->gpu->dev.class_gpfifo >= 0xc86fu ? NVC86F_WFI : NVC56F_SET_REFERENCE;
   if (tinynv_cmd_method(&cb, 4, wfi_mthd, &zero, 1)) return TINYNV_ERR_DRIVER;
 
-  /* Invalidate SM SKED, shader (I$/K$/G$), texture data, TIC header, and TSC sampler caches. */
   if (ch->engines & TINYNV_VK_ENGINE_COMPUTE) {
-    if (tinynv_cmd_method(&cb, 1, 0x0298u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVB1C0_INVALIDATE_SKED_CACHES */
     if (tinynv_cmd_method(&cb, 1, 0x1698u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA0C0_INVALIDATE_SHADER_CACHES_NO_WFI */
     if (tinynv_cmd_method(&cb, 1, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
-    if (tinynv_cmd_method(&cb, 1, 0x0244u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI */
-    if (tinynv_cmd_method(&cb, 1, 0x1424u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA0C0_INVALIDATE_SAMPLER_CACHE_NO_WFI */
   }
   if (ch->engines & TINYNV_VK_ENGINE_3D) {
     if (tinynv_cmd_method(&cb, 0, 0x0da4u, &sh_inval, 1)) return TINYNV_ERR_DRIVER; /* NVA097_INVALIDATE_SHADER_CACHES_NO_WFI */
     if (tinynv_cmd_method(&cb, 0, 0x1288u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI */
-    if (tinynv_cmd_method(&cb, 0, 0x1428u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI */
-    if (tinynv_cmd_method(&cb, 0, 0x1424u, &zero, 1)) return TINYNV_ERR_DRIVER;     /* NVA097_INVALIDATE_SAMPLER_CACHE_NO_WFI */
   }
   *out_dw = cb.n;
   return TINYNV_OK;

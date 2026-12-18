@@ -713,6 +713,138 @@ int main(void)
 	close(vc);
 	close(vd);
 
+	/* 6b. Real Unix-socket zero-delay coalescing: burst of three consecutive same-channel
+	 * NOREPLY MIRROR_SYNC VK_EXEC frames followed by a non-EXEC VK_INFO request written
+	 * atomically in a single write() must coalesce into one mirror scan/submit while leaving
+	 * the trailing VK_INFO untouched and answered cleanly in order. */
+	{
+		g_mvk.ring_cap = 0;
+		g_mvk.gpu_auto = 1;
+		uint32_t vm_f = 0, s_f = 0;
+		const int vf = vk_connect(sockp, &vm_f, &s_f);
+		struct macnv_vk_chan_create_req fcq = {
+			.vm_id = vm_f,
+			.engine_mask = MACNV_VK_ENGINE_ALL,
+		};
+		const uint32_t ch_f = call_id(vf, MACNV_OP_VK_CHAN_CREATE, 10, &fcq, sizeof(fcq));
+
+		struct macnv_vk_bo_alloc_req fbq = {
+			.vm_id = vm_f,
+			.size = 3u * MACNV_VK_PAGE_BYTES,
+			.align = MACNV_VK_PAGE_BYTES,
+			.flags = MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED,
+		};
+		struct macnv_vk_bo_alloc_resp bo_r;
+		struct macnv_slab_desc fsd;
+		int slab_fd = -1;
+		int32_t bo_st = -1;
+		assert(macnv_wire_call_slab(vf, MACNV_OP_VK_BO_ALLOC, 11, &fbq, sizeof(fbq), &bo_r,
+		                            sizeof(bo_r), &slab_fd, &fsd, &bo_st) == 0 &&
+		       bo_st == 0);
+		if (slab_fd >= 0)
+			close(slab_fd);
+
+		assert(bo_r.slab_id < MVK_SLABS);
+		uint8_t *bo_cpu = g_mvk.slabs[bo_r.slab_id].base + bo_r.slab_offset;
+
+		const uint64_t va_base = MACNV_VK_MIRROR_VA_START + 0x400000ull;
+		struct macnv_vk_vm_bind_req bnd = {.vm_id = vm_f, .nops = 1};
+		struct macnv_vk_bind_op bop = {
+			.op = MACNV_VK_BIND_MAP,
+			.va = va_base,
+			.range = 3u * MACNV_VK_PAGE_BYTES,
+			.bo_id = bo_r.bo_id,
+			.bo_offset = 0,
+		};
+		uint8_t *bnd_buf = NULL;
+		uint32_t bnd_len = 0;
+		assert(macnv_wire_vk_pack_vm_bind(&bnd, &bop, NULL, NULL, &bnd_buf, &bnd_len) == 0);
+		uint8_t *bnd_resp = NULL;
+		uint32_t bnd_rlen = 0;
+		int32_t bnd_st = -1;
+		assert(macnv_wire_call(vf, MACNV_OP_VK_VM_BIND, 0, 12, bnd_buf, bnd_len, &bnd_resp,
+		                       &bnd_rlen, &bnd_st) == 0 &&
+		       bnd_st == 0);
+		free(bnd_buf);
+		free(bnd_resp);
+
+		/* Dirty three distinct pages, each covered by a separate NOREPLY VK_EXEC. */
+		bo_cpu[0] = 0x11;
+		bo_cpu[MACNV_VK_PAGE_BYTES] = 0x22;
+		bo_cpu[2u * MACNV_VK_PAGE_BYTES] = 0x33;
+
+		const uint32_t msub_before = g_mvk.total_mirror_submits;
+		const uint64_t mbytes_before = g_mvk.total_mirror_bytes;
+
+		uint8_t wire_burst[4096];
+		size_t burst_len = 0;
+		for (uint32_t bi = 0; bi < 3u; bi++) {
+			struct macnv_vk_exec_req ex = {.chan_id = ch_f, .npushes = 2};
+			struct macnv_vk_push ps[2] = {
+				{.va = 0x200000ull + bi * 16u,
+			         .size_bytes = 16,
+			         .flags = MACNV_VK_PUSH_MIRROR_SYNC},
+				{.va = va_base + (uint64_t)bi * MACNV_VK_PAGE_BYTES,
+			         .size_bytes = MACNV_VK_PAGE_BYTES,
+			         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+			};
+			uint8_t *ebuf = NULL;
+			uint32_t elen = 0;
+			assert(macnv_wire_vk_pack_exec(&ex, ps, NULL, NULL, &ebuf, &elen) == 0);
+			struct macnv_msg_hdr eh = {
+				.magic = MACNV_WIRE_MAGIC,
+				.version = MACNV_WIRE_VERSION,
+				.op = MACNV_OP_VK_EXEC,
+				.flags = MACNV_FLAG_NOREPLY,
+				.req_id = 100u + bi,
+				.payload_len = elen,
+			};
+			assert(burst_len + sizeof(eh) + elen <= sizeof(wire_burst));
+			memcpy(wire_burst + burst_len, &eh, sizeof(eh));
+			burst_len += sizeof(eh);
+			memcpy(wire_burst + burst_len, ebuf, elen);
+			burst_len += elen;
+			free(ebuf);
+		}
+		/* Trailing non-EXEC replying frame in the exact same write(). */
+		struct macnv_msg_hdr info_h = {
+			.magic = MACNV_WIRE_MAGIC,
+			.version = MACNV_WIRE_VERSION,
+			.op = MACNV_OP_VK_INFO,
+			.flags = 0,
+			.req_id = 200u,
+			.payload_len = 0,
+		};
+		assert(burst_len + sizeof(info_h) <= sizeof(wire_burst));
+		memcpy(wire_burst + burst_len, &info_h, sizeof(info_h));
+		burst_len += sizeof(info_h);
+
+		assert(write(vf, wire_burst, burst_len) == (ssize_t)burst_len);
+
+		struct macnv_msg_hdr irh;
+		uint8_t *ir_payload = NULL;
+		uint32_t ir_nfds = 0;
+		assert(macnv_wire_recv(vf, &irh, &ir_payload, NULL, &ir_nfds, 0) == 0);
+		assert(irh.op == MACNV_OP_VK_INFO && irh.req_id == 200u && irh.status == 0 &&
+		       irh.payload_len == sizeof(struct macnv_vk_info_resp));
+		free(ir_payload);
+
+		assert(g_mvk.total_mirror_submits - msub_before == 1u);
+		assert(g_mvk.total_mirror_bytes - mbytes_before == 3u * MACNV_VK_PAGE_BYTES);
+		struct macnvd_vk_mirror_stats ms;
+		macnvd_vk_get_mirror_stats(vk, &ms);
+		assert(ms.coalesce_batches >= 1u);
+		assert(ms.coalesce_execs >= 3u);
+		assert(ms.coalesce_scans_saved >= 2u);
+
+		close(vf);
+		for (int i = 0; i < 200 && mvk_live_total() != 0; ++i) {
+			assert(macnv_wire_query_telemetry(sockp, &t) == 0);
+			usleep(10000);
+		}
+		assert(mvk_live_total() == 0);
+	}
+
 	/* 7. Verify build/macnv-stat if present */
 	if (access("build/macnv-stat", X_OK) == 0) {
 		char cmd[1024];
