@@ -236,7 +236,7 @@ macnv sdk unregister [--all] [--system]  # remove this prefix's sdk.json
 macnv app list [--json]
 macnv app install <llama|sd|gaming> [recipe options...]
 macnv app run|serve <app> [args...]
-macnv app bench llama [args...]
+macnv app bench <llama|gaming> [args...]
 macnv app bottle gaming [args...]
 macnv app remove <app>
 
@@ -244,6 +244,8 @@ macnv gaming install [options...]
 macnv gaming bottle <list|status|enable|disable> [args...]
 macnv gaming run [options...] [--] <program.exe> [args...]
 ```
+
+`macnv gaming bench prepare` imports an isolated workload. `macnv gaming bench --apis dx12,dx11,vulkan --repeat 3 --json` runs it under the NVIDIA GPU lease. `macnv gaming bench compare --baseline DIR --candidate DIR` compares completed matrices. See [graphics benchmarks](../recipes/gaming/README.md#graphics-benchmarks) for prerequisites and configuration.
 
 `--system` targets `/Library/Application Support/macnv/sdk.json` instead of the user file, `register --force` registers a source checkout, and `unregister --all` removes any macnv `sdk.json`. `sdk info --json` prints the `sdk.json` fields (`schema_version`, `version`, `prefix`, `socket`, `nvcc`, `pkgconfig_dir`, `cmake_dir`, `libs`) plus `layout`, `cuda_sysroot`, `firmware_dir`, `discovery`, and `daemon`.
 

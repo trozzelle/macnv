@@ -59,6 +59,41 @@ A bottle is a name looked up in `CX_BOTTLE_PATH` (default: CrossOver's `BottlePa
 
 Every other line of both files is kept, including comments, line endings and unrelated keys. `enable` refuses a bottle whose `cxbottle.conf`, `user.reg`, state or backup is a symbolic link, or whose `drive_c`, `windows`, `system32` or `syswow64` resolves outside the bottle, and refuses values CrossOver would misread. The first `enable` saves what it replaces in `<bottle>/.macnv-gaming.state` and `<bottle>/.macnv-gaming.backup` before it changes anything; `disable` restores it exactly, a DLL symbolic link included. Running `enable` again updates the settings and keeps the original backups.
 
+## Graphics benchmarks
+
+Requires CrossOver Preview with ARM64 bottles, macnvd running with `--gaming`, the installed gaming recipe **including its universal Vulkan loader** (`apps/gaming/lib/libvulkan.1.dylib`; a `--no-vulkan-loader` install is rejected before any results directory is created and the runner never falls back to MoltenVK), Python 3.9+ and `brew install mingw-w64`. Use a logged-in Mac desktop with the target display visible. A game window may take focus at startup. Focus is checked on the translated Windows side as well as the macOS host, and the two can disagree. The runner attempts to return it to the previous app and requires background operation during measurement unless you specify `--foreground`. It never sends keyboard or mouse input.
+
+Import an installed Windows Steam copy of Satisfactory and a named save (without `.sav`). Choose a save with a recognizable view of an active factory. The source bottle must contain exactly one save matching that name and an existing `GameUserSettings.ini`.
+
+```sh
+macnv gaming bench prepare --source-bottle 'My Steam Bottle' --save Factory
+macnv gaming bench --apis dx12,dx11,vulkan --display 2 --resolution 1280x800 \
+    --render-scale 100 --warmup 30 --duration 10 --repeat 3 --route factory --json
+macnv gaming bench --apis dx12 --variant no-descriptor-buffer --diagnostic
+macnv gaming bench compare --baseline RUN_ID --candidate RUN_ID --json
+```
+
+`prepare` creates a private Preview bottle under `~/Library/Application Support/macnv/bench/fixtures/`. It copies the game (APFS clone when possible), Visual C++ runtimes, save and graphics settings, not Steam, cloud data or the source registry. Allow space for a full copy on filesystems without cloning. Fixtures do not auto-update. Use `--scene NAME` on both prepare and run to create another fixture. The runner restores the private save and settings on each launch; shader caches can persist. Compare warmed runs separately from cold starts. Offline player identity may differ from Steam.
+
+**Viewpoints matter.** Satisfactory uses a virtual XInput gamepad local to the offline copy. The default `--route factory` records the starting view, strafes and turns right, then strafes and turns back to the left. `--duration` applies **per view**. Movement FPS (`approach_fps`) is measured separately from the stationary samples, and its WSI window includes the controller polling boundary around the action. Screen Recording permission is required for the view checks. Use `--route still` for the starting view alone, or `--route path.json` with up to 12 steps after the implicit `start`:
+
+```json
+[
+  {"name": "walk", "ms": 650, "forward": 60},
+  {"name": "overlook", "ms": 800, "strafe": -55, "turn": 50, "look": -30}
+]
+```
+
+Stick axes are integers from -100 to 100. Each action lasts 100–10000 ms. Pick a route clear of obstacles. The runner checks controller polling and samples only the game's window before and after each capture (macOS Screen Recording permission required). `--screenshot` keeps the PNGs. A coarse luminance comparison rejects stationary routes, substantial drift and mismatched views across APIs or repeats. It's a guard against measuring the wrong view, not proof of an identical camera pose. Inspect new routes before relying on them.
+
+The runner requests a window on the specified Windows display, checks the selected renderer and loaded save, waits for stable presentation, measures, requests close and checks daemon release. `--timeout` bounds startup including warmup. The NVIDIA lease is acquired automatically or inherited from `macnv gpu submit --device nv`. Do not run unmanaged graphics clients concurrently: daemon counters are global. `--dry-run` prints the requested matrix without touching the bottle or GPU; it has no effect on `compare`. A stale `xinput1_4.dll` left by an interrupted run is removed only when it is a regular file hard-linked to the fixture's own `macnv-control/pad.dll` and no benchmark game is running; any other DLL aborts the run untouched. Existing version-1 fixtures need no re-preparation. On SIGTERM, SIGINT, SIGHUP or SIGQUIT the runner ignores further stop signals and cleans up once.
+
+Results in `~/Library/Application Support/macnv/bench/results/` include a JSON report, game and controller logs, per-frame WSI timestamps, GPU and CPU samples, and paired daemon diagnostics. `--diagnostic` adds stack sampling. Reported FPS counts WSI presentations, not game simulation ticks. For Satisfactory, the runner overrides the screen percentage in each graphics preset and checks the saved setting after exit. This is not a measurement of internal render resolution. `--json` prints one report to stdout; progress goes to stderr. Failure exits nonzero. Compare accepts run directories or IDs and requires matching scenarios and completed runs. Keep logs private: they may contain game identifiers.
+
+Exit `0` means valid measurements and clean exits. Exit `3` (Satisfactory only) means validated measurements but an abnormal process exit **after** the requested close and logged engine shutdown (`measurements_ok: true`, `ok: false`). This can occur with [Satisfactory's Vulkan shutdown crash](https://questions.satisfactorygame.com/post/6ae908f439d88d4b094a8b05). Inspect `exit_failures`; the matrix continues only after process termination and daemon release. `compare` preserves this status. Other nonzero exits indicate invalid results or command errors; do not score those runs.
+
+For an optional experimental control, use `prepare --workload gravitymark --exe /path/to/GravityMark.exe` with an already licensed Windows x64 installation in a dedicated folder. Run with `--workload gravitymark --apis dx12,vulkan`. The entire executable directory is copied. The runner requests continuous windowed rendering rather than a scored submission. Launch flags and renderer output vary by release, especially DX11; missing renderer evidence fails the run.
+
 ## What the installer does
 
 - Downloads DXVK, vkd3d-proton, Vulkan-Headers and Vulkan-Loader and checks each archive against a pinned SHA-256 before extracting it; a cached archive is checked the same way. Use the `MACNV_GAMING_DXVK_URL` / `_SHA256`, `MACNV_GAMING_VKD3D_URL` / `_SHA256`, `MACNV_GAMING_VULKAN_HEADERS_URL` / `_SHA256` and `MACNV_GAMING_VULKAN_LOADER_URL` / `_SHA256` pairs together to install from a mirror or a `file://` URL.

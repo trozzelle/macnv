@@ -38,7 +38,7 @@ void print_app_usage(FILE *out)
 		"  install <app> [options...]  Build the recipe into <prefix>/apps/<app>/\n"
 		"  run     <app> [args...]     Run the app on the NVIDIA GPU\n"
 		"  serve   <app> [args...]     Start the app's server\n"
-		"  bench   llama [args...]     Run llama-bench\n"
+		"  bench   <llama|gaming> [...] Run llama-bench or a graphics benchmark\n"
 		"  bottle  gaming <cmd> [...]  Route CrossOver bottles through the NVIDIA GPU\n"
 		"  remove  <app>               Delete <prefix>/apps/<app>/ only\n"
 		"\n"
@@ -88,7 +88,7 @@ const std::vector<AppRecipeInfo> &known_app_recipes()
 	         "llama-server", true},
 		{"sd", "stable-diffusion.cpp on the NVIDIA GPU (CUDA backend)", "sd-cli", false},
 		{"gaming", "Windows games via Wine/CrossOver + DXVK/vkd3d-proton (Vulkan)",
-	         "macnv-wine", false},
+	         "macnv-wine", true},
 	};
 	return kApps;
 }
@@ -253,7 +253,8 @@ int cmd_app(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 	if (sub == "bench" && !info->has_bench) {
-		std::fprintf(stderr, "macnv app bench: '%s' has no benchmark (supported: llama)\n",
+		std::fprintf(stderr,
+		             "macnv app bench: '%s' has no benchmark (supported: llama, gaming)\n",
 		             app.c_str());
 		return 2;
 	}
@@ -303,6 +304,7 @@ static void print_gaming_usage(FILE *out)
 		"                                           NVIDIA GPU (same as: macnv app bottle "
 		"gaming)\n"
 		"  run     [args...]                        Same as: macnv app run gaming\n"
+		"  bench   [args...]                        Same as: macnv app bench gaming\n"
 		"\n"
 		"Run 'macnv gaming <command> --help' for command options.\n");
 }
@@ -318,7 +320,7 @@ int cmd_gaming(const InstallPaths &paths, const std::vector<std::string> &args)
 		print_gaming_usage(stdout);
 		return 0;
 	}
-	if (sub != "install" && sub != "bottle" && sub != "run") {
+	if (sub != "install" && sub != "bottle" && sub != "run" && sub != "bench") {
 		std::fprintf(stderr, "macnv gaming: unknown command '%s'\n", sub.c_str());
 		print_gaming_usage(stderr);
 		return 2;

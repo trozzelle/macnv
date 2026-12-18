@@ -117,3 +117,6 @@ jobs:
 
       - name: Verify opt-in app recipe contracts
         run: bash tests/test_recipes_offline.sh
+
+      - name: Verify graphics benchmark validation and timing
+        run: python3 -B -m unittest discover -s tests -p 'test_gaming*.py'

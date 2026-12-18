@@ -650,10 +650,10 @@ void test_app_list_and_lifecycle()
 			return s;
 		}();
 	};
-	CHECK(cmd_app(p, {"bench", "gaming"}) == 2, "gaming has no bench");
 	CHECK(cmd_app(p, {"bottle", "llama"}) == 2, "only gaming has bottles");
 	CHECK(cmd_app(p, {"bottle"}) == 2, "bottle needs an app name");
 	CHECK(run_child({"run", "gaming", "--", "game.exe"}) == 1, "run needs gaming installed");
+	CHECK(run_child({"bench", "gaming", "--dry-run"}) == 1, "bench needs gaming installed");
 	CHECK(run_child({"install", "gaming", "--no-vulkan-loader"}) == 4,
 	      "gaming install.sh runs");
 	CHECK(read_file(args_file) == gaming_args("install.sh", {"--no-vulkan-loader"}),
@@ -678,7 +678,14 @@ void test_app_list_and_lifecycle()
 	                      gaming_args("run.sh", {"run", "game.exe", "--", "-x"}),
 	      "gaming run preserves in-game arguments: %s", read_file(args_file).c_str());
 
-	/* `macnv gaming <install|bottle|run>` is the same recipe through a shortcut. */
+	CHECK(run_child({"bench", "gaming", "--", "bench"}) == 4 &&
+	              read_file(args_file) == gaming_args("run.sh", {"bench", "--", "bench"}),
+	      "gaming bench forwards its arguments untouched: %s", read_file(args_file).c_str());
+	CHECK(run_child({"bench", "gaming", "--help"}) == 4 &&
+	              read_file(args_file) == gaming_args("run.sh", {"bench", "--help"}),
+	      "gaming bench --help reaches run.sh: %s", read_file(args_file).c_str());
+
+	/* `macnv gaming <install|bottle|run|bench>` is the same recipe through a shortcut. */
 	CHECK(cmd_gaming(p, {}) == 2, "gaming without a command");
 	CHECK(cmd_gaming(p, {"frobnicate"}) == 2, "unknown gaming command");
 	const std::string gaming_help =
@@ -699,6 +706,10 @@ void test_app_list_and_lifecycle()
 	CHECK(gaming_child(p, {"install", "--reconfigure"}) == 4 &&
 	              read_file(args_file) == gaming_args("install.sh", {"--reconfigure"}),
 	      "gaming install shortcut: %s", read_file(args_file).c_str());
+	CHECK(gaming_child(p, {"bench", "--dry-run", "--scenario", "x"}) == 4 &&
+	              read_file(args_file) ==
+	                      gaming_args("run.sh", {"bench", "--dry-run", "--scenario", "x"}),
+	      "gaming bench shortcut: %s", read_file(args_file).c_str());
 	CHECK(gaming_child(p, {"bottle", "list"}) == 4 &&
 	              read_file(args_file) == gaming_args("bottle.sh", {"list"}),
 	      "gaming bottle shortcut: %s", read_file(args_file).c_str());

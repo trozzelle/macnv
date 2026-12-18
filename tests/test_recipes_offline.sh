@@ -887,6 +887,30 @@ EOF
   fi
   expect_exit "gaming run.sh without arguments exits with 2" 2 "$GAMING_RUN" --prefix "$FP"
   expect_exit "gaming run.sh rejects the serve mode with exit 2" 2 "$GAMING_RUN" --prefix "$FP" serve
+  # bench mode hands everything to bench.py (a stub beside a copy of run.sh), never to Wine.
+  BENCH_DIR="$FX/benchrecipe"; mkdir -p "$BENCH_DIR"
+  cp "$GAMING_RUN" "$BENCH_DIR/run.sh"
+  printf 'import sys\nprint("\\n".join(sys.argv[1:]))\n' > "$BENCH_DIR/bench.py"
+  rm -f "$STUB_WINE_ARGS"
+  out="$(/bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" --dry-run bench --help -x -- bench 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == "--prefix
+$FP
+--dry-run
+--help
+-x
+--
+bench" && ! -e "$STUB_WINE_ARGS" ]]; then ok "gaming run.sh bench forwards prefix, dry-run and the remaining arguments to bench.py"; else bad "gaming run.sh bench forwards prefix, dry-run and the remaining arguments to bench.py (rc=$rc)" "$out"; fi
+  out="$(/bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" bench 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$out" == "--prefix
+$FP" ]]; then ok "gaming run.sh bench without arguments runs bench.py"; else bad "gaming run.sh bench without arguments runs bench.py (rc=$rc)" "$out"; fi
+  rm -f "$STUB_WINE_ARGS"
+  out="$(/bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" --wine "$FX/wine" run bench -x 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(head -n 1 "$STUB_WINE_ARGS")" == bench ]]; then ok "gaming run.sh run bench launches an executable named bench"; else bad "gaming run.sh run bench launches an executable named bench (rc=$rc)" "$out"; fi
+  rm -f "$STUB_WINE_ARGS"
+  out="$(/bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" --wine "$FX/wine" -- bench 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(head -n 1 "$STUB_WINE_ARGS")" == bench ]]; then ok "gaming run.sh -- bench launches an executable named bench"; else bad "gaming run.sh -- bench launches an executable named bench (rc=$rc)" "$out"; fi
+  expect_exit "gaming run.sh rejects --crossover before bench with exit 2" 2 /bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" --crossover bench
+  expect_exit "gaming run.sh rejects --bottle before bench with exit 2" 2 /bin/bash "$BENCH_DIR/run.sh" --prefix "$FP" --bottle x bench
   expect_exit "gaming run.sh rejects --bottle before 'bottle' with exit 2" 2 "$GAMING_RUN" --prefix "$FP" --bottle x bottle list
   out="$("$GAMING_RUN" --prefix "$TMP/no-sdk" game.exe 2>&1)"; rc=$?
   if [[ $rc -eq 1 && "$out" == *"macnv CLI not found"* ]]; then ok "gaming run.sh fails cleanly without an installed SDK"; else bad "gaming run.sh fails cleanly without an installed SDK (rc=$rc)" "$out"; fi
