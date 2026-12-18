@@ -3715,6 +3715,81 @@ static void test_mirror_parallel_scan_worker_parity(void)
 	CHECK_EQ(dflt.copied_bytes, serial.copied_bytes);
 }
 
+/* Exercise selective helper wakeup (2-unit 4 MiB scans on an 8-participant pool must wake at most
+ * 1 helper per scan), repeated burst+park cycles without deadlock or semaphore token drift on
+ * teardown, and FIONREAD socket-backlog telemetry on VK_EXEC. */
+static void test_mirror_pool_selective_wake_and_rxq_telemetry(void)
+{
+	struct macnvd_vk_device *const saved_vk = g_vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+	setenv("MACNV_VK_MIRROR_WORKERS", "8", 1);
+
+	struct macnvd_vk_device *vk = NULL;
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	g_vk = vk;
+
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 4 MiB = 1,024 pages = exactly 2 dirty-scan units (512 pages/unit). */
+	const uint64_t bo_sz = 4ull << 20;
+	const uint64_t va = MACNV_VK_MIRROR_VA_START;
+	struct macnv_vk_bo_alloc_resp br;
+	memset(&br, 0, sizeof(br));
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &br, NULL),
+	         0);
+	uint8_t *cpu = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, va, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	/* Run 12 scans (alternating immediate bursts and brief sleeps so helpers park and wake). */
+	const uint32_t nscans = 12u;
+	uint64_t sig = 0;
+	for (uint32_t it = 0; it < nscans; it++) {
+		cpu[(size_t)(it * 7u) * MACNV_VK_PAGE_BYTES] = (uint8_t)(0x10u + it);
+		if (it % 3u == 0u)
+			pscan_sleep_ms(1);
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+	}
+
+	struct macnvd_vk_mirror_stats st;
+	macnvd_vk_get_mirror_stats(vk, &st);
+	CHECK_EQ(st.pool_jobs, (uint64_t)nscans);
+	/* Each 2-unit job wakes at most 1 helper (total_units - 1 == 1), never all 7 helpers. */
+	CHECK(st.pool_wakes <= (uint64_t)nscans);
+	CHECK_EQ(st.exec_rxq_total, (uint64_t)nscans);
+	CHECK_EQ(st.exec_rxq_queued, 0u);
+
+	/* Pre-buffer bytes on the client->daemon socket before delivering one VK_EXEC so
+	 * FIONREAD observes queued backlog. */
+	const uint8_t dummy[128] = {0};
+	CHECK_EQ(write(a.sv[0], dummy, sizeof(dummy)), (ssize_t)sizeof(dummy));
+	CHECK_EQ(pscan_exec(&a, ch, 0u, &sig), 0u);
+	/* Drain the dummy bytes from the daemon side of the socketpair before teardown. */
+	uint8_t drain[128];
+	CHECK_EQ(read(a.sv[1], drain, sizeof(drain)), (ssize_t)sizeof(drain));
+
+	macnvd_vk_get_mirror_stats(vk, &st);
+	CHECK_EQ(st.exec_rxq_total, (uint64_t)nscans + 1u);
+	CHECK_EQ(st.exec_rxq_queued, 1u);
+	CHECK(st.exec_rxq_max_bytes >= sizeof(dummy));
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+	g_vk = saved_vk;
+	macnvd_vk_destroy(vk);
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("MACNV_VK_MIRROR_WORKERS");
+	}
+}
+
 /* A parallel diff scan with more dirty runs than one submit may carry falls back to a whole scan
  * and still commits every hash. */
 static void test_mirror_parallel_dirty_overflow_falls_back_to_whole(void)
@@ -5415,6 +5490,7 @@ int main(void)
 	test_hash_page_single_bit_flips();
 	test_hash_page_rejects_one_round_differential();
 	test_mirror_parallel_scan_worker_parity();
+	test_mirror_pool_selective_wake_and_rxq_telemetry();
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 	test_vk_fault_diagnostics_journal();
 	test_vk_fault_journal_boundaries_and_wraparound();

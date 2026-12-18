@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -41,6 +42,7 @@
 #include <arm_neon.h>
 #endif
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -1566,6 +1568,19 @@ static int mirror_runs_push(struct macnvd_vk_device *vk, uint32_t *nruns, struct
 #define VK_MIRROR_BURST_GAP_NS 2000000ull
 #define VK_MIRROR_HELPER_SPIN_NS 40000ull
 #define VK_MIRROR_MAIN_SPIN_NS 25000ull
+/* Active inter-job gap ceiling for pool_gap_ns telemetry (ignores idle pauses). */
+#define VK_MIRROR_GAP_SAMPLE_MAX_NS 50000000ull
+
+/* Fast interval clock for mirror-pool spin/gap/scan-duration accounting only.
+ * macnvd_vk_now_ns() stays on CLOCK_MONOTONIC for wait deadlines, faults, and timeouts. */
+static inline uint64_t mirror_pool_now_ns(void)
+{
+#if defined(__APPLE__)
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+	return macnvd_vk_now_ns();
+#endif
+}
 
 #if defined(__aarch64__)
 #define vk_cpu_relax() __asm__ volatile("yield")
@@ -1593,21 +1608,42 @@ enum vk_pool_job {
 	VK_POOL_JOB_WHOLE  /* hash every page */
 };
 
+struct vk_mirror_pool;
+
+struct vk_pool_helper {
+	struct vk_mirror_pool *pool;
+	uint32_t idx;
+#if defined(__APPLE__)
+	/* Per-helper wakeup state: avoids a shared condvar mutex convoy across woken helpers. */
+	dispatch_semaphore_t wake_sem;
+	atomic_uint gen;
+	atomic_bool parked;
+	uint8_t pad[64];
+#endif
+};
+
 struct vk_mirror_pool {
+#if defined(__APPLE__)
+	dispatch_semaphore_t done_sem; /* caller parks here once main spin expires */
+#else
 	pthread_mutex_t mtx;
 	pthread_cond_t work_cond; /* helpers park here */
 	pthread_cond_t done_cond; /* the caller waits here for the helpers */
-	pthread_t threads[VK_MIRROR_POOL_MAX_PARTICIPANTS - 1u];
-	uint32_t nhelpers; /* threads actually started; fixed before the first job */
-
 	atomic_uint gen;          /* job generation, bumped to publish a job */
 	atomic_uint parked;       /* helpers parked or about to park on work_cond */
+#endif
+	pthread_t threads[VK_MIRROR_POOL_MAX_PARTICIPANTS - 1u];
+	struct vk_pool_helper helpers[VK_MIRROR_POOL_MAX_PARTICIPANTS - 1u];
+	uint32_t nhelpers;       /* threads actually started; fixed before the first job */
+	uint32_t active_helpers; /* helpers woken for the current job */
+
 	atomic_uint done_helpers; /* helpers finished with the current job */
-	atomic_bool main_waiting; /* the caller is blocked on done_cond */
+	atomic_bool main_waiting; /* caller is parked or about to park on done_sem/done_cond */
 	atomic_bool stop;
 	atomic_bool burst_hot; /* the current job followed the previous one closely */
 	atomic_size_t next_unit;
-	uint64_t last_job_end_ns; /* caller only */
+	atomic_uint_fast64_t first_helper_claim_ns;
+	uint64_t last_job_end_ns; /* caller only (mirror_pool_now_ns domain) */
 
 	/* the current job */
 	enum vk_pool_job job;
@@ -1719,8 +1755,15 @@ static void mirror_whole_unit(const struct vk_mirror_pool *p, size_t unit)
 }
 
 /* Claims and processes units of the current job until none is left. */
-static void mirror_pool_work(struct vk_mirror_pool *p)
+static void mirror_pool_work(struct vk_mirror_pool *p, bool is_helper)
 {
+	if (is_helper &&
+	    atomic_load_explicit(&p->first_helper_claim_ns, memory_order_relaxed) == 0) {
+		uint64_t expected = 0;
+		(void)atomic_compare_exchange_strong_explicit(
+			&p->first_helper_claim_ns, &expected, mirror_pool_now_ns(),
+			memory_order_relaxed, memory_order_relaxed);
+	}
 	for (;;) {
 		const size_t unit =
 			atomic_fetch_add_explicit(&p->next_unit, 1, memory_order_relaxed);
@@ -1735,12 +1778,46 @@ static void mirror_pool_work(struct vk_mirror_pool *p)
 }
 
 /* Returns the generation of the next job after seen, or seen once the pool is stopping. */
-static unsigned mirror_pool_next_job(struct vk_mirror_pool *p, unsigned seen, bool spin)
+static unsigned mirror_pool_next_job(struct vk_pool_helper *h, unsigned seen, bool spin)
 {
+	struct vk_mirror_pool *p = h->pool;
 	unsigned g;
 
+#if defined(__APPLE__)
 	if (spin) {
-		const uint64_t deadline = macnvd_vk_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
+		const uint64_t deadline = mirror_pool_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
+
+		do {
+			for (unsigned i = 0; i < 32u; i++) {
+				g = atomic_load_explicit(&h->gen, memory_order_acquire);
+				if (g != seen)
+					return g;
+				if (atomic_load_explicit(&p->stop, memory_order_acquire))
+					return seen;
+				vk_cpu_relax();
+			}
+		} while (mirror_pool_now_ns() < deadline);
+	}
+
+	/* Per-helper 1-to-1 Dekker + counting semaphore protocol:
+	 * Helper publishes parked=true (seq_cst) before checking gen/stop; publisher bumps gen or
+	 * sets stop (seq_cst) before exchanging parked->false and signalling wake_sem. If helper
+	 * observes gen!=seen or stop after publishing parked=true, it attempts to reclaim parked:
+	 * if publisher already claimed it, helper waits once to consume the exact signal token so
+	 * wake_sem returns cleanly to count 0 before reuse or dispatch_release(). */
+	atomic_store_explicit(&h->parked, true, memory_order_seq_cst);
+	if ((g = atomic_load_explicit(&h->gen, memory_order_seq_cst)) == seen &&
+	    !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
+		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+		g = atomic_load_explicit(&h->gen, memory_order_acquire);
+	} else if (!atomic_exchange_explicit(&h->parked, false, memory_order_seq_cst)) {
+		dispatch_semaphore_wait(h->wake_sem, DISPATCH_TIME_FOREVER);
+		g = atomic_load_explicit(&h->gen, memory_order_acquire);
+	}
+	return g;
+#else
+	if (spin) {
+		const uint64_t deadline = mirror_pool_now_ns() + VK_MIRROR_HELPER_SPIN_NS;
 
 		do {
 			for (unsigned i = 0; i < 32u; i++) {
@@ -1751,12 +1828,9 @@ static unsigned mirror_pool_next_job(struct vk_mirror_pool *p, unsigned seen, bo
 					return seen;
 				vk_cpu_relax();
 			}
-		} while (macnvd_vk_now_ns() < deadline);
+		} while (mirror_pool_now_ns() < deadline);
 	}
 
-	/* Park. The publisher stores gen and then loads parked; this side stores parked and then
-	 * loads gen. Both orders are seq_cst so at least one side sees the other and a helper
-	 * cannot sleep through a job. */
 	atomic_fetch_add_explicit(&p->parked, 1u, memory_order_seq_cst);
 	pthread_mutex_lock(&p->mtx);
 	while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen &&
@@ -1765,11 +1839,13 @@ static unsigned mirror_pool_next_job(struct vk_mirror_pool *p, unsigned seen, bo
 	pthread_mutex_unlock(&p->mtx);
 	atomic_fetch_sub_explicit(&p->parked, 1u, memory_order_seq_cst);
 	return g;
+#endif
 }
 
 static void *mirror_helper_main(void *arg)
 {
-	struct vk_mirror_pool *p = arg;
+	struct vk_pool_helper *h = arg;
+	struct vk_mirror_pool *p = h->pool;
 	unsigned seen = 0;
 	bool spin = false;
 
@@ -1777,66 +1853,106 @@ static void *mirror_helper_main(void *arg)
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
 	for (;;) {
-		const unsigned g = mirror_pool_next_job(p, seen, spin);
+		const unsigned g = mirror_pool_next_job(h, seen, spin);
 
 		if (atomic_load_explicit(&p->stop, memory_order_acquire))
 			return NULL;
 		seen = g;
 		spin = atomic_load_explicit(&p->burst_hot, memory_order_relaxed);
-		mirror_pool_work(p);
+		mirror_pool_work(p, true);
 		/* The last helper to finish wakes the caller if it gave up spinning. */
 		if (atomic_fetch_add_explicit(&p->done_helpers, 1u, memory_order_seq_cst) + 1u ==
-		            p->nhelpers &&
-		    atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
-			pthread_mutex_lock(&p->mtx);
-			pthread_cond_broadcast(&p->done_cond);
-			pthread_mutex_unlock(&p->mtx);
+		    p->active_helpers) {
+#if defined(__APPLE__)
+			if (atomic_exchange_explicit(&p->main_waiting, false, memory_order_seq_cst))
+				dispatch_semaphore_signal(p->done_sem);
+#else
+			if (atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
+				pthread_mutex_lock(&p->mtx);
+				pthread_mutex_unlock(&p->mtx);
+				pthread_cond_broadcast(&p->done_cond);
+			}
+#endif
 		}
 	}
 }
 
-/* Participants (the calling thread plus helpers): MACNV_VK_MIRROR_WORKERS=1..16 when set, else the
- * performance cores up to VK_MIRROR_POOL_DEFAULT_PARTICIPANTS, so efficiency cores are never
- * handed a slice that would stall the scan. */
+/* Participants (the calling thread plus helpers): MACNV_VK_MIRROR_WORKERS=1..16 when set (capped
+ * to non-efficiency cores), else the top performance level up to
+ * VK_MIRROR_POOL_DEFAULT_PARTICIPANTS so efficiency cores are never handed a slice that would
+ * stall the scan. */
 static uint32_t mirror_pool_participants(void)
 {
+	long cap = (long)VK_MIRROR_POOL_MAX_PARTICIPANTS;
+	long default_n = 0;
+	const long onln = sysconf(_SC_NPROCESSORS_ONLN);
+
+	if (onln > 0 && onln < cap)
+		cap = onln;
+#if defined(__APPLE__)
+	int pcores = 0;
+	size_t len = sizeof(pcores);
+
+	if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &len, NULL, 0) == 0 && pcores > 0) {
+		default_n = pcores;
+		/* On hybrid chips whose second cluster is Efficiency cores, refuse to spill
+		 * explicit overrides onto E-cores; on Super+Performance chips, allow up to
+		 * physical online cores (capped at VK_MIRROR_POOL_MAX_PARTICIPANTS). */
+		char l1_name[32];
+		size_t nlen = sizeof(l1_name);
+
+		if (sysctlbyname("hw.perflevel1.name", l1_name, &nlen, NULL, 0) == 0 &&
+		    strncmp(l1_name, "Efficiency", 10) == 0 && pcores < cap)
+			cap = pcores;
+	}
+#endif
 	const char *env = getenv("MACNV_VK_MIRROR_WORKERS");
-	long n = 0;
 
 	if (env && *env) {
 		char *end = NULL;
 		const long v = strtol(env, &end, 10);
 
 		if (*end == '\0' && v >= 1 && v <= (long)VK_MIRROR_POOL_MAX_PARTICIPANTS)
-			return (uint32_t)v;
+			return (uint32_t)(v > cap ? cap : v);
 	}
-#if defined(__APPLE__)
-	int pcores = 0;
-	size_t len = sizeof(pcores);
-
-	if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &len, NULL, 0) == 0 && pcores > 0)
-		n = pcores;
-#endif
-	if (n <= 0)
-		n = sysconf(_SC_NPROCESSORS_ONLN);
-	if (n > (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS)
-		n = (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS;
-	return n < 1 ? 1u : (uint32_t)n;
+	if (default_n <= 0)
+		default_n = onln;
+	if (default_n > (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS)
+		default_n = (long)VK_MIRROR_POOL_DEFAULT_PARTICIPANTS;
+	if (default_n > cap)
+		default_n = cap;
+	return default_n < 1 ? 1u : (uint32_t)default_n;
 }
 
 static void mirror_pool_destroy(struct vk_mirror_pool *p)
 {
 	if (!p)
 		return;
+#if defined(__APPLE__)
+	atomic_store_explicit(&p->stop, true, memory_order_seq_cst);
+	for (uint32_t i = 0; i < p->nhelpers; i++) {
+		if (atomic_exchange_explicit(&p->helpers[i].parked, false, memory_order_seq_cst))
+			dispatch_semaphore_signal(p->helpers[i].wake_sem);
+	}
+	for (uint32_t i = 0; i < p->nhelpers; i++)
+		pthread_join(p->threads[i], NULL);
+	for (uint32_t i = 0; i < p->nhelpers; i++) {
+		if (p->helpers[i].wake_sem)
+			dispatch_release(p->helpers[i].wake_sem);
+	}
+	if (p->done_sem)
+		dispatch_release(p->done_sem);
+#else
 	pthread_mutex_lock(&p->mtx);
 	atomic_store_explicit(&p->stop, true, memory_order_seq_cst);
-	pthread_cond_broadcast(&p->work_cond);
 	pthread_mutex_unlock(&p->mtx);
+	pthread_cond_broadcast(&p->work_cond);
 	for (uint32_t i = 0; i < p->nhelpers; i++)
 		pthread_join(p->threads[i], NULL);
 	pthread_cond_destroy(&p->done_cond);
 	pthread_cond_destroy(&p->work_cond);
 	pthread_mutex_destroy(&p->mtx);
+#endif
 	free(p->slice_buf);
 	free(p);
 }
@@ -1847,6 +1963,13 @@ static struct vk_mirror_pool *mirror_pool_create(void)
 
 	if (!p)
 		return NULL;
+#if defined(__APPLE__)
+	p->done_sem = dispatch_semaphore_create(0);
+	if (!p->done_sem) {
+		free(p);
+		return NULL;
+	}
+#else
 	if (pthread_mutex_init(&p->mtx, NULL) != 0) {
 		free(p);
 		return NULL;
@@ -1862,12 +1985,29 @@ static struct vk_mirror_pool *mirror_pool_create(void)
 		free(p);
 		return NULL;
 	}
+#endif
 	const uint32_t want = mirror_pool_participants() - 1u;
 
 	/* A thread that cannot be started just leaves the pool smaller; the caller always works. */
-	while (p->nhelpers < want &&
-	       pthread_create(&p->threads[p->nhelpers], NULL, mirror_helper_main, p) == 0)
+	while (p->nhelpers < want) {
+		struct vk_pool_helper *h = &p->helpers[p->nhelpers];
+
+		h->pool = p;
+		h->idx = p->nhelpers;
+#if defined(__APPLE__)
+		h->wake_sem = dispatch_semaphore_create(0);
+		if (!h->wake_sem)
+			break;
+#endif
+		if (pthread_create(&p->threads[p->nhelpers], NULL, mirror_helper_main, h) != 0) {
+#if defined(__APPLE__)
+			dispatch_release(h->wake_sem);
+			h->wake_sem = NULL;
+#endif
+			break;
+		}
 		p->nhelpers++;
+	}
 	return p;
 }
 
@@ -1893,58 +2033,108 @@ static struct vk_mirror_pool *mirror_pool_prepare(struct macnvd_vk_device *vk, s
 }
 
 /* Runs the job described by the fields the caller set on p, and returns once every unit is done. */
-static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size_t total_units)
+static void mirror_pool_run(struct vk_mirror_pool *p, enum vk_pool_job job, size_t total_units,
+                            struct macnvd_vk_mirror_stats *stats)
 {
 	p->job = job;
 	p->total_units = total_units;
 	atomic_store_explicit(&p->next_unit, 0, memory_order_relaxed);
 
-	if (p->nhelpers == 0) {
-		mirror_pool_work(p);
+	if (p->nhelpers == 0 || total_units <= 1u) {
+		mirror_pool_work(p, false);
 		return;
 	}
 
-	const uint64_t t0 = macnvd_vk_now_ns();
+	const uint64_t t0 = mirror_pool_now_ns();
+	const uint64_t gap_ns =
+		p->last_job_end_ns != 0 && t0 > p->last_job_end_ns ? t0 - p->last_job_end_ns : 0;
 
 	atomic_store_explicit(&p->burst_hot,
-	                      p->last_job_end_ns != 0 &&
-	                              t0 - p->last_job_end_ns < VK_MIRROR_BURST_GAP_NS,
+	                      p->last_job_end_ns != 0 && gap_ns < VK_MIRROR_BURST_GAP_NS,
 	                      memory_order_relaxed);
 	atomic_store_explicit(&p->done_helpers, 0, memory_order_relaxed);
+	atomic_store_explicit(&p->first_helper_claim_ns, 0, memory_order_relaxed);
+
+	uint32_t woke = 0;
+#if defined(__APPLE__)
+	const uint32_t want =
+		total_units - 1u < p->nhelpers ? (uint32_t)(total_units - 1u) : p->nhelpers;
+	p->active_helpers = want;
+	for (uint32_t i = 0; i < want; i++) {
+		atomic_fetch_add_explicit(&p->helpers[i].gen, 1u, memory_order_seq_cst);
+		if (atomic_exchange_explicit(&p->helpers[i].parked, false, memory_order_seq_cst)) {
+			dispatch_semaphore_signal(p->helpers[i].wake_sem);
+			woke++;
+		}
+	}
+#else
+	p->active_helpers = p->nhelpers;
 	atomic_store_explicit(&p->gen, atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u,
 	                      memory_order_seq_cst);
 	if (atomic_load_explicit(&p->parked, memory_order_seq_cst) > 0) {
 		pthread_mutex_lock(&p->mtx);
-		pthread_cond_broadcast(&p->work_cond);
 		pthread_mutex_unlock(&p->mtx);
+		pthread_cond_broadcast(&p->work_cond);
+		woke = p->nhelpers;
 	}
+#endif
 
-	mirror_pool_work(p);
+	mirror_pool_work(p, false);
 
 	/* Spin briefly for helpers still finishing their last unit, then sleep so a helper the
 	 * kernel has descheduled never leaves this thread burning a core. */
-	const uint64_t deadline = macnvd_vk_now_ns() + VK_MIRROR_MAIN_SPIN_NS;
+	const uint64_t deadline = mirror_pool_now_ns() + VK_MIRROR_MAIN_SPIN_NS;
 	bool done = false;
 
 	do {
 		for (unsigned i = 0; i < 16u; i++) {
 			if (atomic_load_explicit(&p->done_helpers, memory_order_acquire) ==
-			    p->nhelpers) {
+			    p->active_helpers) {
 				done = true;
 				break;
 			}
 			vk_cpu_relax();
 		}
-	} while (!done && macnvd_vk_now_ns() < deadline);
+	} while (!done && mirror_pool_now_ns() < deadline);
 	if (!done) {
+#if defined(__APPLE__)
+		atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
+		if (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) !=
+		    p->active_helpers) {
+			dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
+		} else if (!atomic_exchange_explicit(&p->main_waiting, false,
+		                                     memory_order_seq_cst)) {
+			dispatch_semaphore_wait(p->done_sem, DISPATCH_TIME_FOREVER);
+		}
+#else
 		pthread_mutex_lock(&p->mtx);
 		atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
-		while (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) != p->nhelpers)
+		while (atomic_load_explicit(&p->done_helpers, memory_order_seq_cst) !=
+		       p->active_helpers)
 			pthread_cond_wait(&p->done_cond, &p->mtx);
 		atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
 		pthread_mutex_unlock(&p->mtx);
+#endif
 	}
-	p->last_job_end_ns = macnvd_vk_now_ns();
+	const uint64_t t_end = mirror_pool_now_ns();
+	p->last_job_end_ns = t_end;
+
+	if (stats) {
+		stats->pool_jobs++;
+		stats->pool_wakes += woke;
+		if (gap_ns > 0 && gap_ns < VK_MIRROR_GAP_SAMPLE_MAX_NS) {
+			stats->pool_gap_ns += gap_ns;
+			stats->pool_gap_samples++;
+		}
+		if (woke > 0) {
+			const uint64_t claim_ns = atomic_load_explicit(&p->first_helper_claim_ns,
+			                                               memory_order_relaxed);
+			if (claim_ns > t0) {
+				stats->pool_wake_ns += claim_ns - t0;
+				stats->pool_wake_jobs++;
+			}
+		}
+	}
 }
 
 static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
@@ -1987,7 +2177,8 @@ static int collect_whole_mirrors(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		pool->pending = vk->mirror_pending_hashes;
 		mirror_pool_run(pool, VK_POOL_JOB_WHOLE,
 		                (total_pages + VK_MIRROR_WHOLE_UNIT_PAGES - 1u) /
-		                        VK_MIRROR_WHOLE_UNIT_PAGES);
+		                        VK_MIRROR_WHOLE_UNIT_PAGES,
+		                &vk->mirror_stats);
 		hashed_parallel = true;
 	}
 
@@ -2149,7 +2340,8 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint3
 		pool->epoch_chan_id = cur_chan_id;
 		pool->epoch_self_pending = self_pending_id;
 		atomic_store_explicit(&pool->ep_live_skips, 0, memory_order_relaxed);
-		mirror_pool_run(pool, VK_POOL_JOB_DIRTY, total_words / VK_MIRROR_DIRTY_UNIT_WORDS);
+		mirror_pool_run(pool, VK_POOL_JOB_DIRTY, total_words / VK_MIRROR_DIRTY_UNIT_WORDS,
+		                &vk->mirror_stats);
 
 		rc = mirror_emit_dirty_runs(vk, maps, nmirrors, pool->slice_buf,
 		                            vk->mirror_dirty_bits, &nruns);
@@ -2318,10 +2510,10 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, ui
 		pages += maps[i].size / MACNV_VK_PAGE_BYTES;
 
 	uint64_t ep_skips = 0;
-	const uint64_t t0 = macnvd_vk_now_ns();
+	const uint64_t t0 = mirror_pool_now_ns();
 	int rc = scan_mirror_runs(vk, vm, cur_chan_id, self_pending_id, maps, nmirrors, force_all,
 	                          nruns_out, &ep_skips);
-	const uint64_t t1 = macnvd_vk_now_ns();
+	const uint64_t t1 = mirror_pool_now_ns();
 	const uint64_t ns = t1 > t0 ? t1 - t0 : 0;
 
 	uint64_t dirty = 0;
@@ -5107,17 +5299,26 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 
 	char scan[384];
 	mirror_scan_summary(&vk->mirror_stats, scan, sizeof(scan));
+	const struct macnvd_vk_mirror_stats *ms = &vk->mirror_stats;
+	const uint32_t pool_n = vk->mirror_pool ? vk->mirror_pool->nhelpers + 1u : 1u;
+	const unsigned long long wake_us =
+		ms->pool_wake_jobs ? ms->pool_wake_ns / ms->pool_wake_jobs / 1000ull : 0ull;
+	const unsigned long long gap_us =
+		ms->pool_gap_samples ? ms->pool_gap_ns / ms->pool_gap_samples / 1000ull : 0ull;
 	fprintf(stderr,
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
 	        "mirror(diff=%llu whole=%llu drain=%llu other_busy=%llu overflow=%llu "
-	        "copied=%llu MiB) %s\n",
-	        nconnected, nretiring, vk->nexports,
-	        (unsigned long long)vk->mirror_stats.diff_scans,
-	        (unsigned long long)vk->mirror_stats.whole_scans,
-	        (unsigned long long)vk->mirror_stats.drain_execs,
-	        (unsigned long long)vk->mirror_stats.other_busy_whole_scans,
-	        (unsigned long long)vk->mirror_stats.overflow_whole_scans,
-	        (unsigned long long)(vk->mirror_stats.copied_bytes >> 20), scan);
+	        "copied=%llu MiB) %s pool(n=%u jobs=%llu wakes=%llu wake_us=%llu gap_us=%llu) "
+	        "rxq(execs=%llu queued=%llu max_b=%llu)\n",
+	        nconnected, nretiring, vk->nexports, (unsigned long long)ms->diff_scans,
+	        (unsigned long long)ms->whole_scans, (unsigned long long)ms->drain_execs,
+	        (unsigned long long)ms->other_busy_whole_scans,
+	        (unsigned long long)ms->overflow_whole_scans,
+	        (unsigned long long)(ms->copied_bytes >> 20), scan, pool_n,
+	        (unsigned long long)ms->pool_jobs, (unsigned long long)ms->pool_wakes, wake_us,
+	        gap_us, (unsigned long long)ms->exec_rxq_total,
+	        (unsigned long long)ms->exec_rxq_queued,
+	        (unsigned long long)ms->exec_rxq_max_bytes);
 	for (const struct macnvd_vk_client *c = vk->clients; c; c = c->next)
 		dump_client_diag(c, false);
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
@@ -5747,6 +5948,17 @@ static int op_exec(struct vk_req *r)
 	uint32_t idx;
 	int rc;
 
+	if (c->fd >= 0) {
+		int avail = 0;
+		if (ioctl(c->fd, FIONREAD, &avail) == 0) {
+			vk->mirror_stats.exec_rxq_total++;
+			if (avail > 0) {
+				vk->mirror_stats.exec_rxq_queued++;
+				if ((uint64_t)avail > vk->mirror_stats.exec_rxq_max_bytes)
+					vk->mirror_stats.exec_rxq_max_bytes = (uint64_t)avail;
+			}
+		}
+	}
 	if ((rc = take_latch(r)) != 0)
 		return rc;
 	if ((rc = macnv_wire_vk_parse_exec(r->in, r->in_len, &x)) != 0)
