@@ -1153,11 +1153,13 @@ static bool vk_bind_op_ok(const struct macnv_vk_bind_op *op)
 
 static bool vk_push_ok(const struct macnv_vk_push *p)
 {
-	if (p->flags & MACNV_VK_PUSH_MIRROR_RANGE) {
+	if (p->flags & (MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_WRITE_RANGE)) {
 		const uint64_t pmask = MACNV_VK_PAGE_BYTES - 1ull;
-		return p->flags == MACNV_VK_PUSH_MIRROR_RANGE && p->size_bytes != 0 &&
-		       (p->va & pmask) == 0 && (p->size_bytes & pmask) == 0 &&
-		       p->va >= MACNV_VK_MIRROR_VA_START && p->va < MACNV_VK_MIRROR_VA_END &&
+		const bool exact_flag = (p->flags == MACNV_VK_PUSH_MIRROR_RANGE) ||
+		                        (p->flags == MACNV_VK_PUSH_MIRROR_WRITE_RANGE);
+		return exact_flag && p->size_bytes != 0 && (p->va & pmask) == 0 &&
+		       (p->size_bytes & pmask) == 0 && p->va >= MACNV_VK_MIRROR_VA_START &&
+		       p->va < MACNV_VK_MIRROR_VA_END &&
 		       (uint64_t)p->size_bytes <= MACNV_VK_MIRROR_VA_END - p->va;
 	}
 

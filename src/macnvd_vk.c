@@ -92,6 +92,7 @@ struct vk_bo {
 	void *mirror_drv;                 /* twin VRAM BO for mirrored GART BOs */
 	struct vk_page_hash *page_hashes; /* last committed 128-bit hash per 4 KiB page */
 	uint64_t *hash_valid;             /* 1 bit per 4 KiB page: 1 = page_hashes[p] is valid */
+	uint32_t *page_epochs;            /* 1 u32/page: (epoch_id << 1) | VK_EP_COPIED_LIVE_BIT */
 	uint64_t hash_valid_gen;          /* VM mirror_drain_gen when hash_valid was last synced */
 	uint64_t size;
 	uint32_t map_count;   /* ranges of its VM recorded as mapping it */
@@ -112,9 +113,30 @@ enum vk_drain_block_kind {
 	VK_DRAIN_BLK_SELF = 1,
 	VK_DRAIN_BLK_SIBLING = 2,
 	VK_DRAIN_BLK_WAITS = 3,
+	VK_DRAIN_BLK_EPOCH = 4,
+	VK_DRAIN_BLK_WRITER_WAIT = 5,
 };
 
 #define VK_DRAIN_FAST_POLL_NS 250000ull /* bounded sub-ms poll window for GPU-blocked drains */
+#define VK_EPOCH_RING_CAP 2048u         /* power of two */
+#define VK_EPOCH_RING_MASK (VK_EPOCH_RING_CAP - 1u)
+#define VK_EPOCH_MAX_ID 0x7fffffffu /* 31-bit non-wrapping epoch IDs */
+#define VK_EP_COPIED_LIVE_BIT 1u    /* bit 0 of page_epochs[p]: provisional live copy done */
+
+enum vk_epoch_status {
+	VK_EP_RETIRED = 0,
+	VK_EP_SAME_LIVE = 1,
+	VK_EP_SAME_PENDING = 2,
+	VK_EP_FOREIGN_LIVE = 3,
+};
+
+struct vk_write_epoch {
+	uint32_t epoch_id;      /* monotonic > 0 */
+	uint32_t chan_id;       /* logical ch->id, never recycled tinynv slot or raw pointer */
+	uint64_t work_done_seq; /* valid once !pending */
+	bool pending;           /* queued in ch->head or multi-batch not yet finished */
+	bool retired;           /* known retired or cancelled */
+};
 
 /* A VK_EXEC the channel's ring had no room for: resolved, copied, holding its syncs. */
 struct vk_xjob {
@@ -125,6 +147,9 @@ struct vk_xjob {
 	bool has_defer_retired;
 	uint64_t defer_retired_seq;
 	uint64_t queued_ns;
+	uint32_t arrival_epoch;  /* vm->next_epoch - 1 when queued (before own write_epoch_id) */
+	uint32_t write_epoch_id; /* PENDING epoch allocated for queued writer (0 if none) */
+	uint32_t wait_epoch_id;  /* blocking epoch when drain_blk == VK_DRAIN_BLK_EPOCH (0=ring) */
 	uint32_t nwaits, npushes, nsignals;
 	struct macnvd_vk_sem_op *waits;
 	struct macnvd_vk_sem_op *signals;
@@ -149,6 +174,11 @@ struct vk_chan {
 	uint8_t mb_exec_flags;
 	bool mb_waits_sent;
 	bool mb_deferred;
+	uint32_t mb_write_epoch_id;
+	uint32_t mb_scan_min_live;
+	uint32_t mb_scan_next_epoch;
+	uint32_t mb_scan_self_pending;
+	uint64_t mb_scan_retired_bits[VK_EPOCH_RING_CAP / 64u];
 	bool mirror_inflight;         /* channel has emitted mirror copies not yet retired */
 	uint64_t mirror_inflight_seq; /* highest submitted_seq carrying mirror copies on ch */
 	struct vk_bo **mirror_pin_bos;
@@ -265,6 +295,10 @@ struct vk_vm {
 	struct vk_mirror_map *mirrors;
 	uint32_t nmirrors, cap_mirrors;
 	uint64_t mirror_drain_gen;
+	uint32_t next_epoch;       /* monotonic 31-bit epoch counter, starts at 1 */
+	uint32_t min_live_epoch;   /* oldest possibly-live epoch; < min_live_epoch is retired */
+	bool leaked_write_barrier; /* set if non-idle channel destroy failed */
+	struct vk_write_epoch epoch_ring[VK_EPOCH_RING_CAP];
 	struct macnvd_vk_mirror_stats mirror_stats;
 	struct vk_job *head, *tail; /* queued binds, in arrival order */
 	/* Per-VM VA lifetime and recent-exec rings for first-fault correlation diagnostics. */
@@ -836,7 +870,8 @@ static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *b
 	snprintf(buf, cap,
 	         "scan(scanned_mib=%llu dirty_mib=%llu zero_dirty=%llu ranged=%llu full_vm=%llu "
 	         "range_ovf=%llu scan_ms=%llu avg_us=%llu max_us=%llu drain_ranged=%llu "
-	         "drain_whole=%llu dblk(self=%llu sib=%llu wait=%llu))",
+	         "drain_whole=%llu dblk(self=%llu sib=%llu wait=%llu) "
+	         "wr(execs=%llu ep_skip=%llu fblk=%llu))",
 	         (unsigned long long)(ms->diff_pages_scanned * MACNV_VK_PAGE_BYTES >> 20),
 	         (unsigned long long)(ms->diff_dirty_pages * MACNV_VK_PAGE_BYTES >> 20),
 	         (unsigned long long)ms->diff_zero_dirty_scans,
@@ -849,7 +884,9 @@ static void mirror_scan_summary(const struct macnvd_vk_mirror_stats *ms, char *b
 	         (unsigned long long)ms->drain_whole_scans,
 	         (unsigned long long)ms->drain_blocked_self,
 	         (unsigned long long)ms->drain_blocked_sibling,
-	         (unsigned long long)ms->drain_blocked_waits);
+	         (unsigned long long)ms->drain_blocked_waits,
+	         (unsigned long long)ms->write_range_execs, (unsigned long long)ms->ep_live_skips,
+	         (unsigned long long)ms->epoch_foreign_blocks);
 }
 
 static void vm_free(struct vk_vm *v, bool reachable)
@@ -858,7 +895,7 @@ static void vm_free(struct vk_vm *v, bool reachable)
 	if (ms->diff_scans || ms->whole_scans || ms->drain_execs || ms->copied_bytes) {
 		const char *env = getenv("MACNV_VK_MIRROR_STATS");
 		if (env && strcmp(env, "1") == 0) {
-			char scan[320];
+			char scan[384];
 			mirror_scan_summary(ms, scan, sizeof(scan));
 			fprintf(stderr,
 			        "macnvd_vk mirror stats (vm=%u): diff_scans=%llu "
@@ -971,6 +1008,12 @@ static bool bo_page_hash_valid(const uint64_t *hash_valid, size_t bo_page)
 	return hash_valid && (hash_valid[bo_page >> 6] & (1ull << (bo_page & 63u))) != 0;
 }
 
+static void bo_hash_valid_set_bit(uint64_t *hash_valid, size_t bo_page)
+{
+	if (hash_valid)
+		hash_valid[bo_page >> 6] |= 1ull << (bo_page & 63u);
+}
+
 static void bo_hash_valid_set_range(uint64_t *hash_valid, size_t start_page, size_t npages)
 {
 	if (!hash_valid || npages == 0)
@@ -992,6 +1035,255 @@ static void bo_hash_valid_set_range(uint64_t *hash_valid, size_t start_page, siz
 		memset(&hash_valid[first_word + 1u], 0xff,
 		       (last_word - first_word - 1u) * sizeof(*hash_valid));
 	hash_valid[last_word] |= last_mask;
+}
+
+static void bo_hash_valid_clear_range(uint64_t *hash_valid, size_t start_page, size_t npages)
+{
+	if (!hash_valid || npages == 0)
+		return;
+	const size_t end_page = start_page + npages;
+	const size_t first_word = start_page >> 6;
+	const size_t last_word = (end_page - 1u) >> 6;
+	const unsigned first_bit = (unsigned)(start_page & 63u);
+	const unsigned last_bit = (unsigned)((end_page - 1u) & 63u);
+	const uint64_t first_mask = ~0ull << first_bit;
+	const uint64_t last_mask = ~0ull >> (63u - last_bit);
+
+	if (first_word == last_word) {
+		hash_valid[first_word] &= ~(first_mask & last_mask);
+		return;
+	}
+	hash_valid[first_word] &= ~first_mask;
+	if (last_word > first_word + 1u)
+		memset(&hash_valid[first_word + 1u], 0,
+		       (last_word - first_word - 1u) * sizeof(*hash_valid));
+	hash_valid[last_word] &= ~last_mask;
+}
+
+static enum vk_epoch_status vm_epoch_status(const struct vk_vm *vm, uint32_t raw_ep,
+                                            uint32_t cur_chan_id, uint32_t self_pending_id)
+{
+	const uint32_t ep_id = raw_ep >> 1;
+	if (!vm || ep_id == 0 || ep_id == self_pending_id || ep_id < vm->min_live_epoch)
+		return VK_EP_RETIRED;
+	const struct vk_write_epoch *slot = &vm->epoch_ring[ep_id & VK_EPOCH_RING_MASK];
+	if (slot->epoch_id != ep_id || slot->retired)
+		return VK_EP_RETIRED;
+	if (slot->chan_id == cur_chan_id)
+		return slot->pending ? VK_EP_SAME_PENDING : VK_EP_SAME_LIVE;
+	return VK_EP_FOREIGN_LIVE;
+}
+
+static void vm_refresh_write_epochs(const struct macnvd_vk_device *vk,
+                                    const struct macnvd_vk_client *c, struct vk_vm *vm)
+{
+	if (!vm || vm->min_live_epoch >= vm->next_epoch)
+		return;
+	const struct macnvd_vk_ops *ops = vk->ops;
+	uint32_t ch_ids[MACNV_VK_MAX_CHANS];
+	uint64_t ch_wd[MACNV_VK_MAX_CHANS];
+	uint32_t nch = 0;
+
+	for (uint32_t i = 0; i < c->nchans; i++) {
+		const struct vk_chan *ch = c->chans[i];
+		if (ch->vm != vm)
+			continue;
+		uint64_t wd = 0;
+		if (ops->chan_fence) {
+			if (!ops->chan_fence(ops->ctx, ch->drv, NULL, &wd, NULL))
+				wd = ops->chan_idle(ops->ctx, ch->drv) ? UINT64_MAX : 0;
+		} else {
+			wd = ops->chan_idle(ops->ctx, ch->drv) ? UINT64_MAX : 0;
+		}
+		ch_ids[nch] = ch->id;
+		ch_wd[nch] = wd;
+		nch++;
+	}
+
+	for (uint32_t ep = vm->min_live_epoch; ep < vm->next_epoch; ep++) {
+		struct vk_write_epoch *slot = &vm->epoch_ring[ep & VK_EPOCH_RING_MASK];
+		if (slot->epoch_id != ep || slot->retired || slot->pending)
+			continue;
+		bool found = false;
+		for (uint32_t i = 0; i < nch; i++) {
+			if (ch_ids[i] != slot->chan_id)
+				continue;
+			found = true;
+			if (ch_wd[i] >= slot->work_done_seq)
+				slot->retired = true;
+			break;
+		}
+		if (!found)
+			slot->retired = true;
+	}
+
+	while (vm->min_live_epoch < vm->next_epoch) {
+		const struct vk_write_epoch *slot =
+			&vm->epoch_ring[vm->min_live_epoch & VK_EPOCH_RING_MASK];
+		if (slot->epoch_id == vm->min_live_epoch && !slot->retired)
+			break;
+		vm->min_live_epoch++;
+	}
+}
+
+static bool vm_epoch_alloc_ready(const struct macnvd_vk_device *vk,
+                                 const struct macnvd_vk_client *c, struct vk_vm *vm)
+{
+	vm_refresh_write_epochs(vk, c, vm);
+	if (vm->next_epoch >= VK_EPOCH_MAX_ID) {
+		if (vm->min_live_epoch < vm->next_epoch)
+			return false;
+		const struct macnvd_vk_ops *ops = vk->ops;
+		for (uint32_t i = 0; i < c->nchans; i++) {
+			const struct vk_chan *och = c->chans[i];
+			if (och->vm == vm &&
+			    (och->mb_nruns > 0 || !ops->chan_idle(ops->ctx, och->drv)))
+				return false;
+		}
+		for (uint32_t i = 0; i < c->bos.cap; i++) {
+			if (c->bos.keys[i] == 0)
+				continue;
+			struct vk_bo *bo = c->bos.vals[i];
+			if (bo->vm == vm && bo->page_epochs)
+				memset(bo->page_epochs, 0,
+				       (size_t)(bo->size / MACNV_VK_PAGE_BYTES) *
+				               sizeof(*bo->page_epochs));
+		}
+		for (uint32_t i = 0; i < c->nchans; i++) {
+			const struct vk_chan *och = c->chans[i];
+			if (och->vm != vm)
+				continue;
+			for (struct vk_xjob *oj = och->head; oj; oj = oj->next) {
+				oj->arrival_epoch = 0u;
+				oj->wait_epoch_id = 0u;
+			}
+		}
+		memset(vm->epoch_ring, 0, sizeof(vm->epoch_ring));
+		vm->next_epoch = 1u;
+		vm->min_live_epoch = 1u;
+		return true;
+	}
+	return (vm->next_epoch - vm->min_live_epoch) < VK_EPOCH_RING_CAP;
+}
+
+static uint32_t vm_epoch_alloc(struct vk_vm *vm, uint32_t chan_id, uint64_t work_done_seq,
+                               bool pending)
+{
+	const uint32_t ep = vm->next_epoch++;
+	vm->epoch_ring[ep & VK_EPOCH_RING_MASK] = (struct vk_write_epoch){
+		.epoch_id = ep,
+		.chan_id = chan_id,
+		.work_done_seq = work_done_seq,
+		.pending = pending,
+		.retired = false,
+	};
+	return ep;
+}
+
+static void vm_epoch_retire_id(struct vk_vm *vm, uint32_t ep_id)
+{
+	if (!vm || ep_id == 0)
+		return;
+	struct vk_write_epoch *slot = &vm->epoch_ring[ep_id & VK_EPOCH_RING_MASK];
+	if (slot->epoch_id == ep_id) {
+		slot->pending = false;
+		slot->retired = true;
+	}
+	while (vm->min_live_epoch < vm->next_epoch) {
+		const struct vk_write_epoch *s =
+			&vm->epoch_ring[vm->min_live_epoch & VK_EPOCH_RING_MASK];
+		if (s->epoch_id == vm->min_live_epoch && !s->retired)
+			break;
+		vm->min_live_epoch++;
+	}
+}
+
+static void vm_epoch_stamp_maps(const struct vk_vm *vm, const struct vk_mirror_map *maps,
+                                uint32_t nmaps, uint32_t ep_id, uint32_t cur_chan_id,
+                                bool preserve_foreign)
+{
+	const uint32_t raw_val = ep_id << 1;
+	for (uint32_t i = 0; i < nmaps; i++) {
+		struct vk_bo *bo = maps[i].bo;
+		if (!bo || !bo->mirrored)
+			continue;
+		if (maps[i].bo_offset > bo->size || maps[i].size > bo->size - maps[i].bo_offset)
+			continue;
+		const size_t start_pg = (size_t)(maps[i].bo_offset / MACNV_VK_PAGE_BYTES);
+		const size_t npages = (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
+		bo_hash_valid_clear_range(bo->hash_valid, start_pg, npages);
+		if (!bo->page_epochs)
+			continue;
+		for (size_t p = 0; p < npages; p++) {
+			const size_t bpg = start_pg + p;
+			if (preserve_foreign &&
+			    vm_epoch_status(vm, bo->page_epochs[bpg], cur_chan_id, 0u) ==
+			            VK_EP_FOREIGN_LIVE)
+				continue;
+			bo->page_epochs[bpg] = raw_val;
+		}
+	}
+}
+
+static uint32_t vm_maps_find_foreign_epoch(const struct vk_vm *vm, const struct vk_mirror_map *maps,
+                                           uint32_t nmaps, uint32_t cur_chan_id,
+                                           uint32_t arrival_epoch, uint32_t self_pending_id)
+{
+	if (!vm || vm->min_live_epoch >= vm->next_epoch)
+		return 0u;
+	for (uint32_t i = 0; i < nmaps; i++) {
+		const struct vk_bo *bo = maps[i].bo;
+		if (!bo || !bo->mirrored || !bo->page_epochs)
+			continue;
+		if (maps[i].bo_offset > bo->size || maps[i].size > bo->size - maps[i].bo_offset)
+			continue;
+		const size_t start_pg = (size_t)(maps[i].bo_offset / MACNV_VK_PAGE_BYTES);
+		const size_t npages = (size_t)(maps[i].size / MACNV_VK_PAGE_BYTES);
+		for (size_t p = 0; p < npages; p++) {
+			const uint32_t raw_ep = bo->page_epochs[start_pg + p];
+			const uint32_t ep_id = raw_ep >> 1;
+			if (ep_id == 0 || ep_id < vm->min_live_epoch)
+				continue;
+			if (vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id) !=
+			    VK_EP_FOREIGN_LIVE)
+				continue;
+			if (ep_id <= arrival_epoch)
+				return ep_id;
+			/* A newer live write from the same foreign channel may have overwritten an
+			 * older still-live write <= arrival_epoch; block on the older epoch if any. */
+			const uint32_t wchan_id =
+				vm->epoch_ring[ep_id & VK_EPOCH_RING_MASK].chan_id;
+			const uint32_t hi = arrival_epoch < vm->next_epoch ? arrival_epoch
+			                                                   : vm->next_epoch - 1u;
+			for (uint32_t ep = vm->min_live_epoch; ep <= hi; ep++) {
+				const struct vk_write_epoch *s =
+					&vm->epoch_ring[ep & VK_EPOCH_RING_MASK];
+				if (s->epoch_id == ep && !s->retired && s->chan_id == wchan_id)
+					return ep;
+			}
+			/* Foreign epochs allocated after arrival_epoch are ignored when that channel
+			 * has no older live epoch: blocking on them could deadlock cyclically if a
+			 * later writer GPU-waits on this queued reader's signal. */
+		}
+	}
+	return 0u;
+}
+
+static uint32_t vm_has_pending_foreign_writer(const struct macnvd_vk_client *c,
+                                              const struct vk_chan *ch, uint32_t arrival_epoch)
+{
+	for (uint32_t i = 0; i < c->nchans; i++) {
+		const struct vk_chan *och = c->chans[i];
+		if (och->vm != ch->vm || och == ch)
+			continue;
+		if (och->mb_write_epoch_id != 0 && och->mb_write_epoch_id <= arrival_epoch)
+			return och->mb_write_epoch_id;
+		for (const struct vk_xjob *oj = och->head; oj; oj = oj->next) {
+			if (oj->write_epoch_id != 0 && oj->write_epoch_id <= arrival_epoch)
+				return oj->write_epoch_id;
+		}
+	}
+	return 0u;
 }
 
 static void bo_invalidate_hash_valid(struct vk_bo *bo, uint64_t gen)
@@ -1288,6 +1580,7 @@ struct vk_scan_slice {
 	const uint8_t *cpu;
 	const struct vk_page_hash *hashes; /* committed hashes; dirty scans only */
 	const uint64_t *hash_valid;        /* per-BO 1-bit-per-page validity; dirty scans only */
+	const uint32_t *page_epochs;       /* per-BO 32-bit page epochs; dirty scans only */
 	size_t bo_page_base;               /* first BO page of this slice; dirty scans only */
 	size_t npages;
 	size_t page_base;     /* first entry in vk->mirror_pending_hashes */
@@ -1324,6 +1617,10 @@ struct vk_mirror_pool {
 	size_t nslices;
 	uint64_t *dirty_bits;
 	struct vk_page_hash *pending;
+	const struct vk_vm *epoch_vm;
+	uint32_t epoch_chan_id;
+	uint32_t epoch_self_pending;
+	atomic_uint_fast64_t ep_live_skips;
 
 	/* reused by every scan, grown on demand */
 	struct vk_scan_slice *slice_buf;
@@ -1349,7 +1646,7 @@ static const struct vk_scan_slice *scan_slice_find(const struct vk_scan_slice *s
 	return &s[lo];
 }
 
-static void mirror_dirty_unit(const struct vk_mirror_pool *p, size_t unit)
+static void mirror_dirty_unit(struct vk_mirror_pool *p, size_t unit)
 {
 	const size_t w0 = unit * VK_MIRROR_DIRTY_UNIT_WORDS;
 	const struct vk_scan_slice *sl = scan_slice_find(p->slices, p->nslices, w0, true);
@@ -1366,16 +1663,37 @@ static void mirror_dirty_unit(const struct vk_mirror_pool *p, size_t unit)
 		if (pend > sl->npages)
 			pend = sl->npages;
 		uint64_t bits = 0;
+		uint64_t local_skips = 0;
 		for (size_t pg = pbase; pg < pend; pg++) {
 			const struct vk_page_hash h =
 				hash_page_4k(sl->cpu + pg * MACNV_VK_PAGE_BYTES);
 			const size_t bpg = sl->bo_page_base + pg;
-			if (!bo_page_hash_valid(sl->hash_valid, bpg) ||
-			    !page_hash_eq(h, sl->hashes[pg])) {
+			bool dirty = false;
+			if (bo_page_hash_valid(sl->hash_valid, bpg)) {
+				dirty = !page_hash_eq(h, sl->hashes[pg]);
+			} else {
+				const uint32_t raw_ep = sl->page_epochs ? sl->page_epochs[bpg] : 0u;
+				const enum vk_epoch_status st =
+					vm_epoch_status(p->epoch_vm, raw_ep, p->epoch_chan_id,
+				                        p->epoch_self_pending);
+				if (st == VK_EP_SAME_LIVE &&
+				    (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
+					if (page_hash_eq(h, sl->hashes[pg]))
+						local_skips++;
+					else
+						dirty = true;
+				} else {
+					dirty = true;
+				}
+			}
+			if (dirty) {
 				bits |= 1ull << (pg - pbase);
 				p->pending[sl->page_base + pg] = h;
 			}
 		}
+		if (local_skips)
+			atomic_fetch_add_explicit(&p->ep_live_skips, local_skips,
+			                          memory_order_relaxed);
 		p->dirty_bits[w] = bits;
 	}
 }
@@ -1756,10 +2074,13 @@ static int mirror_emit_dirty_runs(struct macnvd_vk_device *vk, const struct vk_m
 
 /* Read-only dirty-page scan over the supplied mirrored Upload GART mappings.
  * Never mutates bo->page_hashes so -EAGAIN deferral cannot lose dirty pages. */
-static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
-                            const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
-                            uint32_t *nruns_out)
+static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t cur_chan_id,
+                            uint32_t self_pending_id, const struct vk_mirror_map *maps,
+                            uint32_t nmirrors, bool force_all, uint32_t *nruns_out,
+                            uint64_t *ep_live_skips_out)
 {
+	if (ep_live_skips_out)
+		*ep_live_skips_out = 0;
 	if (nmirrors == 0) {
 		*nruns_out = 0;
 		return 0;
@@ -1810,6 +2131,7 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 				.cpu = (const uint8_t *)m->bo->cpu + m->bo_offset,
 				.hashes = m->bo->page_hashes + bo_page_base,
 				.hash_valid = m->bo->hash_valid,
+				.page_epochs = m->bo->page_epochs,
 				.bo_page_base = bo_page_base,
 				.npages = npages,
 				.page_base = pcursor,
@@ -1823,6 +2145,10 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		pool->nslices = nmirrors;
 		pool->dirty_bits = vk->mirror_dirty_bits;
 		pool->pending = vk->mirror_pending_hashes;
+		pool->epoch_vm = vm;
+		pool->epoch_chan_id = cur_chan_id;
+		pool->epoch_self_pending = self_pending_id;
+		atomic_store_explicit(&pool->ep_live_skips, 0, memory_order_relaxed);
 		mirror_pool_run(pool, VK_POOL_JOB_DIRTY, total_words / VK_MIRROR_DIRTY_UNIT_WORDS);
 
 		rc = mirror_emit_dirty_runs(vk, maps, nmirrors, pool->slice_buf,
@@ -1831,14 +2157,20 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 			vk->mirror_stats.overflow_whole_scans++;
 			if (vm)
 				vm->mirror_stats.overflow_whole_scans++;
+			if (ep_live_skips_out)
+				*ep_live_skips_out = 0;
 			return collect_whole_mirrors(vk, vm, maps, nmirrors, nruns_out);
 		}
 		if (rc != 0)
 			return rc;
+		if (ep_live_skips_out)
+			*ep_live_skips_out =
+				atomic_load_explicit(&pool->ep_live_skips, memory_order_relaxed);
 		*nruns_out = nruns;
 		return 0;
 	}
 
+	uint64_t serial_skips = 0;
 	size_t page_base = 0;
 	for (uint32_t i = 0; i < nmirrors; i++) {
 		const struct vk_mirror_map *m = &maps[i];
@@ -1846,6 +2178,7 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		const size_t bo_page_base = (size_t)(m->bo_offset / MACNV_VK_PAGE_BYTES);
 		const struct vk_page_hash *hashes = m->bo->page_hashes + bo_page_base;
 		const uint64_t *hash_valid = m->bo->hash_valid;
+		const uint32_t *page_epochs = m->bo->page_epochs;
 		const size_t npages = (size_t)(m->size / MACNV_VK_PAGE_BYTES);
 		uint64_t run_off = 0;
 		uint32_t run_len = 0;
@@ -1853,8 +2186,25 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		for (size_t p = 0; p < npages; p++) {
 			const uint64_t off = (uint64_t)p * MACNV_VK_PAGE_BYTES;
 			const struct vk_page_hash h = hash_page_4k(cpu + off);
-			if (!bo_page_hash_valid(hash_valid, bo_page_base + p) ||
-			    !page_hash_eq(h, hashes[p])) {
+			const size_t bpg = bo_page_base + p;
+			bool dirty = false;
+			if (bo_page_hash_valid(hash_valid, bpg)) {
+				dirty = !page_hash_eq(h, hashes[p]);
+			} else {
+				const uint32_t raw_ep = page_epochs ? page_epochs[bpg] : 0u;
+				const enum vk_epoch_status st =
+					vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id);
+				if (st == VK_EP_SAME_LIVE &&
+				    (raw_ep & VK_EP_COPIED_LIVE_BIT) != 0) {
+					if (page_hash_eq(h, hashes[p]))
+						serial_skips++;
+					else
+						dirty = true;
+				} else {
+					dirty = true;
+				}
+			}
+			if (dirty) {
 				vk->mirror_pending_hashes[page_base + p] = h;
 				if (run_len > 0 && run_off + run_len == off &&
 				    run_len + MACNV_VK_PAGE_BYTES <= VK_MIRROR_MAX_COPY_BYTES) {
@@ -1915,6 +2265,8 @@ static int scan_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 		}
 		page_base += npages;
 	}
+	if (ep_live_skips_out)
+		*ep_live_skips_out = serial_skips;
 	*nruns_out = nruns;
 	return 0;
 }
@@ -1951,9 +2303,10 @@ static void mirror_stats_add_scan(struct macnvd_vk_mirror_stats *s, bool diff, b
 
 /* Times one scan and folds its page counts into the device and VM stats once, so the per-page
  * hashing loops carry no accounting. */
-static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
-                               const struct vk_mirror_map *maps, uint32_t nmirrors, bool force_all,
-                               enum mirror_scan_scope scope, uint32_t *nruns_out)
+static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t cur_chan_id,
+                               uint32_t self_pending_id, const struct vk_mirror_map *maps,
+                               uint32_t nmirrors, bool force_all, enum mirror_scan_scope scope,
+                               uint32_t *nruns_out)
 {
 	if (nmirrors == 0) {
 		*nruns_out = 0;
@@ -1964,8 +2317,10 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	for (uint32_t i = 0; i < nmirrors; i++)
 		pages += maps[i].size / MACNV_VK_PAGE_BYTES;
 
+	uint64_t ep_skips = 0;
 	const uint64_t t0 = macnvd_vk_now_ns();
-	int rc = scan_mirror_runs(vk, vm, maps, nmirrors, force_all, nruns_out);
+	int rc = scan_mirror_runs(vk, vm, cur_chan_id, self_pending_id, maps, nmirrors, force_all,
+	                          nruns_out, &ep_skips);
 	const uint64_t t1 = macnvd_vk_now_ns();
 	const uint64_t ns = t1 > t0 ? t1 - t0 : 0;
 
@@ -1973,6 +2328,11 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	if (rc == 0) {
 		for (uint32_t i = 0; i < *nruns_out; i++)
 			dirty += vk->mirror_commits[i].size_bytes / MACNV_VK_PAGE_BYTES;
+		if (ep_skips) {
+			vk->mirror_stats.ep_live_skips += ep_skips;
+			if (vm)
+				vm->mirror_stats.ep_live_skips += ep_skips;
+		}
 	}
 	mirror_stats_add_scan(&vk->mirror_stats, !force_all, rc == 0, scope, pages, dirty,
 	                      rc == 0 ? *nruns_out : 0u, ns);
@@ -1982,11 +2342,37 @@ static int collect_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm,
 	return rc;
 }
 
-static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, uint32_t start,
-                               uint32_t count)
+static void commit_page_epochs_live(struct vk_bo *bo, const struct vk_vm *vm, uint32_t cur_chan_id,
+                                    uint32_t self_pending_id, size_t dst_page, size_t npages)
+{
+	if (!bo->hash_valid)
+		return;
+	if (!bo->page_epochs || !vm) {
+		if (!vm || !vm->leaked_write_barrier)
+			bo_hash_valid_set_range(bo->hash_valid, dst_page, npages);
+		return;
+	}
+	for (size_t p = 0; p < npages; p++) {
+		const size_t bpg = dst_page + p;
+		const uint32_t raw_ep = bo->page_epochs[bpg];
+		const enum vk_epoch_status st =
+			vm_epoch_status(vm, raw_ep, cur_chan_id, self_pending_id);
+		if (st == VK_EP_SAME_LIVE) {
+			bo->page_epochs[bpg] = raw_ep | VK_EP_COPIED_LIVE_BIT;
+		} else if (st == VK_EP_RETIRED && !vm->leaked_write_barrier) {
+			bo->page_epochs[bpg] = 0u;
+			bo_hash_valid_set_bit(bo->hash_valid, bpg);
+		}
+	}
+}
+
+static void commit_mirror_runs(struct macnvd_vk_device *vk, const struct vk_chan *ch,
+                               uint32_t self_pending_id, uint32_t start, uint32_t count)
 {
 	if (count == 0)
 		return;
+	struct vk_vm *vm = ch ? ch->vm : NULL;
+	const uint32_t cur_chan_id = ch ? ch->id : 0u;
 	for (uint32_t i = 0; i < count; i++) {
 		const struct vk_mirror_commit *cm = &vk->mirror_commits[start + i];
 		if (!cm->bo || !cm->bo->mirrored || !cm->bo->page_hashes)
@@ -1998,8 +2384,7 @@ static void commit_mirror_runs(struct macnvd_vk_device *vk, struct vk_vm *vm, ui
 		memcpy(cm->bo->page_hashes + dst_page,
 		       vk->mirror_pending_hashes + cm->pending_page_base,
 		       npages * sizeof(*cm->bo->page_hashes));
-		if (cm->bo->hash_valid)
-			bo_hash_valid_set_range(cm->bo->hash_valid, dst_page, npages);
+		commit_page_epochs_live(cm->bo, vm, cur_chan_id, self_pending_id, dst_page, npages);
 		vk->mirror_stats.copied_bytes += cm->size_bytes;
 		if (vm)
 			vm->mirror_stats.copied_bytes += cm->size_bytes;
@@ -2154,6 +2539,10 @@ static void vm_refresh_mirror_pins(const struct macnvd_vk_client *c, struct vk_v
 
 static void chan_clear_mb(struct vk_chan *ch)
 {
+	if (ch->mb_write_epoch_id != 0) {
+		vm_epoch_retire_id(ch->vm, ch->mb_write_epoch_id);
+		ch->mb_write_epoch_id = 0;
+	}
 	free(ch->mb_runs);
 	free(ch->mb_commits);
 	free(ch->mb_hashes);
@@ -2166,6 +2555,10 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->mb_exec_flags = 0;
 	ch->mb_waits_sent = false;
 	ch->mb_deferred = false;
+	ch->mb_scan_min_live = 0;
+	ch->mb_scan_next_epoch = 0;
+	ch->mb_scan_self_pending = 0;
+	memset(ch->mb_scan_retired_bits, 0, sizeof(ch->mb_scan_retired_bits));
 	if (!ch->mirror_inflight) {
 		chan_unpin_mirror_bos_from(ch, 0u, false);
 		return;
@@ -2184,7 +2577,8 @@ static void chan_clear_mb(struct vk_chan *ch)
 	ch->nmirror_pin_bos = dst;
 }
 
-static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, uint32_t nruns)
+static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, uint32_t nruns,
+                         uint32_t self_pending_id)
 {
 	size_t total_pages = 0;
 	for (uint32_t i = 0; i < nruns; i++)
@@ -2229,6 +2623,15 @@ static int chan_stash_mb(struct vk_chan *ch, const struct macnvd_vk_device *vk, 
 	ch->mb_stash_gen = vk->mirror_commit_gen;
 	ch->mb_waits_sent = false;
 	ch->mb_deferred = false;
+	/* Freeze pre-scan epoch retirement state for every deferred multi-batch commit. */
+	ch->mb_scan_min_live = ch->vm->min_live_epoch;
+	ch->mb_scan_next_epoch = ch->vm->next_epoch;
+	ch->mb_scan_self_pending = self_pending_id;
+	memset(ch->mb_scan_retired_bits, 0, sizeof(ch->mb_scan_retired_bits));
+	for (uint32_t slot = 0; slot < VK_EPOCH_RING_CAP; slot++) {
+		if (ch->vm->epoch_ring[slot].retired)
+			ch->mb_scan_retired_bits[slot >> 6] |= 1ull << (slot & 63u);
+	}
 	return 0;
 }
 
@@ -2270,8 +2673,53 @@ static void commit_mb_runs(const struct macnvd_vk_client *c, struct vk_chan *ch,
 		const size_t npages = (size_t)(cm->size_bytes / MACNV_VK_PAGE_BYTES);
 		memcpy(bo->page_hashes + dst_page, ch->mb_hashes + cm->pending_page_base,
 		       npages * sizeof(*bo->page_hashes));
-		if (bo->hash_valid)
-			bo_hash_valid_set_range(bo->hash_valid, dst_page, npages);
+		if (bo->hash_valid) {
+			if (!bo->page_epochs) {
+				if (!ch->vm->leaked_write_barrier)
+					bo_hash_valid_set_range(bo->hash_valid, dst_page, npages);
+			} else {
+				for (size_t p = 0; p < npages; p++) {
+					const size_t bpg = dst_page + p;
+					const uint32_t raw_ep = bo->page_epochs[bpg];
+					const uint32_t ep_id = raw_ep >> 1;
+					enum vk_epoch_status st = VK_EP_RETIRED;
+					if (ep_id != 0 && ep_id != ch->mb_scan_self_pending &&
+					    ep_id >= ch->mb_scan_min_live) {
+						if (ep_id >= ch->mb_scan_next_epoch) {
+							/* Allocated after stash: keep live. */
+							st = VK_EP_FOREIGN_LIVE;
+						} else {
+							const uint32_t ridx =
+								ep_id & VK_EPOCH_RING_MASK;
+							const struct vk_write_epoch *slot =
+								&ch->vm->epoch_ring[ridx];
+							const bool was_retired =
+								(ch->mb_scan_retired_bits[ridx >>
+							                                  6] &
+							         (1ull << (ridx & 63u))) != 0;
+							if (!was_retired) {
+								if (slot->epoch_id != ep_id)
+									st = VK_EP_FOREIGN_LIVE;
+								else if (slot->chan_id == ch->id)
+									st = slot->pending
+									             ? VK_EP_SAME_PENDING
+									             : VK_EP_SAME_LIVE;
+								else
+									st = VK_EP_FOREIGN_LIVE;
+							}
+						}
+					}
+					if (st == VK_EP_SAME_LIVE) {
+						bo->page_epochs[bpg] =
+							raw_ep | VK_EP_COPIED_LIVE_BIT;
+					} else if (st == VK_EP_RETIRED &&
+					           !ch->vm->leaked_write_barrier) {
+						bo->page_epochs[bpg] = 0u;
+						bo_hash_valid_set_bit(bo->hash_valid, bpg);
+					}
+				}
+			}
+		}
 		vk->mirror_stats.copied_bytes += cm->size_bytes;
 		ch->vm->mirror_stats.copied_bytes += cm->size_bytes;
 	}
@@ -3366,6 +3814,9 @@ static int xjob_queue(struct vk_req *r, struct vk_chan *ch, const struct macnv_v
 	j->has_defer_retired = false;
 	j->defer_retired_seq = 0;
 	j->queued_ns = 0;
+	j->arrival_epoch = ch->vm->next_epoch > 0 ? ch->vm->next_epoch - 1u : 0u;
+	j->write_epoch_id = 0;
+	j->wait_epoch_id = 0;
 	j->nwaits = nw;
 	j->npushes = np;
 	j->nsignals = ns;
@@ -3483,12 +3934,14 @@ static uint32_t intersect_mirror_ranges(const struct vk_vm *v,
 /* Submit one exec on ch, running transactional 128-bit page-hash mirror sync when requested.
  * Never mutates bo->page_hashes unless the driver accepts the submit (rc == 0). */
 static void xjob_record_drain_block(struct macnvd_vk_device *vk, struct vk_chan *ch,
-                                    struct vk_xjob *j, uint8_t blk, uint64_t now_ns)
+                                    struct vk_xjob *j, uint8_t blk, uint32_t wait_epoch_id,
+                                    uint64_t now_ns)
 {
 	if (!j)
 		return;
 	if (blk == VK_DRAIN_BLK_NONE) {
 		j->drain_blk = VK_DRAIN_BLK_NONE;
+		j->wait_epoch_id = 0;
 		uint64_t retired = 0;
 		if (vk->ops->chan_fence &&
 		    vk->ops->chan_fence(vk->ops->ctx, ch->drv, NULL, NULL, &retired)) {
@@ -3498,6 +3951,7 @@ static void xjob_record_drain_block(struct macnvd_vk_device *vk, struct vk_chan 
 		return;
 	}
 	j->has_defer_retired = false;
+	j->wait_epoch_id = (blk == VK_DRAIN_BLK_EPOCH) ? wait_epoch_id : 0u;
 	if (j->queued_ns == 0)
 		j->queued_ns = now_ns;
 	if (blk == j->drain_blk)
@@ -3512,26 +3966,138 @@ static void xjob_record_drain_block(struct macnvd_vk_device *vk, struct vk_chan 
 	} else if (blk == VK_DRAIN_BLK_WAITS) {
 		vk->mirror_stats.drain_blocked_waits++;
 		ch->vm->mirror_stats.drain_blocked_waits++;
+	} else if (blk == VK_DRAIN_BLK_EPOCH) {
+		vk->mirror_stats.epoch_foreign_blocks++;
+		ch->vm->mirror_stats.epoch_foreign_blocks++;
 	}
 }
 
+/* Stamp declared GPU write ranges on ch after submit succeeded (Step B after Step A commits).
+ * Re-intersects against the current ch->vm->mirrors so VK_VM_BIND remaps while queued are caught. */
+static void submit_exec_stamp_writes(struct macnvd_vk_device *vk, struct vk_chan *ch,
+                                     struct vk_xjob *cur_job,
+                                     const struct macnv_vk_push *write_ranges,
+                                     uint32_t nwrite_ranges, bool write_ranges_overflow)
+{
+	const struct macnvd_vk_ops *ops = vk->ops;
+	struct vk_vm *vm = ch->vm;
+	uint32_t ep_id = 0;
+
+	if (cur_job && cur_job->write_epoch_id != 0) {
+		ep_id = cur_job->write_epoch_id;
+		cur_job->write_epoch_id = 0;
+	}
+	if (ch->mb_write_epoch_id != 0) {
+		if (ep_id == 0)
+			ep_id = ch->mb_write_epoch_id;
+		else if (ch->mb_write_epoch_id != ep_id)
+			vm_epoch_retire_id(vm, ch->mb_write_epoch_id);
+		ch->mb_write_epoch_id = 0;
+	}
+
+	if (vm->nmirrors == 0) {
+		if (ep_id != 0)
+			vm_epoch_retire_id(vm, ep_id);
+		return;
+	}
+
+	uint64_t sub_seq = 0;
+	const bool have_fence = ops->chan_fence &&
+	                        ops->chan_fence(ops->ctx, ch->drv, &sub_seq, NULL, NULL) &&
+	                        sub_seq > 0;
+	if (!have_fence) {
+		if (ep_id != 0)
+			vm_epoch_retire_id(vm, ep_id);
+		vm_invalidate_mirror_hashes(vm);
+		return;
+	}
+
+	if (ep_id == 0) {
+		ep_id = vm_epoch_alloc(vm, ch->id, sub_seq, false);
+	} else {
+		vm->epoch_ring[ep_id & VK_EPOCH_RING_MASK] = (struct vk_write_epoch){
+			.epoch_id = ep_id,
+			.chan_id = ch->id,
+			.work_done_seq = sub_seq,
+			.pending = false,
+			.retired = false,
+		};
+	}
+
+	struct vk_mirror_map sub_wmaps[128];
+	uint32_t nsub = UINT32_MAX;
+	if (!write_ranges_overflow && nwrite_ranges > 0)
+		nsub = intersect_mirror_ranges(vm, write_ranges, nwrite_ranges, sub_wmaps, 128u);
+	if (nsub == UINT32_MAX) {
+		vm_invalidate_mirror_hashes(vm);
+		vm_epoch_stamp_maps(vm, vm->mirrors, vm->nmirrors, ep_id, ch->id, false);
+	} else {
+		vm_epoch_stamp_maps(vm, sub_wmaps, nsub, ep_id, ch->id, false);
+	}
+
+	vk->mirror_stats.write_range_execs++;
+	vm->mirror_stats.write_range_execs++;
+}
+
+/* Stamp a PENDING write epoch on a newly queued writer xjob (preserving any live foreign epoch). */
+static void xjob_stamp_pending_writes(const struct macnvd_vk_device *vk,
+                                      const struct macnvd_vk_client *c, struct vk_chan *ch,
+                                      struct vk_xjob *j)
+{
+	if (!j || j->write_epoch_id != 0 || (ch->mb_write_epoch_id != 0 && ch->head == j) ||
+	    ch->vm->nmirrors == 0)
+		return;
+	struct macnv_vk_push wranges[128];
+	uint32_t nw = 0;
+	bool ovf = false;
+	for (uint32_t i = 0; i < j->npushes; i++) {
+		if ((j->pushes[i].flags & MACNV_VK_PUSH_MIRROR_WRITE_RANGE) == 0)
+			continue;
+		if (nw < 128u)
+			wranges[nw++] = j->pushes[i];
+		else
+			ovf = true;
+	}
+	if (nw == 0 && !ovf)
+		return;
+	if (!vm_epoch_alloc_ready(vk, c, ch->vm))
+		return;
+	const uint32_t ep_id = vm_epoch_alloc(ch->vm, ch->id, 0u, true);
+	j->write_epoch_id = ep_id;
+	struct vk_mirror_map sub_wmaps[128];
+	uint32_t nsub = UINT32_MAX;
+	if (!ovf)
+		nsub = intersect_mirror_ranges(ch->vm, wranges, nw, sub_wmaps, 128u);
+	if (nsub == UINT32_MAX)
+		vm_epoch_stamp_maps(ch->vm, ch->vm->mirrors, ch->vm->nmirrors, ep_id, ch->id, true);
+	else
+		vm_epoch_stamp_maps(ch->vm, sub_wmaps, nsub, ep_id, ch->id, true);
+}
+
 static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t now_ns,
-                       const struct macnvd_vk_sem_op *waits, uint32_t nwaits,
-                       const struct macnv_vk_push *pushes, uint32_t npushes,
+                       struct vk_xjob *cur_job, const struct macnvd_vk_sem_op *waits,
+                       uint32_t nwaits, const struct macnv_vk_push *pushes, uint32_t npushes,
                        const struct macnvd_vk_sem_op *signals, uint32_t nsignals,
-                       uint8_t *drain_blk_out)
+                       uint8_t *drain_blk_out, uint32_t *wait_epoch_out)
 {
 	struct macnvd_vk_device *vk = c->vk;
 	const struct macnvd_vk_ops *ops = vk->ops;
 	bool want_sync = false;
 	bool want_drain = false;
 	uint32_t nranges = 0;
+	uint32_t nwranges = 0;
 	if (drain_blk_out)
 		*drain_blk_out = VK_DRAIN_BLK_NONE;
+	if (wait_epoch_out)
+		*wait_epoch_out = 0u;
 
 	for (uint32_t i = 0; i < npushes; i++) {
 		if (pushes[i].flags & MACNV_VK_PUSH_MIRROR_RANGE) {
 			nranges++;
+			continue;
+		}
+		if (pushes[i].flags & MACNV_VK_PUSH_MIRROR_WRITE_RANGE) {
+			nwranges++;
 			continue;
 		}
 		if (pushes[i].flags & MACNV_VK_PUSH_MIRROR_SYNC)
@@ -3544,17 +4110,21 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 	if (want_sync && (ch->engines & MACNV_VK_ENGINE_COPY) == 0)
 		return -MACNV_LX_EINVAL;
 
-	/* Strip MACNV_VK_PUSH_MIRROR_RANGE pseudo-pushes before forwarding hardware pushes. */
+	/* Strip MIRROR_RANGE and MIRROR_WRITE_RANGE pseudo-pushes before forwarding hardware pushes. */
 	struct macnv_vk_push stack_hw[128];
 	struct macnv_vk_push stack_ranges[128];
+	struct macnv_vk_push stack_wranges[128];
 	struct macnv_vk_push *hw_alloc = NULL;
 	const struct macnv_vk_push *hw_pushes = pushes;
 	uint32_t nhw = npushes;
 	uint32_t nreq_ranges = 0;
+	uint32_t nwrite_ranges = 0;
 	bool ranges_overflow = false;
+	bool write_ranges_overflow = false;
+	const uint32_t npseudo = nranges + nwranges;
 
-	if (nranges > 0) {
-		nhw = npushes - nranges;
+	if (npseudo > 0) {
+		nhw = npushes - npseudo;
 		struct macnv_vk_push *hw_buf = stack_hw;
 		if (nhw > 128u) {
 			hw_alloc = malloc((size_t)nhw * sizeof(*hw_alloc));
@@ -3571,6 +4141,11 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 					stack_ranges[nreq_ranges++] = pushes[i];
 				else
 					ranges_overflow = true;
+			} else if (pushes[i].flags & MACNV_VK_PUSH_MIRROR_WRITE_RANGE) {
+				if (nwrite_ranges < 128u)
+					stack_wranges[nwrite_ranges++] = pushes[i];
+				else
+					write_ranges_overflow = true;
 			} else {
 				hw_buf[hi++] = pushes[i];
 			}
@@ -3578,13 +4153,100 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		hw_pushes = hw_buf;
 	}
 
+	const bool has_writes = (nwrite_ranges > 0 || write_ranges_overflow);
+	const uint32_t arrival_epoch =
+		cur_job ? cur_job->arrival_epoch
+			: (ch->vm->next_epoch > 0 ? ch->vm->next_epoch - 1u : 0u);
+	const uint32_t self_pending_id = cur_job ? cur_job->write_epoch_id : 0u;
+
 	if (ch->mb_nruns == 0) {
+		if ((want_sync || has_writes) && ch->vm->nmirrors > 0)
+			vm_refresh_write_epochs(vk, c, ch->vm);
+
+		/* Writer guards: ring capacity, unsatisfied waits with sibling head, foreign epochs. */
+		if (has_writes && ch->vm->nmirrors > 0 && ops->chan_fence) {
+			if (self_pending_id == 0 && !vm_epoch_alloc_ready(vk, c, ch->vm)) {
+				if (drain_blk_out)
+					*drain_blk_out = VK_DRAIN_BLK_EPOCH;
+				if (wait_epoch_out)
+					*wait_epoch_out = ch->vm->next_epoch >= VK_EPOCH_MAX_ID
+					                          ? 0u
+					                          : ch->vm->min_live_epoch;
+				free(hw_alloc);
+				return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
+				                                               : -MACNV_LX_EAGAIN;
+			}
+			if (nwaits > 0) {
+				bool sibling_head = false;
+				for (uint32_t i = 0; i < c->nchans; i++) {
+					const struct vk_chan *och = c->chans[i];
+					if (och->vm == ch->vm && och != ch && och->head != NULL) {
+						sibling_head = true;
+						break;
+					}
+				}
+				if (sibling_head) {
+					for (uint32_t i = 0; i < nwaits; i++) {
+						uint64_t cur = 0;
+						int src = ops->sem_read(ops->ctx, ch->vm->drv,
+						                        waits[i].slot, &cur);
+						if (src != 0) {
+							free(hw_alloc);
+							return src;
+						}
+						if (cur < waits[i].value) {
+							if (drain_blk_out)
+								*drain_blk_out =
+									VK_DRAIN_BLK_WRITER_WAIT;
+							free(hw_alloc);
+							return vm_is_faulted(vk, ch->vm, now_ns,
+							                     true)
+							               ? -MACNV_LX_EIO
+							               : -MACNV_LX_EAGAIN;
+						}
+					}
+				}
+			}
+			if (!want_drain) {
+				const struct vk_mirror_map *wmaps = ch->vm->mirrors;
+				uint32_t wn = ch->vm->nmirrors;
+				struct vk_mirror_map sub_wmaps[128];
+				if (!write_ranges_overflow) {
+					uint32_t nsub = intersect_mirror_ranges(
+						ch->vm, stack_wranges, nwrite_ranges, sub_wmaps,
+						128u);
+					if (nsub != UINT32_MAX) {
+						wmaps = sub_wmaps;
+						wn = nsub;
+					}
+				}
+				uint32_t fep = vm_maps_find_foreign_epoch(
+					ch->vm, wmaps, wn, ch->id, arrival_epoch, self_pending_id);
+				if (fep == 0)
+					fep = vm_has_pending_foreign_writer(c, ch, arrival_epoch);
+				if (fep != 0) {
+					if (drain_blk_out)
+						*drain_blk_out = VK_DRAIN_BLK_EPOCH;
+					if (wait_epoch_out)
+						*wait_epoch_out = fep;
+					free(hw_alloc);
+					return vm_is_faulted(vk, ch->vm, now_ns, true)
+					               ? -MACNV_LX_EIO
+					               : -MACNV_LX_EAGAIN;
+				}
+			}
+		}
+
 		if (!want_sync || !ops->submit_mirrors || ch->vm->nmirrors == 0) {
 			if (want_drain && ch->vm->nmirrors == 0)
 				ch->vm->mirror_drain_gen++;
 			int rc0 = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw,
 			                      signals, nsignals);
 			if (rc0 == 0) {
+				if (has_writes)
+					submit_exec_stamp_writes(vk, ch, cur_job, stack_wranges,
+					                         nwrite_ranges,
+					                         write_ranges_overflow);
 				const uint8_t eflags =
 					(uint8_t)((want_sync ? VK_EXEC_JFLAG_MIRROR_SYNC : 0u) |
 				                  (want_drain ? VK_EXEC_JFLAG_MIRROR_DRAIN : 0u));
@@ -3641,6 +4303,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 					               : -MACNV_LX_EAGAIN;
 				}
 			}
+			vm_refresh_write_epochs(vk, c, ch->vm);
 			vm_invalidate_mirror_hashes(ch->vm);
 		}
 
@@ -3676,6 +4339,24 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			}
 		}
 
+		/* Block reader on live foreign-channel writes covering scan_maps (or pending
+		 * foreign writers arriving before us) so unordered CE copies cannot clobber VRAM. */
+		if (!want_drain && scan_n > 0) {
+			uint32_t fep = vm_maps_find_foreign_epoch(ch->vm, scan_maps, scan_n, ch->id,
+			                                          arrival_epoch, self_pending_id);
+			if (fep == 0)
+				fep = vm_has_pending_foreign_writer(c, ch, arrival_epoch);
+			if (fep != 0) {
+				if (drain_blk_out)
+					*drain_blk_out = VK_DRAIN_BLK_EPOCH;
+				if (wait_epoch_out)
+					*wait_epoch_out = fep;
+				free(hw_alloc);
+				return vm_is_faulted(vk, ch->vm, now_ns, true) ? -MACNV_LX_EIO
+				                                               : -MACNV_LX_EAGAIN;
+			}
+		}
+
 		if (want_drain) {
 			vk->mirror_stats.drain_execs++;
 			ch->vm->mirror_stats.drain_execs++;
@@ -3694,7 +4375,7 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		}
 
 		uint32_t nruns = 0;
-		int rc = collect_mirror_runs(vk, ch->vm, scan_maps, scan_n,
+		int rc = collect_mirror_runs(vk, ch->vm, ch->id, self_pending_id, scan_maps, scan_n,
 		                             want_drain || other_mirror_busy, scope, &nruns);
 		if (rc != 0) {
 			free(hw_alloc);
@@ -3711,6 +4392,10 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			rc = ops->submit(ops->ctx, ch->drv, waits, nwaits, hw_pushes, nhw, signals,
 			                 nsignals);
 			if (rc == 0) {
+				if (has_writes)
+					submit_exec_stamp_writes(vk, ch, cur_job, stack_wranges,
+					                         nwrite_ranges,
+					                         write_ranges_overflow);
 				vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, 0, 0,
 				                hw_pushes, exec_flags);
 			} else if (rc == -MACNV_LX_EIO) {
@@ -3733,8 +4418,14 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 				uint64_t copied = 0;
 				for (uint32_t ri = 0; ri < nruns; ri++)
 					copied += vk->mirror_runs[ri].size_bytes;
-				commit_mirror_runs(vk, ch->vm, 0, nruns);
+				/* Step A: commit preamble read hashes first. */
+				commit_mirror_runs(vk, ch, self_pending_id, 0, nruns);
 				chan_stamp_mirror_pins(c, ch, vk->mirror_commits, nruns);
+				/* Step B: stamp post-exec write epochs strictly after Step A. */
+				if (has_writes)
+					submit_exec_stamp_writes(vk, ch, cur_job, stack_wranges,
+					                         nwrite_ranges,
+					                         write_ranges_overflow);
 				vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, nruns, copied,
 				                hw_pushes, exec_flags);
 			} else {
@@ -3746,10 +4437,30 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 			return rc;
 		}
 
-		rc = chan_stash_mb(ch, vk, nruns);
+		rc = chan_stash_mb(ch, vk, nruns, self_pending_id);
 		if (rc != 0) {
 			free(hw_alloc);
 			return rc;
+		}
+		if (has_writes && ops->chan_fence) {
+			if (self_pending_id != 0) {
+				ch->mb_write_epoch_id = self_pending_id;
+			} else {
+				const uint32_t ep_id = vm_epoch_alloc(ch->vm, ch->id, 0u, true);
+				ch->mb_write_epoch_id = ep_id;
+				struct vk_mirror_map sub_wmaps[128];
+				uint32_t nsub = UINT32_MAX;
+				if (!write_ranges_overflow)
+					nsub = intersect_mirror_ranges(ch->vm, stack_wranges,
+					                               nwrite_ranges, sub_wmaps,
+					                               128u);
+				if (nsub == UINT32_MAX)
+					vm_epoch_stamp_maps(ch->vm, ch->vm->mirrors,
+					                    ch->vm->nmirrors, ep_id, ch->id, true);
+				else
+					vm_epoch_stamp_maps(ch->vm, sub_wmaps, nsub, ep_id, ch->id,
+					                    true);
+			}
 		}
 		uint64_t mb_bytes = 0;
 		for (uint32_t ri = 0; ri < nruns; ri++)
@@ -3793,6 +4504,10 @@ static int submit_exec(struct macnvd_vk_client *c, struct vk_chan *ch, uint64_t 
 		ch->mb_off += chunk;
 		ch->mb_waits_sent = true;
 	}
+	/* Step B: stamp post-exec write epochs strictly after final multi-batch commit. */
+	if (has_writes)
+		submit_exec_stamp_writes(vk, ch, cur_job, stack_wranges, nwrite_ranges,
+		                         write_ranges_overflow);
 	vm_journal_exec(ch->vm, now_ns, ch, nhw, nreq_ranges, ch->mb_nruns, ch->mb_copied_bytes,
 	                hw_pushes, ch->mb_exec_flags);
 	chan_clear_mb(ch);
@@ -3806,14 +4521,20 @@ static void chan_run_execs(struct macnvd_vk_client *c, struct vk_chan *ch, uint6
 	while (ch->head) {
 		struct vk_xjob *j = ch->head;
 		uint8_t drain_blk = VK_DRAIN_BLK_NONE;
+		uint32_t wait_epoch = 0u;
 		/* A replying exec took its latch on arrival. Later errors belong to later RPCs. */
-		const int32_t rc = submit_exec(c, ch, now_ns, j->waits, j->nwaits, j->pushes,
-		                               j->npushes, j->signals, j->nsignals, &drain_blk);
+		const int32_t rc =
+			submit_exec(c, ch, now_ns, j, j->waits, j->nwaits, j->pushes, j->npushes,
+		                    j->signals, j->nsignals, &drain_blk, &wait_epoch);
 		if (rc == -MACNV_LX_EAGAIN) {
-			xjob_record_drain_block(c->vk, ch, j, drain_blk, now_ns);
+			xjob_record_drain_block(c->vk, ch, j, drain_blk, wait_epoch, now_ns);
 			return;
 		}
 		j = xjob_pop(c, ch);
+		if (j->write_epoch_id != 0) {
+			vm_epoch_retire_id(ch->vm, j->write_epoch_id);
+			j->write_epoch_id = 0;
+		}
 		if (rc != 0) {
 			chan_clear_mb(ch);
 			xjob_fail(c, j, rc);
@@ -3830,7 +4551,10 @@ static void chan_cancel_execs(struct macnvd_vk_client *c, struct vk_chan *ch)
 	chan_clear_mb(ch);
 	while (ch->head) {
 		struct vk_xjob *j = xjob_pop(c, ch);
-
+		if (j->write_epoch_id != 0) {
+			vm_epoch_retire_id(ch->vm, j->write_epoch_id);
+			j->write_epoch_id = 0;
+		}
 		xjob_fail(c, j, -MACNV_LX_ECANCELED);
 		free(j);
 	}
@@ -3852,11 +4576,33 @@ static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
 {
 	const struct macnvd_vk_ops *ops = c->vk->ops;
 	struct vk_chan *ch = c->chans[idx];
+	struct vk_vm *vm = ch->vm;
+	vm_refresh_write_epochs(c->vk, c, vm);
+	const bool was_idle = ops->chan_idle(ops->ctx, ch->drv);
 	(void)chan_refresh_mirror_pins(c->vk, ch);
 	/* consumed either way; one GSP-RM would not free keeps its VM from being torn down */
 	int rc = ops->chan_destroy(ops->ctx, ch->drv);
 
 	chan_clear_mb(ch);
+	for (uint32_t ep = vm->min_live_epoch; ep < vm->next_epoch; ep++) {
+		struct vk_write_epoch *slot = &vm->epoch_ring[ep & VK_EPOCH_RING_MASK];
+		if (slot->epoch_id == ep && slot->chan_id == ch->id) {
+			slot->pending = false;
+			slot->retired = true;
+		}
+	}
+	while (vm->min_live_epoch < vm->next_epoch) {
+		const struct vk_write_epoch *s =
+			&vm->epoch_ring[vm->min_live_epoch & VK_EPOCH_RING_MASK];
+		if (s->epoch_id == vm->min_live_epoch && !s->retired)
+			break;
+		vm->min_live_epoch++;
+	}
+	if (!was_idle || rc != 0)
+		vm_invalidate_mirror_hashes(vm);
+	if (!was_idle && rc != 0)
+		vm->leaked_write_barrier = true;
+
 	chan_unpin_mirror_bos_from(ch, 0u, rc != 0);
 	free(ch->mirror_pin_bos);
 	free(ch->mirror_pin_seqs);
@@ -3865,7 +4611,7 @@ static int chan_release(struct macnvd_vk_client *c, uint32_t idx)
 	ch->cap_mirror_pin_bos = 0;
 	if (ch->closing)
 		c->vk->npending--;
-	ch->vm->nchans--;
+	vm->nchans--;
 	c->chans[idx] = c->chans[--c->nchans];
 	free(ch);
 	return rc;
@@ -4000,6 +4746,50 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 					return 0;
 				continue;
 			}
+			if (j->drain_blk == VK_DRAIN_BLK_EPOCH) {
+				if (vm_is_faulted(vk, ch->vm, now, false))
+					return 0;
+				vm_refresh_write_epochs(vk, c, ch->vm);
+				if (j->wait_epoch_id != 0) {
+					if (vm_epoch_status(ch->vm, j->wait_epoch_id << 1, 0u,
+					                    0u) == VK_EP_RETIRED)
+						return 0;
+				} else if (vm_epoch_alloc_ready(vk, c, ch->vm)) {
+					return 0;
+				}
+				if (now >= j->queued_ns &&
+				    (now - j->queued_ns) < VK_DRAIN_FAST_POLL_NS)
+					return 0;
+				continue;
+			}
+			if (j->drain_blk == VK_DRAIN_BLK_WRITER_WAIT) {
+				if (vm_is_faulted(vk, ch->vm, now, false))
+					return 0;
+				bool sibling_head = false;
+				for (uint32_t k = 0; k < c->nchans; k++) {
+					const struct vk_chan *och = c->chans[k];
+					if (och->vm == ch->vm && och != ch && och->head != NULL) {
+						sibling_head = true;
+						break;
+					}
+				}
+				if (!sibling_head)
+					return 0;
+				bool waits_ready = true;
+				for (uint32_t k = 0; k < j->nwaits; k++) {
+					uint64_t cur = 0;
+					if (vk->ops->sem_read(vk->ops->ctx, ch->vm->drv,
+					                      j->waits[k].slot, &cur) != 0)
+						break;
+					if (cur < j->waits[k].value) {
+						waits_ready = false;
+						break;
+					}
+				}
+				if (waits_ready)
+					return 0;
+				continue;
+			}
 			if (xjob_drain_runnable(vk, c, ch, j) ||
 			    vm_is_faulted(vk, ch->vm, now, false))
 				return 0;
@@ -4037,6 +4827,10 @@ static void stamp_vk_info(const struct macnvd_vk_device *vk, struct macnv_vk_inf
 		info->caps |= MACNV_VK_CAP_MIRROR_SYNC;
 	else
 		info->caps &= ~MACNV_VK_CAP_MIRROR_SYNC;
+	if (vk && vk->ops && vk->ops->submit_mirrors && vk->ops->chan_fence)
+		info->caps |= MACNV_VK_CAP_MIRROR_WRITE_RANGE;
+	else
+		info->caps &= ~MACNV_VK_CAP_MIRROR_WRITE_RANGE;
 }
 
 const struct macnv_vk_info_resp *macnvd_vk_snapshot(struct macnvd_vk_device *vk)
@@ -4105,6 +4899,8 @@ static int op_dev_create(struct vk_req *r)
 	}
 	v->owner_id = macnvd_cuda_client_id(c->cc);
 	v->owner_pid = (pid_t)macnvd_cuda_client_peer_pid(c->cc);
+	v->next_epoch = 1u;
+	v->min_live_epoch = 1u;
 	/* slabs retained for processes that have exited become claimable first */
 	(void)macnvd_cuda_reap_exited_peers(r->vk->cuda);
 	rc = r->ops->vm_create(r->ops->ctx, macnvd_cuda_client_id(c->cc),
@@ -4309,7 +5105,7 @@ void macnvd_vk_dump_diagnostics(const struct macnvd_vk_device *vk)
 	for (const struct macnvd_vk_client *c = vk->retiring; c; c = c->next)
 		nretiring++;
 
-	char scan[320];
+	char scan[384];
 	mirror_scan_summary(&vk->mirror_stats, scan, sizeof(scan));
 	fprintf(stderr,
 	        "[macnvd-vk] diagnostics: connected=%u retiring=%u exports=%u "
@@ -4472,7 +5268,12 @@ static int op_bo_alloc(struct vk_req *r)
 				bo->hash_valid = bo->page_hashes ? calloc(valid_words,
 				                                          sizeof(*bo->hash_valid))
 				                                 : NULL;
-				if (!bo->page_hashes || !bo->hash_valid) {
+				bo->page_epochs = bo->hash_valid
+				                          ? calloc(npages, sizeof(*bo->page_epochs))
+				                          : NULL;
+				if (!bo->page_hashes || !bo->hash_valid || !bo->page_epochs) {
+					free(bo->page_epochs);
+					bo->page_epochs = NULL;
 					free(bo->page_hashes);
 					bo->page_hashes = NULL;
 					free(bo->hash_valid);
@@ -4550,6 +5351,7 @@ static int bo_release(struct macnvd_vk_client *c, struct vk_bo *bo)
 				rc = mrc;
 		}
 	}
+	free(bo->page_epochs);
 	free(bo->hash_valid);
 	free(bo->page_hashes);
 	free(bo);
@@ -4960,14 +5762,17 @@ static int op_exec(struct vk_req *r)
 	/* behind execs already queued on the channel, or when its ring has no room: queued */
 	const uint64_t now_ns = macnvd_vk_now_ns();
 	uint8_t drain_blk = VK_DRAIN_BLK_NONE;
+	uint32_t wait_epoch = 0u;
 	rc = -MACNV_LX_EAGAIN;
 	if (!ch->head)
-		rc = submit_exec(c, ch, now_ns, vk->sem_waits, nw, x.pushes, x.hdr.npushes,
-		                 vk->sem_signals, x.hdr.nsignals, &drain_blk);
+		rc = submit_exec(c, ch, now_ns, NULL, vk->sem_waits, nw, x.pushes, x.hdr.npushes,
+		                 vk->sem_signals, x.hdr.nsignals, &drain_blk, &wait_epoch);
 	if (rc == -MACNV_LX_EAGAIN) {
 		rc = xjob_queue(r, ch, &x, reply);
-		if (rc == 0)
-			xjob_record_drain_block(vk, ch, ch->tail, drain_blk, now_ns);
+		if (rc == 0) {
+			xjob_stamp_pending_writes(vk, c, ch, ch->tail);
+			xjob_record_drain_block(vk, ch, ch->tail, drain_blk, wait_epoch, now_ns);
+		}
 		if (rc != 0 && !ch->head)
 			chan_clear_mb(ch);
 		r->deferred = reply && rc == 0;
@@ -5457,6 +6262,7 @@ static void client_finish(struct macnvd_vk_client *c)
 			else
 				(void)ops->vram_free(ops->ctx, bo->mirror_drv);
 		}
+		free(bo->page_epochs);
 		free(bo->hash_valid);
 		free(bo->page_hashes);
 		free(bo);

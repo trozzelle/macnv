@@ -2592,6 +2592,424 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 		     "+ ABA");
 	}
 
+	/* --- Gate 2f: Live writer-declared pipelined W + two pre-retirement reads (EP_COPIED_LIVE)
+	 *     + post-retirement Hash-ABA + same-exec Read+Write + per-region copy_image_to_buffer --- */
+	{
+		const VkDeviceSize f_buf_sz = 2u * 4096u;
+		struct buffer f_buf = make_typed_buffer(
+			dev, &t->memory, f_buf_sz,
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+				VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			upload_want, upload_forbid, true);
+		struct buffer f_out2 = make_typed_buffer(dev, &t->memory, 4096u,
+		                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		                                         readback_want, 0, false);
+		uint32_t *f_map = NULL, *f_out2_map = NULL;
+		CHECK(vkMapMemory(dev, f_buf.memory, 0, f_buf_sz, 0, (void **)&f_map));
+		CHECK(vkMapMemory(dev, f_out2.memory, 0, 4096u, 0, (void **)&f_out2_map));
+
+		VkDescriptorPoolSize f_psizes[2] = {
+			{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 3},
+			{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3},
+		};
+		VkDescriptorPool f_dp = VK_NULL_HANDLE;
+		CHECK(vkCreateDescriptorPool(
+			dev,
+			&(VkDescriptorPoolCreateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+				.maxSets = 3,
+				.poolSizeCount = 2,
+				.pPoolSizes = f_psizes},
+			NULL, &f_dp));
+		VkDescriptorSetLayout f_dsls[3] = {dsl, dsl, dsl};
+		VkDescriptorSet f_dsets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+		CHECK(vkAllocateDescriptorSets(
+			dev,
+			&(VkDescriptorSetAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+				.descriptorPool = f_dp,
+				.descriptorSetCount = 3,
+				.pSetLayouts = f_dsls},
+			f_dsets));
+		VkDescriptorBufferInfo f_dbi_p0 = {
+			.buffer = f_buf.handle, .offset = 0, .range = 4096};
+		VkDescriptorBufferInfo f_dbi_p1 = {
+			.buffer = f_buf.handle, .offset = 4096, .range = 4096};
+		VkDescriptorBufferInfo f_dbi_out1 = {.buffer = out_buf.handle, .range = 4096};
+		VkDescriptorBufferInfo f_dbi_out2 = {.buffer = f_out2.handle, .range = 4096};
+		VkWriteDescriptorSet f_writes[6] = {
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[0],
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &f_dbi_p0},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[0],
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &f_dbi_out1},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[1],
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &f_dbi_p0},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[1],
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &f_dbi_out2},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[2],
+		         .dstBinding = 0,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		         .pBufferInfo = &f_dbi_p1},
+			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		         .dstSet = f_dsets[2],
+		         .dstBinding = 4,
+		         .descriptorCount = 1,
+		         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		         .pBufferInfo = &f_dbi_out1},
+		};
+		vkUpdateDescriptorSets(dev, 6, f_writes, 0, NULL);
+
+		VkCommandBuffer f_cbs[4] = {0};
+		CHECK(vkAllocateCommandBuffers(
+			dev,
+			&(VkCommandBufferAllocateInfo){
+				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+				.commandPool = cpool,
+				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+				.commandBufferCount = 4},
+			f_cbs));
+
+		VkSemaphoreTypeCreateInfo f_tci = {
+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+			.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+			.initialValue = 0};
+		VkSemaphore f_sem = VK_NULL_HANDLE;
+		CHECK(vkCreateSemaphore(
+			dev,
+			&(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+		                                 .pNext = &f_tci},
+			NULL, &f_sem));
+
+		/* 1. Warm up page 0 with A = 0x13579bdfu + i (seals hash_valid=1). */
+		memset(f_map, 0, f_buf_sz);
+		for (uint32_t i = 0; i < 4u; i++)
+			f_map[i] = 0x13579bdfu + i;
+		memset(out_map, 0, 16);
+		CHECK(vkBeginCommandBuffer(f_cbs[0], &bi));
+		vkCmdBindPipeline(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &f_dsets[0], 0, NULL);
+		vkCmdPushConstants(f_cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(f_cbs[0], 1, 1, 1);
+		barrier(f_cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[0]));
+		VkSubmitInfo f_si0 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                      .commandBufferCount = 1,
+		                      .pCommandBuffers = &f_cbs[0]};
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si0, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x13579bdfu + i)
+				FAIL("Gate 2f warmup word=%u got=%#x want=%#x", i, out_map[i],
+				     0x13579bdfu + i);
+		}
+
+		/* 2. Submit W (gated on timeline sem == 1 so W is genuinely IN FLIGHT!) followed
+		 *    immediately by TWO pre-retirement pipelined reads R1 & R2 on the same queue! */
+		CHECK(vkBeginCommandBuffer(f_cbs[1], &bi));
+		vkCmdFillBuffer(f_cbs[1], vram_src.handle, 0, 16, 0xdeadbeefu);
+		barrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		VkBufferCopy f_cp = {.srcOffset = 0, .dstOffset = 0, .size = 16};
+		vkCmdCopyBuffer(f_cbs[1], vram_src.handle, f_buf.handle, 1, &f_cp);
+		barrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[1]));
+
+		CHECK(vkBeginCommandBuffer(f_cbs[2], &bi));
+		vkCmdBindPipeline(f_cbs[2], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(f_cbs[2], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &f_dsets[0], 0, NULL);
+		vkCmdPushConstants(f_cbs[2], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(f_cbs[2], 1, 1, 1);
+		barrier(f_cbs[2], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[2]));
+
+		CHECK(vkBeginCommandBuffer(f_cbs[3], &bi));
+		vkCmdBindPipeline(f_cbs[3], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(f_cbs[3], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &f_dsets[1], 0, NULL);
+		vkCmdPushConstants(f_cbs[3], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(f_cbs[3], 1, 1, 1);
+		barrier(f_cbs[3], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[3]));
+
+		memset(out_map, 0, 16);
+		memset(f_out2_map, 0, 16);
+		uint64_t wait_v = 1u;
+		VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		VkTimelineSemaphoreSubmitInfo f_tsi = {
+			.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+			.waitSemaphoreValueCount = 1,
+			.pWaitSemaphoreValues = &wait_v};
+		VkSubmitInfo f_si_w = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                       .pNext = &f_tsi,
+		                       .waitSemaphoreCount = 1,
+		                       .pWaitSemaphores = &f_sem,
+		                       .pWaitDstStageMask = &wait_st,
+		                       .commandBufferCount = 1,
+		                       .pCommandBuffers = &f_cbs[1]};
+		VkSubmitInfo f_si_r1 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                        .commandBufferCount = 1,
+		                        .pCommandBuffers = &f_cbs[2]};
+		VkSubmitInfo f_si_r2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                        .commandBufferCount = 1,
+		                        .pCommandBuffers = &f_cbs[3]};
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_w, VK_NULL_HANDLE));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r1, VK_NULL_HANDLE));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r2, fence));
+		/* Release W now that both R1 & R2 have been queued while W was live! */
+		CHECK(vkSignalSemaphore(
+			dev,
+			&(VkSemaphoreSignalInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+		                                 .semaphore = f_sem,
+		                                 .value = 1u}));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0xdeadbeefu || f_out2_map[i] != 0xdeadbeefu)
+				FAIL("Gate 2f pipelined live read word=%u r1=%#x r2=%#x want=%#x",
+				     i, out_map[i], f_out2_map[i], 0xdeadbeefu);
+		}
+
+		/* 3. Post-retirement Hash-ABA restore: CPU writes original A back to page 0 -> R3
+		 *    must seal and observe A, NOT stale B! */
+		for (uint32_t i = 0; i < 4u; i++)
+			f_map[i] = 0x13579bdfu + i;
+		memset(out_map, 0, 16);
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r1, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x13579bdfu + i)
+				FAIL("Gate 2f post-retire ABA restore word=%u got=%#x want=%#x", i,
+				     out_map[i], 0x13579bdfu + i);
+		}
+
+		/* 4. Same-exec Read + Write (Step A -> Step B) + ABA restore. */
+		CHECK(vkResetCommandBuffer(f_cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(f_cbs[0], &bi));
+		vkCmdBindPipeline(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &f_dsets[0], 0, NULL);
+		vkCmdPushConstants(f_cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(f_cbs[0], 1, 1, 1);
+		barrier(f_cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		        VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		vkCmdFillBuffer(f_cbs[0], vram_src.handle, 0, 16, 0xfeedfaceu);
+		barrier(f_cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		vkCmdCopyBuffer(f_cbs[0], vram_src.handle, f_buf.handle, 1, &f_cp);
+		barrier(f_cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[0]));
+		memset(out_map, 0, 16);
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si0, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x13579bdfu + i || f_map[i] != 0xfeedfaceu)
+				FAIL("Gate 2f same-exec RW word=%u read=%#x written=%#x", i,
+				     out_map[i], f_map[i]);
+		}
+		for (uint32_t i = 0; i < 4u; i++)
+			f_map[i] = 0x13579bdfu + i;
+		memset(out_map, 0, 16);
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r1, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x13579bdfu + i)
+				FAIL("Gate 2f same-exec RW ABA word=%u got=%#x want=%#x", i,
+				     out_map[i], 0x13579bdfu + i);
+		}
+
+		/* 5. Per-region vkCmdCopyImageToBuffer into page 1 (offset 4096) + ABA restore. */
+		VkImage f_img = VK_NULL_HANDLE;
+		VkDeviceMemory f_img_mem = VK_NULL_HANDLE;
+		CHECK(vkCreateImage(
+			dev,
+			&(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		                             .imageType = VK_IMAGE_TYPE_2D,
+		                             .format = VK_FORMAT_R8G8B8A8_UNORM,
+		                             .extent = {.width = 4, .height = 4, .depth = 1},
+		                             .mipLevels = 1,
+		                             .arrayLayers = 1,
+		                             .samples = VK_SAMPLE_COUNT_1_BIT,
+		                             .tiling = VK_IMAGE_TILING_OPTIMAL,
+		                             .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+		                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED},
+			NULL, &f_img));
+		VkMemoryRequirements f_ireq = {0};
+		vkGetImageMemoryRequirements(dev, f_img, &f_ireq);
+		uint32_t f_imem_idx = find_mem_type_exact_or_fallback(
+			&t->memory, f_ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+		CHECK(vkAllocateMemory(
+			dev,
+			&(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		                                .allocationSize = f_ireq.size,
+		                                .memoryTypeIndex = f_imem_idx},
+			NULL, &f_img_mem));
+		CHECK(vkBindImageMemory(dev, f_img, f_img_mem, 0));
+
+		/* Warm up page 1 with 0x2468ace0u + i. */
+		uint32_t *f_p1 = f_map + 1024u;
+		for (uint32_t i = 0; i < 4u; i++)
+			f_p1[i] = 0x2468ace0u + i;
+		CHECK(vkResetCommandBuffer(f_cbs[0], 0));
+		CHECK(vkBeginCommandBuffer(f_cbs[0], &bi));
+		vkCmdBindPipeline(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(f_cbs[0], VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1,
+		                        &f_dsets[2], 0, NULL);
+		vkCmdPushConstants(f_cbs[0], playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2a),
+		                   &pc2a);
+		vkCmdDispatch(f_cbs[0], 1, 1, 1);
+		barrier(f_cbs[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[0]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si0, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+
+		/* Clear image -> CopyImageToBuffer into page 1 (bufferOffset = 4096). */
+		CHECK(vkResetCommandBuffer(f_cbs[1], 0));
+		CHECK(vkBeginCommandBuffer(f_cbs[1], &bi));
+		VkImageSubresourceRange f_isr = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+		VkImageMemoryBarrier f_imb1 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		                               .srcAccessMask = 0,
+		                               .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		                               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                               .image = f_img,
+		                               .subresourceRange = f_isr};
+		vkCmdPipelineBarrier(f_cbs[1], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+		                     &f_imb1);
+		VkClearColorValue f_cc = {.float32 = {1.0f, 0.0f, 1.0f, 1.0f}};
+		vkCmdClearColorImage(f_cbs[1], f_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &f_cc,
+		                     1, &f_isr);
+		VkImageMemoryBarrier f_imb2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+		                               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                               .image = f_img,
+		                               .subresourceRange = f_isr};
+		vkCmdPipelineBarrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT,
+		                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+		                     &f_imb2);
+		VkBufferImageCopy f_bic = {
+			.bufferOffset = 4096u,
+			.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+		                             .layerCount = 1},
+			.imageExtent = {.width = 4, .height = 4, .depth = 1}};
+		vkCmdCopyImageToBuffer(f_cbs[1], f_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                       f_buf.handle, 1, &f_bic);
+		barrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[1]));
+		VkSubmitInfo f_si_cib = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		                         .commandBufferCount = 1,
+		                         .pCommandBuffers = &f_cbs[1]};
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_cib, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		if (f_p1[0] != 0xffff00ffu)
+			FAIL("Gate 2f copy_image_to_buffer word0 got=%#x want=0xffff00ff", f_p1[0]);
+
+		/* Restore original page 1 bytes (ABA!) and read via UBO. */
+		for (uint32_t i = 0; i < 4u; i++)
+			f_p1[i] = 0x2468ace0u + i;
+		memset(out_map, 0, 16);
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si0, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x2468ace0u + i)
+				FAIL("Gate 2f copy_image_to_buffer ABA word=%u got=%#x want=%#x", i,
+				     out_map[i], 0x2468ace0u + i);
+		}
+
+		/* 6. Sub-page disjoint CPU/GPU sharing on page 0: GPU copies bytes [0..15], CPU writes
+		 *    bytes [256..271] on the same 4 KiB page; shader reads both after W retires. */
+		CHECK(vkResetCommandBuffer(f_cbs[1], 0));
+		CHECK(vkBeginCommandBuffer(f_cbs[1], &bi));
+		vkCmdFillBuffer(f_cbs[1], vram_src.handle, 0, 16, 0x22446688u);
+		barrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		vkCmdCopyBuffer(f_cbs[1], vram_src.handle, f_buf.handle, 1, &f_cp);
+		barrier(f_cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		CHECK(vkEndCommandBuffer(f_cbs[1]));
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_cib, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++)
+			f_map[64u + i] = 0x99887766u + i;
+		/* Bind UBO at offset 256 (same 4 KiB page!) and offset 0 to verify both halves. */
+		VkDescriptorBufferInfo f_dbi_sub = {
+			.buffer = f_buf.handle, .offset = 256, .range = 256};
+		VkWriteDescriptorSet f_wsub = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		                               .dstSet = f_dsets[1],
+		                               .dstBinding = 0,
+		                               .descriptorCount = 1,
+		                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		                               .pBufferInfo = &f_dbi_sub};
+		vkUpdateDescriptorSets(dev, 1, &f_wsub, 0, NULL);
+		memset(out_map, 0, 16);
+		memset(f_out2_map, 0, 16);
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r1, VK_NULL_HANDLE));
+		CHECK(vkQueueSubmit(q, 1, &f_si_r2, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < 4u; i++) {
+			if (out_map[i] != 0x22446688u || f_out2_map[i] != 0x99887766u + i)
+				FAIL("Gate 2f sub-page share word=%u gpu=%#x cpu=%#x", i,
+				     out_map[i], f_out2_map[i]);
+		}
+
+		vkDestroyImage(dev, f_img, NULL);
+		vkFreeMemory(dev, f_img_mem, NULL);
+		vkDestroySemaphore(dev, f_sem, NULL);
+		vkFreeCommandBuffers(dev, cpool, 4, f_cbs);
+		vkDestroyDescriptorPool(dev, f_dp, NULL);
+		vkUnmapMemory(dev, f_out2.memory);
+		vkUnmapMemory(dev, f_buf.memory);
+		destroy_typed_buffer(dev, f_out2);
+		destroy_typed_buffer(dev, f_buf);
+		puts("[PASS] mirror Gate 2f: writer-declared pipelined live reads, Hash-ABA, "
+		     "same-exec RW, sub-page share & per-region copy_image_to_buffer");
+	}
+
 	/* --- Live GA102 SET_RENDER_ENABLE suppression canary --- */
 	if (t->memory.memoryTypeCount == 3u) {
 		struct buffer canary_buf =

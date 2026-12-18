@@ -456,6 +456,25 @@ static bool mvk_chan_idle_fault_aware(void *ctx, void *p)
 	return ch->inflight == 0;
 }
 
+static bool mvk_chan_fence_fault_aware(void *ctx, void *p, uint64_t *submitted_out,
+                                       uint64_t *work_done_out, uint64_t *retired_out)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (g_mvk.disable_chan_fence)
+		return false;
+	if (g_mvk.gpu_auto && !atomic_load(&pause_gpu_retire) && !ch->faulted)
+		mvk_gpu_retire();
+	if (submitted_out)
+		*submitted_out = ch->submitted_seq;
+	if (work_done_out)
+		*work_done_out = ch->work_done_seq;
+	if (retired_out)
+		*retired_out = ch->retired_seq;
+	return true;
+}
+
 static int mvk_submit_mirrors_retire_after(void *ctx, void *p, const struct macnvd_vk_sem_op *waits,
                                            uint32_t nwaits,
                                            const struct macnvd_vk_mirror_copy *mirrors,
@@ -2925,7 +2944,7 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 {
 	int failed = 0;
 
-	/* Part A: Daemon advertises MACNV_VK_CAP_MIRROR_SYNC (submit_mirrors present). */
+	/* Part A: Daemon advertises MACNV_VK_CAP_MIRROR_SYNC only (legacy reader-drain mode). */
 	mvk_init();
 	g_mvk.gpu_auto = 1;
 	struct macnvd_cuda_device *cuda = NULL;
@@ -2934,6 +2953,7 @@ static int test_mirrored_gart_split_heaps_and_flags(PFN_vkGetInstanceProcAddr gi
 	vk_ops.get_info = gpu_info;
 	vk_ops.submit = mvk_submit_retire_after;
 	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	vk_ops.chan_fence = NULL;
 	struct macnvd_vk_device *vk = NULL;
 	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
 
@@ -4583,6 +4603,7 @@ static int test_faulted_channel_mirrored_chunk_cleanup(PFN_vkGetInstanceProcAddr
 	struct macnvd_vk_ops vk_ops = g_mvk_ops;
 	vk_ops.get_info = gpu_info;
 	vk_ops.chan_idle = mvk_chan_idle_fault_aware;
+	vk_ops.chan_fence = mvk_chan_fence_fault_aware;
 	vk_ops.submit = mvk_submit_retire_after;
 	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
 	struct macnvd_vk_device *vk = NULL;
@@ -7951,6 +7972,7 @@ static int test_mirror_ranged_drain_and_lazy_invalidation(PFN_vkGetInstanceProcA
 	vk_ops.get_info = gpu_info_with_stats;
 	vk_ops.submit = mvk_submit_retire_after;
 	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	vk_ops.chan_fence = NULL;
 	struct macnvd_vk_device *vk = NULL;
 	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
 	captured_stats_vk = vk;
@@ -8432,6 +8454,7 @@ static int test_mirror_per_block_gpu_dirty_disjoint_and_overlap(PFN_vkGetInstanc
 	vk_ops.get_info = gpu_info_with_stats;
 	vk_ops.submit = mvk_submit_retire_after;
 	vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	vk_ops.chan_fence = NULL;
 	struct macnvd_vk_device *vk = NULL;
 	assert(macnvd_vk_create(&vk_ops, cuda, &vk) == 0);
 	captured_stats_vk = vk;
@@ -9232,6 +9255,1339 @@ static int test_mirror_per_block_gpu_dirty_disjoint_and_overlap(PFN_vkGetInstanc
 	return failed;
 }
 
+/*
+ * Writer-declared mirror invalidation (MACNV_VK_CAP_MIRROR_WRITE_RANGE / MACNV_VK_PUSH_MIRROR_WRITE_RANGE).
+ *
+ * The in-process daemon strips pseudo-pushes before its mock hooks run, so these tests put a
+ * frame-level tap (a unix-socket proxy built on macnv_wire_recv()/macnv_wire_send()) between the
+ * ICD and the daemon. The tap records every VK_EXEC exactly as the ICD sent it (push flags,
+ * pseudo-push ranges, NOREPLY) and can hold daemon replies back to freeze a submit between its
+ * wire send and the rest of its bookkeeping.
+ */
+#define WR_PAGE 4096ull
+#define WR_BUF_BYTES (4ull << 20)
+#define WR_CHUNK_BYTES (16ull << 20)
+#define WR_READ_BYTES (256u << 10)
+#define WR_WAIT_NS 5000000000ull
+
+struct wr_exec {
+	bool noreply;
+	uint32_t chan_id;
+	uint32_t npushes;
+	struct macnv_vk_push *pushes;
+};
+
+struct wr_range {
+	uint64_t va;
+	uint32_t size;
+};
+
+struct wr_tap {
+	char path[256]; /* where the ICD connects */
+	char real[256]; /* the daemon's socket */
+	int listen_fd;
+	pthread_t thread;
+	atomic_bool stop;
+	atomic_int pumps;
+	atomic_bool hold_replies;
+	pthread_mutex_t lock;
+	struct wr_exec *execs;
+	size_t nexecs;
+	size_t cap;
+};
+
+struct wr_conn {
+	struct wr_tap *tap;
+	int cfd, sfd;
+	atomic_int refs;
+};
+
+struct wr_pump {
+	struct wr_conn *conn;
+	bool c2s;
+};
+
+static void wr_tap_record(struct wr_tap *t, const struct macnv_msg_hdr *h, const uint8_t *payload)
+{
+	struct macnv_vk_exec_view v;
+
+	if (h->op != MACNV_OP_VK_EXEC || !payload ||
+	    macnv_wire_vk_parse_exec(payload, h->payload_len, &v) != 0)
+		return;
+	struct macnv_vk_push *copy = calloc(v.hdr.npushes ? v.hdr.npushes : 1u, sizeof(*copy));
+	assert(copy);
+	if (v.hdr.npushes)
+		memcpy(copy, v.pushes, v.hdr.npushes * sizeof(*copy));
+	pthread_mutex_lock(&t->lock);
+	if (t->nexecs == t->cap) {
+		t->cap = t->cap ? t->cap * 2u : 256u;
+		t->execs = realloc(t->execs, t->cap * sizeof(*t->execs));
+		assert(t->execs);
+	}
+	t->execs[t->nexecs++] = (struct wr_exec){
+		.noreply = (h->flags & MACNV_FLAG_NOREPLY) != 0,
+		.chan_id = v.hdr.chan_id,
+		.npushes = v.hdr.npushes,
+		.pushes = copy,
+	};
+	pthread_mutex_unlock(&t->lock);
+}
+
+static void *wr_pump_main(void *arg)
+{
+	struct wr_pump *p = arg;
+	struct wr_conn *c = p->conn;
+	struct wr_tap *t = c->tap;
+	const int in = p->c2s ? c->cfd : c->sfd;
+	const int out = p->c2s ? c->sfd : c->cfd;
+
+	for (;;) {
+		struct macnv_msg_hdr h;
+		uint8_t *payload = NULL;
+		int fds[MACNV_MAX_WIRE_SLABS];
+		uint32_t nf = 0;
+
+		if (macnv_wire_recv(in, &h, &payload, fds, &nf, MACNV_MAX_WIRE_SLABS) != 0)
+			break;
+		if (p->c2s) {
+			wr_tap_record(t, &h, payload);
+		} else {
+			while (atomic_load(&t->hold_replies) && !atomic_load(&t->stop))
+				usleep(500);
+		}
+		int rc = macnv_wire_send(out, &h, payload, nf ? fds : NULL, nf);
+		for (uint32_t i = 0; i < nf; i++)
+			close(fds[i]);
+		free(payload);
+		if (rc != 0)
+			break;
+	}
+	shutdown(c->cfd, SHUT_RDWR);
+	shutdown(c->sfd, SHUT_RDWR);
+	if (atomic_fetch_sub(&c->refs, 1) == 1) {
+		close(c->cfd);
+		close(c->sfd);
+		free(c);
+	}
+	free(p);
+	atomic_fetch_sub(&t->pumps, 1);
+	return NULL;
+}
+
+static void *wr_accept_main(void *arg)
+{
+	struct wr_tap *t = arg;
+
+	while (!atomic_load(&t->stop)) {
+		struct pollfd pf = {.fd = t->listen_fd, .events = POLLIN};
+		if (poll(&pf, 1, 20) <= 0)
+			continue;
+		int cfd = accept(t->listen_fd, NULL, NULL);
+		if (cfd < 0)
+			continue;
+		const int one = 1;
+		(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+		int sfd = -1;
+		if (macnv_wire_connect(t->real, &sfd) != 0) {
+			close(cfd);
+			continue;
+		}
+		struct wr_conn *c = calloc(1, sizeof(*c));
+		assert(c);
+		c->tap = t;
+		c->cfd = cfd;
+		c->sfd = sfd;
+		atomic_store(&c->refs, 2);
+		for (int dir = 0; dir < 2; dir++) {
+			struct wr_pump *p = calloc(1, sizeof(*p));
+			assert(p);
+			p->conn = c;
+			p->c2s = dir == 0;
+			atomic_fetch_add(&t->pumps, 1);
+			pthread_t th;
+			assert(pthread_create(&th, NULL, wr_pump_main, p) == 0);
+			assert(pthread_detach(th) == 0);
+		}
+	}
+	return NULL;
+}
+
+static int wr_tap_start(struct wr_tap *t, const char *path)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+
+	memset(t, 0, sizeof(*t));
+	pthread_mutex_init(&t->lock, NULL);
+	if (snprintf(t->path, sizeof(t->path), "%s", path) >= (int)sizeof(t->path) ||
+	    snprintf(t->real, sizeof(t->real), "%s.real", path) >= (int)sizeof(t->real) ||
+	    strlen(path) >= sizeof(addr.sun_path))
+		return -1;
+	memcpy(addr.sun_path, path, strlen(path) + 1u);
+	unlink(path);
+	t->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (t->listen_fd < 0 || bind(t->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    chmod(path, 0600) != 0 || listen(t->listen_fd, 64) != 0)
+		return -1;
+	return pthread_create(&t->thread, NULL, wr_accept_main, t);
+}
+
+/* Returns false (and leaks the tap) if a pump is still running: it would reference freed memory. */
+static bool wr_tap_stop(struct wr_tap *t)
+{
+	atomic_store(&t->hold_replies, false);
+	atomic_store(&t->stop, true);
+	pthread_join(t->thread, NULL);
+	close(t->listen_fd);
+	unlink(t->path);
+	for (int i = 0; i < 5000 && atomic_load(&t->pumps) != 0; i++)
+		usleep(1000);
+	if (atomic_load(&t->pumps) != 0)
+		return false;
+	for (size_t i = 0; i < t->nexecs; i++)
+		free(t->execs[i].pushes);
+	free(t->execs);
+	pthread_mutex_destroy(&t->lock);
+	return true;
+}
+
+static size_t wr_tap_mark(struct wr_tap *t)
+{
+	pthread_mutex_lock(&t->lock);
+	const size_t n = t->nexecs;
+	pthread_mutex_unlock(&t->lock);
+	return n;
+}
+
+static bool wr_push_is_pseudo(uint32_t flags)
+{
+	return (flags & (MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_WRITE_RANGE)) != 0;
+}
+
+/*
+ * Every exec since `from` that carries hardware pushes must begin with exactly `want` as its
+ * MIRROR_WRITE_RANGE pseudo-pushes, and stay within `max_exec_pushes` (0 = unchecked). At least
+ * `min_hw_execs` such execs must exist.
+ */
+static int wr_expect_ranges(struct wr_tap *t, const char *tag, size_t from,
+                            const struct wr_range *want, uint32_t nwant, uint32_t min_hw_execs,
+                            uint32_t max_exec_pushes)
+{
+	int failed = 0;
+	uint32_t hw_execs = 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (size_t i = from; i < t->nexecs; i++) {
+		const struct wr_exec *e = &t->execs[i];
+		uint32_t nw = 0, nhw = 0;
+		bool bad = false;
+
+		for (uint32_t p = 0; p < e->npushes; p++) {
+			const struct macnv_vk_push *push = &e->pushes[p];
+			if (push->flags == MACNV_VK_PUSH_MIRROR_WRITE_RANGE) {
+				if (nhw != 0 || nw >= nwant || push->va != want[nw].va ||
+				    push->size_bytes != want[nw].size)
+					bad = true;
+				nw++;
+			} else if (!wr_push_is_pseudo(push->flags)) {
+				nhw++;
+			}
+		}
+		if (nhw == 0)
+			continue;
+		hw_execs++;
+		if (bad || nw != nwant || (max_exec_pushes && e->npushes > max_exec_pushes)) {
+			fprintf(stderr,
+			        "%s: exec %zu (chan %u, %u pushes, %u hardware) carries %u write "
+			        "ranges, want %u exact (ordered, before hardware pushes)%s\n",
+			        tag, i, e->chan_id, e->npushes, nhw, nw, nwant,
+			        bad ? " [mismatch]" : "");
+			for (uint32_t p = 0, k = 0; p < e->npushes && k < 8u; p++) {
+				if (e->pushes[p].flags == MACNV_VK_PUSH_MIRROR_WRITE_RANGE) {
+					fprintf(stderr, "    got  va=%#llx size=%#x\n",
+					        (unsigned long long)e->pushes[p].va,
+					        e->pushes[p].size_bytes);
+					k++;
+				}
+			}
+			failed = 1;
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+	if (hw_execs < min_hw_execs) {
+		fprintf(stderr, "%s: only %u hardware execs since mark, want >= %u\n", tag,
+		        hw_execs, min_hw_execs);
+		failed = 1;
+	}
+	return failed;
+}
+
+static int wr_expect_no_ranges(struct wr_tap *t, const char *tag, size_t from)
+{
+	int failed = 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (size_t i = from; i < t->nexecs; i++) {
+		for (uint32_t p = 0; p < t->execs[i].npushes; p++) {
+			if (t->execs[i].pushes[p].flags & MACNV_VK_PUSH_MIRROR_WRITE_RANGE) {
+				fprintf(stderr,
+				        "%s: exec %zu carries a MIRROR_WRITE_RANGE (want none)\n",
+				        tag, i);
+				failed = 1;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+	return failed;
+}
+
+struct wr_exec_info {
+	bool found, noreply, drain;
+	size_t index;
+};
+
+/* First exec since `from` with a MIRROR_SYNC push, or with a MIRROR_WRITE_RANGE push. */
+static struct wr_exec_info wr_find_exec(struct wr_tap *t, size_t from, bool want_write_range)
+{
+	struct wr_exec_info info = {0};
+
+	pthread_mutex_lock(&t->lock);
+	for (size_t i = from; i < t->nexecs && !info.found; i++) {
+		const struct wr_exec *e = &t->execs[i];
+		bool has_sync = false, has_drain = false, has_wr = false;
+		for (uint32_t p = 0; p < e->npushes; p++) {
+			has_sync |= (e->pushes[p].flags & MACNV_VK_PUSH_MIRROR_SYNC) != 0;
+			has_drain |= (e->pushes[p].flags & MACNV_VK_PUSH_MIRROR_DRAIN) != 0;
+			has_wr |= (e->pushes[p].flags & MACNV_VK_PUSH_MIRROR_WRITE_RANGE) != 0;
+		}
+		if (want_write_range ? has_wr : has_sync) {
+			info = (struct wr_exec_info){.found = true,
+			                             .noreply = e->noreply,
+			                             .drain = has_drain,
+			                             .index = i};
+		}
+	}
+	pthread_mutex_unlock(&t->lock);
+	return info;
+}
+
+static struct wr_exec_info wr_wait_exec(struct wr_tap *t, size_t from, bool want_write_range)
+{
+	for (int i = 0; i < 5000; i++) {
+		struct wr_exec_info info = wr_find_exec(t, from, want_write_range);
+		if (info.found)
+			return info;
+		usleep(1000);
+	}
+	return (struct wr_exec_info){0};
+}
+
+/* The first reader exec since `from` must exist and drain exactly when `want_drain`. */
+static int wr_expect_reader(struct wr_tap *t, const char *tag, size_t from, bool want_drain)
+{
+	const struct wr_exec_info r = wr_find_exec(t, from, false);
+
+	if (!r.found) {
+		fprintf(stderr, "%s: no reader exec (MIRROR_SYNC) since mark\n", tag);
+		return 1;
+	}
+	if (r.drain != want_drain) {
+		fprintf(stderr, "%s: reader exec %zu %s MIRROR_DRAIN, want %s\n", tag, r.index,
+		        r.drain ? "has" : "lacks", want_drain ? "one" : "none");
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Single-queue workloads stay NOREPLY: replying is only allowed for a MIRROR_DRAIN packet or
+ * after 64 consecutive NOREPLY packets on the channel (MACNV_EXEC_NOREPLY_MAX_STREAK).
+ */
+static int wr_expect_noreply_invariant(struct wr_tap *t, const char *tag)
+{
+	int failed = 0;
+	uint32_t chans[8];
+	uint32_t streak[8];
+	uint32_t nchans = 0;
+
+	pthread_mutex_lock(&t->lock);
+	for (size_t i = 0; i < t->nexecs; i++) {
+		const struct wr_exec *e = &t->execs[i];
+		uint32_t c = 0;
+		while (c < nchans && chans[c] != e->chan_id)
+			c++;
+		if (c == nchans) {
+			assert(nchans < 8u);
+			chans[nchans] = e->chan_id;
+			streak[nchans++] = 0;
+		}
+		bool drain = false;
+		for (uint32_t p = 0; p < e->npushes; p++)
+			drain |= (e->pushes[p].flags & MACNV_VK_PUSH_MIRROR_DRAIN) != 0;
+		const bool want_reply = drain || streak[c] >= 64u;
+		if (e->noreply == want_reply) {
+			fprintf(stderr,
+			        "%s: exec %zu (chan %u) is %s, want %s (drain=%d streak=%u)\n", tag,
+			        i, e->chan_id, e->noreply ? "NOREPLY" : "a reply request",
+			        want_reply ? "a reply request" : "NOREPLY", drain, streak[c]);
+			failed = 1;
+		}
+		streak[c] = e->noreply ? streak[c] + 1u : 0u;
+	}
+	pthread_mutex_unlock(&t->lock);
+	return failed;
+}
+
+#define WR_FNS(X)                                                                                  \
+	X(AllocateMemory)                                                                          \
+	X(FreeMemory)                                                                              \
+	X(CreateBuffer)                                                                            \
+	X(DestroyBuffer)                                                                           \
+	X(BindBufferMemory)                                                                        \
+	X(GetBufferDeviceAddress)                                                                  \
+	X(CreateDescriptorSetLayout)                                                               \
+	X(DestroyDescriptorSetLayout)                                                              \
+	X(CreateDescriptorPool)                                                                    \
+	X(DestroyDescriptorPool)                                                                   \
+	X(AllocateDescriptorSets)                                                                  \
+	X(UpdateDescriptorSets)                                                                    \
+	X(CreateShaderModule)                                                                      \
+	X(DestroyShaderModule)                                                                     \
+	X(CreatePipelineLayout)                                                                    \
+	X(DestroyPipelineLayout)                                                                   \
+	X(CreateComputePipelines)                                                                  \
+	X(DestroyPipeline)                                                                         \
+	X(CreateCommandPool)                                                                       \
+	X(DestroyCommandPool)                                                                      \
+	X(AllocateCommandBuffers)                                                                  \
+	X(BeginCommandBuffer)                                                                      \
+	X(EndCommandBuffer)                                                                        \
+	X(CmdUpdateBuffer)                                                                         \
+	X(CmdBindPipeline)                                                                         \
+	X(CmdBindDescriptorSets)                                                                   \
+	X(CmdDispatch)                                                                             \
+	X(CmdExecuteCommands)                                                                      \
+	X(CmdCopyImageToBuffer)                                                                    \
+	X(CreateImage)                                                                             \
+	X(DestroyImage)                                                                            \
+	X(GetImageMemoryRequirements)                                                              \
+	X(BindImageMemory)                                                                         \
+	X(GetDeviceQueue2)                                                                         \
+	X(CreateFence)                                                                             \
+	X(DestroyFence)                                                                            \
+	X(ResetFences)                                                                             \
+	X(QueueSubmit)                                                                             \
+	X(WaitForFences)                                                                           \
+	X(DeviceWaitIdle)                                                                          \
+	X(DestroyDevice)
+
+struct wrfx_opts {
+	bool legacy; /* daemon without chan_fence: no MACNV_VK_CAP_MIRROR_WRITE_RANGE */
+	uint32_t max_push;
+	bool two_queues; /* a second queue on family 0 (distinguished by flags) */
+	bool pausable;   /* the mock GPU only retires while pause_gpu_retire is clear */
+};
+
+struct wrfx {
+	struct wrfx_opts o;
+	struct wr_tap *tap;
+	struct macnvd_cuda_device *cuda;
+	struct macnvd_vk_device *vk;
+	struct macnvd_vk_ops vk_ops;
+	struct macnvd_server *srv;
+	pthread_t server_thread;
+	int stop[2];
+	VkInstance inst;
+	VkPhysicalDevice pdev;
+	VkDevice dev;
+	PFN_vkDestroyInstance destroy_inst;
+#define X(n) PFN_vk##n n;
+	WR_FNS(X)
+#undef X
+	VkQueue q[2];
+	VkFence fence[2];
+	VkCommandPool cp;
+	VkDeviceMemory mem, vmem;
+	VkBuffer buf, vbuf;
+	uint64_t va;
+	VkDescriptorSetLayout dsl;
+	VkDescriptorPool dp;
+	VkDescriptorSet set;
+	VkShaderModule sm;
+	VkPipelineLayout pl;
+	VkPipeline pipe;
+};
+
+static atomic_uint wr_max_push_override;
+
+static int wr_gpu_info(void *ctx, int32_t peer_pid, struct macnv_vk_info_resp *info)
+{
+	int rc = gpu_info(ctx, peer_pid, info);
+	const uint32_t max_push = atomic_load(&wr_max_push_override);
+
+	if (rc == 0 && max_push != 0)
+		info->max_push = max_push;
+	return rc;
+}
+
+static bool wr_chan_idle(void *ctx, void *p)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (!atomic_load(&pause_gpu_retire) && !ch->faulted)
+		mvk_gpu_retire();
+	return ch->inflight == 0;
+}
+
+static bool wr_chan_fence(void *ctx, void *p, uint64_t *submitted_out, uint64_t *work_done_out,
+                          uint64_t *retired_out)
+{
+	struct mvk_chan *ch = p;
+
+	(void)ctx;
+	if (!atomic_load(&pause_gpu_retire) && !ch->faulted)
+		mvk_gpu_retire();
+	if (submitted_out)
+		*submitted_out = ch->submitted_seq;
+	if (work_done_out)
+		*work_done_out = ch->work_done_seq;
+	if (retired_out)
+		*retired_out = ch->retired_seq;
+	return true;
+}
+
+static uint32_t wr_data[16384];
+
+static int wrfx_open(PFN_vkGetInstanceProcAddr gipa, const struct wrfx_opts *opts, struct wrfx *fx)
+{
+	memset(fx, 0, sizeof(*fx));
+	fx->o = *opts;
+	mvk_init();
+	g_mvk.gpu_auto = opts->pausable ? 0 : 1;
+	atomic_store(&pause_gpu_retire, false);
+	atomic_store(&wr_max_push_override, opts->max_push);
+	assert(macnvd_cuda_create(&g_mcu_ops, &(struct macnvd_cuda_config){0}, &fx->cuda) == 0);
+	fx->vk_ops = g_mvk_ops;
+	fx->vk_ops.get_info = wr_gpu_info;
+	fx->vk_ops.submit = mvk_submit_retire_after;
+	fx->vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	if (opts->pausable) {
+		fx->vk_ops.chan_idle = wr_chan_idle;
+		fx->vk_ops.chan_fence = wr_chan_fence;
+	}
+	if (opts->legacy)
+		fx->vk_ops.chan_fence = NULL;
+	assert(macnvd_vk_create(&fx->vk_ops, fx->cuda, &fx->vk) == 0);
+
+	const char *path = getenv("MACNV_SOCKET");
+	fx->tap = calloc(1, sizeof(*fx->tap));
+	assert(fx->tap && path);
+	assert(wr_tap_start(fx->tap, path) == 0);
+	assert(pipe(fx->stop) == 0);
+	struct macnvd_server_config cfg = {.socket_path = fx->tap->real,
+	                                   .lock_path = "",
+	                                   .preacquired_lock_fd = -1,
+	                                   .stop_pipe_rd_fd = fx->stop[0],
+	                                   .vk = fx->vk};
+	assert(macnvd_server_create(fx->cuda, &cfg, &fx->srv) == 0);
+	assert(pthread_create(&fx->server_thread, NULL, serve, fx->srv) == 0);
+
+	PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+	const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                               .apiVersion = VK_API_VERSION_1_4};
+	const VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                                 .pApplicationInfo = &app};
+	assert(create_inst(&ci, NULL, &fx->inst) == VK_SUCCESS);
+	PFN_vkEnumeratePhysicalDevices enum_pdevs =
+		(PFN_vkEnumeratePhysicalDevices)gipa(fx->inst, "vkEnumeratePhysicalDevices");
+	PFN_vkCreateDevice create_dev = (PFN_vkCreateDevice)gipa(fx->inst, "vkCreateDevice");
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(fx->inst, "vkGetDeviceProcAddr");
+	fx->destroy_inst = (PFN_vkDestroyInstance)gipa(fx->inst, "vkDestroyInstance");
+	uint32_t pcount = 1;
+	assert(enum_pdevs(fx->inst, &pcount, &fx->pdev) == VK_SUCCESS && pcount == 1);
+
+	const float prio = 1.0f;
+	const VkDeviceQueueCreateInfo qci[2] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+			.queueFamilyIndex = 0,
+			.queueCount = 1,
+			.pQueuePriorities = &prio,
+		},
+		{
+			/* Mesa keys queues by (family, index, flags), so this is a second queue on
+			 * family 0 with its own exec channel, and makes mirror_multi_queue true. */
+			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+			.flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT,
+			.queueFamilyIndex = 0,
+			.queueCount = 1,
+			.pQueuePriorities = &prio,
+		},
+	};
+	VkPhysicalDeviceVulkan12Features vk12_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.bufferDeviceAddress = VK_TRUE,
+	};
+	const VkDeviceCreateInfo dci = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.pNext = &vk12_feat,
+		.queueCreateInfoCount = opts->two_queues ? 2u : 1u,
+		.pQueueCreateInfos = qci,
+	};
+	assert(create_dev(fx->pdev, &dci, NULL, &fx->dev) == VK_SUCCESS);
+#define X(n) fx->n = (PFN_vk##n)gdpa(fx->dev, "vk" #n);
+	WR_FNS(X)
+#undef X
+	fx->GetDeviceQueue2(fx->dev,
+	                    &(VkDeviceQueueInfo2){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2},
+	                    &fx->q[0]);
+	assert(fx->q[0] != VK_NULL_HANDLE);
+	if (opts->two_queues) {
+		fx->GetDeviceQueue2(
+			fx->dev,
+			&(VkDeviceQueueInfo2){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+		                              .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT},
+			&fx->q[1]);
+		assert(fx->q[1] != VK_NULL_HANDLE);
+	}
+	for (uint32_t i = 0; i < (opts->two_queues ? 2u : 1u); i++) {
+		assert(fx->CreateFence(
+			       fx->dev,
+			       &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+			       NULL, &fx->fence[i]) == VK_SUCCESS);
+	}
+
+	/* A 16 MiB mirrored Upload GART chunk holding a 4 MiB buffer at offset 0, and a VRAM scratch. */
+	const VkMemoryAllocateFlagsInfo bda_fl = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
+	assert(fx->AllocateMemory(
+		       fx->dev,
+		       &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                       .pNext = &bda_fl,
+	                                       .allocationSize = WR_CHUNK_BYTES,
+	                                       .memoryTypeIndex = 1},
+		       NULL, &fx->mem) == VK_SUCCESS);
+	assert(fx->CreateBuffer(
+		       fx->dev,
+		       &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                                     .size = WR_BUF_BYTES,
+	                                     .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+	                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+	                                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+		       NULL, &fx->buf) == VK_SUCCESS);
+	assert(fx->BindBufferMemory(fx->dev, fx->buf, fx->mem, 0) == VK_SUCCESS);
+	fx->va = fx->GetBufferDeviceAddress(
+		fx->dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = fx->buf});
+	assert(fx->va >= MACNV_VK_MIRROR_VA_START && fx->va < MACNV_VK_MIRROR_VA_END &&
+	       (fx->va % WR_PAGE) == 0);
+	assert(fx->AllocateMemory(
+		       fx->dev,
+		       &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                       .allocationSize = 64u << 10,
+	                                       .memoryTypeIndex = 0},
+		       NULL, &fx->vmem) == VK_SUCCESS);
+	assert(fx->CreateBuffer(fx->dev,
+	                        &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	                                              .size = 64u << 10,
+	                                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT},
+	                        NULL, &fx->vbuf) == VK_SUCCESS);
+	assert(fx->BindBufferMemory(fx->dev, fx->vbuf, fx->vmem, 0) == VK_SUCCESS);
+
+	/* Reader: a NOP compute dispatch with the mirrored buffer's first 256 KiB as a UBO. */
+	const VkDescriptorSetLayoutBinding ubo_bind = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	};
+	assert(fx->CreateDescriptorSetLayout(
+		       fx->dev,
+		       &(VkDescriptorSetLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			       .bindingCount = 1,
+			       .pBindings = &ubo_bind},
+		       NULL, &fx->dsl) == VK_SUCCESS);
+	const VkDescriptorPoolSize dp_sz = {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	                                    .descriptorCount = 1};
+	assert(fx->CreateDescriptorPool(
+		       fx->dev,
+		       &(VkDescriptorPoolCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+			       .maxSets = 1,
+			       .poolSizeCount = 1,
+			       .pPoolSizes = &dp_sz},
+		       NULL, &fx->dp) == VK_SUCCESS);
+	assert(fx->AllocateDescriptorSets(
+		       fx->dev,
+		       &(VkDescriptorSetAllocateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			       .descriptorPool = fx->dp,
+			       .descriptorSetCount = 1,
+			       .pSetLayouts = &fx->dsl},
+		       &fx->set) == VK_SUCCESS);
+	const VkDescriptorBufferInfo bi = {.buffer = fx->buf, .offset = 0, .range = WR_READ_BYTES};
+	const VkWriteDescriptorSet ws = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = fx->set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.pBufferInfo = &bi,
+	};
+	fx->UpdateDescriptorSets(fx->dev, 1, &ws, 0, NULL);
+	assert(fx->CreateShaderModule(fx->dev,
+	                              &(VkShaderModuleCreateInfo){
+					      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+					      .codeSize = sizeof(nop_comp_spv),
+					      .pCode = nop_comp_spv},
+	                              NULL, &fx->sm) == VK_SUCCESS);
+	assert(fx->CreatePipelineLayout(
+		       fx->dev,
+		       &(VkPipelineLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			       .setLayoutCount = 1,
+			       .pSetLayouts = &fx->dsl},
+		       NULL, &fx->pl) == VK_SUCCESS);
+	assert(fx->CreateComputePipelines(
+		       fx->dev, VK_NULL_HANDLE, 1,
+		       &(VkComputePipelineCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+			       .stage =
+				       {.sType =
+	                                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                                .module = fx->sm,
+	                                .pName = "main"},
+			       .layout = fx->pl},
+		       NULL, &fx->pipe) == VK_SUCCESS);
+	assert(fx->CreateCommandPool(fx->dev,
+	                             &(VkCommandPoolCreateInfo){
+					     .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+					     .queueFamilyIndex = 0},
+	                             NULL, &fx->cp) == VK_SUCCESS);
+	return 0;
+}
+
+static int wrfx_close(struct wrfx *fx)
+{
+	int failed = 0;
+
+	fx->DeviceWaitIdle(fx->dev);
+	fx->DestroyCommandPool(fx->dev, fx->cp, NULL);
+	fx->DestroyPipeline(fx->dev, fx->pipe, NULL);
+	fx->DestroyPipelineLayout(fx->dev, fx->pl, NULL);
+	fx->DestroyShaderModule(fx->dev, fx->sm, NULL);
+	fx->DestroyDescriptorPool(fx->dev, fx->dp, NULL);
+	fx->DestroyDescriptorSetLayout(fx->dev, fx->dsl, NULL);
+	fx->DestroyBuffer(fx->dev, fx->vbuf, NULL);
+	fx->FreeMemory(fx->dev, fx->vmem, NULL);
+	fx->DestroyBuffer(fx->dev, fx->buf, NULL);
+	fx->FreeMemory(fx->dev, fx->mem, NULL);
+	for (uint32_t i = 0; i < 2; i++) {
+		if (fx->fence[i] != VK_NULL_HANDLE)
+			fx->DestroyFence(fx->dev, fx->fence[i], NULL);
+	}
+	fx->DestroyDevice(fx->dev, NULL);
+	fx->destroy_inst(fx->inst, NULL);
+	assert(write(fx->stop[1], "x", 1) == 1);
+	assert(pthread_join(fx->server_thread, NULL) == 0);
+	close(fx->stop[0]);
+	close(fx->stop[1]);
+	if (!wr_tap_stop(fx->tap)) {
+		fprintf(stderr, "wire tap still has live connections after teardown\n");
+		failed = 1;
+	} else {
+		free(fx->tap);
+	}
+	macnvd_server_destroy(fx->srv);
+	macnvd_vk_destroy(fx->vk);
+	macnvd_cuda_destroy(fx->cuda);
+	if (mvk_live_total() != 0) {
+		fprintf(stderr, "Leaked mock resources after writer-declared test: %d\n",
+		        mvk_live_total());
+		failed = 1;
+	}
+	mvk_fini();
+	atomic_store(&wr_max_push_override, 0);
+	return failed;
+}
+
+struct wr_upd {
+	uint64_t off;
+	uint32_t len;
+};
+
+static void wr_cbs(struct wrfx *fx, VkCommandBufferLevel level, uint32_t n, VkCommandBuffer *out)
+{
+	assert(fx->AllocateCommandBuffers(
+		       fx->dev,
+		       &(VkCommandBufferAllocateInfo){
+			       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+			       .commandPool = fx->cp,
+			       .level = level,
+			       .commandBufferCount = n},
+		       out) == VK_SUCCESS);
+}
+
+static void wr_begin(struct wrfx *fx, VkCommandBuffer cb, bool secondary)
+{
+	const VkCommandBufferInheritanceInfo inh = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+	const VkCommandBufferBeginInfo bi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.pInheritanceInfo = secondary ? &inh : NULL,
+	};
+	assert(fx->BeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+}
+
+static void wr_updates(struct wrfx *fx, VkCommandBuffer cb, const struct wr_upd *u, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		fx->CmdUpdateBuffer(cb, fx->buf, u[i].off, u[i].len, wr_data);
+}
+
+static void wr_read(struct wrfx *fx, VkCommandBuffer cb)
+{
+	fx->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fx->pipe);
+	fx->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fx->pl, 0, 1, &fx->set, 0,
+	                          NULL);
+	fx->CmdDispatch(cb, 1, 1, 1);
+}
+
+/* A recorded primary: `n` updates, optionally a reader dispatch first. */
+static VkCommandBuffer wr_primary(struct wrfx *fx, const struct wr_upd *u, uint32_t n,
+                                  bool read_first)
+{
+	VkCommandBuffer cb;
+
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &cb);
+	wr_begin(fx, cb, false);
+	if (read_first)
+		wr_read(fx, cb);
+	wr_updates(fx, cb, u, n);
+	assert(fx->EndCommandBuffer(cb) == VK_SUCCESS);
+	return cb;
+}
+
+static VkCommandBuffer wr_reader(struct wrfx *fx)
+{
+	return wr_primary(fx, NULL, 0, true);
+}
+
+static VkResult wr_submit(struct wrfx *fx, uint32_t qi, const VkCommandBuffer *cbs, uint32_t n,
+                          VkFence fence)
+{
+	const VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                         .commandBufferCount = n,
+	                         .pCommandBuffers = cbs};
+	return fx->QueueSubmit(fx->q[qi], 1, &si, fence);
+}
+
+/* Submit and wait. Returns true on success. */
+static bool wr_run(struct wrfx *fx, uint32_t qi, const VkCommandBuffer *cbs, uint32_t n)
+{
+	assert(fx->ResetFences(fx->dev, 1, &fx->fence[qi]) == VK_SUCCESS);
+	return wr_submit(fx, qi, cbs, n, fx->fence[qi]) == VK_SUCCESS &&
+	       fx->WaitForFences(fx->dev, 1, &fx->fence[qi], VK_TRUE, WR_WAIT_NS) == VK_SUCCESS;
+}
+
+static struct wr_range wr_page_range(const struct wrfx *fx, uint64_t first_page, uint32_t pages)
+{
+	return (struct wr_range){.va = fx->va + first_page * WR_PAGE, .size = pages * WR_PAGE};
+}
+
+struct wr_async {
+	struct wrfx *fx;
+	uint32_t qi;
+	const VkCommandBuffer *cbs;
+	uint32_t n;
+	VkFence fence;
+	atomic_bool done;
+	VkResult rc;
+	pthread_t thread;
+};
+
+static void *wr_async_main(void *arg)
+{
+	struct wr_async *a = arg;
+
+	a->rc = wr_submit(a->fx, a->qi, a->cbs, a->n, a->fence);
+	atomic_store(&a->done, true);
+	return NULL;
+}
+
+static void wr_async_start(struct wr_async *a, struct wrfx *fx, uint32_t qi,
+                           const VkCommandBuffer *cbs, uint32_t n, VkFence fence)
+{
+	*a = (struct wr_async){.fx = fx, .qi = qi, .cbs = cbs, .n = n, .fence = fence};
+	assert(pthread_create(&a->thread, NULL, wr_async_main, a) == 0);
+}
+
+/* Returns true if the submit returned in time; a stuck submit thread is detached. */
+static bool wr_async_finish(struct wr_async *a)
+{
+	for (int i = 0; i < 10000 && !atomic_load(&a->done); i++)
+		usleep(1000);
+	if (!atomic_load(&a->done)) {
+		pthread_detach(a->thread);
+		return false;
+	}
+	pthread_join(a->thread, NULL);
+	return a->rc == VK_SUCCESS;
+}
+
+/* Exact 4 KiB intervals, pure-transfer emission, the reader after a tracked write, and merging. */
+static int wr_test_exact_ranges(struct wrfx *fx)
+{
+	int failed = 0;
+
+	/* Consume the one-time queue state submit. */
+	VkCommandBuffer warm = wr_reader(fx);
+	assert(wr_run(fx, 0, &warm, 1));
+
+	/* (a) vkCmdUpdateBuffer is a pure transfer submit: no shader work, so no MIRROR_SYNC. Four
+	 * updates: page 1, pages 1-2 (merges with the first), page 16 and page 15 (bridge into one). */
+	const struct wr_upd upd_a[] = {
+		{0x1100, 0x40},
+		{0x1f00, 0x200},
+		{0x10000, 4},
+		{0xf000, 0x1000},
+	};
+	const struct wr_range want_a[] = {wr_page_range(fx, 1, 2), wr_page_range(fx, 15, 2)};
+	VkCommandBuffer cb = wr_primary(fx, upd_a, 4, false);
+	size_t mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_ranges(fx->tap, "pure-transfer update", mark, want_a, 2, 1, 0);
+	if (wr_find_exec(fx->tap, mark, false).found) {
+		fprintf(stderr, "pure-transfer submit unexpectedly carries MIRROR_SYNC\n");
+		failed = 1;
+	}
+
+	/* The reader after a declared write must not drain, and the declared write needs no reply. */
+	cb = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_no_ranges(fx->tap, "reader after tracked write", mark);
+	failed |= wr_expect_reader(fx->tap, "reader after tracked write", mark, false);
+
+	/* (b) 32 disjoint intervals fit exactly; the 33rd overflows into a whole-VM drain. */
+	struct wr_upd upd_b[33];
+	struct wr_range want_b[32];
+	for (uint32_t i = 0; i < 33; i++)
+		upd_b[i] = (struct wr_upd){.off = i * 2u * WR_PAGE + 4u, .len = 4};
+	for (uint32_t i = 0; i < 32; i++)
+		want_b[i] = wr_page_range(fx, i * 2u, 1);
+	cb = wr_primary(fx, upd_b, 32, false);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_ranges(fx->tap, "32 intervals in one CB", mark, want_b, 32, 1, 0);
+	cb = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after 32 intervals", mark, false);
+
+	cb = wr_primary(fx, upd_b, 33, false);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_no_ranges(fx->tap, "33 intervals in one CB", mark);
+	cb = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after 33-interval overflow", mark, true);
+
+	/* (c) Four command buffers of 32 disjoint intervals each: 128 across the submit still fit. */
+	VkCommandBuffer cbs[5];
+	struct wr_range want_c[128];
+	for (uint32_t k = 0; k < 5; k++) {
+		struct wr_upd u[32];
+		for (uint32_t i = 0; i < 32; i++)
+			u[i] = (struct wr_upd){.off = (k * 64u + i * 2u) * WR_PAGE + 4u, .len = 4};
+		cbs[k] = wr_primary(fx, u, 32, false);
+	}
+	for (uint32_t i = 0; i < 128; i++)
+		want_c[i] = wr_page_range(fx, (i / 32u) * 64u + (i % 32u) * 2u, 1);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, cbs, 4));
+	failed |= wr_expect_ranges(fx->tap, "128 intervals across 4 CBs", mark, want_c, 128, 1, 0);
+	cb = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after 128 intervals", mark, false);
+
+	/* ... but 160 across five CBs overflows the submit and falls back to the drain. */
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, cbs, 5));
+	failed |= wr_expect_no_ranges(fx->tap, "160 intervals across 5 CBs", mark);
+	cb = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after 160-interval overflow", mark, true);
+
+	failed |= wr_expect_noreply_invariant(fx->tap, "exact ranges");
+	return failed;
+}
+
+/* Secondary command buffers fold their intervals into the primary, and overflow there too. */
+static int wr_test_secondary_merge(struct wrfx *fx)
+{
+	int failed = 0;
+	VkCommandBuffer sec[3], prim;
+
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_SECONDARY, 3, sec);
+	const struct wr_upd sec0[] = {{41u * WR_PAGE + 8u, 16}};
+	const struct wr_upd sec1[] = {{43u * WR_PAGE, 0x1000}};
+	struct wr_upd sec2[20];
+	for (uint32_t i = 0; i < 20; i++)
+		sec2[i] = (struct wr_upd){.off = (200u + i * 2u) * WR_PAGE + 4u, .len = 4};
+	const struct wr_upd *su[3] = {sec0, sec1, sec2};
+	const uint32_t sn[3] = {1, 1, 20};
+	for (uint32_t i = 0; i < 3; i++) {
+		wr_begin(fx, sec[i], true);
+		wr_updates(fx, sec[i], su[i], sn[i]);
+		assert(fx->EndCommandBuffer(sec[i]) == VK_SUCCESS);
+	}
+
+	/* Page 40 in the primary, 41 and 43 from secondaries: [40, 42) and [43, 44). */
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &prim);
+	wr_begin(fx, prim, false);
+	const struct wr_upd p0[] = {{40u * WR_PAGE + 4u, 4}};
+	wr_updates(fx, prim, p0, 1);
+	fx->CmdExecuteCommands(prim, 2, sec);
+	assert(fx->EndCommandBuffer(prim) == VK_SUCCESS);
+	const struct wr_range want[] = {wr_page_range(fx, 40, 2), wr_page_range(fx, 43, 1)};
+	size_t mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &prim, 1));
+	failed |= wr_expect_ranges(fx->tap, "secondary merge", mark, want, 2, 1, 0);
+	VkCommandBuffer rd = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &rd, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after secondary merge", mark, false);
+
+	/* 20 intervals in the primary plus 20 disjoint ones from sec2 exceed 32 on the merge. */
+	VkCommandBuffer prim2;
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &prim2);
+	wr_begin(fx, prim2, false);
+	struct wr_upd p1[20];
+	for (uint32_t i = 0; i < 20; i++)
+		p1[i] = (struct wr_upd){.off = (400u + i * 2u) * WR_PAGE + 4u, .len = 4};
+	wr_updates(fx, prim2, p1, 20);
+	fx->CmdExecuteCommands(prim2, 1, &sec[2]);
+	assert(fx->EndCommandBuffer(prim2) == VK_SUCCESS);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &prim2, 1));
+	failed |= wr_expect_no_ranges(fx->tap, "secondary merge overflow", mark);
+	rd = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &rd, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after secondary overflow", mark, true);
+
+	failed |= wr_expect_noreply_invariant(fx->tap, "secondary merge");
+	return failed;
+}
+
+/* Each vkCmdCopyImageToBuffer region declares only the bytes it writes, rounded to pages. */
+static int wr_test_image_to_buffer_regions(struct wrfx *fx)
+{
+	int failed = 0;
+	VkImage img = VK_NULL_HANDLE;
+	VkDeviceMemory img_mem = VK_NULL_HANDLE;
+
+	/* BC1 (4x4 blocks of 8 bytes) copies on the copy engine and needs block-exact sizing. */
+	const VkImageCreateInfo ici = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+		.extent = {64, 64, 1},
+		.mipLevels = 1,
+		.arrayLayers = 2,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+	assert(fx->CreateImage(fx->dev, &ici, NULL, &img) == VK_SUCCESS);
+	VkMemoryRequirements req;
+	fx->GetImageMemoryRequirements(fx->dev, img, &req);
+	assert(req.memoryTypeBits & 1u);
+	assert(fx->AllocateMemory(
+		       fx->dev,
+		       &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                       .allocationSize = req.size,
+	                                       .memoryTypeIndex = 0},
+		       NULL, &img_mem) == VK_SUCCESS);
+	assert(fx->BindImageMemory(fx->dev, img, img_mem, 0) == VK_SUCCESS);
+
+	const VkBufferImageCopy regions[2] = {
+		{
+			/* 16x8 texels = 4x2 blocks, tight rows of 32 B: 32 + 32 = 64 B at 0x2000. */
+			.bufferOffset = 0x2000,
+			.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			.imageExtent = {16, 8, 1},
+		},
+		{
+			/* 8x8 texels = 2x2 blocks over 2 layers; 64 B rows, 256 B layers:
+			 * 256 + 64 + 16 = 336 B from 0x5ff8, crossing into the next page. */
+			.bufferOffset = 0x5ff8,
+			.bufferRowLength = 32,
+			.bufferImageHeight = 16,
+			.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
+			.imageExtent = {8, 8, 1},
+		},
+	};
+	VkCommandBuffer cb;
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &cb);
+	wr_begin(fx, cb, false);
+	fx->CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fx->buf, 2,
+	                         regions);
+	assert(fx->EndCommandBuffer(cb) == VK_SUCCESS);
+
+	/* Not the whole 4 MiB buffer: the two regions' pages only. */
+	const struct wr_range want[] = {wr_page_range(fx, 2, 1), wr_page_range(fx, 5, 2)};
+	const size_t mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &cb, 1));
+	failed |= wr_expect_ranges(fx->tap, "per-region copy image to buffer", mark, want, 2, 1, 0);
+
+	VkCommandBuffer rd = wr_reader(fx);
+	const size_t rmark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 0, &rd, 1));
+	failed |= wr_expect_reader(fx->tap, "reader after copy image to buffer", rmark, false);
+
+	fx->DestroyImage(fx->dev, img, NULL);
+	fx->FreeMemory(fx->dev, img_mem, NULL);
+	failed |= wr_expect_noreply_invariant(fx->tap, "copy image to buffer");
+	return failed;
+}
+
+static int test_writer_declared_exact_ranges(PFN_vkGetInstanceProcAddr gipa)
+{
+	struct wrfx fx;
+	int failed;
+
+	wrfx_open(gipa, &(struct wrfx_opts){0}, &fx);
+	failed = wr_test_exact_ranges(&fx);
+	failed |= wr_test_secondary_merge(&fx);
+	failed |= wr_test_image_to_buffer_regions(&fx);
+	failed |= wrfx_close(&fx);
+	printf("Writer-declared mirror write ranges (exact, secondary, image) offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
+/* A request never carries more than max_push pushes, and every split carries the ranges. */
+static int test_writer_declared_split_emission(PFN_vkGetInstanceProcAddr gipa)
+{
+	struct wrfx fx;
+	int failed = 0;
+
+	wrfx_open(gipa, &(struct wrfx_opts){.max_push = 128}, &fx);
+	VkCommandBuffer warm = wr_reader(&fx);
+	assert(wr_run(&fx, 0, &warm, 1));
+
+	enum { NCB = 100 };
+	VkCommandBuffer cbs[NCB];
+	struct wr_upd u[32];
+	struct wr_range want[32];
+	for (uint32_t i = 0; i < 32; i++) {
+		u[i] = (struct wr_upd){.off = i * 2u * WR_PAGE + 4u, .len = 4};
+		want[i] = wr_page_range(&fx, i * 2u, 1);
+	}
+	for (uint32_t k = 0; k < NCB; k++)
+		cbs[k] = wr_primary(&fx, u, 32, false);
+	const size_t mark = wr_tap_mark(fx.tap);
+	assert(wr_run(&fx, 0, cbs, NCB));
+	/* 100 command-buffer pushes plus 32 ranges per request cannot fit one 128-push request. */
+	failed |= wr_expect_ranges(fx.tap, "split submit (max_push 128)", mark, want, 32, 2, 128);
+
+	VkCommandBuffer rd = wr_reader(&fx);
+	const size_t rmark = wr_tap_mark(fx.tap);
+	assert(wr_run(&fx, 0, &rd, 1));
+	failed |= wr_expect_reader(fx.tap, "reader after split submit", rmark, false);
+	failed |= wr_expect_noreply_invariant(fx.tap, "split submit");
+	failed |= wrfx_close(&fx);
+	printf("Writer-declared mirror write ranges split-safe emission offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
+/* A daemon without MACNV_VK_CAP_MIRROR_WRITE_RANGE keeps the Step 8 reader-side drain. */
+static int test_writer_declared_legacy_daemon(PFN_vkGetInstanceProcAddr gipa)
+{
+	struct wrfx fx;
+	int failed = 0;
+
+	wrfx_open(gipa, &(struct wrfx_opts){.legacy = true}, &fx);
+	VkCommandBuffer cb = wr_reader(&fx);
+	assert(wr_run(&fx, 0, &cb, 1));
+
+	const struct wr_upd upd[] = {{0x1100, 0x40}, {0x1f00, 0x200}};
+	cb = wr_primary(&fx, upd, 2, false);
+	size_t mark = wr_tap_mark(fx.tap);
+	assert(wr_run(&fx, 0, &cb, 1));
+	failed |= wr_expect_no_ranges(fx.tap, "legacy daemon writer", mark);
+
+	/* The reader overlaps the written block, so it drains exactly as before. */
+	cb = wr_reader(&fx);
+	mark = wr_tap_mark(fx.tap);
+	assert(wr_run(&fx, 0, &cb, 1));
+	failed |= wr_expect_reader(fx.tap, "legacy daemon reader", mark, true);
+	failed |= wrfx_close(&fx);
+	printf("Writer-declared mirror write ranges legacy daemon fallback offline: %s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
+/*
+ * Two queues on one device. Needs the pausable mock GPU:
+ *  1. A reader on queue B must wait for its reply (not NOREPLY) while queue A's declared write is
+ *     still unretired, and be NOREPLY again once it retires.
+ *  2. The whole-VM generation bump of an untracked write must be visible before its signal
+ *     packet is sent: with the writer's reply held, a sibling submit must already see it.
+ */
+static int wr_test_multi_queue_noreply(struct wrfx *fx)
+{
+	int failed = 0;
+	VkCommandBuffer rd0 = wr_reader(fx), rd1 = wr_reader(fx);
+	assert(wr_run(fx, 0, &rd0, 1));
+	assert(wr_run(fx, 1, &rd1, 1));
+
+	/* Queue A's tracked write stays in flight. */
+	const struct wr_upd upd[] = {{0x3000, 0x40}};
+	VkCommandBuffer w = wr_primary(fx, upd, 1, false);
+	VkCommandBuffer nudge;
+	wr_cbs(fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &nudge);
+	wr_begin(fx, nudge, false);
+	fx->CmdUpdateBuffer(nudge, fx->vbuf, 0, 64, wr_data);
+	assert(fx->EndCommandBuffer(nudge) == VK_SUCCESS);
+
+	atomic_store(&pause_gpu_retire, true);
+	size_t mark = wr_tap_mark(fx->tap);
+	VkFence fence_w;
+	assert(fx->CreateFence(fx->dev,
+	                       &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
+	                       NULL, &fence_w) == VK_SUCCESS);
+	assert(wr_submit(fx, 0, &w, 1, fence_w) == VK_SUCCESS);
+	if (!wr_wait_exec(fx->tap, mark, true).found) {
+		fprintf(stderr, "multi-queue: writer exec never reached the daemon\n");
+		failed = 1;
+	}
+
+	VkCommandBuffer r = wr_reader(fx);
+	struct wr_async ar;
+	const size_t rmark = wr_tap_mark(fx->tap);
+	assert(fx->ResetFences(fx->dev, 1, &fx->fence[1]) == VK_SUCCESS);
+	wr_async_start(&ar, fx, 1, &r, 1, fx->fence[1]);
+	const struct wr_exec_info gated = wr_wait_exec(fx->tap, rmark, false);
+	if (!gated.found) {
+		fprintf(stderr, "multi-queue: reader exec never reached the daemon\n");
+		failed = 1;
+	} else if (gated.noreply || gated.drain) {
+		fprintf(stderr,
+		        "multi-queue: reader beside an unretired sibling write is %s%s, want a "
+		        "reply request without a drain\n",
+		        gated.noreply ? "NOREPLY" : "a reply request",
+		        gated.drain ? " + DRAIN" : "");
+		failed = 1;
+	}
+
+	/* Let the GPU run: the nudge is a harmless VRAM-only submit whose hook retires everything. */
+	atomic_store(&pause_gpu_retire, false);
+	assert(fx->ResetFences(fx->dev, 1, &fx->fence[0]) == VK_SUCCESS);
+	assert(wr_submit(fx, 0, &nudge, 1, fx->fence[0]) == VK_SUCCESS);
+	if (!wr_async_finish(&ar)) {
+		fprintf(stderr, "multi-queue: gated reader submit did not complete\n");
+		return 1;
+	}
+	assert(fx->WaitForFences(fx->dev, 1, &fence_w, VK_TRUE, WR_WAIT_NS) == VK_SUCCESS);
+	assert(fx->WaitForFences(fx->dev, 1, &fx->fence[0], VK_TRUE, WR_WAIT_NS) == VK_SUCCESS);
+	assert(fx->WaitForFences(fx->dev, 1, &fx->fence[1], VK_TRUE, WR_WAIT_NS) == VK_SUCCESS);
+	fx->DestroyFence(fx->dev, fence_w, NULL);
+
+	/* Retired: the next reader on queue B streams NOREPLY again. */
+	VkCommandBuffer r2 = wr_reader(fx);
+	mark = wr_tap_mark(fx->tap);
+	assert(wr_run(fx, 1, &r2, 1));
+	const struct wr_exec_info again = wr_find_exec(fx->tap, mark, false);
+	if (!again.found || !again.noreply || again.drain) {
+		fprintf(stderr,
+		        "multi-queue: reader after the sibling write retired: found=%d "
+		        "noreply=%d drain=%d, want NOREPLY without drain\n",
+		        again.found, again.noreply, again.drain);
+		failed = 1;
+	}
+
+	/*
+	 * Pre-signal generation bump. Catch both queues up first: the first run bumps the
+	 * generation (untracked 33-interval write), queue B drains it.
+	 */
+	struct wr_upd many[33];
+	for (uint32_t i = 0; i < 33; i++)
+		many[i] = (struct wr_upd){.off = i * 2u * WR_PAGE + 4u, .len = 4};
+	VkCommandBuffer ov = wr_primary(fx, many, 33, true);
+	VkCommandBuffer ov2 = wr_primary(fx, many, 33, true);
+	VkCommandBuffer rb = wr_reader(fx);
+	assert(wr_run(fx, 0, &ov, 1));
+	VkCommandBuffer catchup = wr_reader(fx);
+	assert(wr_run(fx, 1, &catchup, 1));
+
+	/* Queue A reads then overwrites untracked: its request drains, so it waits for the reply. */
+	atomic_store(&fx->tap->hold_replies, true);
+	mark = wr_tap_mark(fx->tap);
+	struct wr_async aw;
+	assert(fx->ResetFences(fx->dev, 1, &fx->fence[0]) == VK_SUCCESS);
+	wr_async_start(&aw, fx, 0, &ov2, 1, fx->fence[0]);
+	const struct wr_exec_info held = wr_wait_exec(fx->tap, mark, false);
+	if (!held.found || held.noreply || !held.drain) {
+		fprintf(stderr,
+		        "ordering: untracked writer request found=%d noreply=%d drain=%d, "
+		        "want a draining reply request\n",
+		        held.found, held.noreply, held.drain);
+		failed = 1;
+	}
+	/* Its reply is held, so everything after its send in submit_exec is still pending. */
+	struct wr_async ab;
+	const size_t bmark = wr_tap_mark(fx->tap);
+	assert(fx->ResetFences(fx->dev, 1, &fx->fence[1]) == VK_SUCCESS);
+	wr_async_start(&ab, fx, 1, &rb, 1, fx->fence[1]);
+	const struct wr_exec_info seen = wr_wait_exec(fx->tap, bmark, false);
+	atomic_store(&fx->tap->hold_replies, false);
+	if (!seen.found || !seen.drain) {
+		fprintf(stderr,
+		        "ordering: sibling reader submitted while the untracked write's "
+		        "packet was in flight found=%d drain=%d; the generation bump must precede "
+		        "the "
+		        "signal packet\n",
+		        seen.found, seen.drain);
+		failed = 1;
+	}
+	if (!wr_async_finish(&aw) || !wr_async_finish(&ab)) {
+		fprintf(stderr, "ordering: submits did not complete after releasing replies\n");
+		return 1;
+	}
+	assert(fx->WaitForFences(fx->dev, 1, &fx->fence[0], VK_TRUE, WR_WAIT_NS) == VK_SUCCESS);
+	assert(fx->WaitForFences(fx->dev, 1, &fx->fence[1], VK_TRUE, WR_WAIT_NS) == VK_SUCCESS);
+	return failed;
+}
+
+static int test_writer_declared_multi_queue(PFN_vkGetInstanceProcAddr gipa)
+{
+	struct wrfx fx;
+	int failed;
+
+	wrfx_open(gipa, &(struct wrfx_opts){.two_queues = true, .pausable = true}, &fx);
+	failed = wr_test_multi_queue_noreply(&fx);
+	failed |= wrfx_close(&fx);
+	printf("Writer-declared mirror write ranges multi-queue NOREPLY & signal ordering offline: "
+	       "%s\n",
+	       failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2)
@@ -9260,7 +10616,10 @@ int main(int argc, char **argv)
 		test_gart_oom_reclaim_and_deferred_sweep(gipa) ||
 		test_mirror_range_narrowing(gipa) || test_mirror_range_narrowing_edge_cases(gipa) ||
 		test_mirror_ranged_drain_and_lazy_invalidation(gipa) ||
-		test_mirror_per_block_gpu_dirty_disjoint_and_overlap(gipa);
+		test_mirror_per_block_gpu_dirty_disjoint_and_overlap(gipa) ||
+		test_writer_declared_exact_ranges(gipa) ||
+		test_writer_declared_split_emission(gipa) ||
+		test_writer_declared_legacy_daemon(gipa) || test_writer_declared_multi_queue(gipa);
 	dlclose(handle);
 	return failed;
 }
