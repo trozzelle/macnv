@@ -6348,6 +6348,10 @@ static void dirty_pages(uint8_t *base, uint64_t size, uint32_t stamp)
 
 static int test_mirror_range_narrowing(PFN_vkGetInstanceProcAddr gipa)
 {
+	const char *saved_mir_edb = getenv("NVK_MACNV_MIRROR_EDB");
+	char *saved_mir_edb_copy = saved_mir_edb ? strdup(saved_mir_edb) : NULL;
+	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+
 	int failed = 0;
 	mvk_init();
 	g_mvk.gpu_auto = 1;
@@ -7184,11 +7188,21 @@ static int test_mirror_range_narrowing(PFN_vkGetInstanceProcAddr gipa)
 		failed = 1;
 	}
 	mvk_fini();
+	if (saved_mir_edb_copy) {
+		setenv("NVK_MACNV_MIRROR_EDB", saved_mir_edb_copy, 1);
+		free(saved_mir_edb_copy);
+	} else {
+		unsetenv("NVK_MACNV_MIRROR_EDB");
+	}
 	return failed;
 }
 
 static int test_mirror_range_narrowing_edge_cases(PFN_vkGetInstanceProcAddr gipa)
 {
+	const char *saved_mir_edb = getenv("NVK_MACNV_MIRROR_EDB");
+	char *saved_mir_edb_copy = saved_mir_edb ? strdup(saved_mir_edb) : NULL;
+	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+
 	int failed = 0;
 	mvk_init();
 	g_mvk.gpu_auto = 1;
@@ -7956,6 +7970,12 @@ static int test_mirror_range_narrowing_edge_cases(PFN_vkGetInstanceProcAddr gipa
 		failed = 1;
 	}
 	mvk_fini();
+	if (saved_mir_edb_copy) {
+		setenv("NVK_MACNV_MIRROR_EDB", saved_mir_edb_copy, 1);
+		free(saved_mir_edb_copy);
+	} else {
+		unsetenv("NVK_MACNV_MIRROR_EDB");
+	}
 	return failed;
 }
 
@@ -9684,8 +9704,9 @@ static int wr_expect_noreply_invariant(struct wr_tap *t, const char *tag)
 struct wrfx_opts {
 	bool legacy; /* daemon without chan_fence: no MACNV_VK_CAP_MIRROR_WRITE_RANGE */
 	uint32_t max_push;
-	bool two_queues; /* a second queue on family 0 (distinguished by flags) */
-	bool pausable;   /* the mock GPU only retires while pause_gpu_retire is clear */
+	bool two_queues;      /* a second queue on family 0 (distinguished by flags) */
+	bool pausable;        /* the mock GPU only retires while pause_gpu_retire is clear */
+	bool enable_desc_buf; /* enable VK_EXT_descriptor_buffer + push descriptors */
 };
 
 struct wrfx {
@@ -9826,15 +9847,24 @@ static int wrfx_open(PFN_vkGetInstanceProcAddr gipa, const struct wrfx_opts *opt
 			.pQueuePriorities = &prio,
 		},
 	};
+	VkPhysicalDeviceDescriptorBufferFeaturesEXT db_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+		.descriptorBuffer = VK_TRUE,
+		.descriptorBufferPushDescriptors = VK_TRUE,
+	};
 	VkPhysicalDeviceVulkan12Features vk12_feat = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		.pNext = opts->enable_desc_buf ? &db_feat : NULL,
 		.bufferDeviceAddress = VK_TRUE,
 	};
+	const char *const db_exts[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
 	const VkDeviceCreateInfo dci = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
 		.pNext = &vk12_feat,
 		.queueCreateInfoCount = opts->two_queues ? 2u : 1u,
 		.pQueueCreateInfos = qci,
+		.enabledExtensionCount = opts->enable_desc_buf ? 1u : 0u,
+		.ppEnabledExtensionNames = opts->enable_desc_buf ? db_exts : NULL,
 	};
 	assert(create_dev(fx->pdev, &dci, NULL, &fx->dev) == VK_SUCCESS);
 #define X(n) fx->n = (PFN_vk##n)gdpa(fx->dev, "vk" #n);
@@ -10593,7 +10623,7 @@ static int check_edb_mem_reqs_mode(PFN_vkGetInstanceProcAddr gipa, bool expect_m
 	struct wrfx fx;
 	int failed = 0;
 
-	wrfx_open(gipa, &(struct wrfx_opts){0}, &fx);
+	wrfx_open(gipa, &(struct wrfx_opts){.enable_desc_buf = true}, &fx);
 
 	PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props =
 		(PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
