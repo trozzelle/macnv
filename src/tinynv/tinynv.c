@@ -1824,6 +1824,16 @@ tinynv_status_t tinynv_vk_chan_is_idle(tinynv_vk_chan_handle_t chan) {
   return (tinynv_status_t)rc;
 }
 
+tinynv_status_t tinynv_vk_chan_fence(tinynv_vk_chan_handle_t chan, uint64_t *submitted_out,
+                                     uint64_t *work_done_out, uint64_t *retired_out) {
+  if (!chan) return TINYNV_ERR_INVALID;
+  pthread_mutex_lock(&g_lock);
+  int rc = vk_chan_closing(chan);
+  if (!rc) tinynv_vk_chan_fence_internal(chan, submitted_out, work_done_out, retired_out);
+  pthread_mutex_unlock(&g_lock);
+  return (tinynv_status_t)rc;
+}
+
 tinynv_status_t tinynv_vk_sem_create(tinynv_vk_vm_handle_t vm, uint64_t initial_val,
                                     uint32_t *slot_out) {
   if (!vm || !slot_out) return TINYNV_ERR_INVALID;

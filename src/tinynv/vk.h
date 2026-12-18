@@ -34,6 +34,8 @@
 #define TINYNV_VK_CHAN_VA_BASE     ((1ull << 39) + (1ull << 20))
 #define TINYNV_VK_CHAN_VA_STRIDE   (64ull << 20)
 #define TINYNV_VK_MAX_CHANS        64u
+/* Two 64-bit fence slots per channel: [0..63] trailing retire fence, [64..127] pre-signal work_done fence. */
+#define TINYNV_VK_FENCE_SLOTS      (TINYNV_VK_MAX_CHANS * 2u)
 /* The graphics engine's global context buffers, mapped into every VM above the channel slices (see vk.c). */
 #define TINYNV_VK_GLOBAL_CTX_VA    ((1ull << 39) + (8ull << 30))
 #define TINYNV_VK_GLOBAL_CTX_BYTES (4ull << 30)
@@ -49,7 +51,8 @@ _Static_assert(TINYNV_VK_CHAN_VA_BASE + (uint64_t)TINYNV_VK_MAX_CHANS * TINYNV_V
                    TINYNV_VK_GLOBAL_CTX_VA,
                "the global context buffers must sit above every channel slice");
 _Static_assert(TINYNV_VK_SEM_SLOTS % 64u == 0, "client semaphore slots are allocated a 64-bit word at a time");
-_Static_assert(TINYNV_VK_MAX_CHANS * 8u <= TINYNV_VK_FENCE_PAGE_BYTES, "every channel's fence fits the fence page");
+_Static_assert(TINYNV_VK_FENCE_SLOTS * 8u <= TINYNV_VK_FENCE_PAGE_BYTES,
+               "every channel's retire and work_done fences fit the fence page");
 _Static_assert(TINYNV_VK_FENCE_VA + TINYNV_VK_FENCE_VA_BYTES <= TINYNV_VK_CHAN_VA_BASE,
                "the fence page window must sit below the channel slices");
 
@@ -164,19 +167,36 @@ typedef struct tinynv_vk_chan {
   /* Host-DMA scratch pushbuffer for internal semaphore waits/signals/fences. */
   tinynv_dma_t scratch_dma;
   uint64_t scratch_va;
-  uint32_t scratch_pos; /* dword offset inside scratch_dma */
+  uint32_t scratch_pos;     /* next dword offset inside scratch_dma */
+  uint32_t scratch_tail_dw; /* oldest unretired dword offset inside scratch_dma */
 
   /* Lazily-allocated host-DMA pushbuffer for daemon-emitted GART->VRAM mirror copies. */
   tinynv_dma_t mirror_dma;
   uint64_t mirror_va;
-  uint32_t mirror_pos; /* dword offset inside mirror_dma */
+  uint32_t mirror_pos;     /* next dword offset inside mirror_dma */
+  uint32_t mirror_tail_dw; /* oldest unretired dword offset inside mirror_dma */
+
+  /* Per-submit inflight ring for circular fence-driven reclamation of GPFIFO, scratch, and mirror DMA. */
+  struct {
+    uint64_t fence_seq;
+    uint32_t gpfifo_put_end;
+    uint32_t scratch_off;
+    uint32_t scratch_dw;
+    uint32_t mirror_off;
+    uint32_t mirror_dw; /* 0 when submit had nmirrors == 0 */
+  } inflight[TINYNV_VK_RING_ENTRIES];
+  uint32_t inflight_head;
+  uint32_t inflight_tail;
+  uint32_t inflight_count;
+  uint32_t mirror_inflight_count;
 
   /* Doorbell & timeline tracking. */
   uint32_t token;
   uint32_t entries;
   uint64_t put;
-  uint32_t gpget_cached; /* conservative cached GPGET slot; refreshed from BAR1 only when ring appears full */
-  uint32_t fence_slot; /* == slot: this channel's 64-bit fence on the VM's fence page */
+  uint32_t gpget_cached;   /* conservative cached GPGET slot; reclaimed from retired fences */
+  uint32_t fence_slot;     /* == slot: trailing 64-bit retire fence on the VM's fence page */
+  uint32_t work_done_slot; /* == slot + TINYNV_VK_MAX_CHANS: pre-signal 64-bit work_done fence */
   uint64_t fence_seq;
   /* Waiters that may have dropped the caller's lock (see tinynv_vk_chan_wait_fence); the channel refuses to close
    * while any is inside. */
@@ -270,7 +290,9 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
  * released, and its VM can no longer be released either. */
 int tinynv_vk_chan_destroy(tinynv_vk_chan_t *chan, int drain_ms, tinynv_vk_relax_fn relax, void *arg);
 /* Whether everything submitted to the channel has retired. Never waits. */
-int tinynv_vk_chan_idle(const tinynv_vk_chan_t *chan);
+int tinynv_vk_chan_idle(const tinynv_vk_chan_t *ch);
+void tinynv_vk_chan_fence_internal(const tinynv_vk_chan_t *ch, uint64_t *submitted_out,
+                                    uint64_t *work_done_out, uint64_t *retired_out);
 
 /* Wait until the channel's fence reaches `target` (0: nothing to wait for). */
 int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *chan, uint64_t target, int timeout_ms,

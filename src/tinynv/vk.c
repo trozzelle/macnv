@@ -24,6 +24,8 @@
 /* Scratch dwords per 64-bit semaphore acquire, per release + interrupt, and per L2 sysmem sync. */
 #define VK_WAIT_DW 6u
 #define VK_SIGNAL_DW 8u
+#define VK_WORK_DONE_DW 6u
+#define VK_CE_FLUSH_DW 2u
 #define VK_L2_INVAL_DW 5u
 #define VK_L2_FLUSH_DW 2u
 
@@ -457,13 +459,13 @@ uint64_t tinynv_vk_vm_fence_va(uint32_t chan_slot) {
 }
 
 uint64_t tinynv_vk_vm_fence_read(const tinynv_vk_vm_t *vm, uint32_t chan_slot) {
-  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_MAX_CHANS) return 0;
+  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_FENCE_SLOTS) return 0;
   vk_barrier_oshld();
   return __atomic_load_n(&vm->fence_cpu[chan_slot], __ATOMIC_ACQUIRE);
 }
 
 void tinynv_vk_vm_fence_write(const tinynv_vk_vm_t *vm, uint32_t chan_slot, uint64_t val) {
-  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_MAX_CHANS) return;
+  if (!vm || !vm->fence_cpu || chan_slot >= TINYNV_VK_FENCE_SLOTS) return;
   __atomic_store_n(&vm->fence_cpu[chan_slot], val, __ATOMIC_RELEASE);
   vk_barrier_oshst();
 }
@@ -1229,8 +1231,10 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   ch->fifo_paddr = TINYNV_BAD_ADDR;
   ch->grctx_paddr[0] = ch->grctx_paddr[1] = ch->grctx_paddr[2] = TINYNV_BAD_ADDR;
   ch->fence_slot = slot;
+  ch->work_done_slot = slot + TINYNV_VK_MAX_CHANS;
   vm->chan_slots |= (1ull << slot);
   tinynv_vk_vm_fence_write(vm, ch->fence_slot, 0);
+  tinynv_vk_vm_fence_write(vm, ch->work_done_slot, 0);
 
   tinynv_gpu_t *g = vm->gpu;
   tinynv_gsp_t *gsp = &g->gsp;
@@ -1528,6 +1532,17 @@ int tinynv_vk_chan_idle(const tinynv_vk_chan_t *ch) {
   return ch && vk_fence_retired(ch, ch->fence_seq);
 }
 
+void tinynv_vk_chan_fence_internal(const tinynv_vk_chan_t *ch, uint64_t *submitted_out,
+                                    uint64_t *work_done_out, uint64_t *retired_out) {
+  const uint64_t sub = ch ? ch->fence_seq : 0;
+  const uint64_t ret = ch ? tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot) : 0;
+  uint64_t wd = ch ? tinynv_vk_vm_fence_read(ch->vm, ch->work_done_slot) : 0;
+  if (ret > wd) wd = ret;
+  if (submitted_out) *submitted_out = sub;
+  if (work_done_out) *work_done_out = wd;
+  if (retired_out) *retired_out = ret;
+}
+
 int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *ch, uint64_t target, int timeout_ms, tinynv_vk_relax_fn relax,
                               void *arg) {
   if (!ch) return VK_ERR(TINYNV_ERR_INVALID, "invalid channel for sync");
@@ -1566,6 +1581,79 @@ static uint32_t vk_ring_used_cached(const tinynv_vk_chan_t *ch) {
   uint32_t gpget = ch->gpget_cached % ch->entries;
   uint32_t gpput = (uint32_t)(ch->put % ch->entries);
   return gpput >= gpget ? gpput - gpget : ch->entries - gpget + gpput;
+}
+
+/* Reclaim retired submits from the channel's inflight ring (zero BAR1 reads), advancing
+ * gpget_cached and freeing scratch/mirror DMA tail space without requiring full channel idle. */
+static void vk_chan_reclaim_retired(tinynv_vk_chan_t *ch) {
+  if (ch->inflight_count == 0) return;
+  const uint64_t retired = tinynv_vk_vm_fence_read(ch->vm, ch->fence_slot);
+  uint32_t popped = 0;
+  uint32_t last_put_end = ch->gpget_cached;
+  while (ch->inflight_count > 0) {
+    if (ch->inflight[ch->inflight_head].fence_seq > retired) break;
+    last_put_end = ch->inflight[ch->inflight_head].gpfifo_put_end;
+    if (ch->inflight[ch->inflight_head].mirror_dw > 0) ch->mirror_inflight_count--;
+    ch->inflight_head = (ch->inflight_head + 1u) % TINYNV_VK_RING_ENTRIES;
+    ch->inflight_count--;
+    popped++;
+  }
+  if (!popped) return;
+  if (ch->inflight_count == 0) {
+    ch->gpget_cached = (uint32_t)(ch->put % ch->entries);
+    ch->scratch_pos = 0;
+    ch->scratch_tail_dw = 0;
+    ch->mirror_pos = 0;
+    ch->mirror_tail_dw = 0;
+    ch->mirror_inflight_count = 0;
+    return;
+  }
+  ch->gpget_cached = last_put_end;
+  ch->scratch_tail_dw = ch->inflight[ch->inflight_head].scratch_off;
+  if (ch->mirror_inflight_count == 0) {
+    ch->mirror_pos = 0;
+    ch->mirror_tail_dw = 0;
+  } else {
+    uint32_t idx = ch->inflight_head;
+    for (uint32_t n = 0; n < ch->inflight_count; n++) {
+      if (ch->inflight[idx].mirror_dw > 0) {
+        ch->mirror_tail_dw = ch->inflight[idx].mirror_off;
+        break;
+      }
+      idx = (idx + 1u) % TINYNV_VK_RING_ENTRIES;
+    }
+  }
+}
+
+/* Contiguous circular allocation inside a dword DMA ring. Never splits one batch across the end;
+ * leaves at least 1 dword between pos and tail when non-empty so pos == tail never aliases. */
+static int vk_ring_try_alloc_dw(uint32_t pos, uint32_t tail, uint32_t used_count, uint32_t cap,
+                                uint32_t need, uint32_t *off_out) {
+  if (need == 0) {
+    *off_out = pos;
+    return 1;
+  }
+  if (used_count == 0) {
+    if (need > cap) return 0;
+    *off_out = 0;
+    return 1;
+  }
+  if (pos > tail) {
+    if (cap - pos >= need) {
+      *off_out = pos;
+      return 1;
+    }
+    if (tail > need) {
+      *off_out = 0;
+      return 1;
+    }
+    return 0;
+  }
+  if (tail - pos > need) {
+    *off_out = pos;
+    return 1;
+  }
+  return 0;
 }
 
 #define VK_MIRROR_DMA_BYTES (256u * 1024u)
@@ -1672,9 +1760,12 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
   }
 
   /* Wait + signal scratch dwords are reserved together so a single submit never wraps mid-way. */
+  const int ce_flush = (ch->engines == TINYNV_VK_ENGINE_COPY) && (npushes > 0 || nmirrors > 0);
+  const int emit_work_done = (nsignals > 0);
   const uint32_t cap_dw = TINYNV_VK_SCRATCH_BYTES / 4u;
   const uint32_t pre_extra = l2_sync ? VK_L2_INVAL_DW : 0u;
-  const uint32_t post_extra = l2_sync ? VK_L2_FLUSH_DW : 0u;
+  const uint32_t post_extra = (ce_flush ? VK_CE_FLUSH_DW : 0u) + (l2_sync ? VK_L2_FLUSH_DW : 0u) +
+                              (emit_work_done ? VK_WORK_DONE_DW : 0u);
   if (nwaits > (cap_dw - pre_extra) / VK_WAIT_DW || nsignals >= (cap_dw - post_extra) / VK_SIGNAL_DW)
     return VK_ERR(TINYNV_ERR_INVALID, "Vulkan submit semaphore ops (%u waits, %u signals) exceed scratch buffer",
                   nwaits, nsignals);
@@ -1707,31 +1798,39 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
       return rc;
     }
     ch->mirror_pos = 0;
+    ch->mirror_tail_dw = 0;
   }
 
-  /* Room in the ring, scratch buffer, and mirror DMA buffer. */
-  while (vk_ring_used_cached(ch) + need_entries >= ch->entries || ch->scratch_pos + wait_dw + sig_dw > cap_dw ||
-         (has_mirrors && ch->mirror_pos + mirror_dw > mirror_cap_dw)) {
-    if (vk_fence_retired(ch, ch->fence_seq)) {
-      ch->gpget_cached = (uint32_t)(ch->put % ch->entries);
-      ch->scratch_pos = 0;
-      ch->mirror_pos = 0;
-      break;
-    }
-    if (vk_ring_used_cached(ch) + need_entries >= ch->entries) {
+  /* Room in the ring, inflight tracker, scratch buffer, and mirror DMA buffer. */
+  const uint32_t scratch_need_dw = wait_dw + sig_dw;
+  uint32_t scratch_off = 0;
+  uint32_t mirror_off = 0;
+  for (;;) {
+    vk_chan_reclaim_retired(ch);
+    const int ring_ok = ch->inflight_count < TINYNV_VK_RING_ENTRIES &&
+                        vk_ring_used_cached(ch) + need_entries < ch->entries;
+    const int scratch_ok = vk_ring_try_alloc_dw(ch->scratch_pos, ch->scratch_tail_dw,
+                                                ch->inflight_count, cap_dw, scratch_need_dw,
+                                                &scratch_off);
+    const int mirror_ok = !has_mirrors ||
+                          vk_ring_try_alloc_dw(ch->mirror_pos, ch->mirror_tail_dw,
+                                               ch->mirror_inflight_count, mirror_cap_dw, mirror_dw,
+                                               &mirror_off);
+    if (ring_ok && scratch_ok && mirror_ok) break;
+    if (!ring_ok && ch->inflight_count < TINYNV_VK_RING_ENTRIES && scratch_ok && mirror_ok) {
       ch->gpget_cached = nv_rd32(&g->dev.vram, ch->gpget_paddr) % ch->entries;
-      if (vk_ring_used_cached(ch) + need_entries < ch->entries && ch->scratch_pos + wait_dw + sig_dw <= cap_dw &&
-          (!has_mirrors || ch->mirror_pos + mirror_dw <= mirror_cap_dw))
-        break;
+      if (vk_ring_used_cached(ch) + need_entries < ch->entries) break;
     }
     if (vk_chan_faulted(ch, 0))
       return VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM reported a fault on Vulkan channel %#x", ch->rm_channel);
     if (nowait) return TINYNV_ERR_NOT_READY;
-    if ((rc = tinynv_vk_chan_wait_fence(ch, ch->fence_seq, 2000, relax, arg))) return rc;
+    const uint64_t wait_target =
+        ch->inflight_count > 0 ? ch->inflight[ch->inflight_head].fence_seq : ch->fence_seq;
+    if ((rc = tinynv_vk_chan_wait_fence(ch, wait_target, 2000, relax, arg))) return rc;
   }
-  uint32_t *scratch_cpu = ((uint32_t *)ch->scratch_dma.va) + ch->scratch_pos;
-  uint64_t scratch_va = ch->scratch_va + (uint64_t)ch->scratch_pos * 4ull;
-  ch->scratch_pos += wait_dw + sig_dw;
+
+  uint32_t *scratch_cpu = ((uint32_t *)ch->scratch_dma.va) + scratch_off;
+  uint64_t scratch_va = ch->scratch_va + (uint64_t)scratch_off * 4ull;
 
   uint64_t entries_buf[TINYNV_VK_RING_ENTRIES];
   uint32_t nent = 0;
@@ -1748,13 +1847,12 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
 
   /* 1b. Daemon-emitted GART->VRAM mirror sync DMAs + SM cache invalidations. Set no_prefetch when l2_sync is active
    * so PBDMA waits for L2_SYSMEM_INVALIDATE before NV90B5 reads cached GART pages. */
+  uint32_t actual_mirror_dw = 0;
   if (has_mirrors) {
-    uint32_t *mcpu = ((uint32_t *)ch->mirror_dma.va) + ch->mirror_pos;
-    uint64_t mva = ch->mirror_va + (uint64_t)ch->mirror_pos * 4ull;
-    uint32_t actual_dw = 0;
-    if ((rc = vk_emit_mirror_copies(ch, mcpu, mirror_dw, mirrors, nmirrors, &actual_dw))) return rc;
-    ch->mirror_pos += actual_dw;
-    entries_buf[nent++] = tinynv_ring_entry_flags(mva, actual_dw, l2_sync ? 1 : 0);
+    uint32_t *mcpu = ((uint32_t *)ch->mirror_dma.va) + mirror_off;
+    uint64_t mva = ch->mirror_va + (uint64_t)mirror_off * 4ull;
+    if ((rc = vk_emit_mirror_copies(ch, mcpu, mirror_dw, mirrors, nmirrors, &actual_mirror_dw))) return rc;
+    entries_buf[nent++] = tinynv_ring_entry_flags(mva, actual_mirror_dw, l2_sync ? 1 : 0);
   }
 
   /* 2. Client pushbuffers directly as GPFIFO entries. Force SYNC_WAIT on pushes[0] when l2_sync is active so
@@ -1764,15 +1862,18 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
     entries_buf[nent++] = tinynv_ring_entry_flags(pushes[i].va, pushes[i].size_bytes / 4u, no_prefetch);
   }
 
-  /* 3. Postamble batch: flush dirty L2 writes to host RAM (when cached GART is active), then release signals/fence. */
+  /* 3. Postamble batch: optional CE flush, L2 flush, pre-signal work_done fence, user signals, trailing retire fence. */
   uint32_t *scpu = scratch_cpu + wait_dw;
   uint64_t sva = scratch_va + (uint64_t)wait_dw * 4ull;
   tinynv_cmdbuf_t scb = {.words = scpu, .n = 0, .cap = sig_dw};
+  if (ce_flush && tinynv_cmd_copy_flush(&scb)) return TINYNV_ERR_DRIVER;
   if (l2_sync && tinynv_cmd_l2_flush_sysmem(&scb)) return TINYNV_ERR_DRIVER;
+  uint64_t next_seq = ch->fence_seq + 1ull;
+  if (emit_work_done && tinynv_cmd_release_no_intr(&scb, tinynv_vk_vm_fence_va(ch->work_done_slot), next_seq))
+    return TINYNV_ERR_DRIVER;
   for (uint32_t i = 0; i < nsignals; i++)
     if (tinynv_cmd_release(&scb, tinynv_vk_vm_sem_va(ch->vm, signals[i].sem_slot), signals[i].value))
       return TINYNV_ERR_DRIVER;
-  uint64_t next_seq = ch->fence_seq + 1ull;
   if (tinynv_cmd_release(&scb, tinynv_vk_vm_fence_va(ch->fence_slot), next_seq)) return TINYNV_ERR_DRIVER;
   entries_buf[nent++] = tinynv_ring_entry_flags(sva, scb.n, 0);
   /* Ensure host-DMA scratch pushbuffer writes land before GPFIFO/doorbell. */
@@ -1798,6 +1899,21 @@ int tinynv_vk_chan_submit_mirrors_internal(tinynv_vk_chan_t *ch, const tinynv_vk
   nv_rd32_send(&g->dev.vram, ch->gpput_paddr);
   tinynv_wr32(&g->dev, TINYNV_DOORBELL, ch->token);
   ch->fence_seq = next_seq;
+  ch->scratch_pos = scratch_off + scratch_need_dw;
+  if (ch->inflight_count == 0) ch->scratch_tail_dw = scratch_off;
+  if (has_mirrors) {
+    if (ch->mirror_inflight_count == 0) ch->mirror_tail_dw = mirror_off;
+    ch->mirror_pos = mirror_off + actual_mirror_dw;
+    ch->mirror_inflight_count++;
+  }
+  ch->inflight[ch->inflight_tail].fence_seq = next_seq;
+  ch->inflight[ch->inflight_tail].gpfifo_put_end = new_put;
+  ch->inflight[ch->inflight_tail].scratch_off = scratch_off;
+  ch->inflight[ch->inflight_tail].scratch_dw = scratch_need_dw;
+  ch->inflight[ch->inflight_tail].mirror_off = mirror_off;
+  ch->inflight[ch->inflight_tail].mirror_dw = actual_mirror_dw;
+  ch->inflight_tail = (ch->inflight_tail + 1u) % TINYNV_VK_RING_ENTRIES;
+  ch->inflight_count++;
   return TINYNV_OK;
 }
 

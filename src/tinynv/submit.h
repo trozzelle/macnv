@@ -35,8 +35,12 @@ int tinynv_cmd_wait(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
 // The same wait with a strict unsigned 64-bit >=, for timeline values that must never be compared circularly.
 int tinynv_cmd_wait_strict(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
 int tinynv_cmd_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
+// Wait-for-idle 64-bit host semaphore release without a trailing NON_STALL_INTERRUPT (for internal pre-signal fences).
+int tinynv_cmd_release_no_intr(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
 // The same thing on a copy channel, where the host method's RELEASE_WFI does not mean the copy engine has drained.
 int tinynv_cmd_copy_release(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value);
+// Empty copy-engine DMA launch with FLUSH_ENABLE so prior copy-engine writes land before a host semaphore release.
+int tinynv_cmd_copy_flush(tinynv_cmdbuf_t *c);
 // The same release, optionally writing the gpu's clock alongside the payload. A timestamped release is taken inside a
 // batch and carries no interrupt; the one that ends a batch does.
 int tinynv_cmd_release_ts(tinynv_cmdbuf_t *c, uint64_t addr, uint64_t value, int timestamp);
