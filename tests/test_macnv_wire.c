@@ -1572,20 +1572,26 @@ static void test_vk_exec(void)
 	CHECK(v.pushes == NULL && v.waits == NULL && v.signals != NULL);
 	free(buf);
 
-	/* Valid MACNV_VK_PUSH_MIRROR_RANGE pseudo-push alongside normal hardware push. */
-	struct macnv_vk_push range_pushes[2] = {
+	/* Valid MACNV_VK_PUSH_MIRROR_RANGE and MACNV_VK_PUSH_MIRROR_WRITE_RANGE pseudo-pushes. */
+	struct macnv_vk_push range_pushes[3] = {
 		{.va = MACNV_VK_MIRROR_VA_START,
 	         .size_bytes = 256u * 1024u,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_START + 4096u,
+	         .size_bytes = 8192u,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = 0x10000000ull, .size_bytes = 64, .flags = MACNV_VK_PUSH_MIRROR_SYNC},
 	};
-	struct macnv_vk_exec_req rh = {.chan_id = 4, .npushes = 2};
+	struct macnv_vk_exec_req rh = {.chan_id = 4, .npushes = 3};
 	CHECK_RC(macnv_wire_vk_pack_exec(&rh, range_pushes, NULL, NULL, &buf, &len), 0);
 	CHECK_RC(macnv_wire_vk_parse_exec(buf, len, &v), 0);
-	CHECK(v.hdr.npushes == 2 && v.pushes[0].flags == MACNV_VK_PUSH_MIRROR_RANGE &&
+	CHECK(v.hdr.npushes == 3 && v.pushes[0].flags == MACNV_VK_PUSH_MIRROR_RANGE &&
 	      v.pushes[0].va == MACNV_VK_MIRROR_VA_START &&
 	      v.pushes[0].size_bytes == 256u * 1024u &&
-	      v.pushes[1].flags == MACNV_VK_PUSH_MIRROR_SYNC);
+	      v.pushes[1].flags == MACNV_VK_PUSH_MIRROR_WRITE_RANGE &&
+	      v.pushes[1].va == MACNV_VK_MIRROR_VA_START + 4096u &&
+	      v.pushes[1].size_bytes == 8192u &&
+	      v.pushes[2].flags == MACNV_VK_PUSH_MIRROR_SYNC);
 	free(buf);
 
 	const struct macnv_vk_push bad_pushes[] = {
@@ -1594,21 +1600,46 @@ static void test_vk_exec(void)
 		{.va = 0x10000002ull, .size_bytes = 8},
 		{.va = 0x10000000ull, .size_bytes = 8, .flags = (1u << 3)},
 		{.va = 0x10000000ull, .size_bytes = 8, .flags = (1u << 4)},
+		{.va = 0x10000000ull, .size_bytes = 8, .flags = (1u << 5)},
 		{.va = MACNV_VK_MIRROR_VA_START,
 	         .size_bytes = 4096,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_SYNC},
 		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 4096,
+	         .flags = MACNV_VK_PUSH_MIRROR_RANGE | MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 4096,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE | MACNV_VK_PUSH_MIRROR_SYNC},
+		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 4096,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE | MACNV_VK_PUSH_MIRROR_DRAIN},
+		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 4096,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE | MACNV_VK_PUSH_NO_PREFETCH},
+		{.va = MACNV_VK_MIRROR_VA_START,
 	         .size_bytes = 0,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 0,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = MACNV_VK_MIRROR_VA_START + 4,
 	         .size_bytes = 4096,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_START + 4,
+	         .size_bytes = 4096,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = MACNV_VK_MIRROR_VA_START,
 	         .size_bytes = 4092,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_START,
+	         .size_bytes = 4092,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = MACNV_VK_MIRROR_VA_END - 4096,
 	         .size_bytes = 8192,
 	         .flags = MACNV_VK_PUSH_MIRROR_RANGE},
+		{.va = MACNV_VK_MIRROR_VA_END - 4096,
+	         .size_bytes = 8192,
+	         .flags = MACNV_VK_PUSH_MIRROR_WRITE_RANGE},
 		{.va = UINT64_MAX - 3u, .size_bytes = 8},
 	};
 	for (size_t i = 0; i < sizeof(bad_pushes) / sizeof(bad_pushes[0]); i++) {
