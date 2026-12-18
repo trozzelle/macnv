@@ -490,16 +490,18 @@ class Session:
             self.beat.start()
             if self.adapter is sat:
                 self.log = fixture.restore(self.root, self.args)
+                settings = self.drive / sat.SAVED / sat.SETTINGS
+                restored_mtime = settings.stat().st_mtime_ns
             self.prior = front_pid()
-            with self.wine_log.open("wb") as output:
-                self.proc = subprocess.Popen(
-                    cmd,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    env=environment(self.wine, args),
-                    start_new_session=True,
-                )
             try:
+                with self.wine_log.open("wb") as output:
+                    self.proc = subprocess.Popen(
+                        cmd,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                        env=environment(self.wine, args),
+                        start_new_session=True,
+                    )
                 self.wait_ready()
                 self.monitor()
                 server = server_pid(self.bottle)
@@ -535,14 +537,14 @@ class Session:
                 subprocess.SubprocessError,
                 KeyboardInterrupt,
             ) as error:
-                self.unwind(error)
+                if self.proc is not None or isinstance(error, KeyboardInterrupt):
+                    self.unwind(error)
                 raise
             try:
                 result.update(self.shutdown())
                 if self.adapter is sat:
-                    settings = self.drive / sat.SAVED / sat.SETTINGS
                     result["saved_render_scale"] = sat.saved_scale(
-                        settings, args.render_scale
+                        settings, args.render_scale, restored_mtime
                     )
             except KeyboardInterrupt:
                 self.cancel()

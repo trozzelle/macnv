@@ -93,10 +93,12 @@ class GameTests(unittest.TestCase):
                 config = root / "bottle/drive_c" / sat.SAVED / sat.SETTINGS
                 presets = config.with_name("Scalability.ini").read_text()
                 self.assertIn(f"[TSRPreset@1]\nr.ScreenPercentage={scale}\n", presets)
-                self.assertEqual(sat.saved_scale(config, scale), scale)
+                self.assertEqual(sat.saved_scale(config, scale, 0), scale)
+                with self.assertRaisesRegex(RuntimeError, "did not update"):
+                    sat.saved_scale(config, scale, config.stat().st_mtime_ns)
                 config.write_text('mFloatValues=(("r.screenpercentage", 75.000000))\n')
                 with self.assertRaisesRegex(RuntimeError, "75"):
-                    sat.saved_scale(config, scale)
+                    sat.saved_scale(config, scale, 0)
 
     def test_reject_unmanaged_or_linked_bottle_before_any_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -59,9 +59,11 @@ def ready(api, log):
     )
 
 
-def saved_scale(path, requested):
+def saved_scale(path, requested, original_mtime):
     # The game can apply a preset after loading mFloatValues and persists
     # the result only at shutdown. This is not an internal pixel count.
+    if path.stat().st_mtime_ns == original_mtime:
+        raise RuntimeError("game did not update the restored graphics settings")
     match = re.search(r'\("r\.screenpercentage",\s*([0-9.]+)\)', path.read_text(), re.I)
     actual = float(match[1]) if match else None
     if actual != requested:

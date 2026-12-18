@@ -129,6 +129,35 @@ class CancelTests(unittest.TestCase):
         self.assertTrue(game.abort.exists())
         self.assertIsNone(game.beat.thread)
 
+    def test_interrupt_during_spawn_disarms_a_late_controller(self):
+        args = SimpleNamespace(
+            prefix=self.root,
+            workload="gravitymark",
+            display=2,
+            resolution=(1280, 800),
+            timeout=60,
+            duration=5,
+            diagnostic=False,
+            route=[{"name": "start"}],
+            variant="default",
+        )
+        game = session.Session(
+            self.root, "game.exe", self.root / "run", args, "wine", "window.exe", 42
+        )
+        game.status.parent.mkdir(parents=True)
+        with (
+            mock.patch.object(session, "game_pid", return_value=None),
+            mock.patch.object(session, "front_pid", return_value=1),
+            mock.patch.object(session, "STALE_WAIT", 0.01),
+            mock.patch.object(
+                session.subprocess, "Popen", side_effect=KeyboardInterrupt
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            game.launch("dx12")
+        self.assertTrue(game.abort.exists())
+        self.assertIsNone(game.beat.thread)
+
     def test_signal_during_graceful_cleanup_falls_back_to_cancel(self):
         game = make(self.root)
         calls = []
