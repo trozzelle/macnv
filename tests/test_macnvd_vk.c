@@ -3715,6 +3715,242 @@ static void test_mirror_parallel_scan_worker_parity(void)
 	CHECK_EQ(dflt.copied_bytes, serial.copied_bytes);
 }
 
+/* Exercise selective helper wakeup (2-unit 4 MiB scans on an 8-participant pool must wake at most
+ * 1 helper per scan), repeated burst+park cycles without deadlock or semaphore token drift on
+ * teardown, and FIONREAD socket-backlog telemetry on VK_EXEC. */
+static void test_mirror_pool_selective_wake_and_rxq_telemetry(void)
+{
+	struct macnvd_vk_device *const saved_vk = g_vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+	setenv("MACNV_VK_MIRROR_WORKERS", "8", 1);
+
+	struct macnvd_vk_device *vk = NULL;
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	g_vk = vk;
+
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 4 MiB = 1,024 pages = exactly 2 dirty-scan units (512 pages/unit). */
+	const uint64_t bo_sz = 4ull << 20;
+	const uint64_t va = MACNV_VK_MIRROR_VA_START;
+	struct macnv_vk_bo_alloc_resp br;
+	memset(&br, 0, sizeof(br));
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &br, NULL),
+	         0);
+	uint8_t *cpu = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	struct macnv_vk_bind_op mop = op_map(br.bo_id, va, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	/* Run 12 scans (alternating immediate bursts and brief sleeps so helpers park and wake). */
+	const uint32_t nscans = 12u;
+	uint64_t sig = 0;
+	for (uint32_t it = 0; it < nscans; it++) {
+		cpu[(size_t)(it * 7u) * MACNV_VK_PAGE_BYTES] = (uint8_t)(0x10u + it);
+		if (it % 3u == 0u)
+			pscan_sleep_ms(1);
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+	}
+
+	struct macnvd_vk_mirror_stats st;
+	macnvd_vk_get_mirror_stats(vk, &st);
+	/* The pool needs at least one helper thread, i.e. two online CPUs; on a single-CPU host
+	 * every scan runs serially on the calling thread and never reaches the pool. */
+	CHECK_EQ(st.pool_jobs, sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (uint64_t)nscans : 0u);
+	/* Each 2-unit job wakes at most 1 helper (total_units - 1 == 1), never all 7 helpers. */
+	CHECK(st.pool_wakes <= (uint64_t)nscans);
+	CHECK_EQ(st.exec_rxq_total, (uint64_t)nscans);
+	CHECK_EQ(st.exec_rxq_queued, 0u);
+
+	/* Pre-buffer bytes on the client->daemon socket before delivering one VK_EXEC so
+	 * FIONREAD observes queued backlog. */
+	const uint8_t dummy[128] = {0};
+	CHECK_EQ(write(a.sv[0], dummy, sizeof(dummy)), (ssize_t)sizeof(dummy));
+	CHECK_EQ(pscan_exec(&a, ch, 0u, &sig), 0u);
+	/* Drain the dummy bytes from the daemon side of the socketpair before teardown. */
+	uint8_t drain[128];
+	CHECK_EQ(read(a.sv[1], drain, sizeof(drain)), (ssize_t)sizeof(drain));
+
+	macnvd_vk_get_mirror_stats(vk, &st);
+	CHECK_EQ(st.exec_rxq_total, (uint64_t)nscans + 1u);
+	CHECK_EQ(st.exec_rxq_queued, 1u);
+	CHECK(st.exec_rxq_max_bytes >= sizeof(dummy));
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+	g_vk = saved_vk;
+	macnvd_vk_destroy(vk);
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("MACNV_VK_MIRROR_WORKERS");
+	}
+}
+
+/* Back-to-back multi-unit pool jobs, with and without brief pauses, must each copy exactly the
+ * page dirtied before the scan: a job that finished early or a stale completion wakeup leaking
+ * into the next job would lose or duplicate copied bytes, or hang the caller. */
+static void mirror_pool_back_to_back_stress(const char *workers, uint32_t nscans)
+{
+	struct macnvd_vk_device *const saved_vk = g_vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+	setenv("MACNV_VK_MIRROR_WORKERS", workers, 1);
+
+	struct macnvd_vk_device *vk = NULL;
+	CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+	g_vk = vk;
+
+	struct cl a;
+	cl_open(&a);
+	const uint32_t vm = dev_create(&a, NULL, NULL);
+	const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+	/* 16 MiB = 4,096 pages = 8 dirty-scan units, enough for every helper count in play. */
+	const uint64_t bo_sz = 16ull << 20;
+	const size_t npages = (size_t)(bo_sz / MACNV_VK_PAGE_BYTES);
+	struct macnv_vk_bo_alloc_resp br;
+	memset(&br, 0, sizeof(br));
+	CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &br, NULL),
+	         0);
+	uint8_t *cpu = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+	struct macnv_vk_bind_op mop =
+		op_map(br.bo_id, MACNV_VK_MIRROR_VA_START, bo_sz, 0, MACNV_VK_PTE_KIND_PITCH);
+	CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+	uint64_t sig = 0;
+	/* The first scan of a mapping hashes everything; settle it before counting. */
+	(void)pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig);
+	uint64_t seed = 0x9e3779b97f4a7c15ull;
+	for (uint32_t it = 0; it < nscans; it++) {
+		const size_t pg = (size_t)(xorshift64(&seed) % npages);
+
+		cpu[pg * MACNV_VK_PAGE_BYTES + (it % 4096u)] ^= (uint8_t)(1u + it % 255u);
+		/* Mostly immediate back-to-back jobs (helpers spin), sometimes a pause long enough
+		 * for helpers and the caller to park. */
+		if (it % 211u == 210u)
+			pscan_sleep_ms(3);
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+	}
+
+	struct macnvd_vk_mirror_stats st;
+	macnvd_vk_get_mirror_stats(vk, &st);
+	if (sysconf(_SC_NPROCESSORS_ONLN) > 1 && strcmp(workers, "1") != 0)
+		CHECK(st.pool_jobs >= (uint64_t)nscans);
+
+	cl_close(&a);
+	CHECK_EQ(mvk_live_total(), 0);
+	g_vk = saved_vk;
+	macnvd_vk_destroy(vk);
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("MACNV_VK_MIRROR_WORKERS");
+	}
+}
+
+#if defined(__APPLE__) && (defined(__SANITIZE_ADDRESS__) ||                                        \
+                           (defined(__has_feature) && __has_feature(address_sanitizer)))
+extern void macnvd_vk_test_set_pool_after_gen_hook(void (*fn)(uint32_t helper_idx, void *ctx),
+                                                   void *ctx);
+
+static void pool_stale_wake_delay_hook(uint32_t helper_idx, void *ctx)
+{
+	uint32_t *calls = (uint32_t *)ctx;
+
+	if (helper_idx == 0u) {
+		(*calls)++;
+		/* Pause long enough for a spinning helper to pick up the new generation, finish
+		 * the entire job, expire its spin window, and park (parked=true) waiting for the
+		 * next job before the publisher executes exchange(&h->parked, false). */
+		pscan_sleep_ms(3);
+	}
+}
+#endif
+
+/* Deterministic interleaving test for publisher preemption between h->gen++ and
+ * exchange(&h->parked, false): helper must consume the delayed wake_sem token and re-park
+ * instead of executing generation `seen` twice and double-counting done_helpers. */
+static void test_mirror_pool_stale_wake_interleaving(void)
+{
+#if defined(__APPLE__) && (defined(__SANITIZE_ADDRESS__) ||                                        \
+                           (defined(__has_feature) && __has_feature(address_sanitizer)))
+	if (sysconf(_SC_NPROCESSORS_ONLN) <= 1)
+		return;
+	struct macnvd_vk_device *const saved_vk = g_vk;
+	const char *saved = getenv("MACNV_VK_MIRROR_WORKERS");
+	char *saved_copy = saved ? strdup(saved) : NULL;
+	const char *const worker_modes[] = {"2", "4"};
+
+	for (size_t m = 0; m < sizeof(worker_modes) / sizeof(worker_modes[0]); m++) {
+		setenv("MACNV_VK_MIRROR_WORKERS", worker_modes[m], 1);
+		struct macnvd_vk_device *vk = NULL;
+		CHECK_EQ(macnvd_vk_create(&g_mvk_ops, g_cuda, &vk), 0);
+		g_vk = vk;
+
+		struct cl a;
+		cl_open(&a);
+		const uint32_t vm = dev_create(&a, NULL, NULL);
+		const uint32_t ch = chan_new(&a, vm, MACNV_VK_ENGINE_ALL);
+
+		const uint64_t bo_sz = 4ull << 20; /* 1,024 pages = 2+ units */
+		struct macnv_vk_bo_alloc_resp br = {0};
+		CHECK_EQ(bo_alloc(&a, vm, MACNV_VK_BO_GART | MACNV_VK_BO_GART_MIRRORED, bo_sz, &br,
+		                  NULL),
+		         0);
+		uint8_t *cpu = g_mvk.slabs[br.slab_id].base + br.slab_offset;
+		struct macnv_vk_bind_op mop = op_map(br.bo_id, MACNV_VK_MIRROR_VA_START, bo_sz, 0,
+		                                     MACNV_VK_PTE_KIND_PITCH);
+		CHECK_EQ(vm_bind(&a, vm, &mop, 1, NULL, 0, NULL, 0), 0);
+
+		uint64_t sig = 0;
+		/* Prime burst_hot=true so helper 0 spins immediately after the warm-up job. */
+		(void)pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig);
+		cpu[0] = 0x55;
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+
+		uint32_t hook_calls = 0;
+		macnvd_vk_test_set_pool_after_gen_hook(pool_stale_wake_delay_hook, &hook_calls);
+		for (uint32_t it = 0; it < 8u; it++) {
+			cpu[(size_t)(it + 1u) * MACNV_VK_PAGE_BYTES] = (uint8_t)(0x70u + it);
+			CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+		}
+		macnvd_vk_test_set_pool_after_gen_hook(NULL, NULL);
+		CHECK_EQ(hook_calls, 8u);
+
+		/* Verify helper wakes normally for a post-hook job and tears down cleanly. */
+		cpu[16u * MACNV_VK_PAGE_BYTES] = 0x99;
+		CHECK_EQ(pscan_exec(&a, ch, MACNV_VK_PUSH_MIRROR_SYNC, &sig), 4096u);
+
+		cl_close(&a);
+		CHECK_EQ(mvk_live_total(), 0);
+		g_vk = saved_vk;
+		macnvd_vk_destroy(vk);
+	}
+
+	if (saved_copy) {
+		setenv("MACNV_VK_MIRROR_WORKERS", saved_copy, 1);
+		free(saved_copy);
+	} else {
+		unsetenv("MACNV_VK_MIRROR_WORKERS");
+	}
+#endif
+}
+
+static void test_mirror_pool_back_to_back_jobs_stress(void)
+{
+	mirror_pool_back_to_back_stress("2", 1500u);
+	mirror_pool_back_to_back_stress("4", 1500u);
+	mirror_pool_back_to_back_stress("8", 1500u);
+}
+
 /* A parallel diff scan with more dirty runs than one submit may carry falls back to a whole scan
  * and still commits every hash. */
 static void test_mirror_parallel_dirty_overflow_falls_back_to_whole(void)
@@ -5415,6 +5651,9 @@ int main(void)
 	test_hash_page_single_bit_flips();
 	test_hash_page_rejects_one_round_differential();
 	test_mirror_parallel_scan_worker_parity();
+	test_mirror_pool_selective_wake_and_rxq_telemetry();
+	test_mirror_pool_stale_wake_interleaving();
+	test_mirror_pool_back_to_back_jobs_stress();
 	test_mirror_parallel_dirty_overflow_falls_back_to_whole();
 	test_vk_fault_diagnostics_journal();
 	test_vk_fault_journal_boundaries_and_wraparound();

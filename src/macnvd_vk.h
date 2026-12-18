@@ -237,6 +237,16 @@ struct macnvd_vk_mirror_stats {
 	uint64_t scans;                 /* timed scans (diff and forced whole) */
 	uint64_t scan_ns;               /* total monotonic time spent scanning */
 	uint64_t max_scan_ns;           /* longest single scan */
+	/* Mirror worker pool and VK_EXEC socket-backlog diagnostics. */
+	uint64_t pool_jobs;        /* parallel scans run through the mirror pool */
+	uint64_t pool_wakes;       /* individual helper semaphore/cond wakes issued */
+	uint64_t pool_wake_ns;     /* sum of publish-to-first-helper-claim latency on woken jobs */
+	uint64_t pool_wake_jobs;   /* woken jobs that recorded a helper claim timestamp */
+	uint64_t pool_gap_ns;      /* sum of active inter-job gaps (< 50 ms) */
+	uint64_t pool_gap_samples; /* count of active inter-job gaps */
+	uint64_t exec_rxq_total;   /* VK_EXEC requests checked with FIONREAD */
+	uint64_t exec_rxq_queued;  /* VK_EXEC requests with bytes already buffered in peer->fd */
+	uint64_t exec_rxq_max_bytes; /* peak FIONREAD byte depth observed at VK_EXEC */
 };
 
 void macnvd_vk_get_mirror_stats(const struct macnvd_vk_device *vk,

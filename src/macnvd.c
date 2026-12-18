@@ -15,6 +15,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +209,12 @@ int main(int argc, char **argv)
 
 	int exit_code = 1;
 	int lock_fd = -1;
+#if defined(__APPLE__)
+	/* Match the mirror worker pool's QOS_CLASS_USER_INITIATED so woken helpers never
+	 * preempt the main dispatch thread during scan publish/join. */
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+
 	struct macnvd_cuda_device *dev = NULL;
 	struct macnvd_power *pwr = NULL;
 	struct macnvd_vk_device *vk = NULL;
