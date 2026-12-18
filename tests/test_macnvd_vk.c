@@ -4746,6 +4746,30 @@ static void test_drain_block_telemetry_and_bounded_poll_timeout(void)
 	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
 	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
 	CHECK_EQ(cl_recv(&a, req_ring, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
+
+	/* 7. A sibling channel faulting the VM must not make a ring-full non-drain exec spin the
+	 *    poll loop at 0 ms: nothing about it can progress until an earlier fence retires. */
+	mvk_gpu_retire();
+	CHECK_EQ(vk_exec(&a, ch2, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	struct mvk_chan *mch2 = g_mvk.subs[g_mvk.nsubs - 1].ch;
+	CHECK_EQ(vk_exec(&a, ch1, &p_plain, 1, NULL, 0, NULL, 0), 0);
+	const uint32_t req_fault = exec_send(&a, 0, ch1, &p_plain, 1, NULL, 0, NULL, 0);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	mch2->faulted = true;
+	/* A pending wait on the VM makes the daemon observe the fault on the next tick (past the
+	 * fault-recheck throttle) and fail with -EIO, while the queued exec stays queued. */
+	struct macnv_vk_sync_op never = {.sync_id = sync_new(&a, vm, 0), .value = 1u};
+	const uint32_t req_fwait = wait_send(&a, 0, MACNV_VK_TIMEOUT_INFINITE, &never, 1);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns() + SEC_NS);
+	CHECK_EQ(wait_reply(&a, req_fwait), -MACNV_LX_EIO);
+	CHECK(!readable(&a));
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 1);
+	mch2->faulted = false;
+	mvk_gpu_retire();
+	CHECK_EQ(macnvd_vk_poll_timeout_ms(g_vk), 0);
+	macnvd_vk_tick(g_vk, macnvd_vk_now_ns());
+	CHECK_EQ(cl_recv(&a, req_fault, MACNV_OP_VK_EXEC, NULL, 0, NULL, NULL), 0);
 	g_mvk.ring_cap = 0;
 
 	mvk_gpu_retire();

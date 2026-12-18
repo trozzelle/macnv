@@ -3992,8 +3992,6 @@ int macnvd_vk_poll_timeout_ms(struct macnvd_vk_device *vk)
 			if (!j)
 				continue;
 			if (j->drain_blk == VK_DRAIN_BLK_NONE) {
-				if (vm_is_faulted(vk, ch->vm, now, false))
-					return 0;
 				uint64_t retired = 0;
 				if (j->has_defer_retired && vk->ops->chan_fence &&
 				    vk->ops->chan_fence(vk->ops->ctx, ch->drv, NULL, NULL,

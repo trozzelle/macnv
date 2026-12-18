@@ -3764,6 +3764,25 @@ static void test_chan_dual_fence_and_async_ce_flush(void)
 	CHECK(tinynv_vk_chan_close_nowait(ch) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
 	mock_gpu_fini(&m);
+
+	/* Hopper+ (0xc86f) copy-only channel: the flush tail is LAUNCH_DMA FLUSH_ENABLE_TRUE
+	 * followed by subc 4 NVC86F_WFI instead of SET_REFERENCE. Only Ampere uses GART L2
+	 * sync, so there is no preamble and the postamble starts at dw 0. */
+	mock_gpu_t mh;
+	mock_gpu_init(&mh, 2, 1);
+	mh.g->dev.class_gpfifo = 0xc86fu;
+	tinynv_vk_vm_t *vmh = fake_vm(&mh);
+	tinynv_vk_chan_t *ceh = fake_chan(&mh, vmh, 0);
+	ceh->engines = TINYNV_VK_ENGINE_COPY;
+	CHECK(tinynv_vk_submit_nowait(ceh, NULL, 0, &push, 1, NULL, 0) == TINYNV_OK);
+	const uint32_t *h_scpu = (const uint32_t *)ceh->scratch_dma.va;
+	CHECK(h_scpu[0] == (0x20000000u | (1u << 16) | (4u << 13) | (0x0300u >> 2)));
+	CHECK(h_scpu[1] == (uint32_t)NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO);
+	CHECK(h_scpu[2] == (0x20000000u | (1u << 16) | (4u << 13) | (NVC86F_WFI >> 2)));
+	CHECK(h_scpu[3] == 0u);
+	CHECK(tinynv_vk_chan_close_nowait(ceh) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vmh) == TINYNV_OK);
+	mock_gpu_fini(&mh);
 }
 
 static void test_circular_scratch_and_mirror_dma_reclaim(void)
