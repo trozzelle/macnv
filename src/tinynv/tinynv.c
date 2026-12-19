@@ -1597,6 +1597,8 @@ const char *tinynv_status_str(tinynv_status_t s) {
 
 /* --- Public Vulkan hardware primitives API ------------------------------------------------------ */
 
+static int vk_clear_chan_init(struct tinynv_device *d);
+
 tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
   if (!d || !out) return TINYNV_ERR_INVALID;
   if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
@@ -1635,6 +1637,10 @@ tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
   out->max_push = TINYNV_VK_RING_ENTRIES - 4u;
   out->sem_va = TINYNV_VK_SEM_VA;
   out->sem_slots = TINYNV_VK_SEM_SLOTS;
+  /* Warm the private clear VM and identity VRAM window during Vulkan probe so its one-time
+   * page-table allocation is accounted for before clients sample free VRAM. */
+  if (d->exec_ready && !tinynv_is_faithful() && vk_clear_chan_init(d))
+    (void)tinynv_vk_clear_win_map(&d->gpu.mm, &d->vk_clear_win);
   pthread_mutex_unlock(&g_lock);
   uint64_t free_b = 0, total_b = 0;
   if (tinynv_mem_info(d, &free_b, &total_b) == TINYNV_OK) {
@@ -1827,7 +1833,6 @@ static int vk_clear_chan_init(struct tinynv_device *d) {
   d->vk_clear_win.root_pt = d->vk_clear_vm->root_page_table;
   if (tinynv_vk_chan_create(d->vk_clear_vm, TINYNV_VK_ENGINE_COPY, &d->vk_clear_chan) ||
       pci->dma_alloc(pci, VK_CLEAR_CMD_BYTES, &d->vk_clear_cmd)) {
-    d->vk_clear_chan = NULL;
     memset(&d->vk_clear_cmd, 0, sizeof(d->vk_clear_cmd));
     vk_clear_chan_teardown(d);
     return 0;
