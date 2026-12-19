@@ -70,8 +70,11 @@ macnv gaming bench prepare --source-bottle 'My Steam Bottle' --save Factory
 macnv gaming bench --apis dx12,dx11,vulkan --display 2 --resolution 1280x800 \
     --render-scale 100 --warmup 30 --duration 10 --repeat 3 --route factory --json
 macnv gaming bench --apis dx12 --variant no-descriptor-buffer --diagnostic
+macnv gaming bench --apis dx12 --env NVK_MACNV_MIRROR_STATS=1 --game-arg=-sm5
 macnv gaming bench compare --baseline RUN_ID --candidate RUN_ID --json
 ```
+
+**Controlled experiments.** The runner starts the game with a fixed environment and ignores `NVK_*`, `VKD3D_*`, `DXVK_*` and similar variables from your shell. To change one for an experiment, pass `--env KEY=VALUE` (repeatable; only `NVK_`, `VKD3D_`, `DXVK_` and `MESA_` variables, and `VKD3D_DISABLE_EXTENSIONS` stays under `--variant`). `--game-arg=-flag` appends a game argument; the API, window mode and resolution stay under the runner's control. Both are recorded under `overrides` in the report and shown by `compare`, which accepts runs with different overrides so a single change can be measured against a baseline. With `--env NVK_MACNV_MIRROR_STATS=1`, each run records NVK's cumulative mirror counters under `nvk_mirror`; they cover the whole process, loading included. Satisfactory runs also record the `upscaler` the game initialised, which can differ by API for the same settings (for example FSR on DX12 only).
 
 `prepare` creates a private Preview bottle under `~/Library/Application Support/macnv/bench/fixtures/`. It copies the game (APFS clone when possible), Visual C++ runtimes, save and graphics settings, not Steam, cloud data or the source registry. Allow space for a full copy on filesystems without cloning. Fixtures do not auto-update. Use `--scene NAME` on both prepare and run to create another fixture. The runner restores the private save and settings on each launch; shader caches can persist. Compare warmed runs separately from cold starts. Offline player identity may differ from Steam.
 

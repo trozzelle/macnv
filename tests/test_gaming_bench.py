@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sys
 import tempfile
@@ -233,6 +234,84 @@ class GameTests(unittest.TestCase):
                 fixture.loader_path(prefix)
             (lib / "libvulkan.1.dylib").write_bytes(b"\xca\xfe\xba\xbe....")
             self.assertEqual(fixture.loader_path(prefix), lib / "libvulkan.1.dylib")
+
+    def test_env_overrides_are_limited_and_recorded_in_cx_env(self):
+        from types import SimpleNamespace
+
+        env = session.parse_env(
+            ["NVK_MACNV_MIRROR_STATS=1", "DXVK_CONFIG=dxgi.hideNvkGpu = False"]
+        )
+        self.assertEqual(env["DXVK_CONFIG"], "dxgi.hideNvkGpu = False")
+        for bad in (
+            ["NVK_X"],
+            ["WINEDEBUG=+all"],
+            ["CX_ENV=A=1"],
+            ["lower_case=1"],
+            ["VKD3D_DISABLE_EXTENSIONS=VK_EXT_mesh_shader"],
+            ["NVK_A=1", "NVK_A=2"],
+            ["NVK_A=1\nWINEDEBUG=+all"],
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                session.parse_env(bad)
+        args = SimpleNamespace(
+            variant="default",
+            workload="satisfactory",
+            env={"NVK_MACNV_MIRROR": "0", "VKD3D_CONFIG": "force_host_cached"},
+        )
+        cx = dict(
+            p.split("=", 1)
+            for p in shlex.split(session.environment(Path("/wine"), args)["CX_ENV"])
+        )
+        self.assertEqual(cx["NVK_MACNV_MIRROR"], "0")
+        self.assertEqual(cx["VKD3D_CONFIG"], "force_host_cached")
+        self.assertIn("VK_EXT_mesh_shader", cx["VKD3D_DISABLE_EXTENSIONS"])
+        args.env = {}
+        cx = session.environment(Path("/wine"), args)["CX_ENV"]
+        self.assertIn("NVK_MACNV_MIRROR=1", cx)
+
+    def test_game_args_cannot_change_api_window_or_resolution(self):
+        self.assertEqual(
+            session.check_game_args(["-sm5", "-dx12foo"]), ["-sm5", "-dx12foo"]
+        )
+        for bad in (
+            "-dx11",
+            "-D3D12",
+            "-vulkan",
+            "-ResX=640",
+            "-windowed",
+            "",
+            "-a\n-b",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                session.check_game_args([bad])
+
+    def test_mirror_stats_take_the_last_cumulative_dump(self):
+        log = (
+            "nvk mirror_stats (periodic): submits=2000 cmd_only=10 global_desc=1990"
+            " full_scan=0 overflow=0 cmd_B=100 desc_only_B=900 total_B=1000"
+            " edb_marks=5 uab_marks=0\n"
+            "noise\n"
+            "nvk mirror_stats (destroy): submits=4100 cmd_only=100 global_desc=4000"
+            " full_scan=0 overflow=0 cmd_B=300 desc_only_B=2700 total_B=3000"
+            " edb_marks=9 uab_marks=1\n"
+            "nvk mirror_drain (destroy): ranged=3 full_vm=0 skipped_empty=1"
+            " disjoint_skips=2 ranged_writes=4 cause(dirty=0 non_comm=0 overlap=3)"
+            " bumps(gpu_flag=0 cmd_write=0 texel_global=0 multi_q=0 no_flag=0"
+            " non_comm=0) cmd_reasons(copy_buf=4 img2buf=0 fill_upd=0 query=0"
+            " texel=0 other=0)\n"
+        )
+        stats = session.mirror_stats(log)
+        self.assertEqual(stats["tag"], "destroy")
+        self.assertEqual(stats["submits"], 4100)
+        self.assertEqual(stats["desc_only_share"], 0.9)
+        self.assertEqual(stats["drain"]["cause_overlap"], 3)
+        self.assertEqual(stats["drain"]["cmd_reasons_copy_buf"], 4)
+        self.assertIsNone(session.mirror_stats("no counters here\n"))
+
+    def test_upscaler_reports_fsr_only_when_initialised(self):
+        log = "LogFSR: Successfully initialized FSR Upscaling provider using version '3.1.5'\n"
+        self.assertEqual(sat.upscaler(log), "fsr-3.1.5")
+        self.assertIsNone(sat.upscaler("LogRHI: Vulkan\n"))
 
     def test_first_stop_signal_ignores_the_rest(self):
         old = {s: signal.getsignal(s) for s in bench.STOP_SIGNALS}

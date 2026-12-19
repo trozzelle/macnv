@@ -154,6 +154,77 @@ def compile_controller(drive, pad):
     return binary.relative_to(drive)
 
 
+# Overrides reach the game only through CX_ENV. They are limited to the
+# translation layers and the driver; the bottle, Wine and loader stay fixed.
+ENV_PREFIXES = ("NVK_", "VKD3D_", "DXVK_", "MESA_")
+# Owned by --variant, so a report's variant always describes the run.
+ENV_RESERVED = {"VKD3D_DISABLE_EXTENSIONS"}
+# Arguments the benchmark sets itself: the RHI, window and resolution.
+GAME_ARG_RESERVED = re.compile(
+    r"-(dx1[12]|d3d1[12]|vulkan|opengl|windowed|fullscreen|resx|resy)(=|$)", re.I
+)
+
+
+def parse_env(pairs):
+    env = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise ValueError(f"--env expects KEY=VALUE, got {pair!r}")
+        if not key.startswith(ENV_PREFIXES):
+            raise ValueError(
+                f"--env {key}: only {', '.join(ENV_PREFIXES)} variables can be set"
+            )
+        if key in ENV_RESERVED:
+            raise ValueError(f"--env {key}: use --variant instead")
+        if key in env:
+            raise ValueError(f"--env {key} given twice")
+        if any(c in value for c in "\0\n\r"):
+            raise ValueError(f"--env {key}: value contains a control character")
+        env[key] = value
+    return env
+
+
+def check_game_args(values):
+    for value in values:
+        if not value or any(c in value for c in "\0\n\r"):
+            raise ValueError(f"--game-arg: invalid argument {value!r}")
+        if GAME_ARG_RESERVED.match(value):
+            raise ValueError(
+                f"--game-arg {value}: the benchmark sets the API, window and resolution"
+            )
+    return list(values)
+
+
+MIRROR_LINE = re.compile(r"^nvk (mirror_stats|mirror_drain) \((\w+)\): (.*)$", re.M)
+
+
+def mirror_stats(log):
+    """Last cumulative NVK mirror counters (NVK_MACNV_MIRROR_STATS=1), or None.
+
+    NVK prints them every 2000 submits and when the device is destroyed, so
+    they cover the whole process, loading included, not one viewpoint.
+    """
+    found = {}
+    for kind, tag, body in MIRROR_LINE.findall(log):
+        # Nested groups such as cause(dirty=1 ...) flatten to cause_dirty.
+        flat = re.sub(
+            r"(\w+)\(([^)]*)\)",
+            lambda m: " ".join(f"{m[1]}_{kv}" for kv in m[2].split()),
+            body,
+        )
+        values = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", flat)}
+        found[kind] = dict(values, tag=tag)
+    if "mirror_stats" not in found:
+        return None
+    stats = found["mirror_stats"]
+    if stats.get("total_B"):
+        stats["desc_only_share"] = round(stats["desc_only_B"] / stats["total_B"], 4)
+    if "mirror_drain" in found:
+        stats["drain"] = found["mirror_drain"]
+    return stats
+
+
 def environment(wine, args):
     disabled = DISABLED
     if args.variant == "no-descriptor-buffer":
@@ -165,6 +236,7 @@ def environment(wine, args):
         "DXVK_LOG_LEVEL": "info",
         "VKD3D_DEBUG": "info",
     }
+    extra.update(getattr(args, "env", None) or {})
     env = {
         k: v
         for k, v in os.environ.items()
@@ -485,6 +557,7 @@ class Session:
             "--",
             self.exe,
             *self.adapter.arguments(api, *args.resolution),
+            *(getattr(args, "game_arg", None) or []),
         ]
         try:
             self.beat.start()
@@ -542,9 +615,15 @@ class Session:
                 raise
             try:
                 result.update(self.shutdown())
+                result["nvk_mirror"] = mirror_stats(
+                    self.wine_log.read_text(errors="replace")
+                )
                 if self.adapter is sat:
                     result["saved_render_scale"] = sat.saved_scale(
                         settings, args.render_scale, restored_mtime
+                    )
+                    result["upscaler"] = sat.upscaler(
+                        self.log.read_text(errors="replace")
                     )
             except KeyboardInterrupt:
                 self.cancel()
