@@ -188,6 +188,7 @@ static int vk_rc_engine_matches(const tinynv_vk_chan_t *ch, uint32_t ev_engine_t
     /* GR0 shares its runlist with GRCE (COPY0 = 0x9). */
     return ev_engine_type == TINYNV_ENGINE_TYPE_GRAPHICS || ev_engine_type == 0x9u;
   }
+  if (ch->engine_type != 0u) return ev_engine_type == ch->engine_type;
   return is_ce;
 }
 
@@ -399,10 +400,39 @@ static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
   return 1;
 }
 
+/* Claim at most one unreleased MMU_FAULT_QUEUED (4101) notice belonging to an MMU RC_TRIGGERED entry at rc_idx.
+ * Any claimed notice must lie strictly within ch's lifetime and precede e_rc (ch->fault_event_start < en->seq < rc_seq).
+ * Prefer the earliest unreleased notice after any preceding MMU RC entry so out-of-order teardown of two concurrent
+ * channels does not steal an earlier channel's notice, falling back to FIFO over (ch->fault_event_start, rc_seq). */
+static void vk_claim_mmu_notice(tinynv_gsp_t *gsp, const tinynv_vk_chan_t *ch, uint32_t rc_idx) {
+  const uint64_t rc_seq = gsp->fault_events[rc_idx].seq;
+  uint64_t min_seq = ch->fault_event_start;
+  for (uint32_t j = rc_idx; j > 0; j--) {
+    const tinynv_gsp_fault_event_t *prev = &gsp->fault_events[j - 1u];
+    if (prev->fn == TINYNV_MSG_EVENT_RC_TRIGGERED && prev->mmu) {
+      if (prev->seq > min_seq) min_seq = prev->seq;
+      break;
+    }
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    const uint64_t lo = (pass == 0) ? min_seq : ch->fault_event_start;
+    if (pass == 1 && lo == min_seq) break;
+    for (uint32_t j = 0; j < rc_idx; j++) {
+      tinynv_gsp_fault_event_t *en = &gsp->fault_events[j];
+      if (!en->released && en->fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED && en->seq > lo && en->seq < rc_seq) {
+        en->released = 1;
+        return;
+      }
+    }
+  }
+}
+
 /* The channel is freed: hand GSP-RM's fault events that were about it back, so the device-wide fault state can clear
  * once nothing else is outstanding (tinynv_gsp_fault_try_recover has the rule). An RC event is this channel's when it
- * names its chid on an engine it runs and arrived after it was made; an error log is, when it names its chid and the
- * channel was RC'd. A channel that never got a submit token was never scheduled and so never faulted. */
+ * names its chid on an engine it runs and arrived after it was made; each such MMU RC event claims at most one
+ * preceding unreleased MMU fault notice within the channel's lifetime; and an error log is this channel's when it names
+ * its chid on its runlist and the channel was RC'd. A channel that never got a submit token was never scheduled and so
+ * never faulted. */
 static void vk_chan_release_faults(tinynv_vk_chan_t *ch) {
   tinynv_gpu_t *g = ch->vm->gpu;
   tinynv_gsp_t *gsp = &g->gsp;
@@ -412,15 +442,19 @@ static void vk_chan_release_faults(tinynv_vk_chan_t *ch) {
   int rc_hit = 0;
   for (uint32_t i = 0; i < gsp->fault_event_n; i++) {
     tinynv_gsp_fault_event_t *e = &gsp->fault_events[i];
-    if (e->seq <= ch->fault_event_start || e->fn != TINYNV_MSG_EVENT_RC_TRIGGERED || e->chid != chid) continue;
+    if (e->released || e->seq <= ch->fault_event_start || e->fn != TINYNV_MSG_EVENT_RC_TRIGGERED || e->chid != chid)
+      continue;
     if (!vk_rc_engine_matches(ch, e->engine_type)) continue;
     e->released = 1;
     rc_hit = 1;
+    if (e->mmu) vk_claim_mmu_notice(gsp, ch, i);
   }
   if (rc_hit) {
     for (uint32_t i = 0; i < gsp->fault_event_n; i++) {
       tinynv_gsp_fault_event_t *e = &gsp->fault_events[i];
-      if (e->seq > ch->fault_event_start && e->fn == TINYNV_MSG_EVENT_OS_ERROR_LOG && e->chid == chid) e->released = 1;
+      if (!e->released && e->seq > ch->fault_event_start && e->fn == TINYNV_MSG_EVENT_OS_ERROR_LOG &&
+          e->chid == chid && e->runlist == ch->runlist)
+        e->released = 1;
     }
   }
   (void)tinynv_gsp_fault_try_recover(g);

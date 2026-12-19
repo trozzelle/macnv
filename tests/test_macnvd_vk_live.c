@@ -29,7 +29,8 @@
  *  10. A client's MMU fault is its own: a child writes through its GR channel to a VA it has just
  *      unmapped, sees its wait fail with EIO, and exits. Afterwards another client allocates a
  *      16 MiB VRAM BO (cleared on the daemon's own channel) that reads back as zero, runs work on
- *      new GR and copy channels, and a CUDA client allocates, fills, copies and frees.
+ *      new GR and copy channels, and a CUDA client allocates, fills, copies, launches and
+ *      synchronizes a compute kernel, verifies its output, and frees.
  * The daemon's clean SIGTERM shutdown is the caller's to check afterwards.
  */
 #include "macnv/wire.h"
@@ -62,6 +63,7 @@
 	} while (0)
 
 static const char *g_sock;
+static const char *g_argv0;
 static uint32_t g_req;
 static void *g_slab[MACNV_MAX_WIRE_SLABS]; /* every slab fd received, mapped read-write */
 static uint64_t g_slab_size[MACNV_MAX_WIRE_SLABS];
@@ -98,6 +100,87 @@ static int connect_daemon(void)
 	if (macnv_wire_connect(g_sock, &fd) != 0)
 		FAIL("cannot connect to %s", g_sock);
 	return fd;
+}
+
+static int try_read_file(const char *path, uint8_t **out_buf, size_t *out_len)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return 0;
+	}
+	long sz = ftell(f);
+	if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return 0;
+	}
+	uint8_t *buf = malloc((size_t)sz);
+	if (!buf) {
+		fclose(f);
+		FAIL("out of memory reading %s", path);
+	}
+	if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+		free(buf);
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	*out_buf = buf;
+	*out_len = (size_t)sz;
+	return 1;
+}
+
+static void load_copy2d_cubin(uint32_t cc_major, uint32_t cc_minor, uint8_t **out_buf,
+                              size_t *out_len)
+{
+	char filename[64];
+	char path[1024];
+	snprintf(filename, sizeof(filename), "copy2d.sm_%u%u.cubin", cc_major, cc_minor);
+
+	const char *env_kdir = getenv("MACNV_KERNEL_DIR");
+	if (env_kdir && env_kdir[0]) {
+		int n = snprintf(path, sizeof(path), "%s/%s", env_kdir, filename);
+		if (n > 0 && (size_t)n < sizeof(path) && try_read_file(path, out_buf, out_len))
+			return;
+	}
+
+	{
+		int n = snprintf(path, sizeof(path), "share/macnv/kernels/%s", filename);
+		if (n > 0 && (size_t)n < sizeof(path) && try_read_file(path, out_buf, out_len))
+			return;
+	}
+
+	if (g_argv0 && g_argv0[0]) {
+		const char *slash = strrchr(g_argv0, '/');
+		if (slash) {
+			size_t dir_len = (size_t)(slash - g_argv0);
+			int n = snprintf(path, sizeof(path), "%.*s/../share/macnv/kernels/%s",
+			                 (int)dir_len, g_argv0, filename);
+			if (n > 0 && (size_t)n < sizeof(path) &&
+			    try_read_file(path, out_buf, out_len))
+				return;
+		}
+	}
+
+	const char *env_home = getenv("MACNV_HOME");
+	if (env_home && env_home[0]) {
+		int n = snprintf(path, sizeof(path), "%s/share/macnv/kernels/%s", env_home,
+		                 filename);
+		if (n > 0 && (size_t)n < sizeof(path) && try_read_file(path, out_buf, out_len))
+			return;
+	}
+
+	const char *home = getenv("HOME");
+	if (home && home[0]) {
+		int n = snprintf(path, sizeof(path), "%s/.local/macnv/share/macnv/kernels/%s", home,
+		                 filename);
+		if (n > 0 && (size_t)n < sizeof(path) && try_read_file(path, out_buf, out_len))
+			return;
+	}
+
+	FAIL("cannot locate %s for post-fault CUDA kernel launch", filename);
 }
 
 /* A request whose reply is resp_len bytes (when it succeeds). Returns the daemon's status. */
@@ -514,12 +597,101 @@ static void gate_fault_isolation(int fd, const struct macnv_vk_info_resp *info)
 	                                           .nbytes = sizeof(up.data)};
 	for (uint32_t i = 0; i < N; i++)
 		up.data[i] = 0xfa170000u ^ i;
-	struct macnv_cuda_free_req fq = {.devptr = mr.devptr};
 	if (call(cfd, MACNV_OP_CUDA_MEMCPY_HTOD, &up, sizeof(up), NULL, 0) != 0 ||
 	    call(cfd, MACNV_OP_CUDA_MEMCPY_DTOH, &dq2, sizeof(dq2), down, sizeof(down)) != 0 ||
-	    memcmp(down, up.data, sizeof(down)) != 0 ||
-	    call(cfd, MACNV_OP_CUDA_FREE, &fq, sizeof(fq), NULL, 0) != 0)
+	    memcmp(down, up.data, sizeof(down)) != 0)
 		FAIL("CUDA round trip after a Vulkan client's fault");
+
+	/* Launch and synchronize a real CUDA compute kernel so tinynv_exec_flush -> tinynv_gsp_poll
+	 * directly exercises GSP-RM fault-state recovery on the CUDA compute path. */
+	struct macnv_cuda_info_resp cinfo;
+	if (call(cfd, MACNV_OP_CUDA_INFO, NULL, 0, &cinfo, sizeof(cinfo)) != 0)
+		FAIL("CUDA_INFO after a Vulkan client's fault");
+	uint8_t *cubin = NULL;
+	size_t cubin_len = 0;
+	load_copy2d_cubin(cinfo.cc_major, cinfo.cc_minor, &cubin, &cubin_len);
+
+	const size_t mod_req_len = sizeof(struct macnv_cuda_module_load_req) + cubin_len;
+	uint8_t *mod_req = malloc(mod_req_len);
+	if (!mod_req)
+		FAIL("out of memory for CUDA_MODULE_LOAD request");
+	struct macnv_cuda_module_load_req mlq = {.nbytes = cubin_len};
+	memcpy(mod_req, &mlq, sizeof(mlq));
+	memcpy(mod_req + sizeof(mlq), cubin, cubin_len);
+	free(cubin);
+	struct macnv_cuda_handle_resp mod;
+	if (call(cfd, MACNV_OP_CUDA_MODULE_LOAD, mod_req, (uint32_t)mod_req_len, &mod,
+	         sizeof(mod)) != 0)
+		FAIL("CUDA_MODULE_LOAD after a Vulkan client's fault");
+	free(mod_req);
+
+	static const char kname[] = "tinycudart_copy2d";
+	const uint32_t kname_len = (uint32_t)(sizeof(kname) - 1u);
+	uint8_t gk_buf[sizeof(struct macnv_cuda_get_kernel_req) + sizeof(kname) - 1u];
+	struct macnv_cuda_get_kernel_req gkq = {.module_id = mod.handle, .name_len = kname_len};
+	memcpy(gk_buf, &gkq, sizeof(gkq));
+	memcpy(gk_buf + sizeof(gkq), kname, kname_len);
+	struct macnv_cuda_get_kernel_resp kern;
+	if (call(cfd, MACNV_OP_CUDA_GET_KERNEL, gk_buf, (uint32_t)sizeof(gk_buf), &kern,
+	         sizeof(kern)) != 0)
+		FAIL("CUDA_GET_KERNEL(%s) after a Vulkan client's fault", kname);
+	if (kern.num_params != 7u)
+		FAIL("CUDA_GET_KERNEL(%s) returned %u params, want 7", kname, kern.num_params);
+
+	const uint64_t dst_devptr = mr.devptr + (512u << 10);
+	const uint64_t p_src = mr.devptr;
+	const uint64_t p_dst = dst_devptr;
+	const int64_t p_spitch = 256;
+	const int64_t p_dpitch = 256;
+	const int64_t p_width = 256;
+	const int64_t p_height = (int64_t)((N * 4u) / 256u);
+	const int32_t p_vec = 16;
+	const void *p_vals[7] = {&p_src, &p_dst, &p_spitch, &p_dpitch, &p_width, &p_height, &p_vec};
+	const uint16_t p_sizes[7] = {8u, 8u, 8u, 8u, 8u, 8u, 4u};
+
+	uint8_t prm[256];
+	memset(prm, 0, sizeof(prm));
+	uint32_t prm_len = 0;
+	for (uint32_t pi = 0; pi < 7u; pi++) {
+		const uint32_t off = kern.params[pi].offset;
+		const uint32_t sz = kern.params[pi].size;
+		if (sz != p_sizes[pi] || off + sz > sizeof(prm))
+			FAIL("unexpected %s param %u layout (off=%u size=%u)", kname, pi, off, sz);
+		memcpy(prm + off, p_vals[pi], sz);
+		if (off + sz > prm_len)
+			prm_len = off + sz;
+	}
+
+	uint8_t launch_buf[sizeof(struct macnv_cuda_launch_req) + sizeof(prm)];
+	struct macnv_cuda_launch_req lq = {
+		.stream_id = 0,
+		.kernel_id = kern.kernel_id,
+		.gx = 1u,
+		.gy = (uint32_t)p_height,
+		.gz = 1u,
+		.bx = 256u,
+		.by = 1u,
+		.bz = 1u,
+		.dyn_smem = 0u,
+		.params_len = prm_len,
+	};
+	memcpy(launch_buf, &lq, sizeof(lq));
+	memcpy(launch_buf + sizeof(lq), prm, prm_len);
+	struct macnv_cuda_handle_req sync_q = {.handle = 0};
+	struct macnv_cuda_memcpy_dtoh_req dq_k = {.src_devptr = dst_devptr, .nbytes = N * 4u};
+	memset(down, 0x5a, sizeof(down));
+	if (call(cfd, MACNV_OP_CUDA_LAUNCH, launch_buf, (uint32_t)(sizeof(lq) + prm_len), NULL,
+	         0) != 0 ||
+	    call(cfd, MACNV_OP_CUDA_STREAM_SYNC, &sync_q, sizeof(sync_q), NULL, 0) != 0 ||
+	    call(cfd, MACNV_OP_CUDA_MEMCPY_DTOH, &dq_k, sizeof(dq_k), down, sizeof(down)) != 0 ||
+	    memcmp(down, up.data, sizeof(down)) != 0)
+		FAIL("CUDA kernel launch/sync/readback after a Vulkan client's fault");
+
+	struct macnv_cuda_handle_req uq = {.handle = mod.handle};
+	struct macnv_cuda_free_req fq = {.devptr = mr.devptr};
+	if (call(cfd, MACNV_OP_CUDA_MODULE_UNLOAD, &uq, sizeof(uq), NULL, 0) != 0 ||
+	    call(cfd, MACNV_OP_CUDA_FREE, &fq, sizeof(fq), NULL, 0) != 0)
+		FAIL("CUDA teardown after a Vulkan client's fault");
 	close(cfd);
 
 	if (id_op(fd, MACNV_OP_VK_CHAN_DESTROY, gr.id) != 0 ||
@@ -544,13 +716,14 @@ static void gate_fault_isolation(int fd, const struct macnv_vk_info_resp *info)
 	printf("[PASS] 10. a child's GR write through a VA it had unmapped failed only its own "
 	       "wait "
 	       "(EIO); after it left, a 16 MiB VRAM BO read back zero, GR and copy work ran, and a "
-	       "CUDA client allocated, filled, copied and freed; free video memory back to %llu "
-	       "MiB\n",
+	       "CUDA client allocated, filled, copied, launched/synced a kernel and freed; free "
+	       "video memory back to %llu MiB\n",
 	       (unsigned long long)(end >> 20));
 }
 
 int main(int argc, char **argv)
 {
+	g_argv0 = argc > 0 ? argv[0] : NULL;
 	g_sock = getenv("MACNV_SOCKET");
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)

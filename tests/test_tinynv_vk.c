@@ -3814,15 +3814,20 @@ static void fault_push_rc(mock_gsp_fault_t *mg, uint32_t chid, uint32_t engine_t
 
 /* An OS_ERROR_LOG (4102): exception, runlist and chid, then the text. A payload shorter than the
  * three words names no channel. */
-static void fault_push_errlog(mock_gsp_fault_t *mg, uint32_t chid, size_t len)
+static void fault_push_errlog_rl(mock_gsp_fault_t *mg, uint32_t runlist, uint32_t chid, size_t len)
 {
 	uint8_t buf[12u + 256u];
 	memset(buf, 0, sizeof(buf));
-	const uint32_t words[3] = {31u, 0u, chid};
+	const uint32_t words[3] = {31u, runlist, chid};
 	memcpy(buf, words, sizeof(words));
 	memcpy(buf + 12u, "Xid 31 test", 12u);
 	CHECK(len <= sizeof(buf));
 	mock_gsp_stat_push(mg, TINYNV_MSG_EVENT_OS_ERROR_LOG, buf, len);
+}
+
+static void fault_push_errlog(mock_gsp_fault_t *mg, uint32_t chid, size_t len)
+{
+	fault_push_errlog_rl(mg, 0u, chid, len);
 }
 
 /* A channel with a submit token naming chid on runlist, created now (events already queued predate it). */
@@ -3844,6 +3849,7 @@ static void fault_state_reset(tinynv_gsp_t *gsp)
 	gsp->err_state = 0;
 	gsp->err_fn = 0;
 	gsp->fault_event_n = 0;
+	gsp->fault_event_released_n = 0;
 	gsp->fault_event_overflow = 0;
 }
 
@@ -4019,6 +4025,257 @@ static void test_vk_fault_state_stays_sticky(void)
 			CHECK(tinynv_gsp_poll(m.g) == 1);
 		}
 	}
+
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+/* Each MMU_FAULT_QUEUED (4101) notice must be attributed 1:1 to a released MMU RC_TRIGGERED entry
+ * within the faulting channel's lifetime and preceding that RC event. */
+static void test_vk_fault_mmu_notice_attribution(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+	tinynv_gsp_t *gsp = &m.g->gsp;
+
+	/* (a1) Predating 4101 notice before ch->fault_event_start, then ch gets MMU RC without a new
+	 * 4101: ch's RC is released and compacted, but the predating 4101 stays unreleased. */
+	fault_state_reset(gsp);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch =
+		fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 0u);
+	CHECK(gsp->fault_event_n == 1u &&
+	      gsp->fault_events[0].fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	/* (a2) Predating 4101 notice before ch->fault_event_start, then ch gets its own 4101 + MMU
+	 * RC: ch claims only its own 4101, leaving the predating 4101 unreleased. */
+	fault_state_reset(gsp);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	const uint64_t pre_seq = gsp->fault_events[0].seq;
+	vm = fake_vm(&m);
+	ch = fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 0u);
+	CHECK(gsp->fault_event_n == 1u && gsp->fault_events[0].seq == pre_seq);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	/* (b) Concurrent 4101 notices (2 notices, 1 MMU RC): first channel claims at most 1 notice,
+	 * leaving err_state == 1 until a second channel accounts for the remaining notice. */
+	fault_state_reset(gsp);
+	tinynv_vk_vm_t *vm_a = fake_vm(&m), *vm_b = fake_vm(&m);
+	tinynv_vk_chan_t *ch_a =
+		fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	tinynv_vk_chan_t *ch_b =
+		fault_chan(&m, vm_b, 5u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 0u);
+	CHECK(gsp->fault_event_n == 1u &&
+	      gsp->fault_events[0].fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED);
+	/* Now ch_b's MMU RC arrives and ch_b closes: the 2nd notice is claimed and err_state clears. */
+	fault_push_rc(&mg, 5u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u && gsp->fault_recoveries == 1u);
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+
+	/* (c1) Split-arrival 4101 arriving after ch's 4100: ch claims only the preceding 4101,
+	 * leaving the trailing 4101 unreleased so err_state stays 1. */
+	fault_state_reset(gsp);
+	const uint64_t rec_before_c = gsp->fault_recoveries;
+	vm = fake_vm(&m);
+	ch = fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog(&mg, 4u, 12u + 256u);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	const uint64_t trailing_seq = gsp->fault_events[3].seq;
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == rec_before_c);
+	CHECK(gsp->fault_event_n == 1u && gsp->fault_events[0].seq == trailing_seq);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	/* (c2) Split-arrival 4101 arriving after ch's 4100 with no preceding 4101: ch cannot claim
+	 * a notice whose seq > e_rc->seq. */
+	fault_state_reset(gsp);
+	vm = fake_vm(&m);
+	ch = fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == rec_before_c);
+	CHECK(gsp->fault_event_n == 1u &&
+	      gsp->fault_events[0].fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	/* (d) Two concurrent channels created before either faults, faulting sequentially and
+	 * closing out of order (second closes first): each claims its own 4101 and err_state clears
+	 * once both have closed. */
+	fault_state_reset(gsp);
+	vm_a = fake_vm(&m);
+	vm_b = fake_vm(&m);
+	ch_a = fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	ch_b = fault_chan(&m, vm_b, 5u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog(&mg, 4u, 12u + 256u);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 5u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog(&mg, 5u, 12u + 256u);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 3u &&
+	      gsp->fault_recoveries == rec_before_c);
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u &&
+	      gsp->fault_recoveries == rec_before_c + 1u);
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+/* Cross-runlist chid collisions must not let a channel on one runlist release another runlist's
+ * RC_TRIGGERED or OS_ERROR_LOG events. */
+static void test_vk_fault_cross_runlist_isolation(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+	tinynv_gsp_t *gsp = &m.g->gsp;
+
+	/* 1. COPY1 (engine 0xa, runlist 1, chid 4) must NOT release a COPY0 (0x9, runlist 0) RC
+	 * event on chid 4, nor a COPY2 (0xb) RC event on chid 4. */
+	const uint32_t other_ce_engines[2] = {0x9u, 0xbu};
+	for (size_t k = 0; k < 2; k++) {
+		fault_state_reset(gsp);
+		tinynv_vk_vm_t *vm = fake_vm(&m);
+		tinynv_vk_chan_t *ch_ce1 = fault_chan(&m, vm, 4u, 1u, 0xau, TINYNV_VK_ENGINE_COPY);
+		mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+		fault_push_rc(&mg, 4u, other_ce_engines[k], 1);
+		fault_push_errlog_rl(&mg, 0u, 4u, 12u + 256u);
+		CHECK(tinynv_gsp_drain_events(m.g) == 1);
+		CHECK(tinynv_vk_chan_destroy(ch_ce1, 0, NULL, NULL) == TINYNV_OK);
+		CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 0u);
+		CHECK(gsp->fault_event_n == 3u);
+		CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+	}
+
+	/* 2. Positive check: COPY1 (0xa, runlist 1, chid 4) DOES release its own COPY1 RC + 4101 +
+	 * runlist-1 OS_ERROR_LOG. */
+	fault_state_reset(gsp);
+	tinynv_vk_vm_t *vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch_ce1 = fault_chan(&m, vm, 4u, 1u, 0xau, TINYNV_VK_ENGINE_COPY);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, 0xau, 1);
+	fault_push_errlog_rl(&mg, 1u, 4u, 12u + 256u);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_ce1, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u && gsp->fault_recoveries == 1u);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	/* 3. A channel on runlist 0 with chid 4 that was RC'd on runlist 0 must NOT release an
+	 * OS_ERROR_LOG on runlist 1 with chid 4. */
+	fault_state_reset(gsp);
+	vm = fake_vm(&m);
+	tinynv_vk_chan_t *ch_gr0 =
+		fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog_rl(&mg, 0u, 4u, 12u + 256u);
+	fault_push_errlog_rl(&mg, 1u, 4u, 12u + 256u);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_gr0, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 1u);
+	CHECK(gsp->fault_event_n == 1u);
+	CHECK(gsp->fault_events[0].fn == TINYNV_MSG_EVENT_OS_ERROR_LOG);
+	CHECK(gsp->fault_events[0].runlist == 1u && gsp->fault_events[0].chid == 4u);
+	CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+/* Partial-release compaction keeps already-closed channel faults from overflowing the ledger while
+ * another faulted channel stays open, and still recovers once the held channel closes. */
+static void test_vk_fault_ledger_compaction_and_capacity(void)
+{
+	CHECK(TINYNV_GSP_FAULT_EVENTS >= 256u);
+
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+	tinynv_gsp_t *gsp = &m.g->gsp;
+
+	/* Hold one faulted channel open while 100 other channels fault (300 events > 256) and close. */
+	tinynv_vk_vm_t *vm_held = fake_vm(&m);
+	tinynv_vk_chan_t *ch_held =
+		fault_chan(&m, vm_held, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog(&mg, 4u, 12u + 256u);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 3u && gsp->fault_event_overflow == 0);
+
+	const uint32_t churn = 100u;
+	for (uint32_t i = 0; i < churn; i++) {
+		tinynv_vk_vm_t *vm_tmp = fake_vm(&m);
+		const uint32_t chid = 10u + (i % 32u);
+		tinynv_vk_chan_t *ch_tmp = fault_chan(
+			&m, vm_tmp, chid, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+		mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+		fault_push_rc(&mg, chid, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+		fault_push_errlog(&mg, chid, 12u + 256u);
+		CHECK(tinynv_gsp_drain_events(m.g) == 1);
+		CHECK(tinynv_vk_chan_destroy(ch_tmp, 0, NULL, NULL) == TINYNV_OK);
+		CHECK(tinynv_vk_vm_destroy(vm_tmp) == TINYNV_OK);
+		CHECK(gsp->fault_event_overflow == 0);
+		CHECK(gsp->fault_event_n == 3u);
+		CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 0u);
+	}
+	CHECK(gsp->fault_event_released_n == (uint64_t)churn * 3u);
+
+	/* Closing the held channel releases its 3 events and clears err_state. */
+	CHECK(tinynv_vk_chan_destroy(ch_held, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_held) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u && gsp->fault_event_released_n == 0u);
+	CHECK(gsp->fault_recoveries == 1u && tinynv_gsp_poll(m.g) == 0);
+
+	/* err_state set with zero events ever recorded/released must still refuse to clear. */
+	gsp->err_state = 1;
+	CHECK(tinynv_gsp_fault_try_recover(m.g) == 0);
+	CHECK(gsp->err_state == 1 && gsp->fault_recoveries == 1u);
 
 	g_active_mock_gsp = NULL;
 	free(mg.qmem);
@@ -4414,6 +4671,9 @@ int main(void)
 	test_vk_fault_rc_stale_cross_runlist_and_retry();
 	test_vk_fault_isolated_and_recovered();
 	test_vk_fault_state_stays_sticky();
+	test_vk_fault_mmu_notice_attribution();
+	test_vk_fault_cross_runlist_isolation();
+	test_vk_fault_ledger_compaction_and_capacity();
 	test_chan_dual_fence_and_async_ce_flush();
 	test_circular_scratch_and_mirror_dma_reclaim();
 	test_rpc_drain_length_edge_cases();

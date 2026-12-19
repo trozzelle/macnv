@@ -32,8 +32,9 @@ typedef struct tinynv_queue {
 } tinynv_queue_t;
 
 #define TINYNV_GSP_RC_EVENTS 16u
-#define TINYNV_GSP_FAULT_EVENTS 32u
+#define TINYNV_GSP_FAULT_EVENTS 256u
 #define TINYNV_GSP_NO_CHID 0xffffffffu
+#define TINYNV_GSP_NO_RUNLIST 0xffffffffu
 
 typedef struct {
   uint64_t seq;
@@ -51,6 +52,7 @@ typedef struct {
   uint64_t seq;         // fault_event_seq at arrival, from 1
   uint32_t fn;          // TINYNV_MSG_EVENT_RC_TRIGGERED, _MMU_FAULT_QUEUED or _OS_ERROR_LOG
   uint32_t chid;        // the channel an RC event or an error log names; TINYNV_GSP_NO_CHID when none is named
+  uint32_t runlist;     // an error log's runlistId; TINYNV_GSP_NO_RUNLIST when absent
   uint32_t engine_type; // an RC event's NV2080 engine
   int mmu;              // an RC event for an MMU fault (exception 0x1f, or a fault address)
   int released;         // attributed to a channel whose owner has torn it down and GSP-RM confirmed freed
@@ -99,6 +101,7 @@ typedef struct {
   // tinynv_gsp_fault_try_recover. A ledger that overflowed is incomplete, so it can never clear err_state.
   tinynv_gsp_fault_event_t fault_events[TINYNV_GSP_FAULT_EVENTS];
   uint32_t fault_event_n;
+  uint64_t fault_event_released_n; // released entries already compacted out since the fault state was last clear
   int fault_event_overflow;
   uint64_t fault_event_seq;   // events ever recorded; a channel snapshots it so older events are never attributed to it
   uint64_t fault_recoveries;  // times err_state was cleared under that rule
