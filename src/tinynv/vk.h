@@ -261,6 +261,7 @@ void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo);
  * waits for them, idle confirms nothing queued on the engine is still running. Both return 0 on success. */
 typedef struct {
   int (*zero)(void *arg, uint64_t va, uint64_t bytes);
+  int (*zero_ranges)(void *arg, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges);
   int (*idle)(void *arg);
   void *arg;
 } tinynv_vk_clear_t;

@@ -1580,10 +1580,19 @@ static int mock_clear_idle(void *p)
 	return c->idle_rc;
 }
 
+/* Run fn once with faithful mode as asked and put the mode back as it was. */
+#define WITH_FAITHFUL(on, ...)                                                                     \
+	do {                                                                                       \
+		const int was_faithful_ = tinynv_is_faithful();                                    \
+		tinynv_set_faithful(on);                                                           \
+		__VA_ARGS__;                                                                       \
+		tinynv_set_faithful(was_faithful_);                                                \
+	} while (0)
+
 /* A new BO's clear that fails: when the copy engine is then confirmed idle, the scratch address and the BO go back and
  * nothing leaks; when it is not, the copy engine may still be writing through that address into that memory, so both
  * are leaked, counted, and the device wedged. */
-static void test_bo_clear_failure(int idle_confirmed)
+static void test_bo_clear_failure_mode(int idle_confirmed, int faithful)
 {
 	mock_gpu_t m;
 	mock_gpu_init(&m, 2, 0);
@@ -1595,33 +1604,46 @@ static void test_bo_clear_failure(int idle_confirmed)
 	const uint64_t pa_used = tinynv_tlsf_used(mm->pa.alloc), va_used = tinynv_tlsf_used(mm->va);
 	const uint64_t leaked_bytes = mm->leaked_bytes, leaked_n = mm->leaked_n;
 
-	tinynv_vk_bo_t *bo = NULL;
-	CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_ERR_DRIVER);
-	CHECK(bo == NULL && mc.zeros == 1 && mc.idles == 1 && mc.bytes == size);
-	if (idle_confirmed) {
-		CHECK(!mm->wedged);
-		CHECK(mm->leaked_bytes == leaked_bytes && mm->leaked_n == leaked_n);
-		expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_EMPTY, -1);
-		CHECK(tinynv_tlsf_block_size(mm->va, mc.va) == 0);
-		CHECK(tinynv_tlsf_used(mm->va) == va_used &&
-		      tinynv_tlsf_used(mm->pa.alloc) == pa_used);
-		/* and the next clear that works hands its BO out */
-		mc.zero_rc = 0;
-		CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_OK &&
-		      bo != NULL);
-		CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
-	} else {
-		CHECK(mm->wedged == 1);
-		CHECK(mm->leaked_bytes == leaked_bytes + size && mm->leaked_n == leaked_n + 1);
-		expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_PAGE, -1); /* still mapped */
-		CHECK(tinynv_tlsf_block_size(mm->va, mc.va) != 0);               /* and reserved */
-		CHECK(tinynv_tlsf_used(mm->pa.alloc) ==
-		      pa_used + size); /* the BO's memory is kept */
-		CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) !=
-		      TINYNV_OK); /* nothing more */
-		CHECK(mc.zeros == 1);
-	}
+	WITH_FAITHFUL(faithful, {
+		tinynv_vk_bo_t *bo = NULL;
+		CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_ERR_DRIVER);
+		CHECK(bo == NULL && mc.zeros == 1 && mc.idles == 1 && mc.bytes == size);
+		if (idle_confirmed) {
+			CHECK(!mm->wedged);
+			CHECK(mm->leaked_bytes == leaked_bytes && mm->leaked_n == leaked_n);
+			if (faithful) {
+				expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_EMPTY, -1);
+				CHECK(tinynv_tlsf_block_size(mm->va, mc.va) == 0);
+				CHECK(tinynv_tlsf_used(mm->va) == va_used);
+			} else {
+				CHECK(mm->vram_win_size == mm->pa.size);
+				expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_PAGE, -1);
+			}
+			CHECK(tinynv_tlsf_used(mm->pa.alloc) == pa_used);
+			/* and the next clear that works hands its BO out */
+			mc.zero_rc = 0;
+			CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) == TINYNV_OK &&
+			      bo != NULL);
+			CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
+		} else {
+			CHECK(mm->wedged == 1);
+			CHECK(mm->leaked_bytes == leaked_bytes + size &&
+			      mm->leaked_n == leaked_n + 1);
+			expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_PAGE, -1);
+			if (faithful)
+				CHECK(tinynv_tlsf_block_size(mm->va, mc.va) != 0);
+			CHECK(tinynv_tlsf_used(mm->pa.alloc) == pa_used + size);
+			CHECK(tinynv_vk_bo_alloc_cleared(m.g, size, 0, &clear, &bo) != TINYNV_OK);
+			CHECK(mc.zeros == 1);
+		}
+	});
 	mock_gpu_fini(&m);
+}
+
+static void test_bo_clear_failure(int idle_confirmed)
+{
+	test_bo_clear_failure_mode(idle_confirmed, 1);
+	test_bo_clear_failure_mode(idle_confirmed, 0);
 }
 
 /* The forms that never wait: a submit with no room is refused at once with nothing submitted, the idle check answers
@@ -2325,15 +2347,6 @@ static blocks_t blocks_now(const mock_gpu_t *m)
 	return (blocks_t){m->hw.vram_rd_block_count, m->hw.vram_wr_block_count};
 }
 
-/* Run fn once with faithful mode as asked and put the mode back as it was. */
-#define WITH_FAITHFUL(on, ...)                                                                     \
-	do {                                                                                       \
-		const int was_faithful_ = tinynv_is_faithful();                                    \
-		tinynv_set_faithful(on);                                                           \
-		__VA_ARGS__;                                                                       \
-		tinynv_set_faithful(was_faithful_);                                                \
-	} while (0)
-
 /* Clearing new BOs, as every Vulkan allocation does: a scratch address in the driver's tree, a map, a clear, an
  * unmap. The scratch address is the same each time, so after the first cycle the tables are all there already and a
  * cycle should cost no look at what is mapped and no read per entry. Alternating 64 KiB (sixteen leaf entries under a
@@ -2355,14 +2368,16 @@ static blocks_t bo_clear_cycles(int mmu_ver, int faithful, int cycles)
 			CHECK(tinynv_vk_bo_alloc_cleared(m.g, sizes[i & 1], 0, &clear, &bo) ==
 			      TINYNV_OK);
 			CHECK(mc.bytes == sizes[i & 1]);
-			/* the scratch address is unmapped and reusable again */
-			expect_kind(mm, mm->root_page_table, mc.va, TINYNV_PT_EMPTY, -1);
 			CHECK(tinynv_vk_bo_free(bo) == TINYNV_OK);
-			if (i >= 2) { /* the first two cycles build the tables */
+			if (i >= 2) { /* the first two cycles build the tables / window */
 				const blocks_t d = blocks_since(&m, before);
 				cost.rd += d.rd;
 				cost.wr += d.wr;
 			}
+			/* Faithful mode maps and unmaps a temporary scratch VA; normal mode uses
+			 * the persistent identity VRAM window (zero page-table RPCs per clear). */
+			expect_kind(mm, mm->root_page_table, mc.va,
+			            faithful ? TINYNV_PT_EMPTY : TINYNV_PT_PAGE, -1);
 		}
 	});
 	mock_gpu_fini(&m);
@@ -2375,16 +2390,113 @@ static void test_bo_clear_round_trips(int mmu_ver)
 	const blocks_t faithful = bo_clear_cycles(mmu_ver, 1, cycles);
 	const blocks_t batched = bo_clear_cycles(mmu_ver, 0, cycles);
 	fprintf(stderr,
-	        "bo_clear v%d, %d cycles: faithful %u reads %u writes, batched %u reads %u "
+	        "bo_clear v%d, %d cycles: faithful %u reads %u writes, identity %u reads %u "
 	        "writes\n",
 	        mmu_ver, cycles, faithful.rd, faithful.wr, batched.rd, batched.wr);
-	/* nothing looks at what is mapped: the walk down the tree and the unmap's visit to each level remain, one read
-	 * apiece, and a cycle costs a few tens of them where it used to cost hundreds */
-	CHECK(batched.rd <= (uint32_t)cycles * 24u);
-	CHECK(batched.rd * 10u < faithful.rd);
-	/* and a 2 MiB BO that lands in the table a small one left writes its 512 leaf entries as one block */
-	CHECK(batched.wr <= (uint32_t)cycles * 4u);
-	CHECK(batched.wr * 4u < faithful.wr);
+	/* Persistent identity VRAM window eliminates all steady-state page-table RPCs. */
+	CHECK(batched.rd == 0u);
+	CHECK(batched.wr == 0u);
+	CHECK(faithful.rd > 100u && faithful.wr > 10u);
+}
+
+typedef struct {
+	int calls;
+	uint32_t last_nranges;
+	uint64_t total_bytes;
+} mock_zero_ranges_t;
+
+static int mock_clear_zero_ranges(void *arg, const uint64_t *vas, const uint64_t *sizes,
+                                  uint32_t nranges)
+{
+	mock_zero_ranges_t *mr = (mock_zero_ranges_t *)arg;
+	mr->calls++;
+	mr->last_nranges = nranges;
+	mr->total_bytes = 0;
+	for (uint32_t i = 0; i < nranges; i++) {
+		CHECK(vas[i] != 0);
+		mr->total_bytes += sizes[i];
+	}
+	return 0;
+}
+
+static int mock_clear_idle_ok(void *arg)
+{
+	(void)arg;
+	return 0;
+}
+
+static void test_cmd_zero_and_window_multi_range(void)
+{
+	/* 1. Verify NV90B5/NVC6B5 hardware constant-zero fill command encoding. */
+	uint32_t buf[64];
+	tinynv_cmdbuf_t cb = {.words = buf, .n = 0, .cap = 64};
+	CHECK(tinynv_cmd_zero_setup(&cb) == 0);
+	CHECK(cb.n == 7u);
+	CHECK(buf[1] == 0u);
+	CHECK(buf[3] == NVC6B5_REMAP_COMPONENTS_CONST_A_U32);
+	CHECK(buf[5] == (1u << 15) * 4u && buf[6] == (1u << 15) * 4u);
+
+	/* 64 KiB -> 1D single chunk (width=16384, height=1, NON_PIPELINED|FLUSH|REMAP). */
+	CHECK(tinynv_cmd_zero_range(&cb, 0x1234560000ull, 65536u, 1) == 0);
+	CHECK(cb.n == 15u);
+	CHECK(buf[8] == 0x12u && buf[9] == 0x34560000u);
+	CHECK(buf[11] == 16384u && buf[12] == 1u);
+	CHECK((buf[14] & (1u << NVC6B5_LAUNCH_DMA_REMAP_ENABLE_LO)) != 0);
+	CHECK((buf[14] & (1u << NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE_LO)) == 0);
+	CHECK((buf[14] & (1u << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO)) != 0);
+
+	/* 2 MiB -> 2D single chunk (width=32768, height=16, MULTI_LINE|PIPELINED|REMAP). */
+	cb.n = 0;
+	CHECK(tinynv_cmd_zero_range(&cb, 0x20000000ull, 2ull << 20, 0) == 0);
+	CHECK(cb.n == 8u);
+	CHECK(buf[4] == 32768u && buf[5] == 16u);
+	CHECK((buf[7] & (1u << NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE_LO)) != 0);
+	CHECK((buf[7] & (1u << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO)) == 0);
+
+	/* 200 KiB -> 2 chunks: 128 KiB (height=1, PIPELINED) + 72 KiB (height=1, FLUSH). */
+	cb.n = 0;
+	CHECK(tinynv_cmd_zero_range(&cb, 0x30000000ull, 200u * 1024u, 1) == 0);
+	CHECK(cb.n == 16u);
+	CHECK(buf[4] == 32768u && buf[5] == 1u);
+	CHECK(buf[12] == 18432u && buf[13] == 1u);
+	CHECK((buf[7] & (1u << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO)) == 0);
+	CHECK((buf[15] & (1u << NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_LO)) != 0);
+
+	/* Zero and non-4B-aligned sizes rejected. */
+	CHECK(tinynv_cmd_zero_range(&cb, 0x30000000ull, 0u, 1) != 0);
+	CHECK(tinynv_cmd_zero_range(&cb, 0x30000000ull, 6u, 1) != 0);
+
+	/* 2. Fragmented multi-range BO clears in a single zero_ranges call with 0 BAR1 RPCs. */
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	mock_zero_ranges_t mr = {0};
+	const tinynv_vk_clear_t clear = {.zero = NULL,
+	                                 .zero_ranges = mock_clear_zero_ranges,
+	                                 .idle = mock_clear_idle_ok,
+	                                 .arg = &mr};
+	/* Warm the identity window once, then fragment VRAM into disjoint 2 MiB chunks. */
+	tinynv_vk_bo_t *warm = NULL;
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, 0x10000ull, 0, &clear, &warm) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_free(warm) == TINYNV_OK);
+
+	tinynv_vk_bo_t *a = NULL, *b = NULL, *c = NULL, *d = NULL;
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, 2ull << 20, 0, &clear, &a) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, 2ull << 20, 0, &clear, &b) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, 2ull << 20, 0, &clear, &c) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_free(a) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_free(c) == TINYNV_OK);
+
+	mr.calls = 0;
+	const blocks_t before = blocks_now(&m);
+	CHECK(tinynv_vk_bo_alloc_cleared(m.g, 4ull << 20, 0, &clear, &d) == TINYNV_OK);
+	const blocks_t delta = blocks_since(&m, before);
+	CHECK(delta.rd == 0u && delta.wr == 0u);
+	CHECK(mr.calls == 1);
+	CHECK(mr.last_nranges == (uint32_t)d->nranges);
+	CHECK(mr.total_bytes == (4ull << 20));
+	CHECK(tinynv_vk_bo_free(b) == TINYNV_OK);
+	CHECK(tinynv_vk_bo_free(d) == TINYNV_OK);
+	mock_gpu_fini(&m);
 }
 
 /* Changing a range that spans several entries of a table reads them together. Four 2 MiB pages under one parent,
@@ -3964,6 +4076,7 @@ int main(void)
 	test_circular_scratch_and_mirror_dma_reclaim();
 	test_rpc_drain_length_edge_cases();
 	test_pt_batch_kill_switch();
+	test_cmd_zero_and_window_multi_range();
 	printf("test_tinynv_vk: PASS\n");
 
 	return 0;

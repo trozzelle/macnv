@@ -52,6 +52,9 @@ typedef struct {
   uint64_t bar_pool_base, bar_pool_size, bar_pool_next;
   // A second such run, taken after the boot for this driver's own use; see tinynv_mm_reserve_cpu_region.
   uint64_t exec_pool_base, exec_pool_size, exec_pool_next;
+  // Persistent identity scratch window over mm->pa in root_page_table for zero-RPC Vulkan BO clearing.
+  uint64_t vram_win_raw_va, vram_win_va, vram_win_base, vram_win_size;
+  int vram_win_failed;
 } tinynv_mm_t;
 
 // Does the manager stop below what the firmware owns? Pure arithmetic on the two wpr2 registers (base, exclusive

@@ -1683,6 +1683,9 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
 // client must never read it. It is cleared through the copy engine (tinynv_vk_bo_alloc_cleared), which reaches all of
 // video memory where a write through the window would silently miss everything past it on a small-bar card.
 static int vk_exec_zero(void *arg, uint64_t va, uint64_t bytes) { return tinynv_exec_zero(arg, va, bytes); }
+static int vk_exec_zero_ranges(void *arg, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges) {
+  return tinynv_exec_zero_ranges(arg, vas, sizes, nranges);
+}
 static int vk_exec_idle(void *arg) { return tinynv_exec_idle(arg); }
 
 tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t align,
@@ -1695,7 +1698,8 @@ tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t 
   if (!d->exec_ready) {
     rc = (tinynv_fail("the copy engine is not up, so a new Vulkan BO cannot be cleared"), TINYNV_ERR_DRIVER);
   } else {
-    const tinynv_vk_clear_t clear = {.zero = vk_exec_zero, .idle = vk_exec_idle, .arg = &d->exec};
+    const tinynv_vk_clear_t clear = {
+        .zero = vk_exec_zero, .zero_ranges = vk_exec_zero_ranges, .idle = vk_exec_idle, .arg = &d->exec};
     rc = tinynv_vk_bo_alloc_cleared(&d->gpu, size, align, &clear, out);
   }
   pthread_mutex_unlock(&g_lock);
