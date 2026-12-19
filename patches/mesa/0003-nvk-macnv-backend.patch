@@ -5717,7 +5717,7 @@ index 0000000..40a8243
 +
 +   simple_mtx_t heap_mutex, pool_mutex, gpu_dirty_mutex;
 +   struct util_vma_heap heap, mirror_gart_heap, gart_heap, replay_heap;
-+   struct list_head chunks, uncached_chunks, mirrored_chunks, deferred_chunks;
++   struct list_head chunks, uncached_chunks, mirrored_chunks, vram_chunks, deferred_chunks;
 +   uint32_t mirrored_chunk_count;
 +   uint64_t mirrored_chunks_gen;
 +   uint64_t gpu_dirty_slot_mask[NVKMD_MIRROR_SLOT_WORDS];
@@ -6512,7 +6512,7 @@ new file mode 100644
 index 0000000..07f3459
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_dev.c
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,450 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include <sys/mman.h>
@@ -6874,6 +6874,7 @@ index 0000000..07f3459
 +   list_inithead(&dev->chunks);
 +   list_inithead(&dev->uncached_chunks);
 +   list_inithead(&dev->mirrored_chunks);
++   list_inithead(&dev->vram_chunks);
 +   list_inithead(&dev->deferred_chunks);
 +
 +   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
@@ -6967,7 +6968,7 @@ new file mode 100644
 index 0000000..810fd23
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1467 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -6977,6 +6978,8 @@ index 0000000..810fd23
 +
 +#define CHUNK_SIZE (16ull << 20)
 +#define UNCACHED_CHUNK_SIZE (1ull << 20)
++#define VRAM_CHUNK_SIZE (16ull << 20)
++#define VRAM_SUBALLOC_MAX (1ull << 20)
 +/* util_vma_heap reserves address zero to indicate allocation failure. */
 +#define CHUNK_BASE (1ull << 32)
 +
@@ -6989,6 +6992,7 @@ index 0000000..810fd23
 +   uint64_t size;
 +   bool uncached;
 +   bool mirrored;
++   bool vram;
 +   int slot_idx;
 +};
 +
@@ -7116,22 +7120,29 @@ index 0000000..810fd23
 +   return freed;
 +}
 +
-+/* Under GART allocation pressure, evict any empty retained singleton chunks
-+ * across all three GART lists and sweep deferred chunks so their DART slab
-+ * slices are returned to the daemon before retrying.
++/* Under allocation pressure, evict empty retained chunks that hold the scarce
++ * resource and sweep deferred chunks so their backing is returned to the
++ * daemon before retrying.
++ *  - GART pressure (for_vram == false): cached, uncached and mirrored chunks.
++ *    Pitch VRAM chunks are skipped: freeing VRAM returns no DART slab space.
++ *  - VRAM pressure (for_vram == true): pitch VRAM chunks and mirrored chunks
++ *    (a mirrored chunk's daemon-side mirror copy lives in VRAM).
 + * Must be called without dev->pool_mutex held. */
 +static uint32_t
-+macnv_reclaim_idle_chunks(struct nvkmd_macnv_dev *dev)
++macnv_reclaim_idle_chunks(struct nvkmd_macnv_dev *dev, bool for_vram)
 +{
 +   struct list_head dead, retry;
 +   list_inithead(&dead);
 +   list_inithead(&retry);
 +
 +   simple_mtx_lock(&dev->pool_mutex);
-+   struct list_head *lists[3] = {
++   struct list_head *gart_lists[3] = {
 +      &dev->chunks, &dev->uncached_chunks, &dev->mirrored_chunks
 +   };
-+   for (unsigned i = 0; i < 3; i++) {
++   struct list_head *vram_lists[2] = { &dev->vram_chunks, &dev->mirrored_chunks };
++   struct list_head **lists = for_vram ? vram_lists : gart_lists;
++   const unsigned nlists = for_vram ? 2 : 3;
++   for (unsigned i = 0; i < nlists; i++) {
 +      list_for_each_entry_safe(struct macnv_chunk, c, lists[i], link) {
 +         if (c->users == 0) {
 +            retire_chunk_locked(dev, c);
@@ -7192,6 +7203,10 @@ index 0000000..810fd23
 +      list_addtail(&c->link, &dead);
 +   }
 +   list_for_each_entry_safe(struct macnv_chunk, c, &dev->mirrored_chunks, link) {
++      retire_chunk_locked(dev, c);
++      list_addtail(&c->link, &dead);
++   }
++   list_for_each_entry_safe(struct macnv_chunk, c, &dev->vram_chunks, link) {
 +      retire_chunk_locked(dev, c);
 +      list_addtail(&c->link, &dead);
 +   }
@@ -8095,6 +8110,70 @@ index 0000000..810fd23
 +   return VK_SUCCESS;
 +}
 +
++static VkResult
++alloc_vram_locked(struct nvkmd_macnv_dev *dev, struct vk_object_base *log,
++                  struct nvkmd_macnv_mem *mem, uint64_t align)
++{
++   list_for_each_entry(struct macnv_chunk, c, &dev->vram_chunks, link) {
++      if (c->va->addr % align != 0)
++         continue;
++      if (suballoc(dev, c, mem, align))
++         return VK_SUCCESS;
++   }
++   struct macnv_chunk *c = CALLOC_STRUCT(macnv_chunk);
++   if (!c)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   const uint64_t va_align = MAX2(2ull << 20, align);
++   struct macnv_vk_bo_alloc_req req = {
++      .vm_id = dev->vm_id,
++      .flags = MACNV_VK_BO_VRAM,
++      .size = VRAM_CHUNK_SIZE,
++      .align = va_align,
++   };
++   struct macnv_vk_bo_alloc_resp r;
++   VkResult result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
++   if (result != VK_SUCCESS) {
++      free(c);
++      return result;
++   }
++   if (r.slab_id != MACNV_VK_NO_SLAB || r.actual_size < req.size) {
++      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, r.bo_id);
++      free(c);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   c->bo_id = r.bo_id;
++   c->size = req.size;
++   c->vram = true;
++   c->slot_idx = -1;
++
++   /* Map the entire 16 MiB pitch VRAM chunk once at 2 MiB alignment so small
++    * pitch VRAM allocations (such as 64 KiB command-buffer upload/push BOs)
++    * share 2 MiB huge-page PTEs without per-allocation VK_BO_ALLOC or
++    * VK_VM_BIND RPCs.
++    */
++   result = nvkmd_dev_alloc_va(&dev->base, log, 0, 0, c->size, va_align, 0, &c->va);
++   if (result == VK_SUCCESS)
++      result = macnv_bind_bo_va(c->va, c->bo_id, 0, c->size);
++   if (result != VK_SUCCESS) {
++      if (c->va)
++         nvkmd_va_free(c->va);
++      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
++      free(c);
++      return result;
++   }
++
++   util_vma_heap_init(&c->heap, CHUNK_BASE, c->size);
++   if (!suballoc(dev, c, mem, align)) {
++      util_vma_heap_finish(&c->heap);
++      nvkmd_va_free(c->va);
++      macnv_destroy_id(dev, MACNV_OP_VK_BO_FREE, c->bo_id);
++      free(c);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   list_addtail(&c->link, &dev->vram_chunks);
++   return VK_SUCCESS;
++}
++
 +static void
 +free_mem(struct nvkmd_mem *base)
 +{
@@ -8107,12 +8186,28 @@ index 0000000..810fd23
 +      struct macnv_chunk *dead = NULL;
 +      simple_mtx_lock(&dev->pool_mutex);
 +      const bool had_deferred = !list_is_empty(&dev->deferred_chunks);
-+      struct list_head *list = c->uncached ? &dev->uncached_chunks :
-+                               (c->mirrored ? &dev->mirrored_chunks : &dev->chunks);
-+      const uint64_t def_size = c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE;
++      struct list_head *list = c->vram ? &dev->vram_chunks :
++                               (c->uncached ? &dev->uncached_chunks :
++                                (c->mirrored ? &dev->mirrored_chunks : &dev->chunks));
++      const uint64_t def_size = c->vram ? VRAM_CHUNK_SIZE :
++                                (c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE);
 +      util_vma_heap_free(&c->heap, CHUNK_BASE + mem->offset, base->size_B);
 +      if (--c->users == 0) {
-+         if (c->size > def_size || !list_is_singular(list)) {
++         /* Keep one empty chunk per list so alloc/free at a chunk boundary does
++          * not thrash daemon BO/map RPCs. A pitch VRAM chunk is retained as the
++          * spare even when other (non-empty) VRAM chunks exist. */
++         bool retire = c->size > def_size;
++         if (!retire && c->vram) {
++            list_for_each_entry(struct macnv_chunk, c2, list, link) {
++               if (c2 != c && c2->users == 0) {
++                  retire = true;
++                  break;
++               }
++            }
++         } else if (!retire) {
++            retire = !list_is_singular(list);
++         }
++         if (retire) {
 +            retire_chunk_locked(dev, c);
 +            dead = c;
 +         } else if (c->mirrored && c->slot_idx >= 0 &&
@@ -8165,7 +8260,7 @@ index 0000000..810fd23
 +      result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
 +      simple_mtx_unlock(&dev->pool_mutex);
 +      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-+          macnv_reclaim_idle_chunks(dev) > 0) {
++          macnv_reclaim_idle_chunks(dev, false) > 0) {
 +         simple_mtx_lock(&dev->pool_mutex);
 +         result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
 +         simple_mtx_unlock(&dev->pool_mutex);
@@ -8178,19 +8273,39 @@ index 0000000..810fd23
 +         simple_mtx_unlock(&dev->pool_mutex);
 +      }
 +   } else {
-+
-+      struct macnv_vk_bo_alloc_req req = {
-+         .vm_id = dev->vm_id, .flags = MACNV_VK_BO_VRAM, .size = size, .align = align,
-+      };
-+      struct macnv_vk_bo_alloc_resp r;
-+      result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
-+      if (result == VK_SUCCESS)
-+         mem->bo_id = r.bo_id;
++      const bool vram_suballoc = kind == 0 && (flags & NVKMD_MEM_SHARED) == 0 &&
++                                 size <= VRAM_SUBALLOC_MAX && align <= VRAM_SUBALLOC_MAX;
++      if (vram_suballoc) {
++         simple_mtx_lock(&dev->pool_mutex);
++         result = alloc_vram_locked(dev, log, mem, align);
++         simple_mtx_unlock(&dev->pool_mutex);
++         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++             macnv_reclaim_idle_chunks(dev, true) > 0) {
++            simple_mtx_lock(&dev->pool_mutex);
++            result = alloc_vram_locked(dev, log, mem, align);
++            simple_mtx_unlock(&dev->pool_mutex);
++         }
++      } else {
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++      if (!vram_suballoc || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++         struct macnv_vk_bo_alloc_req req = {
++            .vm_id = dev->vm_id, .flags = MACNV_VK_BO_VRAM, .size = size, .align = align,
++         };
++         struct macnv_vk_bo_alloc_resp r;
++         result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
++         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++             macnv_reclaim_idle_chunks(dev, true) > 0)
++            result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
++         if (result == VK_SUCCESS)
++            mem->bo_id = r.bo_id;
++      }
 +   }
 +   if (result == VK_SUCCESS) {
 +      if (mem->chunk && kind == 0) {
 +         const enum nvkmd_va_flags sub_flags =
-+            mem->chunk->mirrored ? (NVKMD_VA_GART | NVKMD_VA_MIRROR_GART) : NVKMD_VA_GART;
++            mem->chunk->vram ? 0 :
++            (mem->chunk->mirrored ? (NVKMD_VA_GART | NVKMD_VA_MIRROR_GART) : NVKMD_VA_GART);
 +         result = macnv_alloc_sub_va(base, mem->chunk->va->addr + mem->offset,
 +                                     size, sub_flags, 0, &mem->base.va);
 +      } else {
@@ -8276,7 +8391,7 @@ index 0000000..810fd23
 +    void *fixed, void **out)
 +{
 +   struct nvkmd_macnv_mem *mem = nvkmd_macnv_mem(base);
-+   if (!mem->chunk || fixed)
++   if (!mem->chunk || !mem->chunk->map || fixed)
 +      return VK_ERROR_MEMORY_MAP_FAILED;
 +   *out = mem->chunk->map + mem->offset;
 +   return VK_SUCCESS;
