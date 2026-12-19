@@ -6968,7 +6968,7 @@ new file mode 100644
 index 0000000..810fd23
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1446 @@
+@@ -0,0 +1,1467 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -7120,22 +7120,29 @@ index 0000000..810fd23
 +   return freed;
 +}
 +
-+/* Under GART allocation pressure, evict any empty retained singleton chunks
-+ * across all three GART lists and sweep deferred chunks so their DART slab
-+ * slices are returned to the daemon before retrying.
++/* Under allocation pressure, evict empty retained chunks that hold the scarce
++ * resource and sweep deferred chunks so their backing is returned to the
++ * daemon before retrying.
++ *  - GART pressure (for_vram == false): cached, uncached and mirrored chunks.
++ *    Pitch VRAM chunks are skipped: freeing VRAM returns no DART slab space.
++ *  - VRAM pressure (for_vram == true): pitch VRAM chunks and mirrored chunks
++ *    (a mirrored chunk's daemon-side mirror copy lives in VRAM).
 + * Must be called without dev->pool_mutex held. */
 +static uint32_t
-+macnv_reclaim_idle_chunks(struct nvkmd_macnv_dev *dev)
++macnv_reclaim_idle_chunks(struct nvkmd_macnv_dev *dev, bool for_vram)
 +{
 +   struct list_head dead, retry;
 +   list_inithead(&dead);
 +   list_inithead(&retry);
 +
 +   simple_mtx_lock(&dev->pool_mutex);
-+   struct list_head *lists[4] = {
-+      &dev->chunks, &dev->uncached_chunks, &dev->mirrored_chunks, &dev->vram_chunks
++   struct list_head *gart_lists[3] = {
++      &dev->chunks, &dev->uncached_chunks, &dev->mirrored_chunks
 +   };
-+   for (unsigned i = 0; i < 4; i++) {
++   struct list_head *vram_lists[2] = { &dev->vram_chunks, &dev->mirrored_chunks };
++   struct list_head **lists = for_vram ? vram_lists : gart_lists;
++   const unsigned nlists = for_vram ? 2 : 3;
++   for (unsigned i = 0; i < nlists; i++) {
 +      list_for_each_entry_safe(struct macnv_chunk, c, lists[i], link) {
 +         if (c->users == 0) {
 +            retire_chunk_locked(dev, c);
@@ -8186,7 +8193,21 @@ index 0000000..810fd23
 +                                (c->uncached ? UNCACHED_CHUNK_SIZE : CHUNK_SIZE);
 +      util_vma_heap_free(&c->heap, CHUNK_BASE + mem->offset, base->size_B);
 +      if (--c->users == 0) {
-+         if (c->size > def_size || !list_is_singular(list)) {
++         /* Keep one empty chunk per list so alloc/free at a chunk boundary does
++          * not thrash daemon BO/map RPCs. A pitch VRAM chunk is retained as the
++          * spare even when other (non-empty) VRAM chunks exist. */
++         bool retire = c->size > def_size;
++         if (!retire && c->vram) {
++            list_for_each_entry(struct macnv_chunk, c2, list, link) {
++               if (c2 != c && c2->users == 0) {
++                  retire = true;
++                  break;
++               }
++            }
++         } else if (!retire) {
++            retire = !list_is_singular(list);
++         }
++         if (retire) {
 +            retire_chunk_locked(dev, c);
 +            dead = c;
 +         } else if (c->mirrored && c->slot_idx >= 0 &&
@@ -8239,7 +8260,7 @@ index 0000000..810fd23
 +      result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
 +      simple_mtx_unlock(&dev->pool_mutex);
 +      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-+          macnv_reclaim_idle_chunks(dev) > 0) {
++          macnv_reclaim_idle_chunks(dev, false) > 0) {
 +         simple_mtx_lock(&dev->pool_mutex);
 +         result = alloc_gart_locked(dev, log, mem, align, uncached, mirrored);
 +         simple_mtx_unlock(&dev->pool_mutex);
@@ -8259,7 +8280,7 @@ index 0000000..810fd23
 +         result = alloc_vram_locked(dev, log, mem, align);
 +         simple_mtx_unlock(&dev->pool_mutex);
 +         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-+             macnv_reclaim_idle_chunks(dev) > 0) {
++             macnv_reclaim_idle_chunks(dev, true) > 0) {
 +            simple_mtx_lock(&dev->pool_mutex);
 +            result = alloc_vram_locked(dev, log, mem, align);
 +            simple_mtx_unlock(&dev->pool_mutex);
@@ -8274,7 +8295,7 @@ index 0000000..810fd23
 +         struct macnv_vk_bo_alloc_resp r;
 +         result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
 +         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-+             macnv_reclaim_idle_chunks(dev) > 0)
++             macnv_reclaim_idle_chunks(dev, true) > 0)
 +            result = macnv_call(dev, MACNV_OP_VK_BO_ALLOC, &req, sizeof(req), &r, sizeof(r));
 +         if (result == VK_SUCCESS)
 +            mem->bo_id = r.bo_id;

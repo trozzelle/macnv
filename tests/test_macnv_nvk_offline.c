@@ -1743,7 +1743,7 @@ static int test_vram_descriptors_and_uncached_events(PFN_vkGetInstanceProcAddr g
 	assert(create_dev(pdev, &dci, NULL, &dev) == VK_SUCCESS);
 
 	/* Device init allocates dev->images (TIC) and dev->samplers (TSC) in VRAM
-	 * (both pitch <= 2 MiB, sharing a pre-mapped 16 MiB pitch VRAM chunk; zero_page is
+	 * (both pitch <= 1 MiB, sharing a pre-mapped 16 MiB pitch VRAM chunk; zero_page is
 	 * host-mapped and falls back to GART when bar_size_B == 0). */
 	if (g_mvk.live_vram < 1) {
 		fprintf(stderr, "Expected >= 1 VRAM BO after device init (TIC/TSC), got %d\n",
@@ -2596,6 +2596,24 @@ static int test_vram_pushbuf_huge_va_wsi_and_drirc(PFN_vkGetInstanceProcAddr gip
 	if (g_mvk.live_vram != vram_before_small) {
 		fprintf(stderr, "Expected small CB upload shadow to reuse VRAM chunk (%d -> %d)\n",
 		        vram_before_small, g_mvk.live_vram);
+		failed = 1;
+	}
+	/* The upload shadow must actually be a VRAM copy: submitting the CB alone emits a hoisted
+	 * VRAM copy preamble (push 0) ahead of the CB body (push 1). */
+	atomic_store(&last_exec_npushes, 0);
+	const VkSubmitInfo small_si = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &cbs[0],
+	};
+	assert(queue_submit(q, 1, &small_si, VK_NULL_HANDLE) == VK_SUCCESS);
+	assert(queue_wait_idle(q) == VK_SUCCESS);
+	if (atomic_load(&last_exec_npushes) != 2u) {
+		fprintf(stderr,
+		        "Small CB upload shadow was not a VRAM copy: npushes=%u (want 2: preamble "
+		        "+ "
+		        "body)\n",
+		        atomic_load(&last_exec_npushes));
 		failed = 1;
 	}
 
@@ -9732,6 +9750,7 @@ struct wrfx_opts {
 	bool two_queues;      /* a second queue on family 0 (distinguished by flags) */
 	bool pausable;        /* the mock GPU only retires while pause_gpu_retire is clear */
 	bool enable_desc_buf; /* enable VK_EXT_descriptor_buffer + push descriptors */
+	bool vram_inject;     /* daemon fails >= 16 MiB VRAM allocs with vram_inject_err */
 };
 
 struct wrfx {
@@ -9805,6 +9824,23 @@ static bool wr_chan_fence(void *ctx, void *p, uint64_t *submitted_out, uint64_t 
 
 static uint32_t wr_data[16384];
 
+/* Fails daemon-side VRAM BO allocations of >= 16 MiB (the pitch VRAM chunk size) with
+ * -vram_inject_err; smaller (dedicated) allocations still succeed. */
+static atomic_int vram_inject_err = 0;
+static atomic_int vram_inject_hits = 0;
+
+static int mvk_vram_alloc_injected(void *ctx, uint64_t size, uint64_t align, void **bo,
+                                   uint64_t *sz)
+{
+	const int err = atomic_load(&vram_inject_err);
+
+	if (err && size >= (16ull << 20)) {
+		atomic_fetch_add(&vram_inject_hits, 1);
+		return -err;
+	}
+	return mvk_vram_alloc(ctx, size, align, bo, sz);
+}
+
 static int wrfx_open(PFN_vkGetInstanceProcAddr gipa, const struct wrfx_opts *opts, struct wrfx *fx)
 {
 	memset(fx, 0, sizeof(*fx));
@@ -9818,6 +9854,8 @@ static int wrfx_open(PFN_vkGetInstanceProcAddr gipa, const struct wrfx_opts *opt
 	fx->vk_ops.get_info = wr_gpu_info;
 	fx->vk_ops.submit = mvk_submit_retire_after;
 	fx->vk_ops.submit_mirrors = mvk_submit_mirrors_retire_after;
+	if (opts->vram_inject)
+		fx->vk_ops.vram_alloc = mvk_vram_alloc_injected;
 	if (opts->pausable) {
 		fx->vk_ops.chan_idle = wr_chan_idle;
 		fx->vk_ops.chan_fence = wr_chan_fence;
@@ -10800,7 +10838,9 @@ static int test_vram_chunk_suballoc_and_dedicated_paths(PFN_vkGetInstanceProcAdd
 	struct wrfx fx;
 	int failed = 0;
 
-	wrfx_open(gipa, &(struct wrfx_opts){0}, &fx);
+	atomic_store(&vram_inject_err, 0);
+	atomic_store(&vram_inject_hits, 0);
+	wrfx_open(gipa, &(struct wrfx_opts){.vram_inject = true}, &fx);
 	PFN_vkGetDeviceProcAddr gdpa =
 		(PFN_vkGetDeviceProcAddr)gipa(fx.inst, "vkGetDeviceProcAddr");
 	PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)gdpa(fx.dev, "vkAllocateMemory");
@@ -10841,10 +10881,56 @@ static int test_vram_chunk_suballoc_and_dedicated_paths(PFN_vkGetInstanceProcAdd
 		failed = 1;
 	}
 
+	/* Suballocation threshold boundary: exactly 1 MiB suballocates from the chunk (no new
+	 * VRAM BO); 1 MiB + 64 KiB is dedicated and frees immediately. */
+	VkMemoryAllocateInfo edge_mai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = 1ull << 20,
+		.memoryTypeIndex = 0u,
+	};
+	VkDeviceMemory edge = VK_NULL_HANDLE;
+	if (alloc_mem(fx.dev, &edge_mai, NULL, &edge) != VK_SUCCESS) {
+		fprintf(stderr, "vram chunk suballoc: 1 MiB alloc failed\n");
+		failed = 1;
+	} else {
+		if (g_mvk.live_vram != vram_before) {
+			fprintf(stderr,
+			        "vram chunk suballoc: 1 MiB must suballocate (vram %d->%d)\n",
+			        vram_before, g_mvk.live_vram);
+			failed = 1;
+		}
+		free_mem(fx.dev, edge, NULL);
+	}
+	edge_mai.allocationSize = (1ull << 20) + 65536u;
+	if (alloc_mem(fx.dev, &edge_mai, NULL, &edge) != VK_SUCCESS) {
+		fprintf(stderr, "vram chunk suballoc: 1 MiB + 64 KiB alloc failed\n");
+		failed = 1;
+	} else {
+		if (g_mvk.live_vram != vram_before + 1) {
+			fprintf(stderr,
+			        "vram chunk suballoc: 1 MiB + 64 KiB must be dedicated (%d->%d)\n",
+			        vram_before, g_mvk.live_vram);
+			failed = 1;
+		}
+		free_mem(fx.dev, edge, NULL);
+		if (g_mvk.live_vram != vram_before) {
+			fprintf(stderr,
+			        "vram chunk suballoc: 1 MiB + 64 KiB must free immediately (%d vs "
+			        "%d)\n",
+			        g_mvk.live_vram, vram_before);
+			failed = 1;
+		}
+	}
+
 	/* >= 2 MiB DEVICE_LOCAL allocations must stay dedicated (preserving 2 MiB VA alignment)
 	 * and reclaim immediately on vkFreeMemory. */
+	const VkMemoryAllocateFlagsInfo big_flags = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
 	VkMemoryAllocateInfo big_mai = {
 		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.pNext = &big_flags,
 		.allocationSize = 2ull << 20,
 		.memoryTypeIndex = 0u,
 	};
@@ -10860,6 +10946,27 @@ static int test_vram_chunk_suballoc_and_dedicated_paths(PFN_vkGetInstanceProcAdd
 			        vram_before, g_mvk.live_vram);
 			failed = 1;
 		}
+		const VkBufferCreateInfo big_bci = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.size = 2ull << 20,
+			.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		};
+		VkBuffer big_buf = VK_NULL_HANDLE;
+		assert(fx.CreateBuffer(fx.dev, &big_bci, NULL, &big_buf) == VK_SUCCESS);
+		assert(fx.BindBufferMemory(fx.dev, big_buf, big, 0) == VK_SUCCESS);
+		const VkBufferDeviceAddressInfo big_bdai = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+			.buffer = big_buf,
+		};
+		const VkDeviceAddress big_va = fx.GetBufferDeviceAddress(fx.dev, &big_bdai);
+		if (big_va == 0 || (big_va & ((2ull << 20) - 1)) != 0) {
+			fprintf(stderr,
+			        "vram chunk suballoc: 2 MiB VA %#llx is not 2 MiB aligned\n",
+			        (unsigned long long)big_va);
+			failed = 1;
+		}
+		fx.DestroyBuffer(fx.dev, big_buf, NULL);
 		free_mem(fx.dev, big, NULL);
 		if (g_mvk.live_vram != vram_before) {
 			fprintf(stderr,
@@ -10902,6 +11009,113 @@ static int test_vram_chunk_suballoc_and_dedicated_paths(PFN_vkGetInstanceProcAdd
 			failed = 1;
 		}
 	}
+
+	/* Boundary hysteresis: fill the first pitch chunk with 64 KiB allocations until a second
+	 * chunk is created, then free/re-allocate the lone user of the second chunk. The spare
+	 * empty chunk must stay retained (no VRAM BO create/destroy or map/unmap RPCs). */
+	enum { FILL_MAX = 512 };
+	VkDeviceMemory fill[FILL_MAX];
+	int nfill = 0;
+	const int vram_pre_fill = g_mvk.live_vram;
+	while (nfill < FILL_MAX && g_mvk.live_vram == vram_pre_fill) {
+		if (alloc_mem(fx.dev, &mai, NULL, &fill[nfill]) != VK_SUCCESS) {
+			fprintf(stderr, "vram chunk suballoc: fill alloc %d failed\n", nfill);
+			failed = 1;
+			break;
+		}
+		nfill++;
+	}
+	if (g_mvk.live_vram != vram_pre_fill + 1) {
+		fprintf(stderr,
+		        "vram chunk suballoc: expected a second chunk after %d allocs (%d->%d)\n",
+		        nfill, vram_pre_fill, g_mvk.live_vram);
+		failed = 1;
+	} else {
+		const int vram_two_chunks = g_mvk.live_vram;
+		g_mvk.nlog = 0;
+		for (int i = 0; i < 16; i++) {
+			free_mem(fx.dev, fill[nfill - 1], NULL);
+			if (alloc_mem(fx.dev, &mai, NULL, &fill[nfill - 1]) != VK_SUCCESS) {
+				fprintf(stderr, "vram chunk suballoc: boundary realloc %d failed\n",
+				        i);
+				failed = 1;
+				nfill--;
+				break;
+			}
+		}
+		if (g_mvk.live_vram != vram_two_chunks || mvk_count("map_vram") != 0 ||
+		    mvk_count("unmap") != 0 || mvk_count("vram_free") != 0) {
+			fprintf(stderr,
+			        "vram chunk suballoc: boundary churn (vram %d->%d map=%d unmap=%d "
+			        "free=%d)\n",
+			        vram_two_chunks, g_mvk.live_vram, mvk_count("map_vram"),
+			        mvk_count("unmap"), mvk_count("vram_free"));
+			failed = 1;
+		}
+	}
+	for (int i = 0; i < nfill; i++)
+		free_mem(fx.dev, fill[i], NULL);
+
+	/* Chunk allocation fails with -ENOMEM: NVK reclaims idle chunks and otherwise falls back
+	 * to a dedicated 64 KiB VRAM BO, so every allocation still succeeds. */
+	atomic_store(&vram_inject_hits, 0);
+	atomic_store(&vram_inject_err, MACNV_LX_ENOMEM);
+	const int vram_pre_oom = g_mvk.live_vram;
+	nfill = 0;
+	/* 20 x 1 MiB exceeds the free space left in the (at most two) existing chunks only when
+	 * a new chunk is needed; keep going until the injection has been hit. */
+	while (nfill < 64 && atomic_load(&vram_inject_hits) == 0) {
+		VkMemoryAllocateInfo oom_mai = mai;
+		oom_mai.allocationSize = 1ull << 20;
+		if (alloc_mem(fx.dev, &oom_mai, NULL, &fill[nfill]) != VK_SUCCESS) {
+			fprintf(stderr, "vram chunk suballoc: ENOMEM fallback alloc %d failed\n",
+			        nfill);
+			failed = 1;
+			break;
+		}
+		nfill++;
+	}
+	if (atomic_load(&vram_inject_hits) == 0) {
+		fprintf(stderr,
+		        "vram chunk suballoc: ENOMEM injection never reached chunk alloc\n");
+		failed = 1;
+	} else if (g_mvk.live_vram != vram_pre_oom + 1) {
+		fprintf(stderr,
+		        "vram chunk suballoc: ENOMEM chunk alloc should fall back to one dedicated "
+		        "BO (%d->%d)\n",
+		        vram_pre_oom, g_mvk.live_vram);
+		failed = 1;
+	}
+	for (int i = 0; i < nfill; i++)
+		free_mem(fx.dev, fill[i], NULL);
+	nfill = 0;
+
+	/* A non-ENOMEM daemon error (-EIO) must surface to the caller with no dedicated-BO
+	 * fallback. */
+	atomic_store(&vram_inject_hits, 0);
+	atomic_store(&vram_inject_err, MACNV_LX_EIO);
+	const int vram_pre_eio = g_mvk.live_vram;
+	VkResult eio_rc = VK_SUCCESS;
+	while (nfill < 64 && eio_rc == VK_SUCCESS) {
+		VkMemoryAllocateInfo eio_mai = mai;
+		eio_mai.allocationSize = 1ull << 20;
+		eio_rc = alloc_mem(fx.dev, &eio_mai, NULL, &fill[nfill]);
+		if (eio_rc == VK_SUCCESS)
+			nfill++;
+	}
+	if (eio_rc == VK_SUCCESS || atomic_load(&vram_inject_hits) == 0) {
+		fprintf(stderr, "vram chunk suballoc: EIO chunk alloc must fail (rc=%d hits=%d)\n",
+		        (int)eio_rc, atomic_load(&vram_inject_hits));
+		failed = 1;
+	} else if (g_mvk.live_vram != vram_pre_eio) {
+		fprintf(stderr,
+		        "vram chunk suballoc: EIO must not fall back to a dedicated BO (%d->%d)\n",
+		        vram_pre_eio, g_mvk.live_vram);
+		failed = 1;
+	}
+	atomic_store(&vram_inject_err, 0);
+	for (int i = 0; i < nfill; i++)
+		free_mem(fx.dev, fill[i], NULL);
 
 	failed |= wrfx_close(&fx);
 	printf("pitch VRAM 16 MiB chunk suballocation offline: %s\n", failed ? "FAIL" : "PASS");
