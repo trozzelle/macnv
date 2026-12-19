@@ -288,6 +288,52 @@ int tinynv_cmd_copy(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t src, uint64_t byt
   return 0;
 }
 
+int tinynv_cmd_zero_setup(tinynv_cmdbuf_t *c) {
+  const uint32_t zero = 0u;
+  const uint32_t comp = NVC6B5_REMAP_COMPONENTS_CONST_A_U32;
+  const uint32_t pitch[2] = {(1u << 15) * 4u, (1u << 15) * 4u};
+  if (tinynv_cmd_method(c, 4, NVC6B5_SET_REMAP_CONST_A, &zero, 1)) return -1;
+  if (tinynv_cmd_method(c, 4, NVC6B5_SET_REMAP_COMPONENTS, &comp, 1)) return -1;
+  if (tinynv_cmd_method(c, 4, NVC6B5_PITCH_IN, pitch, 2)) return -1;
+  return 0;
+}
+
+int tinynv_cmd_zero_range(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t bytes, int flush_last) {
+  if (!bytes || ((dst | bytes) & 3u) != 0) return -1;
+  const uint64_t max_dim = 1ull << 15;
+  const uint64_t max_block = max_dim * max_dim * 4ull; /* 4 GiB per 2D LAUNCH_DMA */
+  while (bytes > 0) {
+    uint64_t width, height;
+    if (bytes >= max_block) {
+      width = height = max_dim;
+    } else if (bytes >= max_dim * 4ull) {
+      width = max_dim;
+      height = bytes / (max_dim * 4ull);
+    } else {
+      width = bytes / 4ull;
+      height = 1ull;
+    }
+    const uint64_t dma_bytes = width * height * 4ull;
+    const int is_last = (dma_bytes == bytes);
+    uint32_t out_addr[2] = {(uint32_t)(dst >> 32), (uint32_t)dst};
+    if (tinynv_cmd_method(c, 4, NVC6B5_OFFSET_OUT_UPPER, out_addr, 2)) return -1;
+    uint32_t dims[2] = {(uint32_t)width, (uint32_t)height};
+    if (tinynv_cmd_method(c, 4, NVC6B5_LINE_LENGTH_IN, dims, 2)) return -1;
+    uint32_t go = NV_FLAG(NVC6B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT, NVC6B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH) |
+                  NV_FLAG(NVC6B5_LAUNCH_DMA_DST_MEMORY_LAYOUT, NVC6B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH) |
+                  NV_FLAG(NVC6B5_LAUNCH_DMA_REMAP_ENABLE, NVC6B5_LAUNCH_DMA_REMAP_ENABLE_TRUE) |
+                  NV_FLAG(NVC6B5_LAUNCH_DMA_DATA_TRANSFER_TYPE,
+                          (is_last && flush_last) ? NVC6B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED
+                                                  : NVC6B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED);
+    if (height > 1ull) go |= NV_FLAG(NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE, NVC6B5_LAUNCH_DMA_MULTI_LINE_ENABLE_TRUE);
+    if (is_last && flush_last) go |= NV_FLAG(NVC6B5_LAUNCH_DMA_FLUSH_ENABLE, NVC6B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE);
+    if (tinynv_cmd_method(c, 4, NVC6B5_LAUNCH_DMA, &go, 1)) return -1;
+    dst += dma_bytes;
+    bytes -= dma_bytes;
+  }
+  return 0;
+}
+
 // A release from the copy engine: the address and payload, then a launch that carries only the release. One word writes
 // the payload alone; four words write a timestamp after it, which is how the queue times itself.
 static int dma_semaphore(tinynv_cmdbuf_t *c, uint64_t addr, uint32_t value, uint32_t words) {
