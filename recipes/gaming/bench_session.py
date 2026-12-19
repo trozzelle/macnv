@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import threading
@@ -158,10 +157,16 @@ def compile_controller(drive, pad):
 # translation layers and the driver; the bottle, Wine and loader stay fixed.
 ENV_PREFIXES = ("NVK_", "VKD3D_", "DXVK_", "MESA_")
 # Owned by --variant, so a report's variant always describes the run.
-ENV_RESERVED = {"VKD3D_DISABLE_EXTENSIONS"}
-# Arguments the benchmark sets itself: the RHI, window and resolution.
+ENV_VARIANT = {"VKD3D_DISABLE_EXTENSIONS"}
+# The runner's API and NVK checks read the translators' info-level logs, so
+# the level and the destination of those logs stay fixed.
+ENV_RUNNER = {"DXVK_LOG_LEVEL", "DXVK_LOG_PATH", "VKD3D_DEBUG", "VKD3D_LOG_FILE"}
+# Arguments the benchmark sets itself: the RHI, window and resolution, for
+# Unreal (-flag or /flag) and for GravityMark.
 GAME_ARG_RESERVED = re.compile(
-    r"-(dx1[12]|d3d1[12]|vulkan|opengl|windowed|fullscreen|resx|resy)(=|$)", re.I
+    r"[-/](dx1[12]|d3d1[12]|direct3d1[12]|vulkan|opengl|windowed|fullscreen"
+    r"|resx|resy|width|height)(=|$)",
+    re.I,
 )
 
 
@@ -175,8 +180,12 @@ def parse_env(pairs):
             raise ValueError(
                 f"--env {key}: only {', '.join(ENV_PREFIXES)} variables can be set"
             )
-        if key in ENV_RESERVED:
+        if key in ENV_VARIANT:
             raise ValueError(f"--env {key}: use --variant instead")
+        if key in ENV_RUNNER:
+            raise ValueError(
+                f"--env {key}: the runner needs it to check the renderer and driver"
+            )
         if key in env:
             raise ValueError(f"--env {key} given twice")
         if any(c in value for c in "\0\n\r"):
@@ -202,11 +211,19 @@ MIRROR_LINE = re.compile(r"^nvk (mirror_stats|mirror_drain) \((\w+)\): (.*)$", r
 def mirror_stats(log):
     """Last cumulative NVK mirror counters (NVK_MACNV_MIRROR_STATS=1), or None.
 
-    NVK prints them every 2000 submits and when the device is destroyed, so
-    they cover the whole process, loading included, not one viewpoint.
+    NVK keeps them per Vulkan device and prints them every 2000 submits and
+    when the device is destroyed, so they cover that device's lifetime,
+    loading included, not one viewpoint. The lines do not name the device: the
+    result belongs to whichever device printed last. `dumps` counts every
+    counter line and `destroy_dumps` the devices that were destroyed, so a
+    value above 1 means the process created more than one device.
     """
     found = {}
+    dumps = {"mirror_stats": 0, "destroy": 0}
     for kind, tag, body in MIRROR_LINE.findall(log):
+        if kind == "mirror_stats":
+            dumps["mirror_stats"] += 1
+            dumps["destroy"] += tag == "destroy"
         # Nested groups such as cause(dirty=1 ...) flatten to cause_dirty.
         flat = re.sub(
             r"(\w+)\(([^)]*)\)",
@@ -218,11 +235,24 @@ def mirror_stats(log):
     if "mirror_stats" not in found:
         return None
     stats = found["mirror_stats"]
+    stats["dumps"] = dumps["mirror_stats"]
+    stats["destroy_dumps"] = dumps["destroy"]
     if stats.get("total_B"):
         stats["desc_only_share"] = round(stats["desc_only_B"] / stats["total_B"], 4)
     if "mirror_drain" in found:
         stats["drain"] = found["mirror_drain"]
     return stats
+
+
+def cx_quote(text):
+    """Quote text as one word for CrossOver's Perl shellwords parser.
+
+    Inside single quotes a backslash is literal in a POSIX shell but not in
+    shellwords, so every backslash and single quote goes outside the quotes,
+    as cx_env_quote does in install.sh.
+    """
+    escaped = {"\\": "'\\\\'", "'": "'\\''"}
+    return "'" + "".join(escaped.get(c, c) for c in text) + "'"
 
 
 def environment(wine, args):
@@ -259,7 +289,7 @@ def environment(wine, args):
         env["WINEDLLOVERRIDES"] = "xinput1_4=n"
     env.update(
         MACNV_CROSSOVER_WINE=str(wine),
-        CX_ENV=shlex.join([f"{k}={v}" for k, v in extra.items()]),
+        CX_ENV=" ".join(cx_quote(f"{k}={v}") for k, v in extra.items()),
     )
     return env
 
@@ -622,6 +652,7 @@ class Session:
                     result["saved_render_scale"] = sat.saved_scale(
                         settings, args.render_scale, restored_mtime
                     )
+                    # None means FSR was not detected, not that no upscaler ran.
                     result["upscaler"] = sat.upscaler(
                         self.log.read_text(errors="replace")
                     )
