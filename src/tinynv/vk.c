@@ -399,6 +399,33 @@ static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
   return 1;
 }
 
+/* The channel is freed: hand GSP-RM's fault events that were about it back, so the device-wide fault state can clear
+ * once nothing else is outstanding (tinynv_gsp_fault_try_recover has the rule). An RC event is this channel's when it
+ * names its chid on an engine it runs and arrived after it was made; an error log is, when it names its chid and the
+ * channel was RC'd. A channel that never got a submit token was never scheduled and so never faulted. */
+static void vk_chan_release_faults(tinynv_vk_chan_t *ch) {
+  tinynv_gpu_t *g = ch->vm->gpu;
+  tinynv_gsp_t *gsp = &g->gsp;
+  if (ch->faults_sticky || !ch->token) return;
+  (void)tinynv_gsp_drain_events(g); /* an event still queued about this channel is collected before it is judged */
+  const uint32_t chid = ch->token & 0xfffu;
+  int rc_hit = 0;
+  for (uint32_t i = 0; i < gsp->fault_event_n; i++) {
+    tinynv_gsp_fault_event_t *e = &gsp->fault_events[i];
+    if (e->seq <= ch->fault_event_start || e->fn != TINYNV_MSG_EVENT_RC_TRIGGERED || e->chid != chid) continue;
+    if (!vk_rc_engine_matches(ch, e->engine_type)) continue;
+    e->released = 1;
+    rc_hit = 1;
+  }
+  if (rc_hit) {
+    for (uint32_t i = 0; i < gsp->fault_event_n; i++) {
+      tinynv_gsp_fault_event_t *e = &gsp->fault_events[i];
+      if (e->seq > ch->fault_event_start && e->fn == TINYNV_MSG_EVENT_OS_ERROR_LOG && e->chid == chid) e->released = 1;
+    }
+  }
+  (void)tinynv_gsp_fault_try_recover(g);
+}
+
 int tinynv_vk_vm_check_fault(tinynv_vk_vm_t *vm) {
   if (!vm) return 0;
   uint64_t mask = vm->chan_slots;
@@ -1547,6 +1574,7 @@ int tinynv_vk_chan_create(tinynv_vk_vm_t *vm, uint32_t engine_mask, tinynv_vk_ch
   }
   ch->token = (tok.workSubmitToken & 0xfffu) | (ch->runlist << 16) | (1u << 30);
   ch->rc_seq_start = gsp->rc_event_seq;
+  ch->fault_event_start = gsp->fault_event_seq;
 
   tinynv_gpfifo_schedule_t sched;
   memset(&sched, 0, sizeof(sched));
@@ -1615,6 +1643,7 @@ int tinynv_vk_chan_destroy(tinynv_vk_chan_t *ch, int drain_ms, tinynv_vk_relax_f
     free(ch);
     return TINYNV_ERR_DRIVER;
   }
+  vk_chan_release_faults(ch);
 
   /* Each VM mapping is torn down before what backs it is released, and what backs it is leaked instead when the MMU
    * does not confirm (vk_unmap_or_leak). */
@@ -1673,9 +1702,15 @@ int tinynv_vk_chan_wait_fence(tinynv_vk_chan_t *ch, uint64_t target, int timeout
   ch->busy++; /* relax may drop the caller's lock: keep the channel from being closed under this wait */
   for (unsigned it = 0;; it++) {
     if (vk_fence_retired(ch, target)) break;
-    if ((it & 0xffu) == 0 && tinynv_gsp_poll(ch->vm->gpu)) {
-      rc = VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM fault while waiting on Vulkan channel %#x", ch->rm_channel);
-      break;
+    /* The status queue is still drained, so an RC event a fault decode needs is collected here, but the verdict is this
+     * channel's own error notifier: GSP-RM's fault state is device-wide, and a fault on another client's channel must
+     * not fail a wait on this one. A wedged channel that reports nothing is the timeout's to catch. */
+    if ((it & 0xffu) == 0) {
+      (void)tinynv_gsp_drain_events(ch->vm->gpu);
+      if (vk_chan_faulted(ch, 0)) {
+        rc = VK_ERR(TINYNV_ERR_DRIVER, "GSP-RM fault while waiting on Vulkan channel %#x", ch->rm_channel);
+        break;
+      }
     }
     if (tinynv_now_s() > deadline) {
       uint32_t gpget = nv_rd32(&ch->vm->gpu->dev.vram, ch->gpget_paddr);

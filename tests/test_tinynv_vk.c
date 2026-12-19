@@ -2902,6 +2902,7 @@ typedef struct {
 	uint32_t fault_type0;
 	int empty_debugger_reply;
 	int truncate_free_reply;
+	uint32_t fail_free_handle; /* a FREE of this handle is refused */
 	uint32_t last_num_sms;
 	uint32_t q_rd_block_count;
 	/* Optional delayed event injection on stat_q writePtr polling (for live retry-loop test). */
@@ -3126,6 +3127,8 @@ static void mock_gsp_handle_cmd(mock_gsp_fault_t *mg)
 			tinynv_rm_free_t fr;
 			memcpy(&fr, buf, sizeof(fr));
 			fr.status = 0;
+			if (mg->fail_free_handle && fr.hObjectOld == mg->fail_free_handle)
+				fr.status = 0x1fu;
 			if (fr.hObjectOld == mg->alloc_dbg_handle && mg->alloc_dbg_handle != 0)
 				mg->free_dbg_count++;
 			else
@@ -3793,6 +3796,235 @@ static void test_vk_fault_rc_stale_cross_runlist_and_retry(void)
 	mock_gpu_fini(&m);
 }
 
+/* --- Fault isolation between Vulkan channels and recovery of GSP-RM's device-wide fault state --- */
+
+static void fault_push_rc(mock_gsp_fault_t *mg, uint32_t chid, uint32_t engine_type, int mmu)
+{
+	tinynv_rc_triggered_t rce;
+	memset(&rce, 0, sizeof(rce));
+	rce.nv2080EngineType = engine_type;
+	rce.chid = chid;
+	rce.exceptLevel = 2u;
+	rce.exceptType = mmu ? 0x1fu : 0x0du; /* MMU_ERR_FLT, or a graphics exception */
+	rce.scope = 1u;
+	rce.mmuFaultAddrLo = mmu ? 0x12340000u : 0u;
+	rce.mmuFaultType = mmu ? TINYNV_PFAULT_TYPE_PTE : 0u;
+	mock_gsp_stat_push(mg, TINYNV_MSG_EVENT_RC_TRIGGERED, &rce, sizeof(rce));
+}
+
+/* An OS_ERROR_LOG (4102): exception, runlist and chid, then the text. A payload shorter than the
+ * three words names no channel. */
+static void fault_push_errlog(mock_gsp_fault_t *mg, uint32_t chid, size_t len)
+{
+	uint8_t buf[12u + 256u];
+	memset(buf, 0, sizeof(buf));
+	const uint32_t words[3] = {31u, 0u, chid};
+	memcpy(buf, words, sizeof(words));
+	memcpy(buf + 12u, "Xid 31 test", 12u);
+	CHECK(len <= sizeof(buf));
+	mock_gsp_stat_push(mg, TINYNV_MSG_EVENT_OS_ERROR_LOG, buf, len);
+}
+
+/* A channel with a submit token naming chid on runlist, created now (events already queued predate it). */
+static tinynv_vk_chan_t *fault_chan(mock_gpu_t *m, tinynv_vk_vm_t *vm, uint32_t chid,
+                                    uint32_t runlist, uint32_t engine_type, uint32_t engines)
+{
+	tinynv_vk_chan_t *ch = fake_chan(m, vm, 0);
+	ch->engines = engines;
+	ch->engine_type = engine_type;
+	ch->runlist = runlist;
+	ch->token = (1u << 30) | (runlist << 16) | chid;
+	ch->rc_seq_start = m->g->gsp.rc_event_seq;
+	ch->fault_event_start = m->g->gsp.fault_event_seq;
+	return ch;
+}
+
+static void fault_state_reset(tinynv_gsp_t *gsp)
+{
+	gsp->err_state = 0;
+	gsp->err_fn = 0;
+	gsp->fault_event_n = 0;
+	gsp->fault_event_overflow = 0;
+}
+
+typedef struct {
+	tinynv_vk_vm_t *vm;
+	uint32_t slot;
+	uint64_t value;
+	int calls;
+	int retire_at;
+} relax_retire_t;
+
+/* Retires the fence only after the wait has looked at it, and polled, at least once. */
+static void relax_retire(void *arg)
+{
+	relax_retire_t *r = arg;
+	if (++r->calls == r->retire_at)
+		tinynv_vk_vm_fence_write(r->vm, r->slot, r->value);
+}
+
+/* Client A's MMU fault (event 4101, an RC event naming A's chid and an error log naming it) fails a
+ * wait on A's channel only. A wait on client B's channel that does not retire at the first look
+ * completes. GSP-RM's device-wide fault state, which CUDA's waits and launches read, stays set
+ * while A's channel exists and clears once it is freed. */
+static void test_vk_fault_isolated_and_recovered(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+	tinynv_gsp_t *gsp = &m.g->gsp;
+
+	tinynv_vk_vm_t *vm_a = fake_vm(&m), *vm_b = fake_vm(&m);
+	tinynv_vk_chan_t *ch_a =
+		fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	tinynv_vk_chan_t *ch_b = fault_chan(&m, vm_b, 7u, 1u, 0xau, TINYNV_VK_ENGINE_COPY);
+	ch_a->fence_seq = 1;
+	ch_b->fence_seq = 1;
+
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_errlog(&mg, 4u, 12u + 256u);
+	nv_wr32(&m.g->dev.vram, ch_a->notifier_paddr + 8, 0x1fu);
+	nv_wr32(&m.g->dev.vram, ch_a->notifier_paddr + 12, 0xffff0001u);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 3u);
+	CHECK(tinynv_vk_vm_check_fault(vm_a) == 1);
+	CHECK(tinynv_vk_vm_check_fault(vm_b) == 0);
+
+	relax_retire_t r = {.vm = vm_b, .slot = ch_b->fence_slot, .value = 1, .retire_at = 1};
+	CHECK(tinynv_vk_chan_wait_fence(ch_b, 1, 1000, relax_retire, &r) == TINYNV_OK);
+	CHECK(r.calls >= 1);
+	CHECK(tinynv_vk_chan_wait_fence(ch_a, 1, 1000, NULL, NULL) == TINYNV_ERR_DRIVER);
+	CHECK(strstr(tinynv_last_error(), "GSP-RM fault while waiting on Vulkan channel") != NULL);
+	CHECK(tinynv_gsp_poll(m.g) == 1);
+
+	/* B goes first: nothing of A's is accounted for, so the state stays */
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 3u && gsp->fault_recoveries == 0u);
+	/* A goes: its RC event and error log, and the MMU notice its RC event covers, are accounted for */
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->err_fn == 0u && gsp->fault_event_n == 0u);
+	CHECK(gsp->fault_recoveries == 1u && gsp->fault_reported == 0);
+	CHECK(tinynv_gsp_poll(m.g) == 0);
+
+	/* an RC event with no fault notice behind it is emptied from the ledger once released, and
+	 * counts as no recovery */
+	tinynv_vk_chan_t *ch_c =
+		fault_chan(&m, vm_b, 9u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	fault_push_rc(&mg, 9u, 0x9u, 0); /* GRCE shares the GR runlist */
+	CHECK(tinynv_gsp_drain_events(m.g) == 0);
+	CHECK(gsp->fault_event_n == 1u);
+	CHECK(tinynv_vk_chan_destroy(ch_c, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u && gsp->fault_recoveries == 1u);
+
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
+enum {
+	STICKY_NOTICE_ONLY,
+	STICKY_CUDA_RC,
+	STICKY_CLEAR_CHANNEL,
+	STICKY_ERRLOG_NAMES_NOTHING,
+	STICKY_ERRLOG_WITHOUT_RC, /* an error log naming a channel GSP-RM never RC'd */
+	STICKY_PREDATES_CHANNEL,
+	STICKY_OTHER_ENGINE,
+	STICKY_NON_MMU_RC,
+	STICKY_NOT_FREED,
+	STICKY_OVERFLOW,
+	STICKY_CONTROL, /* the same fault, attributable: it clears */
+	STICKY_CASES
+};
+
+/* A fault the ledger cannot attribute to a channel that is gone keeps the device-wide state set. */
+static void test_vk_fault_state_stays_sticky(void)
+{
+	mock_gpu_t m;
+	mock_gpu_init(&m, 2, 1);
+	snprintf(m.g->dev.chip_name, sizeof(m.g->dev.chip_name), "GA102");
+	mock_gsp_fault_t mg;
+	setup_mock_gsp_queues(&m, &mg, 0u);
+	mg.empty_debugger_reply = 1;
+	tinynv_gsp_t *gsp = &m.g->gsp;
+
+	for (int c = 0; c < STICKY_CASES; c++) {
+		fault_state_reset(gsp);
+		const uint64_t recoveries = gsp->fault_recoveries;
+		if (c == STICKY_PREDATES_CHANNEL) {
+			fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+			mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+			CHECK(tinynv_gsp_drain_events(m.g) == 1);
+		}
+		tinynv_vk_vm_t *vm = fake_vm(&m);
+		tinynv_vk_chan_t *ch = fault_chan(&m, vm, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS,
+		                                  TINYNV_VK_ENGINE_ALL);
+		if (c == STICKY_CLEAR_CHANNEL)
+			ch->faults_sticky = 1;
+		if (c == STICKY_NOT_FREED) {
+			ch->rm_channel = 0xc1d0f001u;
+			mg.fail_free_handle = ch->rm_channel;
+		}
+		if (c == STICKY_OVERFLOW) {
+			for (uint32_t i = 0; i <= TINYNV_GSP_FAULT_EVENTS; i++) {
+				fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+				if ((i & 7u) == 7u)
+					CHECK(tinynv_gsp_drain_events(m.g) == 0);
+			}
+		}
+		if (c != STICKY_PREDATES_CHANNEL) {
+			if (c != STICKY_ERRLOG_WITHOUT_RC) /* the error log alone sets the state */
+				mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+			/* chid 0 stands for CUDA's own compute channel; COPY1's chid 4 is another
+			 * runlist's channel 4 */
+			if (c == STICKY_CUDA_RC)
+				fault_push_rc(&mg, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+			if (c == STICKY_OTHER_ENGINE)
+				fault_push_rc(&mg, 4u, 0xau, 1);
+			else if (c == STICKY_ERRLOG_WITHOUT_RC)
+				fault_push_errlog(&mg, 4u, 12u + 256u);
+			else if (c != STICKY_NOTICE_ONLY)
+				fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS,
+				              c != STICKY_NON_MMU_RC);
+			if (c == STICKY_ERRLOG_NAMES_NOTHING)
+				fault_push_errlog(&mg, 4u, 8u);
+			CHECK(tinynv_gsp_drain_events(m.g) == 1);
+		}
+		CHECK(gsp->fault_event_overflow == (c == STICKY_OVERFLOW));
+
+		tinynv_dma_t scratch = ch->scratch_dma, sem = vm->sem_dma, fence = vm->fence_dma;
+		if (c == STICKY_NOT_FREED) {
+			CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_ERR_DRIVER);
+			mg.fail_free_handle = 0;
+			CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_ERR_DRIVER);
+			mock_dma_free(&m.pci, &scratch);
+			mock_dma_free(&m.pci, &sem);
+			mock_dma_free(&m.pci, &fence);
+		} else {
+			CHECK(tinynv_vk_chan_destroy(ch, 0, NULL, NULL) == TINYNV_OK);
+			CHECK(tinynv_vk_vm_destroy(vm) == TINYNV_OK);
+		}
+		if (c == STICKY_CONTROL) {
+			CHECK(gsp->err_state == 0 && gsp->fault_recoveries == recoveries + 1u);
+			CHECK(tinynv_gsp_poll(m.g) == 0);
+		} else {
+			if (gsp->err_state != 1)
+				fprintf(stderr, "sticky case %d cleared the fault state\n", c);
+			CHECK(gsp->err_state == 1 && gsp->fault_recoveries == recoveries);
+			CHECK(tinynv_gsp_poll(m.g) == 1);
+		}
+	}
+
+	g_active_mock_gsp = NULL;
+	free(mg.qmem);
+	mock_gpu_fini(&m);
+}
+
 static void test_rpc_drain_length_edge_cases(void)
 {
 	mock_gpu_t m;
@@ -4180,6 +4412,8 @@ int main(void)
 	test_vk_fault_rc_triggered_and_sm_clamp();
 	test_vk_fault_preattached_debugger_and_no_cuda_poll();
 	test_vk_fault_rc_stale_cross_runlist_and_retry();
+	test_vk_fault_isolated_and_recovered();
+	test_vk_fault_state_stays_sticky();
 	test_chan_dual_fence_and_async_ce_flush();
 	test_circular_scratch_and_mirror_dma_reclaim();
 	test_rpc_drain_length_edge_cases();

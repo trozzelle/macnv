@@ -261,6 +261,23 @@ static int rpc_send(tinynv_gpu_t *g, uint32_t func, const void *payload, size_t 
   return 0;
 }
 
+// Note a fault event in the ledger tinynv_gsp_fault_try_recover reads. One that does not fit marks the ledger
+// incomplete rather than pushing an older one out: an event nobody can see any more is one nobody can attribute.
+static void fault_event_record(tinynv_gsp_t *gsp, uint32_t fn, uint32_t chid, uint32_t engine_type, int mmu) {
+  uint64_t seq = ++gsp->fault_event_seq;
+  if (gsp->fault_event_n >= TINYNV_GSP_FAULT_EVENTS) {
+    gsp->fault_event_overflow = 1;
+    return;
+  }
+  tinynv_gsp_fault_event_t *e = &gsp->fault_events[gsp->fault_event_n++];
+  memset(e, 0, sizeof(*e));
+  e->seq = seq;
+  e->fn = fn;
+  e->chid = chid;
+  e->engine_type = engine_type;
+  e->mmu = mmu;
+}
+
 // Take whatever GSP-RM has put in the status queue, and say whether the message we are waiting for was among it.
 //
 // Two kinds of message are acted on rather than merely delivered: a request to run a register sequence on GSP-RM's
@@ -336,6 +353,7 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
       slot->scope = rce.scope;
       slot->mmu_fault_type = rce.mmuFaultType;
       slot->mmu_fault_addr = fva;
+      fault_event_record(gsp, mh.function, rce.chid, rce.nv2080EngineType, rce.exceptType == 0x1fu || fva != 0);
       if (rce.exceptType == 0x1fu || fva != 0) {
         fprintf(stderr,
                 "tinynv: gsp-rm RC event (fn=4100): chid=%u engine=%#x [%s] except=%#x [%s] level=%u scope=%u "
@@ -352,6 +370,11 @@ static int rpc_drain(tinynv_gpu_t *g, uint32_t want, int *seen, uint8_t **reply,
     }
     if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG || mh.function == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED) {
       gsp->err_state = 1;
+      // An error log starts with the exception, the runlist and the channel it is about; an MMU fault notice names
+      // nothing. Only what names a channel can ever be attributed to one.
+      uint32_t chid = TINYNV_GSP_NO_CHID;
+      if (mh.function == TINYNV_MSG_EVENT_OS_ERROR_LOG && msg && payload_len >= 12u) memcpy(&chid, msg + 8, 4);
+      fault_event_record(gsp, mh.function, chid, 0, 0);
       // Keep what it said. An MMU fault arrives as a notification - the addresses live in a fault buffer this driver
       // does not register yet - so the payload is often short and sometimes empty, and saying so is still better than
       // the driver claiming something was logged when nothing was.
@@ -412,6 +435,60 @@ int tinynv_gsp_poll(tinynv_gpu_t *g) {
   // looking - so ask now, while the answer still describes the fault that is being reported rather than a later one.
   if (g->gsp.err_state) fault_report(g);
   return g->gsp.err_state;
+}
+
+// err_state is device-wide and was once sticky for the life of the boot: one Vulkan client's MMU fault failed every
+// later CUDA wait and launch, and every clear on the daemon's own channel, for every client after it. It is now cleared
+// when, and only when, every fault GSP-RM has reported since it was last clear is accounted for by a channel that its
+// owner has since torn down. The rule, over the ledger of fault events (4100, 4101, 4102) since it was last emptied:
+//
+//   - the ledger is complete (it did not overflow);
+//   - every RC event (4100) and every error log (4102) is released. A Vulkan channel releases, once GSP-RM has
+//     confirmed it freed, the RC events that name its chid on its engine and arrived after it was made, and, if it
+//     released any RC event, the error logs that name its chid. An event that names no channel is never released;
+//   - there is an MMU-fault RC event among them if there is any MMU fault notice (4101), which names no channel and is
+//     taken to be accounted for by the channel the fault was RC'd on. A notice with no such RC event stays sticky.
+//
+// So a fault stays sticky when it cannot be attributed (no RC event, an RC event that names no Vulkan channel, an error
+// log about nothing in particular), when it was on CUDA's compute channel (never a Vulkan channel, so never released),
+// when it was on the daemon's private clear channel (which never releases: tinynv.c marks it), and when the channel it
+// was on could not be freed. Clearing also forgets the CUDA fault report taken from the debugger, which described the
+// fault that is now gone, so a later fault is asked about afresh.
+//
+// A ledger with nothing unreleased in it is emptied whether or not err_state was set, so released events do not pile
+// up; one with something unreleased is kept until a restart, which is where a sticky fault always ended before.
+int tinynv_gsp_fault_try_recover(tinynv_gpu_t *g) {
+  tinynv_gsp_t *gsp = &g->gsp;
+  if (gsp->fault_event_overflow) return 0;
+  uint32_t mmu_notices = 0, mmu_rc = 0;
+  for (uint32_t i = 0; i < gsp->fault_event_n; i++) {
+    const tinynv_gsp_fault_event_t *e = &gsp->fault_events[i];
+    if (e->fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED) {
+      mmu_notices++;
+      continue;
+    }
+    if (!e->released) return 0;
+    if (e->fn == TINYNV_MSG_EVENT_RC_TRIGGERED && e->mmu) mmu_rc++;
+  }
+  if (mmu_notices && !mmu_rc) return 0;
+  const uint32_t n = gsp->fault_event_n;
+  if (gsp->err_state && !n) return 0;   // set by nothing the ledger holds, so nothing accounts for it
+  gsp->fault_event_n = 0;
+  if (!gsp->err_state) return 0;
+  gsp->err_state = 0;
+  gsp->err_fn = gsp->err_len = 0;
+  memset(gsp->err_head, 0, sizeof(gsp->err_head));
+  gsp->fault_reported = 0;
+  gsp->fault_have = 0;
+  gsp->fault_va = 0;
+  gsp->fault_type = gsp->fault_access = 0;
+  gsp->fault_sm_have = 0;
+  gsp->fault_sm_esr = 0;
+  gsp->fault_recoveries++;
+  fprintf(stderr, "tinynv: the %u gsp-rm fault event(s) reported since the fault state was last clear all belonged to "
+                  "Vulkan channels that are now freed, so the fault state is clear again (recovery %llu)\n",
+          n, (unsigned long long)gsp->fault_recoveries);
+  return 1;
 }
 
 // Where GSP-RM is while the driver waits for its start-up notice, said every few seconds on a live card.

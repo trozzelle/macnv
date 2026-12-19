@@ -1837,6 +1837,9 @@ static int vk_clear_chan_init(struct tinynv_device *d) {
     vk_clear_chan_teardown(d);
     return 0;
   }
+  // Every client's new memory is cleared here, so a fault on this channel is the driver's own and says the clears may
+  // not have happened: it keeps GSP-RM's fault state set for good, unlike a fault on a client's channel.
+  d->vk_clear_chan->faults_sticky = 1;
   memset(d->vk_clear_cmd.va, 0, d->vk_clear_cmd.size);
   // uncached: the CPU rewrites it for every batch
   if (tinynv_vk_vm_map_sysmem_internal(d->vk_clear_vm, TINYNV_VK_VA_START, d->vk_clear_cmd.size, d->vk_clear_cmd.pages,

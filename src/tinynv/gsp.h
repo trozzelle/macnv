@@ -32,6 +32,8 @@ typedef struct tinynv_queue {
 } tinynv_queue_t;
 
 #define TINYNV_GSP_RC_EVENTS 16u
+#define TINYNV_GSP_FAULT_EVENTS 32u
+#define TINYNV_GSP_NO_CHID 0xffffffffu
 
 typedef struct {
   uint64_t seq;
@@ -43,6 +45,16 @@ typedef struct {
   uint32_t mmu_fault_type;
   uint64_t mmu_fault_addr;
 } tinynv_gsp_rc_event_t;
+
+// One fault event GSP-RM sent, kept in the ledger tinynv_gsp_fault_try_recover reads.
+typedef struct {
+  uint64_t seq;         // fault_event_seq at arrival, from 1
+  uint32_t fn;          // TINYNV_MSG_EVENT_RC_TRIGGERED, _MMU_FAULT_QUEUED or _OS_ERROR_LOG
+  uint32_t chid;        // the channel an RC event or an error log names; TINYNV_GSP_NO_CHID when none is named
+  uint32_t engine_type; // an RC event's NV2080 engine
+  int mmu;              // an RC event for an MMU fault (exception 0x1f, or a fault address)
+  int released;         // attributed to a channel whose owner has torn it down and GSP-RM confirmed freed
+} tinynv_gsp_fault_event_t;
 
 typedef struct {
   tinynv_gpu_t *gpu;
@@ -82,6 +94,14 @@ typedef struct {
   // Ring of recent GSP-RM RC_TRIGGERED (event 4100) records captured during status-queue drains.
   tinynv_gsp_rc_event_t rc_events[TINYNV_GSP_RC_EVENTS];
   uint64_t rc_event_seq;
+  // Every fault event (4100, 4101, 4102) since the ledger was last emptied, in arrival order, and whether each has been
+  // attributed to a channel its owner has since torn down. This is what decides whether err_state may be cleared; see
+  // tinynv_gsp_fault_try_recover. A ledger that overflowed is incomplete, so it can never clear err_state.
+  tinynv_gsp_fault_event_t fault_events[TINYNV_GSP_FAULT_EVENTS];
+  uint32_t fault_event_n;
+  int fault_event_overflow;
+  uint64_t fault_event_seq;   // events ever recorded; a channel snapshots it so older events are never attributed to it
+  uint64_t fault_recoveries;  // times err_state was cleared under that rule
   uint32_t cpu_seq_requests; // register sequences gsp-rm asked us to run. zero in the recording, so watch it on hardware
   uint32_t cpu_seq_saved[8]; // the sequencer's save-register op: eight slots, matching rpc_run_cpu_sequencer's own area
   // An rpc gave up waiting, so its reply may still be coming and nothing has claimed it. The next request must not be
@@ -198,6 +218,9 @@ int tinynv_gsp_init_channel(tinynv_gpu_t *g);
 int tinynv_gsp_poll(tinynv_gpu_t *g);
 // Drain queued GSP-RM status events without running CUDA's compute-channel fault_report().
 int tinynv_gsp_drain_events(tinynv_gpu_t *g);
+// Clear err_state when every fault GSP-RM has reported since it was last clear belonged to a channel that is gone.
+// Returns 1 if it cleared it. The rule is spelled out at the definition (gsp.c).
+int tinynv_gsp_fault_try_recover(tinynv_gpu_t *g);
 
 // Chip-aware human-readable names for MMU fault types, access types, RC error notifier codes, and NV2080 engines.
 const char *tinynv_gsp_fault_type_name(const tinynv_gpu_t *g, uint32_t t);
