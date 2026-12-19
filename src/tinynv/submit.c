@@ -299,7 +299,7 @@ int tinynv_cmd_zero_setup(tinynv_cmdbuf_t *c) {
 }
 
 int tinynv_cmd_zero_range(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t bytes, int flush_last) {
-  if (!bytes || (bytes & 3u) != 0) return -1;
+  if (!bytes || ((dst | bytes) & 3u) != 0) return -1;
   const uint64_t max_dim = 1ull << 15;
   const uint64_t max_block = max_dim * max_dim * 4ull; /* 4 GiB per 2D LAUNCH_DMA */
   while (bytes > 0) {

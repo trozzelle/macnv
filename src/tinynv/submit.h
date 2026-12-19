@@ -83,7 +83,7 @@ int tinynv_cmd_copy_setup(tinynv_cmdbuf_t *c, uint64_t sem_addr, uint64_t sem_va
 // compute path uses, and its addresses go high half first.
 int tinynv_cmd_copy(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t src, uint64_t bytes);
 /* Copy Engine hardware constant-zero fill (NV90B5/NVC6B5 REMAP_CONST_A = 0): writes zero bytes
- * directly in VRAM without reading host memory. `bytes` must be a non-zero multiple of 4. */
+ * directly in VRAM without reading host memory. `dst` and `bytes` must be 4-byte aligned and `bytes` non-zero. */
 int tinynv_cmd_zero_setup(tinynv_cmdbuf_t *c);
 int tinynv_cmd_zero_range(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t bytes, int flush_last);
 int tinynv_cmd_dma_signal(tinynv_cmdbuf_t *c, uint64_t addr, uint32_t value);

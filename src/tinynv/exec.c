@@ -2144,8 +2144,10 @@ static uint32_t zero_range_chunks(uint64_t bytes) {
 int tinynv_exec_zero_ranges(tinynv_exec_t *ex, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges) {
   if (!nranges) return 0;
   int use_hw = !tinynv_is_faithful();
+  /* The constant fill writes whole dwords, so a range whose address or size is not 4-byte aligned goes through the
+   * staging buffer, which has no such restriction. */
   for (uint32_t i = 0; use_hw && i < nranges; i++) {
-    if (sizes[i] && (sizes[i] & 3u) != 0) use_hw = 0;
+    if (sizes[i] && ((vas[i] | sizes[i]) & 3u) != 0) use_hw = 0;
   }
   if (!use_hw) {
     for (uint32_t i = 0; i < nranges; i++)
@@ -2191,7 +2193,7 @@ int tinynv_exec_zero_ranges(tinynv_exec_t *ex, const uint64_t *vas, const uint64
 
 int tinynv_exec_zero(tinynv_exec_t *ex, uint64_t va, uint64_t bytes) {
   if (!bytes) return 0;
-  if (!tinynv_is_faithful() && (bytes & 3u) == 0) return tinynv_exec_zero_ranges(ex, &va, &bytes, 1u);
+  if (!tinynv_is_faithful() && ((va | bytes) & 3u) == 0) return tinynv_exec_zero_ranges(ex, &va, &bytes, 1u);
   return exec_zero_staging(ex, va, bytes);
 }
 

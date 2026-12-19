@@ -257,14 +257,36 @@ int tinynv_vk_bo_free(tinynv_vk_bo_t *bo);
 void tinynv_vk_bo_forget(tinynv_vk_bo_t *bo);
 /* Give up on a newly allocated BO whose memory something may still reach: the struct goes, the memory is counted as leaked. */
 void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo);
-/* What clearing a new BO needs from the copy engine: zero writes zeros over [va, va+bytes) of the driver's own tree and
- * waits for them, idle confirms nothing queued on the engine is still running. Both return 0 on success. */
+/* A persistent identity window over all of mm->pa, held in a page-table tree that belongs to the driver's own private
+ * copy-only clear VM (root_pt) and to nothing else: never the driver tree CUDA kernels run in, and never a client VM.
+ * Zeroing through it needs no page-table RPC per BO. root_pt is set by the owner of the tree before first use; va, base
+ * and size describe the window once it is mapped (size 0 until then); failed latches a window that could not be
+ * established, after which it is never retried. */
+typedef struct {
+  uint64_t root_pt, va, base, size;
+  int failed;
+} tinynv_vk_clear_win_t;
+
+/* What clearing a new BO needs from the copy engine: zero writes zeros over [va, va+bytes) of the tree the engine
+ * runs in and waits for them, idle confirms nothing queued on the engine is still running. Both return 0 on success.
+ * With `win` set, BOs are zeroed through that window - the callbacks then take window addresses - and only when it
+ * is not available (faithful mode, or it could not be mapped) does the clear go through a temporary scratch address in
+ * the driver's own tree as the callbacks of a `win == NULL` clear do. */
 typedef struct {
   int (*zero)(void *arg, uint64_t va, uint64_t bytes);
   int (*zero_ranges)(void *arg, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges);
   int (*idle)(void *arg);
   void *arg;
+  tinynv_vk_clear_win_t *win;
 } tinynv_vk_clear_t;
+/* Map `win` if it is not mapped yet. TINYNV_OK: it is mapped and usable. TINYNV_ERR_NOT_READY: it is unavailable (faithful
+ * mode, no tree, no room in the address space, or the map failed and was cleanly undone) and `win->failed` says so;
+ * the clear must take the scratch path. TINYNV_ERR_DRIVER: the map failed and could not be undone, so the tree may
+ * still reach memory: the device is wedged and the whole of mm->pa counted as leaked. */
+int tinynv_vk_clear_win_map(tinynv_mm_t *mm, tinynv_vk_clear_win_t *win);
+/* Take a mapped window out of its tree. TINYNV_ERR_DRIVER when the MMU did not confirm: the device is wedged and the
+ * window's memory is counted as leaked. Does nothing for a window that is not mapped. */
+int tinynv_vk_clear_win_unmap(tinynv_mm_t *mm, tinynv_vk_clear_win_t *win);
 /* A new BO that reads as zero, cleared through `clear`. When the clear cannot be confirmed finished - it failed and the
  * engine was not confirmed idle, or its scratch mapping could not be taken down - the BO and its scratch address are
  * leaked (tinynv_vk_bo_leak) rather than released, and TINYNV_ERR_DRIVER is returned. */
