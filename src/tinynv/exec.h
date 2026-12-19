@@ -591,6 +591,7 @@ int tinynv_exec_flush(tinynv_exec_t *ex);
 // A copy, device address to device address. Host memory reaches it by being staged first; see tinynv_exec_upload.
 int tinynv_exec_copy(tinynv_exec_t *ex, uint64_t dst_va, uint64_t src_va, uint64_t bytes);
 int tinynv_exec_zero(tinynv_exec_t *ex, uint64_t va, uint64_t bytes);
+int tinynv_exec_zero_ranges(tinynv_exec_t *ex, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges);
 int tinynv_exec_upload(tinynv_exec_t *ex, uint64_t dst_va, const void *src, size_t n);
 int tinynv_exec_download(tinynv_exec_t *ex, void *dst, uint64_t src_va, size_t n);
 

@@ -64,6 +64,18 @@ struct tinynv_device {
   tinynv_gpu_t gpu;
   tinynv_exec_t exec;
 
+  // The private, copy-only channel that clears new Vulkan BOs through a persistent identity window of video memory
+  // (see tinynv_vk_vram_alloc). It runs in a VM of its own, so the window it needs is in a page-table tree no CUDA
+  // kernel and no Vulkan client can address. All of it is made lazily, on the first clear, and any failure to make it
+  // is latched in vk_clear_init_failed: clears then go through the exec's copy engine and a temporary scratch address.
+  tinynv_vk_vm_t *vk_clear_vm;
+  tinynv_vk_chan_t *vk_clear_chan;
+  tinynv_dma_t vk_clear_cmd;     // 64 KiB pushbuffer, host memory mapped at vk_clear_cmd_va in vk_clear_vm
+  uint64_t vk_clear_cmd_va;
+  tinynv_vk_clear_win_t vk_clear_win;
+  int vk_clear_obj_bound;        // the channel's copy class is bound to its subchannel
+  int vk_clear_init_failed;
+
   tinynv_alloc_t *allocs;
   int nallocs, cap_allocs;
   tinynv_alloc_t *host_maps;
@@ -114,6 +126,8 @@ static void announce(tinynv_device_t d) {
   fprintf(stderr, "tinynv: no gpu opened, running as a null device: memory is host memory and launches are reported, not executed\n");
 }
 
+static void vk_clear_chan_teardown(struct tinynv_device *d);
+
 // Bring the GPU up. Every stage the recorded boot covers, in the order it covers them, and then the execution context:
 // the semaphore, the command buffers and the staging memory that everything below needs.
 //
@@ -134,6 +148,9 @@ static void put_the_card_down(void) {
   // SIGKILL. Clearing the flag first makes the second entry a no-op and turns an unkillable spin into one fault.
   g_dev.booted = 0;
   g_dev.torn_down = 1;
+  // The private Vulkan clear channel and its window go first: it is idle between allocations, and what is left over
+  // when it cannot be taken down cleanly is counted in the line below.
+  vk_clear_chan_teardown(&g_dev);
   // Said on the way out whether or not anyone was watching for it. This is the one condition where memory the driver
   // owns was deliberately not given back, and a run that hit it should not have to be told by a test.
   if (g_dev.gpu.mm.leaked_n)
@@ -1109,8 +1126,10 @@ tinynv_status_t tinynv_memcpy_dtod(tinynv_stream_t s, tinynv_devptr_t dst, tinyn
 tinynv_status_t tinynv_memset(tinynv_stream_t s, tinynv_devptr_t dst, int v, size_t n) {
   if (ON_GPU(s)) {
     NEED_GPU(s);
-    // The copy engine has a fill, and this does not use it yet: a pattern is written into the staging buffer once and
-    // copied across in chunks. Correct, and one transfer per chunk more than it needs to be.
+    // Zero fills (the common case) use the copy engine's constant fill when the range is 4-byte aligned, writing straight
+    // to video memory with no staging; unaligned zero fills fall back to the staging buffer. Non-zero fills always use
+    // it: the pattern is written into the staging buffer once and copied across in chunks, one transfer per chunk
+    // more than the copy engine's own fill would need.
     tinynv_exec_t *ex = &s->dev->exec;
     if (!v) return WITH_LOCK(tinynv_exec_zero(ex, (uint64_t)dst, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
     // held across the whole fill: the staging buffer holds the pattern, so another caller copying through it between
@@ -1578,6 +1597,8 @@ const char *tinynv_status_str(tinynv_status_t s) {
 
 /* --- Public Vulkan hardware primitives API ------------------------------------------------------ */
 
+static int vk_clear_chan_init(struct tinynv_device *d);
+
 tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
   if (!d || !out) return TINYNV_ERR_INVALID;
   if (!d->has_pci) return TINYNV_ERR_UNSUPPORTED;
@@ -1616,6 +1637,10 @@ tinynv_status_t tinynv_vk_get_info(tinynv_device_t d, tinynv_vk_info_t *out) {
   out->max_push = TINYNV_VK_RING_ENTRIES - 4u;
   out->sem_va = TINYNV_VK_SEM_VA;
   out->sem_slots = TINYNV_VK_SEM_SLOTS;
+  /* Warm the private clear VM and identity VRAM window during Vulkan probe so its one-time
+   * page-table allocation is accounted for before clients sample free VRAM. */
+  if (d->exec_ready && !tinynv_is_faithful() && vk_clear_chan_init(d))
+    (void)tinynv_vk_clear_win_map(&d->gpu.mm, &d->vk_clear_win);
   pthread_mutex_unlock(&g_lock);
   uint64_t free_b = 0, total_b = 0;
   if (tinynv_mem_info(d, &free_b, &total_b) == TINYNV_OK) {
@@ -1683,8 +1708,150 @@ tinynv_status_t tinynv_vk_vm_sem_info(tinynv_vk_vm_handle_t vm, void **cpu_out, 
 // client must never read it. It is cleared through the copy engine (tinynv_vk_bo_alloc_cleared), which reaches all of
 // video memory where a write through the window would silently miss everything past it on a small-bar card.
 static int vk_exec_zero(void *arg, uint64_t va, uint64_t bytes) { return tinynv_exec_zero(arg, va, bytes); }
+static int vk_exec_zero_ranges(void *arg, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges) {
+  return tinynv_exec_zero_ranges(arg, vas, sizes, nranges);
+}
 static int vk_exec_idle(void *arg) { return tinynv_exec_idle(arg); }
 
+// The private clear channel. A clear is one batch (or several, when the ranges are many) of copy-engine constant fills
+// written to the pushbuffer, submitted and waited for before the next one may reuse it. The wait does NOT let g_lock go
+// (relax NULL, unlike the client-facing waits): the pushbuffer and the channel are shared by every allocating thread,
+// and another thread submitting into them while this one's batch is still being fetched would corrupt it.
+#define VK_CLEAR_CMD_BYTES (64u * 1024u)
+#define VK_CLEAR_CMD_DW    (VK_CLEAR_CMD_BYTES / 4u)
+#define VK_CLEAR_WAIT_MS   2000
+// SET_OBJECT (2 dwords) and the fill setup (7) ahead of the ranges, and room to spare.
+#define VK_CLEAR_PREAMBLE_DW 16u
+#define VK_CLEAR_CHUNK_DW    8u
+
+static int vk_clear_chan_idle(void *arg) {
+  struct tinynv_device *d = arg;
+  return tinynv_vk_chan_sync_internal(d->vk_clear_chan, VK_CLEAR_WAIT_MS, NULL, NULL);
+}
+
+// How many 8-dword fills tinynv_cmd_zero_range emits for `bytes`; mirrors its splitting into 2D blocks.
+static uint32_t vk_clear_range_chunks(uint64_t bytes) {
+  const uint64_t max_dim = 1ull << 15;
+  const uint64_t max_block = max_dim * max_dim * 4ull;
+  uint32_t n = 0;
+  while (bytes > 0) {
+    uint64_t dma_bytes;
+    if (bytes >= max_block) dma_bytes = max_block;
+    else if (bytes >= max_dim * 4ull) dma_bytes = (bytes / (max_dim * 4ull)) * (max_dim * 4ull);
+    else dma_bytes = bytes;
+    bytes -= dma_bytes;
+    n++;
+  }
+  return n;
+}
+
+static int vk_clear_chan_zero_ranges(void *arg, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges) {
+  struct tinynv_device *d = arg;
+  const uint32_t max_chunks = (VK_CLEAR_CMD_DW - VK_CLEAR_PREAMBLE_DW) / VK_CLEAR_CHUNK_DW;
+  uint32_t i = 0;
+  while (i < nranges) {
+    while (i < nranges && sizes[i] == 0) i++;
+    if (i >= nranges) break;
+    // as many ranges as fit the pushbuffer; one that cannot fit alone is refused by the command buffer's own bound
+    const uint32_t start = i;
+    uint32_t chunks = 0, last = start;
+    for (; i < nranges; i++) {
+      if (sizes[i] == 0) continue;
+      const uint32_t c = vk_clear_range_chunks(sizes[i]);
+      if (chunks && chunks + c > max_chunks) break;
+      chunks += c;
+      last = i;
+    }
+    tinynv_cmdbuf_t cb = {.words = d->vk_clear_cmd.va, .n = 0, .cap = VK_CLEAR_CMD_DW};
+    if (!d->vk_clear_obj_bound && tinynv_cmd_set_object(&cb, 4, d->gpu.dev.class_dma_copy)) return -1;
+    if (tinynv_cmd_zero_setup(&cb)) return -1;
+    for (uint32_t j = start; j < i; j++) {
+      if (sizes[j] == 0) continue;
+      if (tinynv_cmd_zero_range(&cb, vas[j], sizes[j], j == last)) return -1;
+    }
+    const tinynv_vk_push_t push = {.va = d->vk_clear_cmd_va, .size_bytes = cb.n * 4u, .flags = 0};
+    if (tinynv_vk_chan_submit_internal(d->vk_clear_chan, NULL, 0, &push, 1, NULL, 0, 0, NULL, NULL)) return -1;
+    if (tinynv_vk_chan_sync_internal(d->vk_clear_chan, VK_CLEAR_WAIT_MS, NULL, NULL)) return -1;
+    d->vk_clear_obj_bound = 1;
+  }
+  return 0;
+}
+
+static int vk_clear_chan_zero(void *arg, uint64_t va, uint64_t bytes) {
+  return vk_clear_chan_zero_ranges(arg, &va, &bytes, 1u);
+}
+
+// Take the private clear channel down. Nothing it, or the page tables it runs in, may still reach is released unless
+// the channel and the mappings are confirmed gone: a channel GSP-RM would not free leaks its VM with it, and a mapping
+// the MMU would not confirm leaves the pushbuffer's host pages (and the window's video memory) where the engine can
+// still reach them, so those are counted as leaked and the device is wedged rather than reused.
+static void vk_clear_chan_teardown(struct tinynv_device *d) {
+  tinynv_mm_t *mm = &d->gpu.mm;
+  if (d->vk_clear_chan) {
+    const int chan_gone = tinynv_vk_chan_destroy(d->vk_clear_chan, 200, NULL, NULL) == TINYNV_OK;
+    d->vk_clear_chan = NULL;
+    if (chan_gone) {
+      (void)tinynv_vk_clear_win_unmap(mm, &d->vk_clear_win);
+      if (d->vk_clear_cmd.va && d->vk_clear_cmd_va &&
+          tinynv_vk_vm_unmap_internal(d->vk_clear_vm, d->vk_clear_cmd_va, d->vk_clear_cmd.size)) {
+        // still mapped for all anyone can tell: keep the pages
+        mm->wedged = 1;
+        mm->leaked_bytes += d->vk_clear_cmd.size;
+        mm->leaked_n++;
+        memset(&d->vk_clear_cmd, 0, sizeof(d->vk_clear_cmd));
+      }
+    } else {
+      // the engine may still be fetching from the pushbuffer, which stays mapped: it is kept, and the VM with it
+      mm->leaked_bytes += d->vk_clear_cmd.size;
+      mm->leaked_n++;
+      memset(&d->vk_clear_cmd, 0, sizeof(d->vk_clear_cmd));
+    }
+  }
+  if (d->vk_clear_vm) {
+    (void)tinynv_vk_vm_destroy(d->vk_clear_vm);
+    d->vk_clear_vm = NULL;
+  }
+  if (d->vk_clear_cmd.va) d->gpu.dev.pci->dma_free(d->gpu.dev.pci, &d->vk_clear_cmd);
+  d->vk_clear_cmd_va = 0;
+  memset(&d->vk_clear_win, 0, sizeof(d->vk_clear_win));
+}
+
+// Make the private clear channel: a VM of its own with a copy-only channel and a pushbuffer, and an empty page-table
+// tree for the identity window beside them. Once only: success, or the first failure, is final. A failure undoes what
+// was made (through the same teardown) and leaves clears on the exec's copy engine.
+static int vk_clear_chan_init(struct tinynv_device *d) {
+  if (d->vk_clear_chan) return 1;
+  if (d->vk_clear_init_failed) return 0;
+  d->vk_clear_init_failed = 1;
+  tinynv_pci_t *pci = d->gpu.dev.pci;
+  int rc = tinynv_vk_vm_create(&d->gpu, NULL, NULL, 0, &d->vk_clear_vm, NULL);
+  if (rc) {
+    d->vk_clear_vm = NULL;
+    return 0;
+  }
+  // the window goes in the private VM's own tree, so that destroying the VM takes it down with everything else
+  d->vk_clear_win.root_pt = d->vk_clear_vm->root_page_table;
+  if (tinynv_vk_chan_create(d->vk_clear_vm, TINYNV_VK_ENGINE_COPY, &d->vk_clear_chan) ||
+      pci->dma_alloc(pci, VK_CLEAR_CMD_BYTES, &d->vk_clear_cmd)) {
+    memset(&d->vk_clear_cmd, 0, sizeof(d->vk_clear_cmd));
+    vk_clear_chan_teardown(d);
+    return 0;
+  }
+  memset(d->vk_clear_cmd.va, 0, d->vk_clear_cmd.size);
+  // uncached: the CPU rewrites it for every batch
+  if (tinynv_vk_vm_map_sysmem_internal(d->vk_clear_vm, TINYNV_VK_VA_START, d->vk_clear_cmd.size, d->vk_clear_cmd.pages,
+                                       d->vk_clear_cmd.npages, TINYNV_PTE_KIND_PITCH, 1)) {
+    vk_clear_chan_teardown(d);
+    return 0;
+  }
+  d->vk_clear_cmd_va = TINYNV_VK_VA_START;
+  d->vk_clear_init_failed = 0;
+  return 1;
+}
+
+// Every new BO is cleared through the copy engine; see vk_exec_zero above. Outside faithful mode that is the private
+// channel and its identity window (no page-table round trip per BO). In faithful mode, or when the private channel
+// could not be made, it is the exec's copy engine through a temporary scratch address in the driver's tree.
 tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t align,
                                     tinynv_vk_bo_handle_t *out) {
   if (!d || !size || !out) return TINYNV_ERR_INVALID;
@@ -1695,7 +1862,18 @@ tinynv_status_t tinynv_vk_vram_alloc(tinynv_device_t d, uint64_t size, uint64_t 
   if (!d->exec_ready) {
     rc = (tinynv_fail("the copy engine is not up, so a new Vulkan BO cannot be cleared"), TINYNV_ERR_DRIVER);
   } else {
-    const tinynv_vk_clear_t clear = {.zero = vk_exec_zero, .idle = vk_exec_idle, .arg = &d->exec};
+    tinynv_vk_clear_t clear = {
+        .zero = vk_exec_zero, .zero_ranges = vk_exec_zero_ranges, .idle = vk_exec_idle, .arg = &d->exec, .win = NULL};
+    // Decided here, not left to the BO clear, so a window that cannot be had sends this clear down the exec path whole
+    // rather than to a scratch address the private channel cannot see.
+    if (!tinynv_is_faithful() && vk_clear_chan_init(d) &&
+        tinynv_vk_clear_win_map(&d->gpu.mm, &d->vk_clear_win) == TINYNV_OK) {
+      clear.zero = vk_clear_chan_zero;
+      clear.zero_ranges = vk_clear_chan_zero_ranges;
+      clear.idle = vk_clear_chan_idle;
+      clear.arg = d;
+      clear.win = &d->vk_clear_win;
+    }
     rc = tinynv_vk_bo_alloc_cleared(&d->gpu, size, align, &clear, out);
   }
   pthread_mutex_unlock(&g_lock);

@@ -82,6 +82,10 @@ int tinynv_cmd_copy_setup(tinynv_cmdbuf_t *c, uint64_t sem_addr, uint64_t sem_va
 // The copy engine: a transfer, and its own kind of semaphore release. See submit.c - it is not the host semaphore the
 // compute path uses, and its addresses go high half first.
 int tinynv_cmd_copy(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t src, uint64_t bytes);
+/* Copy Engine hardware constant-zero fill (NV90B5/NVC6B5 REMAP_CONST_A = 0): writes zero bytes
+ * directly in VRAM without reading host memory. `dst` and `bytes` must be 4-byte aligned and `bytes` non-zero. */
+int tinynv_cmd_zero_setup(tinynv_cmdbuf_t *c);
+int tinynv_cmd_zero_range(tinynv_cmdbuf_t *c, uint64_t dst, uint64_t bytes, int flush_last);
 int tinynv_cmd_dma_signal(tinynv_cmdbuf_t *c, uint64_t addr, uint32_t value);
 int tinynv_cmd_dma_timestamp(tinynv_cmdbuf_t *c, uint64_t addr);
 

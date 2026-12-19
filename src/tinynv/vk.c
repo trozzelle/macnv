@@ -834,12 +834,133 @@ void tinynv_vk_bo_leak(tinynv_vk_bo_t *bo) {
   free(bo);
 }
 
-/* The BO is mapped for the moment at a scratch address in the driver's own tree, zeroed, and unmapped again. *leak is
- * set when the BO may still be reached - the clear failed and the copy engine was not confirmed idle, or the unmap was
- * not confirmed - in which case neither the address nor the BO may ever be reused. */
+/* Lazily identity-map mm->pa once into the clear window's private tree, at a fixed address aligned so that nearly the
+ * whole managed VRAM range uses 512 MiB huge-page entries. Outside faithful mode this removes the per-BO scratch map,
+ * unmap and MMU invalidate round trips from every Vulkan VRAM allocation.
+ *
+ * The window lives ONLY in win->root_pt, the page tables of the driver's private copy-only clear VM. It is never put
+ * in mm->root_page_table - the tree CUDA kernels run in - so no kernel can address it, and it takes no address from
+ * mm->va, so nothing in that tree is displaced. */
+static int vk_ensure_vram_window(tinynv_mm_t *mm, tinynv_vk_clear_win_t *win) {
+  if (win->size) return TINYNV_OK;
+  if (win->failed || tinynv_is_faithful() || !mm->pa.size) return TINYNV_ERR_NOT_READY;
+  const uint64_t huge512 = 512ull << 20;
+  const uint64_t win_va = huge512 + (mm->pa.base & (huge512 - 1ull));
+  if (win->root_pt == 0 || win->root_pt == TINYNV_BAD_ADDR || win->root_pt == mm->root_page_table ||
+      mm->pa.size > TINYNV_VK_VA_END - win_va) {
+    win->failed = 1;
+    return TINYNV_ERR_NOT_READY;
+  }
+  tinynv_paddr_range_t full = {.paddr = mm->pa.base, .size = mm->pa.size};
+  if (tinynv_mm_map_range_fresh(mm, win->root_pt, win_va, mm->pa.size, &full, 1u, 0)) {
+    win->failed = 1;
+    if (tinynv_mm_unmap_range(mm, win->root_pt, win_va, mm->pa.size, NULL) == 0) return TINYNV_ERR_NOT_READY;
+    /* Some of it may be mapped and the MMU did not confirm taking it out: the copy engine could still reach VRAM
+     * through the half-built tree. Counted whole, since which part is reachable is not known. */
+    mm->wedged = 1;
+    mm->leaked_bytes += mm->pa.size;
+    mm->leaked_n++;
+    return VK_ERR(TINYNV_ERR_DRIVER,
+                  "the Vulkan clear window %#llx+%#llx could not be mapped or taken back out, so its %#llx bytes are "
+                  "LEAKED and every allocation after this is refused (%llu bytes leaked in %llu mappings so far)",
+                  (unsigned long long)win_va, (unsigned long long)mm->pa.size, (unsigned long long)mm->pa.size,
+                  (unsigned long long)mm->leaked_bytes, (unsigned long long)mm->leaked_n);
+  }
+  win->va = win_va;
+  win->base = mm->pa.base;
+  win->size = mm->pa.size;
+  return TINYNV_OK;
+}
+
+int tinynv_vk_clear_win_map(tinynv_mm_t *mm, tinynv_vk_clear_win_t *win) {
+  if (!mm || !win) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan clear window");
+  return vk_ensure_vram_window(mm, win);
+}
+
+int tinynv_vk_clear_win_unmap(tinynv_mm_t *mm, tinynv_vk_clear_win_t *win) {
+  if (!mm || !win) return VK_ERR(TINYNV_ERR_INVALID, "invalid Vulkan clear window");
+  if (!win->size) return TINYNV_OK;
+  if (tinynv_mm_unmap_range(mm, win->root_pt, win->va, win->size, NULL)) {
+    mm->wedged = 1;
+    mm->leaked_bytes += win->size;
+    mm->leaked_n++;
+    return VK_ERR(TINYNV_ERR_DRIVER,
+                  "the Vulkan clear window %#llx+%#llx could not be taken down, so its %#llx bytes are LEAKED and every "
+                  "allocation after this is refused (%llu bytes leaked in %llu mappings so far)",
+                  (unsigned long long)win->va, (unsigned long long)win->size, (unsigned long long)win->size,
+                  (unsigned long long)mm->leaked_bytes, (unsigned long long)mm->leaked_n);
+  }
+  win->size = 0;
+  return TINYNV_OK;
+}
+
+static int vk_bo_clear_via_window(tinynv_vk_bo_t *bo, const tinynv_vk_clear_t *clear, int *leak, int *used) {
+  const tinynv_vk_clear_win_t *win = clear->win;
+  const uint64_t win_end = win->base + win->size;
+  *used = 0;
+  for (int i = 0; i < bo->nranges; i++) {
+    if (bo->ranges[i].paddr < win->base || bo->ranges[i].size > win_end - bo->ranges[i].paddr) return TINYNV_OK;
+  }
+  *used = 1;
+  uint64_t stack_vas[64], stack_sizes[64];
+  uint64_t *vas = stack_vas, *sizes = stack_sizes;
+  if (bo->nranges > 64) {
+    vas = calloc((size_t)bo->nranges, sizeof(*vas));
+    sizes = calloc((size_t)bo->nranges, sizeof(*sizes));
+    if (!vas || !sizes) {
+      free(vas);
+      free(sizes);
+      return TINYNV_ERR_OOM;
+    }
+  }
+  for (int i = 0; i < bo->nranges; i++) {
+    vas[i] = win->va + (bo->ranges[i].paddr - win->base);
+    sizes[i] = bo->ranges[i].size;
+  }
+  int zrc = 0;
+  if (clear->zero_ranges) {
+    zrc = clear->zero_ranges(clear->arg, vas, sizes, (uint32_t)bo->nranges);
+  } else {
+    for (int i = 0; i < bo->nranges; i++) {
+      if ((zrc = clear->zero(clear->arg, vas[i], sizes[i])) != 0) break;
+    }
+  }
+  if (vas != stack_vas) {
+    free(vas);
+    free(sizes);
+  }
+  if (zrc) {
+    if (clear->idle(clear->arg)) {
+      *leak = 1;
+      return VK_ERR(TINYNV_ERR_DRIVER,
+                    "clearing a new %#llx byte Vulkan BO via identity window failed and the copy engine did not go "
+                    "idle, so the BO is LEAKED",
+                    (unsigned long long)bo->size);
+    }
+    return TINYNV_ERR_DRIVER;
+  }
+  return TINYNV_OK;
+}
+
+/* Clear a newly allocated BO. Outside faithful mode, with a clear window, clears directly through the persistent
+ * identity VRAM window with zero page-table RPCs; in faithful mode (or if the window is unavailable), maps at a
+ * temporary scratch VA, clears, and unmaps again. *leak is set when the BO may still be reached - the clear failed and
+ * the copy engine was not confirmed idle, or the scratch unmap was not confirmed - in which case the BO is never
+ * reused. A window that fails to map and cannot be taken back out is fatal: the allocation is refused rather than
+ * carried on over a tree the MMU may still read. The BO itself is not leaked then - nothing but that tree's own
+ * clear channel could reach it, and a window that failed is never used. */
 static int vk_bo_clear(tinynv_vk_bo_t *bo, const tinynv_vk_clear_t *clear, int *leak) {
   tinynv_mm_t *mm = &bo->gpu->mm;
   *leak = 0;
+  if (clear->win) {
+    const int src = vk_ensure_vram_window(mm, clear->win);
+    if (src == TINYNV_ERR_DRIVER) return src;
+    if (src == TINYNV_OK) {
+      int used = 0;
+      int wrc = vk_bo_clear_via_window(bo, clear, leak, &used);
+      if (used) return wrc;
+    }
+  }
   uint64_t va = tinynv_mm_alloc_va(mm, bo->size, 2ull << 20);
   if (va == TINYNV_BAD_ADDR) return TINYNV_ERR_OOM;
   int rc = tinynv_mm_map_range_fresh(mm, mm->root_page_table, va, bo->size, bo->ranges, bo->nranges, 0)

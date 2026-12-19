@@ -2114,7 +2114,7 @@ int tinynv_exec_download(tinynv_exec_t *ex, void *dst, uint64_t src_va, size_t n
 // `tinynv_mm_alloc_buffer`'s zero flag cannot do this: it writes through the window onto video memory and skips, in
 // silence, anything past the end of it. On a card behind thunderbolt the window is 256 MB of 32 GB, so for almost every
 // allocation that flag is a no-op that looks like a guarantee.
-int tinynv_exec_zero(tinynv_exec_t *ex, uint64_t va, uint64_t bytes) {
+static int exec_zero_staging(tinynv_exec_t *ex, uint64_t va, uint64_t bytes) {
   if (!bytes) return 0;
   uint64_t chunk = ex->stage[0].size < bytes ? ex->stage[0].size : bytes;
   if (stage_claim(ex, 0)) return -1;   // an upload's copy may still be reading this buffer
@@ -2124,6 +2124,77 @@ int tinynv_exec_zero(tinynv_exec_t *ex, uint64_t va, uint64_t bytes) {
     if (tinynv_exec_copy(ex, va + off, ex->stage[0].va, n)) return -1;
   }
   return tinynv_exec_idle(ex);   // the pattern lives in the staging buffer; nobody may refill it until this is done
+}
+
+static uint32_t zero_range_chunks(uint64_t bytes) {
+  const uint64_t max_dim = 1ull << 15;
+  const uint64_t max_block = max_dim * max_dim * 4ull;
+  uint32_t n = 0;
+  while (bytes > 0) {
+    uint64_t dma_bytes;
+    if (bytes >= max_block) dma_bytes = max_block;
+    else if (bytes >= max_dim * 4ull) dma_bytes = (bytes / (max_dim * 4ull)) * (max_dim * 4ull);
+    else dma_bytes = bytes;
+    bytes -= dma_bytes;
+    n++;
+  }
+  return n;
+}
+
+int tinynv_exec_zero_ranges(tinynv_exec_t *ex, const uint64_t *vas, const uint64_t *sizes, uint32_t nranges) {
+  if (!nranges) return 0;
+  int use_hw = !tinynv_is_faithful();
+  /* The constant fill writes whole dwords, so a range whose address or size is not 4-byte aligned goes through the
+   * staging buffer, which has no such restriction. */
+  for (uint32_t i = 0; use_hw && i < nranges; i++) {
+    if (sizes[i] && ((vas[i] | sizes[i]) & 3u) != 0) use_hw = 0;
+  }
+  if (!use_hw) {
+    for (uint32_t i = 0; i < nranges; i++)
+      if (exec_zero_staging(ex, vas[i], sizes[i])) return -1;
+    return 0;
+  }
+
+  /* Pack hardware constant-zero fills (NV90B5/NVC6B5 REMAP_CONST_A = 0) into copy-engine batches
+   * without touching host staging memory, then wait once at the end. */
+  const uint32_t max_batch_chunks = 32u;
+  uint32_t i = 0;
+  while (i < nranges) {
+    while (i < nranges && sizes[i] == 0) i++;
+    if (i >= nranges) break;
+    uint32_t start = i, batch_chunks = 0;
+    while (i < nranges) {
+      if (sizes[i] == 0) {
+        i++;
+        continue;
+      }
+      uint32_t c = zero_range_chunks(sizes[i]);
+      if (batch_chunks > 0 && batch_chunks + c > max_batch_chunks) break;
+      batch_chunks += c;
+      i++;
+      if (batch_chunks >= max_batch_chunks) break;
+    }
+    uint64_t va;
+    tinynv_cmdbuf_t cb;
+    const uint32_t want_dw = 7u + batch_chunks * 8u + 48u;
+    if (batch_begin(ex, &ex->g->gsp.copy_q, want_dw, &cb, &va)) return -1;
+    if (tinynv_cmd_zero_setup(&cb)) return -1;
+    uint32_t last_nonempty = start;
+    for (uint32_t j = start; j < i; j++)
+      if (sizes[j] > 0) last_nonempty = j;
+    for (uint32_t j = start; j < i; j++) {
+      if (sizes[j] == 0) continue;
+      if (tinynv_cmd_zero_range(&cb, vas[j], sizes[j], j == last_nonempty)) return -1;
+    }
+    if (run(ex, &ex->g->gsp.copy_q, &cb, va)) return -1;
+  }
+  return tinynv_exec_idle(ex);
+}
+
+int tinynv_exec_zero(tinynv_exec_t *ex, uint64_t va, uint64_t bytes) {
+  if (!bytes) return 0;
+  if (!tinynv_is_faithful() && ((va | bytes) & 3u) == 0) return tinynv_exec_zero_ranges(ex, &va, &bytes, 1u);
+  return exec_zero_staging(ex, va, bytes);
 }
 
 int tinynv_exec_launch(tinynv_exec_t *ex, uint64_t qmd_va) {
