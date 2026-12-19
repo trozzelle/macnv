@@ -6394,6 +6394,10 @@ static int test_mirror_range_narrowing(PFN_vkGetInstanceProcAddr gipa)
 	const char *saved_mir_edb = getenv("NVK_MACNV_MIRROR_EDB");
 	char *saved_mir_edb_copy = saved_mir_edb ? strdup(saved_mir_edb) : NULL;
 	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+	/* These tests exercise EDB desc_mask marking, which only the legacy mirror path does. */
+	const char *saved_edb_gart = getenv("NVK_MACNV_EDB_GART");
+	char *saved_edb_gart_copy = saved_edb_gart ? strdup(saved_edb_gart) : NULL;
+	setenv("NVK_MACNV_EDB_GART", "0", 1);
 
 	int failed = 0;
 	mvk_init();
@@ -7237,6 +7241,12 @@ static int test_mirror_range_narrowing(PFN_vkGetInstanceProcAddr gipa)
 	} else {
 		unsetenv("NVK_MACNV_MIRROR_EDB");
 	}
+	if (saved_edb_gart_copy) {
+		setenv("NVK_MACNV_EDB_GART", saved_edb_gart_copy, 1);
+		free(saved_edb_gart_copy);
+	} else {
+		unsetenv("NVK_MACNV_EDB_GART");
+	}
 	return failed;
 }
 
@@ -7245,6 +7255,10 @@ static int test_mirror_range_narrowing_edge_cases(PFN_vkGetInstanceProcAddr gipa
 	const char *saved_mir_edb = getenv("NVK_MACNV_MIRROR_EDB");
 	char *saved_mir_edb_copy = saved_mir_edb ? strdup(saved_mir_edb) : NULL;
 	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+	/* These tests exercise EDB desc_mask marking, which only the legacy mirror path does. */
+	const char *saved_edb_gart = getenv("NVK_MACNV_EDB_GART");
+	char *saved_edb_gart_copy = saved_edb_gart ? strdup(saved_edb_gart) : NULL;
+	setenv("NVK_MACNV_EDB_GART", "0", 1);
 
 	int failed = 0;
 	mvk_init();
@@ -8018,6 +8032,12 @@ static int test_mirror_range_narrowing_edge_cases(PFN_vkGetInstanceProcAddr gipa
 		free(saved_mir_edb_copy);
 	} else {
 		unsetenv("NVK_MACNV_MIRROR_EDB");
+	}
+	if (saved_edb_gart_copy) {
+		setenv("NVK_MACNV_EDB_GART", saved_edb_gart_copy, 1);
+		free(saved_edb_gart_copy);
+	} else {
+		unsetenv("NVK_MACNV_EDB_GART");
 	}
 	return failed;
 }
@@ -10827,6 +10847,168 @@ static int test_edb_unmirrored_memory_requirements(PFN_vkGetInstanceProcAddr gip
 	return failed;
 }
 
+/* vkGetDescriptorEXT for UBO, SSBO and uniform texel buffer descriptors pointing into a mirrored
+ * GART buffer. With edb_gart (default) they carry the raw GART address and add no mirror scan
+ * coverage; NVK_MACNV_EDB_GART=0 restores mirror addresses and desc_mask marking. */
+static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
+{
+	struct wrfx fx;
+	int failed = 0;
+
+	wrfx_open(gipa, &(struct wrfx_opts){.enable_desc_buf = true}, &fx);
+	PFN_vkGetDeviceProcAddr gdpa =
+		(PFN_vkGetDeviceProcAddr)gipa(fx.inst, "vkGetDeviceProcAddr");
+	PFN_vkMapMemory map_mem = (PFN_vkMapMemory)gdpa(fx.dev, "vkMapMemory");
+	PFN_vkGetDescriptorEXT get_desc =
+		(PFN_vkGetDescriptorEXT)gdpa(fx.dev, "vkGetDescriptorEXT");
+	PFN_vkCmdBindDescriptorBuffersEXT bind_db =
+		(PFN_vkCmdBindDescriptorBuffersEXT)gdpa(fx.dev, "vkCmdBindDescriptorBuffersEXT");
+	assert(map_mem && get_desc && bind_db);
+
+	VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT,
+	};
+	VkPhysicalDeviceProperties2 props2 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+		.pNext = &db_props,
+	};
+	((PFN_vkGetPhysicalDeviceProperties2)gipa(fx.inst, "vkGetPhysicalDeviceProperties2"))(
+		fx.pdev, &props2);
+
+	/* A mirrored descriptor buffer; its own scan proves the mock saw this submit. */
+	const uint64_t db_sz = 65536u;
+	const VkMemoryAllocateFlagsInfo bda_fl = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+	};
+	VkDeviceMemory db_mem = VK_NULL_HANDLE;
+	assert(fx.AllocateMemory(
+		       fx.dev,
+		       &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                       .pNext = &bda_fl,
+	                                       .allocationSize = db_sz,
+	                                       .memoryTypeIndex = 1},
+		       NULL, &db_mem) == VK_SUCCESS);
+	uint8_t *db_map = NULL, *data_map = NULL;
+	assert(map_mem(fx.dev, db_mem, 0, db_sz, 0, (void **)&db_map) == VK_SUCCESS);
+	assert(map_mem(fx.dev, fx.mem, 0, WR_CHUNK_BYTES, 0, (void **)&data_map) == VK_SUCCESS);
+	VkBuffer db_buf = VK_NULL_HANDLE;
+	assert(fx.CreateBuffer(fx.dev,
+	                       &(VkBufferCreateInfo){
+				       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+				       .size = db_sz,
+				       .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+	                                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
+	                       NULL, &db_buf) == VK_SUCCESS);
+	assert(fx.BindBufferMemory(fx.dev, db_buf, db_mem, 0) == VK_SUCCESS);
+	const VkDeviceAddress db_va = fx.GetBufferDeviceAddress(
+		fx.dev,
+		&(VkBufferDeviceAddressInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                     .buffer = db_buf});
+
+	/* UBO, SSBO and texel buffer referenced at 0, 1 MiB and 2 MiB of the mirrored buffer. */
+	const uint64_t offs[3] = {0, 1ull << 20, 2ull << 20};
+	const VkDescriptorAddressInfoEXT ai[3] = {
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	         .address = fx.va + offs[0],
+	         .range = 4096},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	         .address = fx.va + offs[1],
+	         .range = 4096},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	         .address = fx.va + offs[2],
+	         .range = 4096,
+	         .format = VK_FORMAT_R32_SFLOAT},
+	};
+	const VkDescriptorGetInfoEXT gi[3] = {
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .data.pUniformBuffer = &ai[0]},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .data.pStorageBuffer = &ai[1]},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+	         .data.pUniformTexelBuffer = &ai[2]},
+	};
+	get_desc(fx.dev, &gi[0], db_props.uniformBufferDescriptorSize, db_map);
+	get_desc(fx.dev, &gi[1], db_props.storageBufferDescriptorSize, db_map + 256);
+	get_desc(fx.dev, &gi[2], db_props.uniformTexelBufferDescriptorSize, db_map + 512);
+
+	/* Turing+ bindless cbuf: base_addr_shift_4 is the low 45 bits of the first dword pair. */
+	uint64_t cbuf_lo;
+	memcpy(&cbuf_lo, db_map, sizeof(cbuf_lo));
+	const uint64_t ubo_base = (cbuf_lo & ((1ull << 45) - 1)) << 4;
+	const uint64_t want_base = fx.va + offs[0] + (edb_gart ? 0 : MACNV_VK_MIRROR_VA_OFFSET);
+	if (ubo_base != want_base) {
+		fprintf(stderr, "edb_gart=%d UBO descriptor base %#llx, want %#llx\n", edb_gart,
+		        (unsigned long long)ubo_base, (unsigned long long)want_base);
+		failed = 1;
+	}
+
+	dirty_pages(data_map, WR_CHUNK_BYTES, 1);
+	dirty_pages(db_map, db_sz, 2);
+	VkCommandBuffer cb;
+	wr_cbs(&fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &cb);
+	wr_begin(&fx, cb, false);
+	fx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fx.pipe);
+	bind_db(cb, 1,
+	        &(VkDescriptorBufferBindingInfoEXT){
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+			.address = db_va,
+			.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT});
+	fx.CmdDispatch(cb, 1, 1, 1);
+	assert(fx.EndCommandBuffer(cb) == VK_SUCCESS);
+	assert(wr_run(&fx, 0, &cb, 1));
+
+	const bool cov_db = captured_mirror_covers(db_va);
+	bool cov[3];
+	for (int i = 0; i < 3; i++)
+		cov[i] = captured_mirror_covers(fx.va + offs[i]);
+	if (!cov_db || cov[0] != !edb_gart || cov[1] != !edb_gart || cov[2] != !edb_gart) {
+		fprintf(stderr,
+		        "edb_gart=%d mirror coverage db=%d ubo=%d ssbo=%d texel=%d, want db=1 "
+		        "others=%d\n",
+		        edb_gart, cov_db, cov[0], cov[1], cov[2], !edb_gart);
+		failed = 1;
+	}
+
+	fx.DestroyBuffer(fx.dev, db_buf, NULL);
+	fx.FreeMemory(fx.dev, db_mem, NULL);
+	failed |= wrfx_close(&fx);
+	return failed;
+}
+
+static int test_edb_gart_descriptors(PFN_vkGetInstanceProcAddr gipa)
+{
+	const char *saved_edb = getenv("NVK_MACNV_MIRROR_EDB");
+	char *saved_edb_copy = saved_edb ? strdup(saved_edb) : NULL;
+	const char *saved_gart = getenv("NVK_MACNV_EDB_GART");
+	char *saved_gart_copy = saved_gart ? strdup(saved_gart) : NULL;
+
+	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
+	unsetenv("NVK_MACNV_EDB_GART");
+	int failed = check_edb_gart_mode(gipa, true);
+
+	setenv("NVK_MACNV_EDB_GART", "0", 1);
+	failed |= check_edb_gart_mode(gipa, false);
+
+	if (saved_edb_copy) {
+		setenv("NVK_MACNV_MIRROR_EDB", saved_edb_copy, 1);
+		free(saved_edb_copy);
+	} else {
+		unsetenv("NVK_MACNV_MIRROR_EDB");
+	}
+	if (saved_gart_copy) {
+		setenv("NVK_MACNV_EDB_GART", saved_gart_copy, 1);
+		free(saved_gart_copy);
+	} else {
+		unsetenv("NVK_MACNV_EDB_GART");
+	}
+	printf("EXT_descriptor_buffer GART descriptors offline: %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 /* Verify 16 MiB pitch VRAM chunk suballocation:
  * 1. Repeated 64 KiB DEVICE_LOCAL allocations/frees share a single pre-mapped 16 MiB VRAM chunk
  *    with zero per-allocation VK_BO_ALLOC / map_vram / unmap RPCs.
@@ -11155,7 +11337,7 @@ int main(int argc, char **argv)
 		test_writer_declared_split_emission(gipa) ||
 		test_writer_declared_legacy_daemon(gipa) ||
 		test_writer_declared_multi_queue(gipa) ||
-		test_edb_unmirrored_memory_requirements(gipa) ||
+		test_edb_unmirrored_memory_requirements(gipa) || test_edb_gart_descriptors(gipa) ||
 		test_vram_chunk_suballoc_and_dedicated_paths(gipa);
 	dlclose(handle);
 	return failed;
