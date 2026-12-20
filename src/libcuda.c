@@ -6,8 +6,8 @@
  * Zero dependency on src/tinynv/; communicates strictly with macnvd via
  * libmacnv_wire (macnv_wire_connect / macnv_wire_call / macnv_wire_send_noreply).
  */
-#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
 #endif
 
 #include "macnv/cuda_driver.h"
@@ -274,10 +274,14 @@ static CUresult ensure_connected_locked(void)
 	return CUDA_SUCCESS;
 }
 
-/* Caller holds g_mu. */
-static CUresult wire_call_locked(uint16_t op, const void *req, uint32_t req_len, uint8_t **resp_out,
-                                 uint32_t *resp_len_out)
+/* Caller holds g_mu. When status_out != NULL, stores non-zero daemon reply status separately
+ * from transport errors (which leave *status_out == 0). */
+static CUresult wire_call_status_locked(uint16_t op, const void *req, uint32_t req_len,
+                                        uint8_t **resp_out, uint32_t *resp_len_out,
+                                        int32_t *status_out)
 {
+	if (status_out)
+		*status_out = 0;
 	CUresult cr = ensure_connected_locked();
 	if (cr != CUDA_SUCCESS)
 		return cr;
@@ -296,7 +300,74 @@ static CUresult wire_call_locked(uint16_t op, const void *req, uint32_t req_len,
 		}
 		if (resp_len_out)
 			*resp_len_out = 0;
+		if (status_out)
+			*status_out = status;
 		return lx_to_cu(status);
+	}
+	return CUDA_SUCCESS;
+}
+
+/* Caller holds g_mu. */
+static CUresult wire_call_locked(uint16_t op, const void *req, uint32_t req_len, uint8_t **resp_out,
+                                 uint32_t *resp_len_out)
+{
+	return wire_call_status_locked(op, req, req_len, resp_out, resp_len_out, NULL);
+}
+
+/* Caller holds g_mu. Sends one raw SCM_RIGHTS fd with MACNV_FLAG_HAS_FDS. */
+static CUresult wire_call_fd_locked(uint16_t op, const void *req, uint32_t req_len, int send_fd,
+                                    uint8_t **resp_out, uint32_t *resp_len_out, int32_t *status_out)
+{
+	if (resp_out)
+		*resp_out = NULL;
+	if (resp_len_out)
+		*resp_len_out = 0;
+	if (status_out)
+		*status_out = 0;
+
+	CUresult cr = ensure_connected_locked();
+	if (cr != CUDA_SUCCESS)
+		return cr;
+	uint32_t req_id = g_next_req_id++;
+	struct macnv_msg_hdr hdr = {
+		.magic = MACNV_WIRE_MAGIC,
+		.version = MACNV_WIRE_VERSION,
+		.op = op,
+		.flags = MACNV_FLAG_HAS_FDS,
+		.req_id = req_id,
+		.payload_len = req_len,
+		.status = 0,
+	};
+	int rc = macnv_wire_send(g_fd, &hdr, req, &send_fd, 1u);
+	if (rc != 0) {
+		disconnect_locked();
+		return lx_to_cu(rc);
+	}
+
+	struct macnv_msg_hdr rh;
+	uint8_t *payload = NULL;
+	rc = macnv_wire_recv(g_fd, &rh, &payload, NULL, NULL, 0u);
+	if (rc != 0) {
+		disconnect_locked();
+		return lx_to_cu(rc);
+	}
+	if (rh.op != op || rh.req_id != req_id) {
+		free(payload);
+		disconnect_locked();
+		return lx_to_cu(-MACNV_LX_EPROTO);
+	}
+	if (rh.status != 0) {
+		free(payload);
+		if (status_out)
+			*status_out = rh.status;
+		return lx_to_cu(rh.status);
+	}
+	if (resp_out) {
+		*resp_out = payload;
+		if (resp_len_out)
+			*resp_len_out = rh.payload_len;
+	} else {
+		free(payload);
 	}
 	return CUDA_SUCCESS;
 }
@@ -342,7 +413,7 @@ static uint64_t rd_le64(const uint8_t *p)
 
 /*
  * Determine byte length of an in-memory ELF64 cubin image.
- * Returns 0 if the header is invalid or exceeds MACNV_CUDA_MAX_CHUNK_BYTES.
+ * Returns 0 if the header is invalid or exceeds MACNV_CUDA_MAX_MODULE_BYTES.
  */
 static size_t elf64_image_size(const uint8_t *img)
 {
@@ -364,7 +435,7 @@ static size_t elf64_image_size(const uint8_t *img)
 		if (phentsize < 56u)
 			return 0;
 		uint64_t table_end = phoff + (uint64_t)phentsize * (uint64_t)phnum;
-		if (table_end < phoff || table_end > MACNV_CUDA_MAX_CHUNK_BYTES)
+		if (table_end < phoff || table_end > MACNV_CUDA_MAX_MODULE_BYTES)
 			return 0;
 		if (table_end > max_end)
 			max_end = table_end;
@@ -373,7 +444,7 @@ static size_t elf64_image_size(const uint8_t *img)
 			uint64_t p_offset = rd_le64(ph + 8);
 			uint64_t p_filesz = rd_le64(ph + 32);
 			uint64_t end = p_offset + p_filesz;
-			if (end < p_offset || end > MACNV_CUDA_MAX_CHUNK_BYTES)
+			if (end < p_offset || end > MACNV_CUDA_MAX_MODULE_BYTES)
 				return 0;
 			if (end > max_end)
 				max_end = end;
@@ -384,7 +455,7 @@ static size_t elf64_image_size(const uint8_t *img)
 		if (shentsize < 64u)
 			return 0;
 		uint64_t table_end = shoff + (uint64_t)shentsize * (uint64_t)shnum;
-		if (table_end < shoff || table_end > MACNV_CUDA_MAX_CHUNK_BYTES)
+		if (table_end < shoff || table_end > MACNV_CUDA_MAX_MODULE_BYTES)
 			return 0;
 		if (table_end > max_end)
 			max_end = table_end;
@@ -396,7 +467,7 @@ static size_t elf64_image_size(const uint8_t *img)
 			if (sh_type == 8u) /* SHT_NOBITS */
 				continue;
 			uint64_t end = sh_offset + sh_size;
-			if (end < sh_offset || end > MACNV_CUDA_MAX_CHUNK_BYTES)
+			if (end < sh_offset || end > MACNV_CUDA_MAX_MODULE_BYTES)
 				return 0;
 			if (end > max_end)
 				max_end = end;
@@ -406,35 +477,8 @@ static size_t elf64_image_size(const uint8_t *img)
 	return (size_t)max_end;
 }
 
-static CUresult module_load_bytes(CUmodule *module, const uint8_t *bytes, size_t nbytes)
+static CUresult module_wrap_handle(CUmodule *module, uint8_t *resp, uint32_t resp_len)
 {
-	if (!module || !bytes || nbytes < 4u)
-		return CUDA_ERROR_INVALID_VALUE;
-	if (bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F')
-		return CUDA_ERROR_NOT_SUPPORTED;
-	if (nbytes > MACNV_CUDA_MAX_CHUNK_BYTES)
-		return CUDA_ERROR_INVALID_IMAGE;
-
-	size_t req_len = sizeof(struct macnv_cuda_module_load_req) + nbytes;
-	uint8_t *req_buf = (uint8_t *)malloc(req_len);
-	if (!req_buf)
-		return CUDA_ERROR_OUT_OF_MEMORY;
-
-	struct macnv_cuda_module_load_req hdr = {.nbytes = (uint64_t)nbytes};
-	memcpy(req_buf, &hdr, sizeof(hdr));
-	memcpy(req_buf + sizeof(hdr), bytes, nbytes);
-
-	uint8_t *resp = NULL;
-	uint32_t resp_len = 0;
-
-	pthread_mutex_lock(&g_mu);
-	CUresult cr = wire_call_locked(MACNV_OP_CUDA_MODULE_LOAD, req_buf, (uint32_t)req_len, &resp,
-	                               &resp_len);
-	pthread_mutex_unlock(&g_mu);
-	free(req_buf);
-
-	if (cr != CUDA_SUCCESS)
-		return cr;
 	if (!resp || resp_len < sizeof(struct macnv_cuda_handle_resp)) {
 		free(resp);
 		return CUDA_ERROR_UNKNOWN;
@@ -449,6 +493,123 @@ static CUresult module_load_bytes(CUmodule *module, const uint8_t *bytes, size_t
 	mod->handle = hresp.handle;
 	*module = mod;
 	return CUDA_SUCCESS;
+}
+
+static CUresult module_load_status_to_cu(int32_t status)
+{
+	int32_t code = status < 0 ? -status : status;
+	if (code == MACNV_LX_EINVAL || code == MACNV_LX_EIO || code == MACNV_LX_ENOEXEC)
+		return CUDA_ERROR_INVALID_IMAGE;
+	return lx_to_cu(status);
+}
+
+static CUresult module_load_fd(CUmodule *module, int fd, size_t nbytes)
+{
+	struct macnv_cuda_module_load_req hdr = {.nbytes = (uint64_t)nbytes};
+	uint8_t *resp = NULL;
+	uint32_t resp_len = 0;
+	int32_t status = 0;
+
+	pthread_mutex_lock(&g_mu);
+	CUresult cr = wire_call_fd_locked(MACNV_OP_CUDA_MODULE_LOAD, &hdr, (uint32_t)sizeof(hdr),
+	                                  fd, &resp, &resp_len, &status);
+	pthread_mutex_unlock(&g_mu);
+	if (status != 0)
+		return module_load_status_to_cu(status);
+	if (cr != CUDA_SUCCESS)
+		return cr;
+	return module_wrap_handle(module, resp, resp_len);
+}
+
+static CUresult create_unlinked_module_fd(const uint8_t *bytes, size_t nbytes, int *fd_out)
+{
+	char tmpl[1024];
+	int fd = -1;
+	const char *tmp = getenv("TMPDIR");
+	if (tmp && tmp[0] == '/') {
+		size_t tlen = strlen(tmp);
+		while (tlen > 1u && tmp[tlen - 1u] == '/')
+			tlen--;
+		if (tlen < sizeof(tmpl) - 32u) {
+			int n = snprintf(tmpl, sizeof(tmpl), "%.*s/macnv-cubin-XXXXXX", (int)tlen,
+			                 tmp);
+			if (n > 0 && (size_t)n < sizeof(tmpl))
+				fd = mkostemp(tmpl, O_CLOEXEC);
+		}
+	}
+	if (fd < 0) {
+		snprintf(tmpl, sizeof(tmpl), "/tmp/macnv-cubin-XXXXXX");
+		fd = mkostemp(tmpl, O_CLOEXEC);
+	}
+	if (fd < 0)
+		return CUDA_ERROR_OUT_OF_MEMORY;
+
+	(void)unlink(tmpl);
+
+	size_t off = 0;
+	while (off < nbytes) {
+		ssize_t w = write(fd, bytes + off, nbytes - off);
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			int err = errno;
+			close(fd);
+			return (err == ENOSPC || err == EDQUOT) ? CUDA_ERROR_OUT_OF_MEMORY
+			                                        : CUDA_ERROR_UNKNOWN;
+		}
+		if (w == 0) {
+			close(fd);
+			return CUDA_ERROR_UNKNOWN;
+		}
+		off += (size_t)w;
+	}
+	*fd_out = fd;
+	return CUDA_SUCCESS;
+}
+
+static CUresult module_load_bytes(CUmodule *module, const uint8_t *bytes, size_t nbytes)
+{
+	if (!module || !bytes || nbytes < 4u)
+		return CUDA_ERROR_INVALID_VALUE;
+	if (bytes[0] != 0x7fu || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F')
+		return CUDA_ERROR_NOT_SUPPORTED;
+	if (nbytes > MACNV_CUDA_MAX_MODULE_BYTES)
+		return CUDA_ERROR_INVALID_IMAGE;
+
+	if (nbytes > MACNV_CUDA_MAX_CHUNK_BYTES) {
+		int tmp_fd = -1;
+		CUresult cr = create_unlinked_module_fd(bytes, nbytes, &tmp_fd);
+		if (cr != CUDA_SUCCESS)
+			return cr;
+		cr = module_load_fd(module, tmp_fd, nbytes);
+		close(tmp_fd);
+		return cr;
+	}
+
+	size_t req_len = sizeof(struct macnv_cuda_module_load_req) + nbytes;
+	uint8_t *req_buf = (uint8_t *)malloc(req_len);
+	if (!req_buf)
+		return CUDA_ERROR_OUT_OF_MEMORY;
+
+	struct macnv_cuda_module_load_req hdr = {.nbytes = (uint64_t)nbytes};
+	memcpy(req_buf, &hdr, sizeof(hdr));
+	memcpy(req_buf + sizeof(hdr), bytes, nbytes);
+
+	uint8_t *resp = NULL;
+	uint32_t resp_len = 0;
+	int32_t status = 0;
+
+	pthread_mutex_lock(&g_mu);
+	CUresult cr = wire_call_status_locked(MACNV_OP_CUDA_MODULE_LOAD, req_buf, (uint32_t)req_len,
+	                                      &resp, &resp_len, &status);
+	pthread_mutex_unlock(&g_mu);
+	free(req_buf);
+
+	if (status != 0)
+		return module_load_status_to_cu(status);
+	if (cr != CUDA_SUCCESS)
+		return cr;
+	return module_wrap_handle(module, resp, resp_len);
 }
 
 static CUresult graph_ref_release(struct macnv_graph_ref *ref)
@@ -1436,11 +1597,38 @@ CUresult cuModuleLoad(CUmodule *module, const char *fname)
 		return CUDA_ERROR_NOT_FOUND;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4 ||
-	    (uint64_t)st.st_size > MACNV_CUDA_MAX_CHUNK_BYTES) {
+	    (uint64_t)st.st_size > MACNV_CUDA_MAX_MODULE_BYTES) {
 		close(fd);
 		return CUDA_ERROR_INVALID_IMAGE;
 	}
 	size_t nbytes = (size_t)st.st_size;
+	uint8_t magic[4];
+	size_t mgot = 0;
+	while (mgot < sizeof(magic)) {
+		ssize_t r = pread(fd, magic + mgot, sizeof(magic) - mgot, (off_t)mgot);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return CUDA_ERROR_INVALID_IMAGE;
+		}
+		if (r == 0) {
+			close(fd);
+			return CUDA_ERROR_INVALID_IMAGE;
+		}
+		mgot += (size_t)r;
+	}
+	if (magic[0] != 0x7fu || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F') {
+		close(fd);
+		return CUDA_ERROR_NOT_SUPPORTED;
+	}
+
+	if (nbytes > MACNV_CUDA_MAX_CHUNK_BYTES) {
+		cr = module_load_fd(module, fd, nbytes);
+		close(fd);
+		return cr;
+	}
+
 	uint8_t *buf = (uint8_t *)malloc(nbytes);
 	if (!buf) {
 		close(fd);
@@ -1449,7 +1637,14 @@ CUresult cuModuleLoad(CUmodule *module, const char *fname)
 	size_t got = 0;
 	while (got < nbytes) {
 		ssize_t r = read(fd, buf + got, nbytes - got);
-		if (r <= 0) {
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			close(fd);
+			return CUDA_ERROR_INVALID_IMAGE;
+		}
+		if (r == 0) {
 			free(buf);
 			close(fd);
 			return CUDA_ERROR_INVALID_IMAGE;

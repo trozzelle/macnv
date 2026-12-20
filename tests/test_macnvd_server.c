@@ -553,6 +553,68 @@ int main(void)
 	assert(strcmp(t.chip_name, "GA102") == 0);
 	assert(t.gpu_temp_mc == 41500);
 
+	/* 3b. FD-backed >16 MiB CUDA module load through macnvd_server */
+	{
+		const size_t mod_sz = 18u * 1024u * 1024u;
+		char mtmpl[] = "/tmp/macnv_srv_mod_XXXXXX";
+		int mfd = mkstemp(mtmpl);
+		assert(mfd >= 0);
+		(void)unlink(mtmpl);
+		assert(ftruncate(mfd, (off_t)mod_sz) == 0);
+		uint8_t elf4[4] = {0x7fu, 'E', 'L', 'F'};
+		assert(pwrite(mfd, elf4, 4, 0) == 4);
+
+		int mcfd = -1;
+		assert(macnv_wire_connect(sockp, &mcfd) == 0);
+		struct macnv_cuda_module_load_req mreq_fd = {.nbytes = mod_sz};
+		struct macnv_msg_hdr mhdr = {
+			.magic = MACNV_WIRE_MAGIC,
+			.version = MACNV_WIRE_VERSION,
+			.op = MACNV_OP_CUDA_MODULE_LOAD,
+			.flags = MACNV_FLAG_HAS_FDS,
+			.req_id = 77u,
+			.payload_len = (uint32_t)sizeof(mreq_fd),
+		};
+		assert(macnv_wire_send(mcfd, &mhdr, &mreq_fd, &mfd, 1u) == 0);
+		struct macnv_msg_hdr mrh;
+		uint8_t *mrp = NULL;
+		assert(macnv_wire_recv(mcfd, &mrh, &mrp, NULL, NULL, 0u) == 0);
+		assert(mrh.status == 0 && mrh.payload_len == sizeof(struct macnv_cuda_handle_resp));
+		free(mrp);
+
+		/* Unexpected fd on another CUDA op is rejected cleanly. */
+		struct macnv_msg_hdr bhdr = {
+			.magic = MACNV_WIRE_MAGIC,
+			.version = MACNV_WIRE_VERSION,
+			.op = MACNV_OP_CUDA_INFO,
+			.flags = MACNV_FLAG_HAS_FDS,
+			.req_id = 78u,
+			.payload_len = 0u,
+		};
+		assert(macnv_wire_send(mcfd, &bhdr, NULL, &mfd, 1u) == 0);
+		assert(macnv_wire_recv(mcfd, &mrh, &mrp, NULL, NULL, 0u) == 0);
+		assert(mrh.status == -MACNV_LX_EINVAL);
+		free(mrp);
+
+		/* Unexpected fd with NOREPLY latches -MACNV_LX_EINVAL uniformly via server. */
+		struct macnv_msg_hdr nhdr = {
+			.magic = MACNV_WIRE_MAGIC,
+			.version = MACNV_WIRE_VERSION,
+			.op = MACNV_OP_CUDA_INFO,
+			.flags = MACNV_FLAG_HAS_FDS | MACNV_FLAG_NOREPLY,
+			.req_id = 79u,
+			.payload_len = 0u,
+		};
+		assert(macnv_wire_send(mcfd, &nhdr, NULL, &mfd, 1u) == 0);
+		struct macnv_cuda_handle_req sreq = {.handle = 0};
+		int32_t sst = 0;
+		assert(macnv_wire_call(mcfd, MACNV_OP_CUDA_STREAM_SYNC, 0, 80u, &sreq, sizeof(sreq),
+		                       NULL, NULL, &sst) == 0);
+		assert(sst == -MACNV_LX_EINVAL);
+		close(mfd);
+		close(mcfd);
+	}
+
 	/* 4. Client allocates VRAM then abruptly disconnects -> daemon reclaims */
 	int cfd = -1;
 	assert(macnv_wire_connect(sockp, &cfd) == 0);

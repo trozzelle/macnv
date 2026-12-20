@@ -319,6 +319,9 @@ static int mock_memset(void *ctx, void *stream, uint64_t dst, uint32_t value, si
 	return 0;
 }
 
+static size_t g_last_mod_len;
+static uint8_t g_last_mod_tail[4];
+
 static int mock_module_load(void *ctx, const void *image, size_t len, void **out)
 {
 	(void)ctx;
@@ -327,6 +330,8 @@ static int mock_module_load(void *ctx, const void *image, size_t len, void **out
 	                      "ELF",
 	                      4) != 0)
 		return -MACNV_LX_EINVAL;
+	g_last_mod_len = len;
+	memcpy(g_last_mod_tail, (const uint8_t *)image + len - 4u, 4u);
 	*out = new_obj(K_MODULE);
 	return 0;
 }
@@ -638,6 +643,47 @@ static int32_t rpc_op(struct macnv_client **slot, uint16_t op, uint32_t flags, c
 
 	macnvd_cuda_handle(g_dev, g_sv[0], slot, &hdr, payload);
 	free(payload);
+
+	if (flags & MACNV_FLAG_NOREPLY) {
+		CHECK(!socket_readable());
+		return 0;
+	}
+	rc = macnv_wire_recv(g_sv[1], &rh, &rp, fds, &nfds, 4);
+	CHECK_EQ(rc, 0);
+	if (rc != 0)
+		return rc;
+	CHECK_EQ(rh.op, op);
+	CHECK_EQ(rh.req_id, hdr.req_id);
+	CHECK_EQ(rh.flags, 0);
+	CHECK_EQ(nfds, 0);
+	if (rh.status != 0)
+		CHECK_EQ(rh.payload_len, 0);
+	if (resp_len)
+		*resp_len = rh.payload_len;
+	if (resp && rp)
+		memcpy(resp, rp, rh.payload_len < resp_cap ? rh.payload_len : resp_cap);
+	free(rp);
+	return rh.status;
+}
+
+static int32_t rpc_fd(struct macnv_client **slot, uint16_t op, uint32_t flags, const void *a,
+                      size_t alen, int in_fd, void *resp, size_t resp_cap, uint32_t *resp_len)
+{
+	struct macnv_msg_hdr hdr, rh;
+	uint8_t *rp = NULL;
+	uint32_t nfds = 0;
+	int fds[4];
+	int rc;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = MACNV_WIRE_MAGIC;
+	hdr.version = MACNV_WIRE_VERSION;
+	hdr.op = op;
+	hdr.flags = flags;
+	hdr.req_id = ++g_req_id;
+	hdr.payload_len = (uint32_t)alen;
+
+	macnvd_cuda_handle_fd(g_dev, g_sv[0], slot, &hdr, (const uint8_t *)a, in_fd);
 
 	if (flags & MACNV_FLAG_NOREPLY) {
 		CHECK(!socket_readable());
@@ -1011,6 +1057,133 @@ static void test_isolation(void)
 	CHECK_EQ(g_m.live[K_GRAPH], 1);
 	macnvd_cuda_client_destroy(a);
 	CHECK_EQ(live_total(), 1);
+}
+
+static int make_temp_module_fd(size_t nbytes, const uint8_t *tail4)
+{
+	char tmpl[] = "/tmp/macnv_test_mod_XXXXXX";
+	int fd = mkstemp(tmpl);
+	if (fd < 0)
+		return -1;
+	(void)unlink(tmpl);
+	if (nbytes > 0) {
+		CHECK_EQ(ftruncate(fd, (off_t)nbytes), 0);
+		if (nbytes >= 4) {
+			uint8_t elf[4] = {0x7fu, 'E', 'L', 'F'};
+			CHECK_EQ(pwrite(fd, elf, 4, 0), 4);
+			if (tail4)
+				CHECK_EQ(pwrite(fd, tail4, 4, (off_t)(nbytes - 4u)), 4);
+		}
+	}
+	return fd;
+}
+
+static void test_large_module_load(void)
+{
+	struct macnv_client *c = NULL;
+	const size_t large_sz = 18u * 1024u * 1024u;
+	const uint8_t tail_pat[4] = {0xdeu, 0xadu, 0xbeu, 0xefu};
+	struct macnv_cuda_module_load_req q;
+	struct macnv_cuda_handle_resp r = {0};
+
+	/* 1. Valid 18 MiB (> 16 MiB) FD-backed module load succeeds and closes in_fd. */
+	int fd = make_temp_module_fd(large_sz, tail_pat);
+	CHECK(fd >= 0);
+	g_last_mod_len = 0;
+	memset(g_last_mod_tail, 0, sizeof(g_last_mod_tail));
+	q.nbytes = large_sz;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), fd, &r,
+	                sizeof(r), NULL),
+	         0);
+	CHECK(r.handle != 0);
+	CHECK_EQ(g_last_mod_len, large_sz);
+	CHECK(memcmp(g_last_mod_tail, tail_pat, 4) == 0);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_MODULE_UNLOAD, r.handle), 0);
+
+	/* 2. Exceeding MACNV_CUDA_MAX_MODULE_BYTES is rejected and closes in_fd. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	q.nbytes = MACNV_CUDA_MAX_MODULE_BYTES + 1u;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), fd, &r,
+	                sizeof(r), NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	/* 3. Inline mode still rejects > MACNV_CUDA_MAX_CHUNK_BYTES. */
+	q.nbytes = MACNV_CUDA_MAX_CHUNK_BYTES + 1u;
+	CHECK_EQ(rpc(&c, MACNV_OP_CUDA_MODULE_LOAD, &q, sizeof(q), NULL, 0, &r, sizeof(r), NULL),
+	         EINVAL_);
+
+	/* 4. FD-backed mode rejects nbytes == 0, short backing file, trailing bytes, missing fd. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	q.nbytes = 0;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), fd, &r,
+	                sizeof(r), NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	q.nbytes = 128;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), fd, &r,
+	                sizeof(r), NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	struct {
+		struct macnv_cuda_module_load_req hdr;
+		uint8_t extra[4];
+	} bad_trailing = {.hdr = {.nbytes = 64}, .extra = {1, 2, 3, 4}};
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &bad_trailing,
+	                sizeof(bad_trailing), fd, &r, sizeof(r), NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	q.nbytes = 64;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), -1, &r,
+	                sizeof(r), NULL),
+	         EINVAL_);
+
+	/* 5. Non-regular fd (pipe) is rejected without blocking and closed. */
+	int pfd[2];
+	CHECK_EQ(pipe(pfd), 0);
+	q.nbytes = 16;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS, &q, sizeof(q), pfd[0],
+	                &r, sizeof(r), NULL),
+	         EINVAL_);
+	CHECK(fcntl(pfd[0], F_GETFD) == -1 && errno == EBADF);
+	close(pfd[1]);
+
+	/* 6. Unexpected fd on another CUDA op is rejected and closed. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_INFO, MACNV_FLAG_HAS_FDS, NULL, 0, fd, NULL, 0, NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	/* 7. MODULE_LOAD with HAS_FDS | NOREPLY closes fd, sends no reply, and latches EINVAL. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	q.nbytes = 64;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS | MACNV_FLAG_NOREPLY, &q,
+	                sizeof(q), fd, NULL, 0, NULL),
+	         0);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_SYNC, 0), EINVAL_);
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_SYNC, 0), 0);
+
+	/* 8. Unexpected fd on a non-CUDA op (PING) is rejected and closed. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_PING, MACNV_FLAG_HAS_FDS, NULL, 0, fd, NULL, 0, NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+	macnvd_cuda_client_destroy(c);
 }
 
 static void test_lifecycle(void)
@@ -2332,6 +2505,7 @@ int main(void)
 
 	test_info_and_ping();
 	test_isolation();
+	test_large_module_load();
 	test_lifecycle();
 	test_noreply_latch();
 	test_crash_cleanup();

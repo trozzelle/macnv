@@ -325,6 +325,7 @@ MACNV_STATIC_ASSERT(sizeof(struct macnv_power_set_req) == 32,
 
 #define MACNV_CUDA_MAX_KERNEL_PARAMS 64u
 #define MACNV_CUDA_MAX_CHUNK_BYTES (16u * 1024u * 1024u)
+#define MACNV_CUDA_MAX_MODULE_BYTES MACNV_SLAB_MAX_ALLOC_BYTES
 
 struct macnv_cuda_info_resp {
 	uint16_t vendor_id;
@@ -405,7 +406,13 @@ struct macnv_cuda_memset_req {
 	uint32_t reserved;
 };
 
-/* Followed by `nbytes` bytes of raw cubin ELF (<= MACNV_CUDA_MAX_CHUNK_BYTES). */
+/*
+ * Inline mode (no MACNV_FLAG_HAS_FDS): followed by `nbytes` bytes of raw cubin ELF
+ * (1..MACNV_CUDA_MAX_CHUNK_BYTES).
+ * FD-backed mode (MACNV_FLAG_HAS_FDS with 1 regular-file SCM_RIGHTS fd): payload is this
+ * struct alone (no trailing bytes) and the daemon reads `nbytes` (1..MACNV_CUDA_MAX_MODULE_BYTES)
+ * from offset 0 of the attached fd.
+ */
 struct macnv_cuda_module_load_req {
 	uint64_t nbytes;
 };

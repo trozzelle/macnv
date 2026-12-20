@@ -219,6 +219,15 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
                         const uint8_t *payload);
 
 /*
+ * Like macnvd_cuda_handle(), with an optional incoming SCM_RIGHTS fd (in_fd >= 0 for
+ * MACNV_OP_CUDA_MODULE_LOAD with MACNV_FLAG_HAS_FDS). Always takes ownership of in_fd and
+ * closes it before returning.
+ */
+void macnvd_cuda_handle_fd(struct macnvd_cuda_device *dev, int peer_fd,
+                           struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                           const uint8_t *payload, int in_fd);
+
+/*
  * Drain and release every resource a client still owns (crash-safe disconnect cleanup). If the
  * client was ever sent a slab fd (even on a reply that then failed to send) and its peer process
  * is known and not confirmed gone, its slabs are retained until that process exits; otherwise
