@@ -12,7 +12,7 @@
     },
     {
       "file": "0003-nvk-macnv-backend.patch",
-      "sha256": "f5a367eb974ad3c60f5e9485496a01c88447c8c7efd3236d7767f1af4ae9d88c"
+      "sha256": "d9c6489bfee4d8b5934730c673b873f2d8192a6f6465fa6666e660a3162dcc6c"
     },
     {
       "file": "0004-nvk-macnv-metal-wsi.patch",

@@ -11926,9 +11926,13 @@ static int test_mirrored_descriptor_pools_and_span_coalescing(PFN_vkGetInstanceP
 	fx.DestroyDescriptorPool(fx.dev, vram_dp, NULL);
 	failed |= wrfx_close(&fx);
 
-	/* 4. H1: Legacy per-block gpu_dirty mode with dirty untouched slot 3 and out-of-span
-	 *    block 100 in slot 0. Coalescing 150 runs across bufs[0..2] blocks 0..98 must
-	 *    NOT trigger MIRROR_DRAIN, and must preserve both gpu_dirty bits for later reads. */
+	/* 4. H1 + stats coalescing: Legacy per-block gpu_dirty mode with dirty untouched slot 3
+	 *    and out-of-span block 100 in slot 0. Coalescing 150 runs across bufs[0..2] blocks
+	 *    0..98 must NOT trigger MIRROR_DRAIN, must preserve both gpu_dirty bits for later
+	 *    reads, and must attribute coalesced cmd_mask gap bytes to cmd_B (desc_only_B=0). */
+	const char *saved_ms = getenv("NVK_MACNV_MIRROR_STATS");
+	char *saved_ms_copy = saved_ms ? strdup(saved_ms) : NULL;
+	setenv("NVK_MACNV_MIRROR_STATS", "1", 1);
 	struct wrfx fx_gd = {0};
 	assert(wrfx_open(gipa, &(struct wrfx_opts){.legacy = true}, &fx_gd) == 0);
 	PFN_vkGetDeviceProcAddr gdpa_gd =
@@ -12077,7 +12081,53 @@ static int test_mirrored_descriptor_pools_and_span_coalescing(PFN_vkGetInstanceP
 		fx_gd.DestroyBuffer(fx_gd.dev, gd_bufs[i], NULL);
 		fx_gd.FreeMemory(fx_gd.dev, gd_mems[i], NULL);
 	}
+	int stats_pipe[2] = {-1, -1};
+	int saved_stderr = -1;
+	if (pipe(stats_pipe) == 0) {
+		fflush(stderr);
+		saved_stderr = dup(STDERR_FILENO);
+		if (saved_stderr >= 0) {
+			dup2(stats_pipe[1], STDERR_FILENO);
+		}
+		close(stats_pipe[1]);
+		stats_pipe[1] = -1;
+	}
 	failed |= wrfx_close(&fx_gd);
+	if (saved_stderr >= 0) {
+		fflush(stderr);
+		dup2(saved_stderr, STDERR_FILENO);
+		close(saved_stderr);
+		char stats_buf[4096];
+		size_t stats_len = 0;
+		ssize_t nr = 0;
+		while (stats_len + 1 < sizeof(stats_buf) &&
+		       (nr = read(stats_pipe[0], stats_buf + stats_len,
+		                  sizeof(stats_buf) - 1 - stats_len)) > 0) {
+			stats_len += (size_t)nr;
+		}
+		stats_buf[stats_len] = '\0';
+		close(stats_pipe[0]);
+		unsigned long long cmd_b = 0, desc_only_b = ~0ull, total_b = 0;
+		const char *p = strstr(stats_buf, "cmd_B=");
+		if (!p ||
+		    sscanf(p, "cmd_B=%llu desc_only_B=%llu total_B=%llu", &cmd_b, &desc_only_b,
+		           &total_b) != 3 ||
+		    desc_only_b != 0 || cmd_b == 0 || cmd_b != total_b) {
+			fprintf(stderr,
+			        "coalesced cmd_only mirror stats misattributed gap bytes: "
+			        "cmd_B=%llu desc_only_B=%llu total_B=%llu raw=%s\n",
+			        cmd_b, desc_only_b, total_b, stats_buf);
+			failed = 1;
+		}
+	} else if (stats_pipe[0] >= 0) {
+		close(stats_pipe[0]);
+	}
+	if (saved_ms_copy) {
+		setenv("NVK_MACNV_MIRROR_STATS", saved_ms_copy, 1);
+		free(saved_ms_copy);
+	} else {
+		unsetenv("NVK_MACNV_MIRROR_STATS");
+	}
 
 	if (saved_dp_copy) {
 		setenv("NVK_MACNV_MIRROR_DESC_POOL", saved_dp_copy, 1);

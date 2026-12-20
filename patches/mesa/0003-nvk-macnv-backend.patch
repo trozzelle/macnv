@@ -7193,7 +7193,7 @@ new file mode 100644
 index 0000000..a84e150
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1583 @@
+@@ -0,0 +1,1598 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -8127,6 +8127,7 @@ index 0000000..a84e150
 +   uint64_t span_addrs[NVKMD_MIRROR_MAX_SLOTS];
 +   uint64_t span_sizes[NVKMD_MIRROR_MAX_SLOTS];
 +   uint64_t stat_cmd_bytes = 0;
++   uint64_t stat_cmd_span_bytes = 0;
 +   uint64_t stat_total_bytes = 0;
 +   for (uint32_t i = 0; i < NVKMD_MIRROR_MAX_SLOTS; i++) {
 +      const bool has_cmd = (slot_mask[i >> 6] & (1ull << (i & 63u))) != 0;
@@ -8183,12 +8184,25 @@ index 0000000..a84e150
 +         }
 +      }
 +
++      const uint64_t blk_sz = 1ull << shift;
 +      if (stats) {
 +         stat_cmd_bytes += mirror_bits_bytes(cmd_mask, ssize, shift);
 +         stat_total_bytes += mirror_bits_bytes(mask, ssize, shift);
++         if (cmd_mask.lo || cmd_mask.hi) {
++            const unsigned cb_first = cmd_mask.lo ? (unsigned)__builtin_ctzll(cmd_mask.lo)
++                                                  : (64u + (unsigned)__builtin_ctzll(cmd_mask.hi));
++            const unsigned cb_last = cmd_mask.hi ? (64u + (63u - (unsigned)__builtin_clzll(cmd_mask.hi)))
++                                                 : (63u - (unsigned)__builtin_clzll(cmd_mask.lo));
++            const uint64_t cspan_off = (uint64_t)cb_first * blk_sz;
++            if (cspan_off < ssize) {
++               uint64_t cspan_end = (uint64_t)(cb_last + 1u) * blk_sz;
++               if (cspan_end > ssize)
++                  cspan_end = ssize;
++               stat_cmd_span_bytes += cspan_end - cspan_off;
++            }
++         }
 +      }
 +
-+      const uint64_t blk_sz = 1ull << shift;
 +      const unsigned b_first = mask.lo ? (unsigned)__builtin_ctzll(mask.lo)
 +                                       : (64u + (unsigned)__builtin_ctzll(mask.hi));
 +      const unsigned b_last = mask.hi ? (64u + (63u - (unsigned)__builtin_clzll(mask.hi)))
@@ -8295,6 +8309,7 @@ index 0000000..a84e150
 +         simple_mtx_unlock(&dev->gpu_dirty_mutex);
 +      }
 +      if (stats) {
++         stat_cmd_bytes = stat_cmd_span_bytes;
 +         stat_total_bytes = 0;
 +         for (uint32_t s = 0; s < nspans; s++)
 +            stat_total_bytes += span_sizes[s];
