@@ -5484,7 +5484,8 @@ static int test_mirrored_atomic_and_ue5_proxy(PFN_vkGetInstanceProcAddr gipa)
 		if (sec_op == 1u || sec_op == 3u || sec_op == 5u)
 			step += cnt_or_data;
 		if (sec_op == 4u) {
-			if (subc == 1u && mthd == 0x1698u && cnt_or_data == 0x1010u) {
+			if (split_pred_count > 0u && subc == 1u && mthd == 0x1698u &&
+			    cnt_or_data == 0x1010u) {
 				split_comp_inval++;
 				if (first_comp_inval_dw < 0)
 					first_comp_inval_dw = (int32_t)wi;
@@ -9935,9 +9936,14 @@ static int wrfx_open(PFN_vkGetInstanceProcAddr gipa, const struct wrfx_opts *opt
 		.descriptorBuffer = VK_TRUE,
 		.descriptorBufferPushDescriptors = VK_TRUE,
 	};
+	VkPhysicalDeviceVulkan13Features vk13_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+		.pNext = opts->enable_desc_buf ? &db_feat : NULL,
+		.pipelineCreationCacheControl = VK_TRUE,
+	};
 	VkPhysicalDeviceVulkan12Features vk12_feat = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-		.pNext = opts->enable_desc_buf ? &db_feat : NULL,
+		.pNext = &vk13_feat,
 		.bufferDeviceAddress = VK_TRUE,
 	};
 	const char *const db_exts[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
@@ -10847,10 +10853,59 @@ static int test_edb_unmirrored_memory_requirements(PFN_vkGetInstanceProcAddr gip
 	return failed;
 }
 
+/* Minimal compute shader reading UBO (binding 0) + readonly SSBO (binding 1) and storing to SSBO
+ * (binding 2). All three bindings have identical descriptor stride/offset across classic and
+ * EXT_descriptor_buffer layouts, so VkPipelineCache isolation depends on hashing layout->flags. */
+static const uint32_t edb_ssbo_read_comp_spv[] = {
+	0x07230203, 0x00010000, 0x0008000b, 0x00000022, 0x00000000, 0x00020011, 0x00000001,
+	0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
+	0x00000000, 0x00000001, 0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000,
+	0x00060010, 0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00030003,
+	0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005,
+	0x00000008, 0x0074754f, 0x00040006, 0x00000008, 0x00000000, 0x00000077, 0x00030005,
+	0x0000000a, 0x0000006f, 0x00030005, 0x00000010, 0x006f6255, 0x00040006, 0x00000010,
+	0x00000000, 0x00000076, 0x00030005, 0x00000012, 0x006f6275, 0x00030005, 0x00000018,
+	0x00006f52, 0x00040006, 0x00000018, 0x00000000, 0x00000077, 0x00030005, 0x0000001a,
+	0x00006f72, 0x00040047, 0x00000007, 0x00000006, 0x00000004, 0x00030047, 0x00000008,
+	0x00000003, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00040047,
+	0x0000000a, 0x00000021, 0x00000002, 0x00040047, 0x0000000a, 0x00000022, 0x00000000,
+	0x00040047, 0x0000000f, 0x00000006, 0x00000010, 0x00030047, 0x00000010, 0x00000002,
+	0x00050048, 0x00000010, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000012,
+	0x00000021, 0x00000000, 0x00040047, 0x00000012, 0x00000022, 0x00000000, 0x00040047,
+	0x00000017, 0x00000006, 0x00000004, 0x00030047, 0x00000018, 0x00000003, 0x00040048,
+	0x00000018, 0x00000000, 0x00000018, 0x00050048, 0x00000018, 0x00000000, 0x00000023,
+	0x00000000, 0x00030047, 0x0000001a, 0x00000018, 0x00040047, 0x0000001a, 0x00000021,
+	0x00000001, 0x00040047, 0x0000001a, 0x00000022, 0x00000000, 0x00040047, 0x00000021,
+	0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+	0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001d, 0x00000007, 0x00000006,
+	0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000009, 0x00000002, 0x00000008,
+	0x0004003b, 0x00000009, 0x0000000a, 0x00000002, 0x00040015, 0x0000000b, 0x00000020,
+	0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x00040017, 0x0000000d,
+	0x00000006, 0x00000004, 0x0004002b, 0x00000006, 0x0000000e, 0x00000004, 0x0004001c,
+	0x0000000f, 0x0000000d, 0x0000000e, 0x0003001e, 0x00000010, 0x0000000f, 0x00040020,
+	0x00000011, 0x00000002, 0x00000010, 0x0004003b, 0x00000011, 0x00000012, 0x00000002,
+	0x0004002b, 0x00000006, 0x00000013, 0x00000000, 0x00040020, 0x00000014, 0x00000002,
+	0x00000006, 0x0003001d, 0x00000017, 0x00000006, 0x0003001e, 0x00000018, 0x00000017,
+	0x00040020, 0x00000019, 0x00000002, 0x00000018, 0x0004003b, 0x00000019, 0x0000001a,
+	0x00000002, 0x00040017, 0x0000001f, 0x00000006, 0x00000003, 0x0004002b, 0x00000006,
+	0x00000020, 0x00000001, 0x0006002c, 0x0000001f, 0x00000021, 0x00000020, 0x00000020,
+	0x00000020, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+	0x00000005, 0x00070041, 0x00000014, 0x00000015, 0x00000012, 0x0000000c, 0x0000000c,
+	0x00000013, 0x0004003d, 0x00000006, 0x00000016, 0x00000015, 0x00060041, 0x00000014,
+	0x0000001b, 0x0000001a, 0x0000000c, 0x0000000c, 0x0004003d, 0x00000006, 0x0000001c,
+	0x0000001b, 0x00050080, 0x00000006, 0x0000001d, 0x00000016, 0x0000001c, 0x00060041,
+	0x00000014, 0x0000001e, 0x0000000a, 0x0000000c, 0x0000000c, 0x0003003e, 0x0000001e,
+	0x0000001d, 0x000100fd, 0x00010038,
+};
+
 /* vkGetDescriptorEXT for UBO, SSBO and uniform texel buffer descriptors pointing into a mirrored
  * GART buffer. With edb_gart (default) they carry the raw GART address and add no mirror scan
- * coverage; NVK_MACNV_EDB_GART=0 restores mirror addresses and desc_mask marking. */
-static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
+ * coverage; NVK_MACNV_EDB_GART=0 restores mirror addresses and desc_mask marking. Also verifies
+ * real EXT_descriptor_buffer pipeline compilation, VkPipelineCache isolation from classic layouts,
+ * and primary-CB SM cache invalidation for zero-mirror submits. */
+static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart,
+                               uint8_t cache_uuid_out[VK_UUID_SIZE], uint32_t *texel_index_out,
+                               uint64_t *va_out)
 {
 	struct wrfx fx;
 	int failed = 0;
@@ -10861,9 +10916,20 @@ static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
 	PFN_vkMapMemory map_mem = (PFN_vkMapMemory)gdpa(fx.dev, "vkMapMemory");
 	PFN_vkGetDescriptorEXT get_desc =
 		(PFN_vkGetDescriptorEXT)gdpa(fx.dev, "vkGetDescriptorEXT");
+	PFN_vkGetDescriptorSetLayoutBindingOffsetEXT get_bind_off =
+		(PFN_vkGetDescriptorSetLayoutBindingOffsetEXT)gdpa(
+			fx.dev, "vkGetDescriptorSetLayoutBindingOffsetEXT");
 	PFN_vkCmdBindDescriptorBuffersEXT bind_db =
 		(PFN_vkCmdBindDescriptorBuffersEXT)gdpa(fx.dev, "vkCmdBindDescriptorBuffersEXT");
-	assert(map_mem && get_desc && bind_db);
+	PFN_vkCmdSetDescriptorBufferOffsetsEXT set_db_offs =
+		(PFN_vkCmdSetDescriptorBufferOffsetsEXT)gdpa(fx.dev,
+	                                                     "vkCmdSetDescriptorBufferOffsetsEXT");
+	PFN_vkCreatePipelineCache create_pcache =
+		(PFN_vkCreatePipelineCache)gdpa(fx.dev, "vkCreatePipelineCache");
+	PFN_vkDestroyPipelineCache destroy_pcache =
+		(PFN_vkDestroyPipelineCache)gdpa(fx.dev, "vkDestroyPipelineCache");
+	assert(map_mem && get_desc && get_bind_off && bind_db && set_db_offs && create_pcache &&
+	       destroy_pcache);
 
 	VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT,
@@ -10874,6 +10940,8 @@ static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
 	};
 	((PFN_vkGetPhysicalDeviceProperties2)gipa(fx.inst, "vkGetPhysicalDeviceProperties2"))(
 		fx.pdev, &props2);
+	memcpy(cache_uuid_out, props2.properties.pipelineCacheUUID, VK_UUID_SIZE);
+	*va_out = fx.va;
 
 	/* A mirrored descriptor buffer; its own scan proves the mock saw this submit. */
 	const uint64_t db_sz = 65536u;
@@ -10946,20 +11014,221 @@ static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
 		failed = 1;
 	}
 
+	/* SSBO descriptor: nvk_buffer_address { uint64_t base_addr; uint32_t size; uint32_t zero; } */
+	struct {
+		uint64_t base_addr;
+		uint32_t size;
+		uint32_t zero;
+	} ssbo_raw;
+	memcpy(&ssbo_raw, db_map + 256, sizeof(ssbo_raw));
+	if (ssbo_raw.base_addr != fx.va + offs[1] || ssbo_raw.size != 4096u ||
+	    ssbo_raw.zero != 0u) {
+		fprintf(stderr,
+		        "edb_gart=%d SSBO descriptor base=%#llx size=%u zero=%u, want "
+		        "base=%#llx size=4096 zero=0\n",
+		        edb_gart, (unsigned long long)ssbo_raw.base_addr, ssbo_raw.size,
+		        ssbo_raw.zero, (unsigned long long)(fx.va + offs[1]));
+		failed = 1;
+	}
+
+	/* Uniform texel buffer descriptor: nvk_edb_buffer_view_descriptor { index, offset_el,
+	 * size_el, oob_alpha }. */
+	struct {
+		uint32_t index;
+		uint32_t offset_el;
+		uint32_t size_el;
+		uint32_t oob_alpha;
+	} utb_raw;
+	memcpy(&utb_raw, db_map + 512, sizeof(utb_raw));
+	if (utb_raw.index == 0u || utb_raw.size_el != 4096u / 4u) {
+		fprintf(stderr,
+		        "edb_gart=%d uniform texel descriptor index=%u size_el=%u, want "
+		        "index!=0 size_el=1024\n",
+		        edb_gart, utb_raw.index, utb_raw.size_el);
+		failed = 1;
+	}
+	*texel_index_out = utb_raw.index;
+
+	/* Verify VkPipelineCache non-collision between classic and descriptor-buffer layouts with
+	 * identical bindings, and compile a real EXT_descriptor_buffer compute pipeline. */
+	const VkDescriptorSetLayoutBinding cmp_bindings[3] = {
+		{.binding = 0,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		{.binding = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		{.binding = 2,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+	};
+	VkDescriptorSetLayout classic_dsl = VK_NULL_HANDLE, edb_dsl = VK_NULL_HANDLE;
+	assert(fx.CreateDescriptorSetLayout(
+		       fx.dev,
+		       &(VkDescriptorSetLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			       .bindingCount = 3,
+			       .pBindings = cmp_bindings},
+		       NULL, &classic_dsl) == VK_SUCCESS);
+	assert(fx.CreateDescriptorSetLayout(
+		       fx.dev,
+		       &(VkDescriptorSetLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			       .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+			       .bindingCount = 3,
+			       .pBindings = cmp_bindings},
+		       NULL, &edb_dsl) == VK_SUCCESS);
+	VkPipelineLayout classic_pl = VK_NULL_HANDLE, edb_pl = VK_NULL_HANDLE;
+	assert(fx.CreatePipelineLayout(
+		       fx.dev,
+		       &(VkPipelineLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			       .setLayoutCount = 1,
+			       .pSetLayouts = &classic_dsl},
+		       NULL, &classic_pl) == VK_SUCCESS);
+	assert(fx.CreatePipelineLayout(
+		       fx.dev,
+		       &(VkPipelineLayoutCreateInfo){
+			       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			       .setLayoutCount = 1,
+			       .pSetLayouts = &edb_dsl},
+		       NULL, &edb_pl) == VK_SUCCESS);
+	VkShaderModule edb_sm = VK_NULL_HANDLE;
+	assert(fx.CreateShaderModule(fx.dev,
+	                             &(VkShaderModuleCreateInfo){
+					     .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+					     .codeSize = sizeof(edb_ssbo_read_comp_spv),
+					     .pCode = edb_ssbo_read_comp_spv},
+	                             NULL, &edb_sm) == VK_SUCCESS);
+	VkPipelineCache pcache = VK_NULL_HANDLE;
+	assert(create_pcache(fx.dev,
+	                     &(VkPipelineCacheCreateInfo){
+				     .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO},
+	                     NULL, &pcache) == VK_SUCCESS);
+
+	VkPipeline classic_pipe = VK_NULL_HANDLE, edb_pipe = VK_NULL_HANDLE,
+		   edb_pipe_miss = VK_NULL_HANDLE, edb_pipe_hit = VK_NULL_HANDLE;
+	VkComputePipelineCreateInfo cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = edb_sm,
+	                  .pName = "main"},
+		.layout = classic_pl,
+	};
+	assert(fx.CreateComputePipelines(fx.dev, pcache, 1, &cpci, NULL, &classic_pipe) ==
+	       VK_SUCCESS);
+
+	cpci.layout = edb_pl;
+	cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+	             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	const VkResult miss_rc =
+		fx.CreateComputePipelines(fx.dev, pcache, 1, &cpci, NULL, &edb_pipe_miss);
+	if (miss_rc != VK_PIPELINE_COMPILE_REQUIRED || edb_pipe_miss != VK_NULL_HANDLE) {
+		fprintf(stderr,
+		        "edb_gart=%d VkPipelineCache collided between classic and descriptor-"
+		        "buffer layouts: rc=%d pipe=%p\n",
+		        edb_gart, (int)miss_rc, (void *)edb_pipe_miss);
+		if (edb_pipe_miss != VK_NULL_HANDLE)
+			fx.DestroyPipeline(fx.dev, edb_pipe_miss, NULL);
+		failed = 1;
+	}
+
+	cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+	assert(fx.CreateComputePipelines(fx.dev, pcache, 1, &cpci, NULL, &edb_pipe) == VK_SUCCESS);
+
+	cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+	             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	const VkResult hit_rc =
+		fx.CreateComputePipelines(fx.dev, pcache, 1, &cpci, NULL, &edb_pipe_hit);
+	if (hit_rc != VK_SUCCESS || edb_pipe_hit == VK_NULL_HANDLE) {
+		fprintf(stderr,
+		        "edb_gart=%d expected VkPipelineCache hit for EDB pipeline: rc=%d\n",
+		        edb_gart, (int)hit_rc);
+		failed = 1;
+	}
+	if (edb_pipe_hit != VK_NULL_HANDLE)
+		fx.DestroyPipeline(fx.dev, edb_pipe_hit, NULL);
+
+	/* Populate a descriptor set at db_map + 1024 for edb_pipe (using db_va + 4096 as the
+	 * writable output SSBO so we do not add any extra mirrored-data coverage). */
+	const VkDeviceSize set_base = 1024u;
+	VkDeviceSize bind_off[3] = {0, 0, 0};
+	for (uint32_t b = 0; b < 3; b++)
+		get_bind_off(fx.dev, edb_dsl, b, &bind_off[b]);
+	const VkDescriptorAddressInfoEXT out_ai = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+		.address = db_va + 4096u,
+		.range = 4096u,
+	};
+	const VkDescriptorGetInfoEXT out_gi = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+		.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		.data.pStorageBuffer = &out_ai,
+	};
+	get_desc(fx.dev, &gi[0], db_props.uniformBufferDescriptorSize,
+	         db_map + set_base + bind_off[0]);
+	get_desc(fx.dev, &gi[1], db_props.storageBufferDescriptorSize,
+	         db_map + set_base + bind_off[1]);
+	get_desc(fx.dev, &out_gi, db_props.storageBufferDescriptorSize,
+	         db_map + set_base + bind_off[2]);
+
 	dirty_pages(data_map, WR_CHUNK_BYTES, 1);
 	dirty_pages(db_map, db_sz, 2);
 	VkCommandBuffer cb;
 	wr_cbs(&fx, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1, &cb);
 	wr_begin(&fx, cb, false);
-	fx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fx.pipe);
+	fx.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, edb_pipe);
 	bind_db(cb, 1,
 	        &(VkDescriptorBufferBindingInfoEXT){
 			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
 			.address = db_va,
 			.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT});
+	const uint32_t buf_idx = 0;
+	set_db_offs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, edb_pl, 0, 1, &buf_idx, &set_base);
 	fx.CmdDispatch(cb, 1, 1, 1);
 	assert(fx.EndCommandBuffer(cb) == VK_SUCCESS);
+
+	captured_push_nwords = 0;
+	atomic_store(&capture_push_words_enabled, true);
 	assert(wr_run(&fx, 0, &cb, 1));
+	atomic_store(&capture_push_words_enabled, false);
+
+	/* Primary CB begin on bar_size_B == 0 must emit SM GLOBAL_DATA|CONSTANT and
+	 * TEXTURE_DATA_CACHE invalidations on both Compute and 3D engines. */
+	bool saw_comp_sh = false, saw_comp_tex = false;
+	bool saw_3d_sh = false, saw_3d_tex = false;
+	for (uint32_t wi = 0; wi < captured_push_nwords;) {
+		const uint32_t hdr = captured_push_words[wi];
+		const uint32_t sec_op = (hdr >> 29) & 0x7u;
+		const uint32_t cnt_or_data = (hdr >> 16) & 0x1fffu;
+		const uint32_t subc = (hdr >> 13) & 0x7u;
+		const uint32_t mthd = (hdr & 0xfffu) << 2;
+		uint32_t step = 1u;
+		if (sec_op == 1u || sec_op == 3u || sec_op == 5u)
+			step += cnt_or_data;
+		if (sec_op == 4u) {
+			if (subc == 1u && mthd == 0x1698u && (cnt_or_data & 0x1010u) == 0x1010u)
+				saw_comp_sh = true;
+			if (subc == 1u && mthd == 0x1288u)
+				saw_comp_tex = true;
+			if (subc == 0u && mthd == 0x0da4u && (cnt_or_data & 0x1010u) == 0x1010u)
+				saw_3d_sh = true;
+			if (subc == 0u && mthd == 0x1288u)
+				saw_3d_tex = true;
+		}
+		wi += step;
+	}
+	if (!saw_comp_sh || !saw_comp_tex || !saw_3d_sh || !saw_3d_tex) {
+		fprintf(stderr,
+		        "edb_gart=%d missing primary CB SM cache invalidation: comp_sh=%d "
+		        "comp_tex=%d 3d_sh=%d 3d_tex=%d\n",
+		        edb_gart, saw_comp_sh, saw_comp_tex, saw_3d_sh, saw_3d_tex);
+		failed = 1;
+	}
 
 	const bool cov_db = captured_mirror_covers(db_va);
 	bool cov[3];
@@ -10973,6 +11242,14 @@ static int check_edb_gart_mode(PFN_vkGetInstanceProcAddr gipa, bool edb_gart)
 		failed = 1;
 	}
 
+	fx.DestroyPipeline(fx.dev, edb_pipe, NULL);
+	fx.DestroyPipeline(fx.dev, classic_pipe, NULL);
+	destroy_pcache(fx.dev, pcache, NULL);
+	fx.DestroyShaderModule(fx.dev, edb_sm, NULL);
+	fx.DestroyPipelineLayout(fx.dev, edb_pl, NULL);
+	fx.DestroyPipelineLayout(fx.dev, classic_pl, NULL);
+	fx.DestroyDescriptorSetLayout(fx.dev, edb_dsl, NULL);
+	fx.DestroyDescriptorSetLayout(fx.dev, classic_dsl, NULL);
 	fx.DestroyBuffer(fx.dev, db_buf, NULL);
 	fx.FreeMemory(fx.dev, db_mem, NULL);
 	failed |= wrfx_close(&fx);
@@ -10985,13 +11262,37 @@ static int test_edb_gart_descriptors(PFN_vkGetInstanceProcAddr gipa)
 	char *saved_edb_copy = saved_edb ? strdup(saved_edb) : NULL;
 	const char *saved_gart = getenv("NVK_MACNV_EDB_GART");
 	char *saved_gart_copy = saved_gart ? strdup(saved_gart) : NULL;
+	const char *saved_cache = getenv("MESA_SHADER_CACHE_DISABLE");
+	char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
 
+	uint8_t uuid_gart[VK_UUID_SIZE] = {0}, uuid_mirror[VK_UUID_SIZE] = {0};
+	uint32_t texel_idx_gart = 0, texel_idx_mirror = 0;
+	uint64_t va_gart = 0, va_mirror = 0;
+
+	/* Disable the persistent disk cache so VkPipelineCache non-collision checks are
+	 * deterministic across repeated offline test runs. */
+	setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 	setenv("NVK_MACNV_MIRROR_EDB", "1", 1);
 	unsetenv("NVK_MACNV_EDB_GART");
-	int failed = check_edb_gart_mode(gipa, true);
+	int failed = check_edb_gart_mode(gipa, true, uuid_gart, &texel_idx_gart, &va_gart);
 
 	setenv("NVK_MACNV_EDB_GART", "0", 1);
-	failed |= check_edb_gart_mode(gipa, false);
+	failed |= check_edb_gart_mode(gipa, false, uuid_mirror, &texel_idx_mirror, &va_mirror);
+
+	if (memcmp(uuid_gart, uuid_mirror, VK_UUID_SIZE) == 0) {
+		fprintf(stderr,
+		        "pipelineCacheUUID identical across NVK_MACNV_EDB_GART default and 0\n");
+		failed = 1;
+	}
+	if (texel_idx_gart == texel_idx_mirror ||
+	    (va_gart == va_mirror && texel_idx_mirror != texel_idx_gart + 32u)) {
+		fprintf(stderr,
+		        "uniform texel TIC index did not shift to mirror chunk: gart=%u "
+		        "mirror=%u (va_gart=%#llx va_mirror=%#llx)\n",
+		        texel_idx_gart, texel_idx_mirror, (unsigned long long)va_gart,
+		        (unsigned long long)va_mirror);
+		failed = 1;
+	}
 
 	if (saved_edb_copy) {
 		setenv("NVK_MACNV_MIRROR_EDB", saved_edb_copy, 1);
@@ -11004,6 +11305,12 @@ static int test_edb_gart_descriptors(PFN_vkGetInstanceProcAddr gipa)
 		free(saved_gart_copy);
 	} else {
 		unsetenv("NVK_MACNV_EDB_GART");
+	}
+	if (saved_cache_copy) {
+		setenv("MESA_SHADER_CACHE_DISABLE", saved_cache_copy, 1);
+		free(saved_cache_copy);
+	} else {
+		unsetenv("MESA_SHADER_CACHE_DISABLE");
 	}
 	printf("EXT_descriptor_buffer GART descriptors offline: %s\n", failed ? "FAIL" : "PASS");
 	return failed;
