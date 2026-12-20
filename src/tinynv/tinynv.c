@@ -529,10 +529,15 @@ tinynv_status_t tinynv_device_props(tinynv_device_t d, tinynv_device_props_t *p)
 }
 
 tinynv_status_t tinynv_module_load(tinynv_device_t d, const void *cubin, size_t len, tinynv_module_t *out) {
-  if (!cubin || !len) return TINYNV_ERR_INVALID;
+  if (!cubin || !len || !out) return TINYNV_ERR_INVALID;
   tinynv_module_t m = calloc(1, sizeof(*m));
+  if (!m) return TINYNV_ERR_OOM;
   m->dev = d;
   m->image = malloc(len);
+  if (!m->image) {
+    free(m);
+    return TINYNV_ERR_OOM;
+  }
   memcpy(m->image, cubin, m->len = len);
   if (tinynv_cubin_parse(m->image, m->len, &m->cubin)) {
     free(m->image);

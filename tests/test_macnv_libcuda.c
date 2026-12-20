@@ -62,6 +62,7 @@ struct mock_server {
 	uint32_t mod_load_fd_calls;
 	uint64_t last_mod_nbytes;
 	uint8_t last_mod_tail[4];
+	int32_t mod_load_force_status;
 };
 
 static struct mock_alloc *find_alloc(struct mock_server *s, uint64_t ptr, size_t len, size_t *off)
@@ -239,6 +240,15 @@ static void *mock_server_thread(void *arg)
 			break;
 		}
 		case MACNV_OP_CUDA_MODULE_LOAD: {
+			if (s->mod_load_force_status != 0) {
+				if (in_fd >= 0) {
+					close(in_fd);
+					in_fd = -1;
+				}
+				send_reply(cfd, hdr.op, hdr.req_id, s->mod_load_force_status, NULL,
+				           0u);
+				break;
+			}
 			struct macnv_cuda_module_load_req req;
 			if (hdr.payload_len < sizeof(req)) {
 				if (in_fd >= 0)
@@ -609,6 +619,43 @@ static void test_modules_and_launch(struct mock_server *s)
 	assert(s->mod_load_inline_calls == 1u && s->mod_load_fd_calls == 0u);
 	pthread_mutex_unlock(&s->mu);
 
+	/* <=16 MiB regular ELF file (inline path) and non-ELF file via cuModuleLoad */
+	{
+		uint8_t small_elf[64];
+		memcpy(small_elf, elf64, sizeof(small_elf));
+		small_elf[60] = 0xaau;
+		small_elf[61] = 0xbbu;
+		small_elf[62] = 0xccu;
+		small_elf[63] = 0xddu;
+
+		char small_tmpl[] = "/tmp/macnv_libcuda_small_XXXXXX";
+		int sfd = mkstemp(small_tmpl);
+		assert(sfd >= 0);
+		assert(write(sfd, small_elf, sizeof(small_elf)) == (ssize_t)sizeof(small_elf));
+		close(sfd);
+
+		CUmodule small_file_mod = NULL;
+		assert(cuModuleLoad(&small_file_mod, small_tmpl) == CUDA_SUCCESS &&
+		       small_file_mod != NULL);
+		(void)unlink(small_tmpl);
+		pthread_mutex_lock(&s->mu);
+		assert(s->mod_load_inline_calls == 2u && s->mod_load_fd_calls == 0u);
+		assert(s->last_mod_nbytes == sizeof(small_elf));
+		assert(s->last_mod_tail[0] == 0xaau && s->last_mod_tail[1] == 0xbbu &&
+		       s->last_mod_tail[2] == 0xccu && s->last_mod_tail[3] == 0xddu);
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleUnload(small_file_mod) == CUDA_SUCCESS);
+
+		char ptx_tmpl[] = "/tmp/macnv_libcuda_ptx_XXXXXX";
+		int pfd = mkstemp(ptx_tmpl);
+		assert(pfd >= 0);
+		assert(write(pfd, ptx, strlen(ptx)) == (ssize_t)strlen(ptx));
+		close(pfd);
+		CUmodule ptx_mod = NULL;
+		assert(cuModuleLoad(&ptx_mod, ptx_tmpl) == CUDA_ERROR_NOT_SUPPORTED);
+		(void)unlink(ptx_tmpl);
+	}
+
 	/* >16 MiB ELF64 cubin via cuModuleLoadData uses FD-backed transfer */
 	{
 		const size_t big_sz = 18u * 1024u * 1024u;
@@ -662,7 +709,6 @@ static void test_modules_and_launch(struct mock_server *s)
 		close(tfd);
 		CUmodule file_mod = NULL;
 		assert(cuModuleLoad(&file_mod, tmpl) == CUDA_SUCCESS && file_mod != NULL);
-		(void)unlink(tmpl);
 		pthread_mutex_lock(&s->mu);
 		assert(s->mod_load_fd_calls == 2u);
 		assert(s->last_mod_nbytes == big_sz);
@@ -670,10 +716,36 @@ static void test_modules_and_launch(struct mock_server *s)
 		pthread_mutex_unlock(&s->mu);
 		assert(cuModuleUnload(file_mod) == CUDA_SUCCESS);
 
+		/* Daemon -MACNV_LX_EIO / -MACNV_LX_EINVAL on module load map to INVALID_IMAGE,
+		 * while -MACNV_LX_ENOMEM stays OUT_OF_MEMORY. */
+		CUmodule bad_mod = NULL;
+		pthread_mutex_lock(&s->mu);
+		s->mod_load_force_status = -MACNV_LX_EIO;
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleLoad(&bad_mod, tmpl) == CUDA_ERROR_INVALID_IMAGE);
+		assert(cuModuleLoadData(&bad_mod, big_elf) == CUDA_ERROR_INVALID_IMAGE);
+
+		pthread_mutex_lock(&s->mu);
+		s->mod_load_force_status = -MACNV_LX_EINVAL;
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleLoad(&bad_mod, tmpl) == CUDA_ERROR_INVALID_IMAGE);
+		assert(cuModuleLoadData(&bad_mod, big_elf) == CUDA_ERROR_INVALID_IMAGE);
+		assert(cuModuleLoadData(&bad_mod, elf64) == CUDA_ERROR_INVALID_IMAGE);
+
+		pthread_mutex_lock(&s->mu);
+		s->mod_load_force_status = -MACNV_LX_ENOMEM;
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleLoad(&bad_mod, tmpl) == CUDA_ERROR_OUT_OF_MEMORY);
+		assert(cuModuleLoadData(&bad_mod, big_elf) == CUDA_ERROR_OUT_OF_MEMORY);
+
+		pthread_mutex_lock(&s->mu);
+		s->mod_load_force_status = 0;
+		pthread_mutex_unlock(&s->mu);
+		(void)unlink(tmpl);
+
 		/* Reject ELF64 claiming > MACNV_CUDA_MAX_MODULE_BYTES */
 		uint64_t too_big = MACNV_CUDA_MAX_MODULE_BYTES + 1u - 128u;
 		memcpy(big_elf + 64 + 32, &too_big, 8);
-		CUmodule bad_mod = NULL;
 		assert(cuModuleLoadData(&bad_mod, big_elf) == CUDA_ERROR_INVALID_IMAGE);
 		free(big_elf);
 

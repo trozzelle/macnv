@@ -595,6 +595,22 @@ int main(void)
 		assert(macnv_wire_recv(mcfd, &mrh, &mrp, NULL, NULL, 0u) == 0);
 		assert(mrh.status == -MACNV_LX_EINVAL);
 		free(mrp);
+
+		/* Unexpected fd with NOREPLY latches -MACNV_LX_EINVAL uniformly via server. */
+		struct macnv_msg_hdr nhdr = {
+			.magic = MACNV_WIRE_MAGIC,
+			.version = MACNV_WIRE_VERSION,
+			.op = MACNV_OP_CUDA_INFO,
+			.flags = MACNV_FLAG_HAS_FDS | MACNV_FLAG_NOREPLY,
+			.req_id = 79u,
+			.payload_len = 0u,
+		};
+		assert(macnv_wire_send(mcfd, &nhdr, NULL, &mfd, 1u) == 0);
+		struct macnv_cuda_handle_req sreq = {.handle = 0};
+		int32_t sst = 0;
+		assert(macnv_wire_call(mcfd, MACNV_OP_CUDA_STREAM_SYNC, 0, 80u, &sreq, sizeof(sreq),
+		                       NULL, NULL, &sst) == 0);
+		assert(sst == -MACNV_LX_EINVAL);
 		close(mfd);
 		close(mcfd);
 	}

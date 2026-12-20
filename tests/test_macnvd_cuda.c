@@ -1165,6 +1165,24 @@ static void test_large_module_load(void)
 	         EINVAL_);
 	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 
+	/* 7. MODULE_LOAD with HAS_FDS | NOREPLY closes fd, sends no reply, and latches EINVAL. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	q.nbytes = 64;
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_CUDA_MODULE_LOAD, MACNV_FLAG_HAS_FDS | MACNV_FLAG_NOREPLY, &q,
+	                sizeof(q), fd, NULL, 0, NULL),
+	         0);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_SYNC, 0), EINVAL_);
+	CHECK_EQ(c_handle_op(&c, MACNV_OP_CUDA_STREAM_SYNC, 0), 0);
+
+	/* 8. Unexpected fd on a non-CUDA op (PING) is rejected and closed. */
+	fd = make_temp_module_fd(64, tail_pat);
+	CHECK(fd >= 0);
+	CHECK_EQ(rpc_fd(&c, MACNV_OP_PING, MACNV_FLAG_HAS_FDS, NULL, 0, fd, NULL, 0, NULL),
+	         EINVAL_);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
 	macnvd_cuda_client_destroy(c);
 }
 
