@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -130,6 +131,7 @@ struct req {
 	const struct macnv_msg_hdr *hdr;
 	const uint8_t *in;
 	uint32_t in_len;
+	int in_fd;
 	union rbuf buf;
 	const void *out;
 	uint32_t out_len;
@@ -956,22 +958,78 @@ static int op_memset(struct req *r)
 	return rc;
 }
 
+static int read_module_fd(int fd, size_t nbytes, uint8_t **out_buf)
+{
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    (uint64_t)st.st_size < (uint64_t)nbytes)
+		return -MACNV_LX_EINVAL;
+
+	uint8_t *buf = malloc(nbytes);
+	if (!buf)
+		return -MACNV_LX_ENOMEM;
+
+	size_t off = 0;
+	while (off < nbytes) {
+		ssize_t n = pread(fd, buf + off, nbytes - off, (off_t)off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			return -MACNV_LX_EIO;
+		}
+		if (n == 0) {
+			free(buf);
+			return -MACNV_LX_EINVAL;
+		}
+		off += (size_t)n;
+	}
+	*out_buf = buf;
+	return 0;
+}
+
 static int op_module_load(struct req *r)
 {
 	struct macnv_cuda_module_load_req q;
-	const uint8_t *image;
-	uint32_t image_len;
+	const uint8_t *image = NULL;
+	uint8_t *heap_image = NULL;
+	uint32_t image_len = 0;
 	void *drv = NULL;
-	int rc = load_prefix(r, &q, sizeof(q), &image, &image_len);
+	bool has_fd = (r->hdr->flags & MACNV_FLAG_HAS_FDS) != 0;
+	int rc;
 
-	if (rc != 0)
-		return rc;
-	if (q.nbytes == 0 || q.nbytes > MACNV_CUDA_MAX_CHUNK_BYTES || image_len != q.nbytes)
-		return -MACNV_LX_EINVAL;
-	rc = tab_reserve(&r->c->modules);
-	if (rc != 0)
-		return rc;
+	if (has_fd) {
+		if (r->in_fd < 0)
+			return -MACNV_LX_EINVAL;
+		rc = load_exact(r, &q, sizeof(q));
+		if (rc != 0)
+			return rc;
+		if (q.nbytes == 0 || q.nbytes > MACNV_CUDA_MAX_MODULE_BYTES)
+			return -MACNV_LX_EINVAL;
+		rc = tab_reserve(&r->c->modules);
+		if (rc != 0)
+			return rc;
+		rc = read_module_fd(r->in_fd, (size_t)q.nbytes, &heap_image);
+		close(r->in_fd);
+		r->in_fd = -1;
+		if (rc != 0)
+			return rc;
+		image = heap_image;
+	} else {
+		if (r->in_fd >= 0)
+			return -MACNV_LX_EINVAL;
+		rc = load_prefix(r, &q, sizeof(q), &image, &image_len);
+		if (rc != 0)
+			return rc;
+		if (q.nbytes == 0 || q.nbytes > MACNV_CUDA_MAX_CHUNK_BYTES || image_len != q.nbytes)
+			return -MACNV_LX_EINVAL;
+		rc = tab_reserve(&r->c->modules);
+		if (rc != 0)
+			return rc;
+	}
+
 	rc = r->ops->module_load(r->ops->ctx, image, (size_t)q.nbytes, &drv);
+	free(heap_image);
 	if (rc != 0)
 		return rc;
 	r->buf.handle.handle = r->dev->next_id++;
@@ -1703,16 +1761,26 @@ static struct macnv_client *client_get_locked(struct macnvd_cuda_device *dev,
 
 static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
                         struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
-                        const uint8_t *payload)
+                        const uint8_t *payload, int in_fd)
 {
 	struct req r;
 	struct macnv_client *c;
 	int32_t status;
 
+	if (in_fd >= 0 &&
+	    (hdr->op != MACNV_OP_CUDA_MODULE_LOAD || (hdr->flags & MACNV_FLAG_NOREPLY) ||
+	     !(hdr->flags & MACNV_FLAG_HAS_FDS))) {
+		close(in_fd);
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
+		return;
+	}
+
 	pthread_mutex_lock(&dev->lock);
 	c = client_get_locked(dev, client_slot);
 	if (!c) {
 		pthread_mutex_unlock(&dev->lock);
+		if (in_fd >= 0)
+			close(in_fd);
 		finish(peer_fd, NULL, hdr, -MACNV_LX_ENOMEM, NULL, 0);
 		return;
 	}
@@ -1724,9 +1792,14 @@ static void handle_cuda(struct macnvd_cuda_device *dev, int peer_fd,
 	r.hdr = hdr;
 	r.in = payload;
 	r.in_len = hdr->payload_len;
+	r.in_fd = in_fd;
 	status = dispatch_cuda(&r);
 	pthread_mutex_unlock(&dev->lock);
 
+	if (r.in_fd >= 0) {
+		close(r.in_fd);
+		r.in_fd = -1;
+	}
 	finish(peer_fd, c, hdr, status, r.out, r.out_len);
 	free(r.out_heap);
 }
@@ -1900,11 +1973,27 @@ void macnvd_cuda_handle(struct macnvd_cuda_device *dev, int peer_fd,
                         struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
                         const uint8_t *payload)
 {
-	if (!dev || !client_slot || !hdr)
+	macnvd_cuda_handle_fd(dev, peer_fd, client_slot, hdr, payload, -1);
+}
+
+void macnvd_cuda_handle_fd(struct macnvd_cuda_device *dev, int peer_fd,
+                           struct macnv_client **client_slot, const struct macnv_msg_hdr *hdr,
+                           const uint8_t *payload, int in_fd)
+{
+	if (!dev || !client_slot || !hdr) {
+		if (in_fd >= 0)
+			close(in_fd);
 		return;
+	}
 
 	if (is_cuda_op(hdr->op)) {
-		handle_cuda(dev, peer_fd, client_slot, hdr, payload);
+		handle_cuda(dev, peer_fd, client_slot, hdr, payload, in_fd);
+		return;
+	}
+
+	if (in_fd >= 0) {
+		close(in_fd);
+		finish(peer_fd, *client_slot, hdr, -MACNV_LX_EINVAL, NULL, 0);
 		return;
 	}
 

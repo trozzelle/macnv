@@ -16,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -55,6 +57,11 @@ struct mock_server {
 	struct macnv_cuda_launch_req last_launch;
 	uint8_t last_launch_params[256];
 	uint32_t last_launch_params_len;
+
+	uint32_t mod_load_inline_calls;
+	uint32_t mod_load_fd_calls;
+	uint64_t last_mod_nbytes;
+	uint8_t last_mod_tail[4];
 };
 
 static struct mock_alloc *find_alloc(struct mock_server *s, uint64_t ptr, size_t len, size_t *off)
@@ -96,7 +103,9 @@ static void *mock_server_thread(void *arg)
 	for (;;) {
 		struct macnv_msg_hdr hdr;
 		uint8_t *payload = NULL;
-		int rc = macnv_wire_recv(cfd, &hdr, &payload, NULL, NULL, 0u);
+		int in_fd = -1;
+		uint32_t in_nfds = 0;
+		int rc = macnv_wire_recv(cfd, &hdr, &payload, &in_fd, &in_nfds, 1u);
 		if (rc != 0)
 			break;
 
@@ -230,6 +239,58 @@ static void *mock_server_thread(void *arg)
 			break;
 		}
 		case MACNV_OP_CUDA_MODULE_LOAD: {
+			struct macnv_cuda_module_load_req req;
+			if (hdr.payload_len < sizeof(req)) {
+				if (in_fd >= 0)
+					close(in_fd);
+				send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL, 0u);
+				break;
+			}
+			memcpy(&req, payload, sizeof(req));
+			if (hdr.flags & MACNV_FLAG_HAS_FDS) {
+				if (in_nfds != 1u || in_fd < 0 || hdr.payload_len != sizeof(req) ||
+				    req.nbytes < 4u || req.nbytes > MACNV_CUDA_MAX_MODULE_BYTES) {
+					if (in_fd >= 0)
+						close(in_fd);
+					send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL,
+					           0u);
+					break;
+				}
+				uint8_t head[4] = {0}, tail[4] = {0};
+				struct stat st;
+				if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+				    (uint64_t)st.st_size < req.nbytes ||
+				    pread(in_fd, head, 4, 0) != 4 ||
+				    pread(in_fd, tail, 4, (off_t)(req.nbytes - 4u)) != 4 ||
+				    memcmp(head,
+				           "\x7f"
+				           "ELF",
+				           4) != 0) {
+					close(in_fd);
+					send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL,
+					           0u);
+					break;
+				}
+				close(in_fd);
+				in_fd = -1;
+				s->mod_load_fd_calls++;
+				s->last_mod_nbytes = req.nbytes;
+				memcpy(s->last_mod_tail, tail, 4u);
+			} else {
+				if (in_fd >= 0) {
+					close(in_fd);
+					in_fd = -1;
+					send_reply(cfd, hdr.op, hdr.req_id, -MACNV_LX_EINVAL, NULL,
+					           0u);
+					break;
+				}
+				s->mod_load_inline_calls++;
+				s->last_mod_nbytes = req.nbytes;
+				if (req.nbytes >= 4u &&
+				    hdr.payload_len == sizeof(req) + (uint32_t)req.nbytes)
+					memcpy(s->last_mod_tail,
+					       payload + sizeof(req) + req.nbytes - 4u, 4u);
+			}
 			struct macnv_cuda_handle_resp resp = {.handle = s->next_handle++};
 			send_reply(cfd, hdr.op, hdr.req_id, 0, &resp, (uint32_t)sizeof(resp));
 			break;
@@ -322,9 +383,10 @@ static void *mock_server_thread(void *arg)
 			break;
 		}
 		pthread_mutex_unlock(&s->mu);
+		if (in_fd >= 0)
+			close(in_fd);
 		free(payload);
 	}
-
 	close(cfd);
 	return NULL;
 }
@@ -543,6 +605,87 @@ static void test_modules_and_launch(struct mock_server *s)
 	elf64[5] = 1u; /* ELFDATA2LSB */
 
 	assert(cuModuleLoadData(&mod, elf64) == CUDA_SUCCESS && mod != NULL);
+	pthread_mutex_lock(&s->mu);
+	assert(s->mod_load_inline_calls == 1u && s->mod_load_fd_calls == 0u);
+	pthread_mutex_unlock(&s->mu);
+
+	/* >16 MiB ELF64 cubin via cuModuleLoadData uses FD-backed transfer */
+	{
+		const size_t big_sz = 18u * 1024u * 1024u;
+		uint8_t *big_elf = (uint8_t *)calloc(1, big_sz);
+		assert(big_elf != NULL);
+		big_elf[0] = 0x7fu;
+		big_elf[1] = 'E';
+		big_elf[2] = 'L';
+		big_elf[3] = 'F';
+		big_elf[4] = 2u;
+		big_elf[5] = 1u;
+		/* One section header at offset 64 covering [128, big_sz). */
+		uint64_t shoff = 64u;
+		uint16_t shentsize = 64u;
+		uint16_t shnum = 1u;
+		memcpy(big_elf + 40, &shoff, 8);
+		memcpy(big_elf + 58, &shentsize, 2);
+		memcpy(big_elf + 60, &shnum, 2);
+		uint32_t sh_type = 1u; /* SHT_PROGBITS */
+		uint64_t sh_offset = 128u;
+		uint64_t sh_size = big_sz - 128u;
+		memcpy(big_elf + 64 + 4, &sh_type, 4);
+		memcpy(big_elf + 64 + 24, &sh_offset, 8);
+		memcpy(big_elf + 64 + 32, &sh_size, 8);
+		big_elf[big_sz - 4] = 0x11u;
+		big_elf[big_sz - 3] = 0x22u;
+		big_elf[big_sz - 2] = 0x33u;
+		big_elf[big_sz - 1] = 0x44u;
+
+		CUmodule big_mod = NULL;
+		assert(cuModuleLoadData(&big_mod, big_elf) == CUDA_SUCCESS && big_mod != NULL);
+		pthread_mutex_lock(&s->mu);
+		assert(s->mod_load_fd_calls == 1u);
+		assert(s->last_mod_nbytes == big_sz);
+		assert(s->last_mod_tail[0] == 0x11u && s->last_mod_tail[1] == 0x22u &&
+		       s->last_mod_tail[2] == 0x33u && s->last_mod_tail[3] == 0x44u);
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleUnload(big_mod) == CUDA_SUCCESS);
+
+		/* Also test cuModuleLoad from a >16 MiB file on disk */
+		char tmpl[] = "/tmp/macnv_libcuda_big_XXXXXX";
+		int tfd = mkstemp(tmpl);
+		assert(tfd >= 0);
+		big_elf[big_sz - 1] = 0x55u;
+		size_t woff = 0;
+		while (woff < big_sz) {
+			ssize_t w = write(tfd, big_elf + woff, big_sz - woff);
+			assert(w > 0);
+			woff += (size_t)w;
+		}
+		close(tfd);
+		CUmodule file_mod = NULL;
+		assert(cuModuleLoad(&file_mod, tmpl) == CUDA_SUCCESS && file_mod != NULL);
+		(void)unlink(tmpl);
+		pthread_mutex_lock(&s->mu);
+		assert(s->mod_load_fd_calls == 2u);
+		assert(s->last_mod_nbytes == big_sz);
+		assert(s->last_mod_tail[3] == 0x55u);
+		pthread_mutex_unlock(&s->mu);
+		assert(cuModuleUnload(file_mod) == CUDA_SUCCESS);
+
+		/* Reject ELF64 claiming > MACNV_CUDA_MAX_MODULE_BYTES */
+		uint64_t too_big = MACNV_CUDA_MAX_MODULE_BYTES + 1u - 128u;
+		memcpy(big_elf + 64 + 32, &too_big, 8);
+		CUmodule bad_mod = NULL;
+		assert(cuModuleLoadData(&bad_mod, big_elf) == CUDA_ERROR_INVALID_IMAGE);
+		free(big_elf);
+
+		/* Reject regular file > MACNV_CUDA_MAX_MODULE_BYTES */
+		char big_tmpl[] = "/tmp/macnv_libcuda_ovf_XXXXXX";
+		int bfd = mkstemp(big_tmpl);
+		assert(bfd >= 0);
+		assert(ftruncate(bfd, (off_t)(MACNV_CUDA_MAX_MODULE_BYTES + 1u)) == 0);
+		close(bfd);
+		assert(cuModuleLoad(&bad_mod, big_tmpl) == CUDA_ERROR_INVALID_IMAGE);
+		(void)unlink(big_tmpl);
+	}
 
 	CUdeviceptr gptr = 0;
 	size_t gsz = 0;

@@ -878,16 +878,23 @@ static int poll_clients(struct macnvd_server *srv, struct cuda_worker *worker)
 				macnvd_vk_handle_fd(srv->vk, peer->fd, &peer->client, &peer->vk,
 				                    &hdr, payload, in_fd);
 			} else if (in_nfds > 0) {
-				close(in_fd);
-				if (!(hdr.flags & MACNV_FLAG_NOREPLY)) {
-					struct macnv_msg_hdr rep = {
-						.magic = MACNV_WIRE_MAGIC,
-						.version = MACNV_WIRE_VERSION,
-						.op = hdr.op,
-						.req_id = hdr.req_id,
-						.status = -MACNV_LX_EINVAL,
-					};
-					(void)macnv_wire_send(peer->fd, &rep, NULL, NULL, 0);
+				if (hdr.op == MACNV_OP_CUDA_MODULE_LOAD && in_nfds == 1u &&
+				    (hdr.flags & MACNV_FLAG_HAS_FDS) != 0) {
+					macnvd_cuda_handle_fd(srv->dev, peer->fd, &peer->client,
+					                      &hdr, payload, in_fd);
+				} else {
+					close(in_fd);
+					if (!(hdr.flags & MACNV_FLAG_NOREPLY)) {
+						struct macnv_msg_hdr rep = {
+							.magic = MACNV_WIRE_MAGIC,
+							.version = MACNV_WIRE_VERSION,
+							.op = hdr.op,
+							.req_id = hdr.req_id,
+							.status = -MACNV_LX_EINVAL,
+						};
+						(void)macnv_wire_send(peer->fd, &rep, NULL, NULL,
+						                      0);
+					}
 				}
 			} else if (hdr.op == MACNV_OP_TELEMETRY &&
 			           !(hdr.flags & MACNV_FLAG_NOREPLY)) {
