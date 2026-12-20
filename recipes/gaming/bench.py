@@ -67,6 +67,22 @@ def options():
         "--variant", choices=["default", "no-descriptor-buffer"], default="default"
     )
     p.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="set a game environment variable (NVK_, VKD3D_, DXVK_ or MESA_ only); "
+        "repeatable and recorded in the report",
+    )
+    p.add_argument(
+        "--game-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="append a game argument, written as --game-arg=-flag; repeatable and "
+        "recorded in the report",
+    )
+    p.add_argument(
         "--diagnostic", action="store_true", help="sample daemon and wineserver stacks"
     )
     p.add_argument(
@@ -118,6 +134,11 @@ def options():
         p.error("render scale is only supported by Satisfactory")
     if args.action == "compare" and not (args.baseline and args.candidate):
         p.error("compare requires --baseline and --candidate")
+    try:
+        args.env = session.parse_env(args.env)
+        args.game_arg = session.check_game_args(args.game_arg)
+    except ValueError as error:
+        p.error(str(error))
     try:
         args.route = route.load(
             args.route or ("factory" if args.workload == "satisfactory" else "still")
@@ -281,6 +302,7 @@ def run_matrix(root, args, wine):
         "directory": str(result),
         "scenario": scenario,
         "variant": args.variant,
+        "overrides": {"env": args.env, "game_args": args.game_arg},
         "runs": [],
         "job": os.getenv("MACNV_GPU_JOB_ID"),
         "runtime_sha256": {
@@ -358,6 +380,13 @@ def main(args):
             "ok": not any(failures.values()),
             "measurements_ok": True,
             "exit_failures": failures,
+            "configurations": {
+                name: {
+                    "variant": r.get("variant", "default"),
+                    "overrides": r.get("overrides", {"env": {}, "game_args": []}),
+                }
+                for name, r in zip(("baseline", "candidate"), reports)
+            },
             "comparison": comparison,
         }
     root = fixture.BASE / "fixtures" / args.scene
@@ -372,6 +401,9 @@ def main(args):
             "route": args.route,
             "resolution": args.resolution,
             "display": args.display,
+            "variant": args.variant,
+            "overrides": {"env": args.env, "game_args": args.game_arg},
+            "environment": session.environment(wine, args)["CX_ENV"],
         }
     os.umask(0o077)
     if not wine.is_file():

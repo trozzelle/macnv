@@ -1,16 +1,101 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "recipes/gaming"))
 import bench
 import bench_fixture as fixture
 import bench_session as session
 import bench_satisfactory as sat
+
+
+def shellwords(text):
+    """Text::ParseWords::shellwords, which CrossOver uses to parse --env.
+
+    Outside quotes a backslash escapes the next character. Inside single quotes
+    only \\\\ and \\' are escapes, so a backslash before the closing quote
+    leaves the word unterminated and the whole parse fails.
+    """
+    words, word, i, started = [], "", 0, False
+    while i < len(text):
+        c = text[i]
+        i += 1
+        if c.isspace():
+            if started:
+                words.append(word)
+                word, started = "", False
+        elif c == "\\" and i < len(text):
+            word, i, started = word + text[i], i + 1, True
+        elif c == "'":
+            started = True
+            while True:
+                if i >= len(text):
+                    raise ValueError("unterminated quote")
+                c, i = text[i], i + 1
+                if c == "'":
+                    break
+                if c == "\\" and text[i : i + 1] in ("\\", "'"):
+                    c, i = text[i], i + 1
+                word += c
+        else:
+            word, started = word + c, True
+    if started:
+        words.append(word)
+    return words
+
+
+def perl_shellwords(text):
+    out = subprocess.run(
+        [
+            "perl",
+            "-MText::ParseWords",
+            "-e",
+            'local $/; print join("\\0", shellwords(<STDIN>))',
+        ],
+        input=text,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return out.split("\0") if out else []
+
+
+def minimal_report(**extra):
+    run = {
+        "api": "dx11",
+        "measurements_ok": True,
+        "views": {
+            "start": {
+                "fps": 20,
+                "frametime_ms": {"p95": 55},
+                "present_mode": "IMMEDIATE",
+                "view": [50, 100] * 288,
+            }
+        },
+        "daemon_build_id": "a",
+    }
+    return {
+        "ok": True,
+        "measurements_ok": True,
+        "expected": ["dx11"],
+        "exit_failures": [],
+        "scenario": {
+            "save_sha256": "save1",
+            "route": [{"name": "start"}],
+            "workload": "satisfactory",
+        },
+        "runs": [run],
+        **extra,
+    }
 
 
 class GameTests(unittest.TestCase):
@@ -233,6 +318,250 @@ class GameTests(unittest.TestCase):
                 fixture.loader_path(prefix)
             (lib / "libvulkan.1.dylib").write_bytes(b"\xca\xfe\xba\xbe....")
             self.assertEqual(fixture.loader_path(prefix), lib / "libvulkan.1.dylib")
+
+    def test_env_overrides_are_limited_and_recorded_in_cx_env(self):
+        from types import SimpleNamespace
+
+        env = session.parse_env(
+            ["NVK_MACNV_MIRROR_STATS=1", "DXVK_CONFIG=dxgi.hideNvkGpu = False"]
+        )
+        self.assertEqual(env["DXVK_CONFIG"], "dxgi.hideNvkGpu = False")
+        for bad in (
+            ["NVK_X"],
+            ["WINEDEBUG=+all"],
+            ["CX_ENV=A=1"],
+            ["lower_case=1"],
+            ["VKD3D_DISABLE_EXTENSIONS=VK_EXT_mesh_shader"],
+            ["DXVK_LOG_LEVEL=warn"],
+            ["DXVK_LOG_PATH=/tmp"],
+            ["VKD3D_DEBUG=none"],
+            ["VKD3D_LOG_FILE=/tmp/vkd3d.log"],
+            ["NVK_A=1", "NVK_A=2"],
+            ["NVK_A=1\nWINEDEBUG=+all"],
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                session.parse_env(bad)
+        args = SimpleNamespace(
+            variant="default",
+            workload="satisfactory",
+            env={"NVK_MACNV_MIRROR": "0", "VKD3D_CONFIG": "force_host_cached"},
+        )
+        cx = dict(
+            p.split("=", 1)
+            for p in shellwords(session.environment(Path("/wine"), args)["CX_ENV"])
+        )
+        self.assertEqual(cx["NVK_MACNV_MIRROR"], "0")
+        self.assertEqual(cx["VKD3D_CONFIG"], "force_host_cached")
+        self.assertIn("VK_EXT_mesh_shader", cx["VKD3D_DISABLE_EXTENSIONS"])
+        args.env = {}
+        cx = session.environment(Path("/wine"), args)["CX_ENV"]
+        self.assertIn("NVK_MACNV_MIRROR=1", cx)
+
+    def test_reserved_env_errors_name_their_owner(self):
+        with self.assertRaisesRegex(ValueError, "--variant"):
+            session.parse_env(["VKD3D_DISABLE_EXTENSIONS=x"])
+        for key in ("DXVK_LOG_LEVEL", "DXVK_LOG_PATH", "VKD3D_DEBUG", "VKD3D_LOG_FILE"):
+            with self.assertRaisesRegex(ValueError, "runner needs it") as caught:
+                session.parse_env([f"{key}=x"])
+            self.assertNotIn("--variant", str(caught.exception))
+
+    AWKWARD = {
+        "NVK_TRAILING": "C:\\cache\\",
+        "NVK_QUOTE_BACKSLASH": "x\\'y",
+        "NVK_QUOTE": "a'b",
+        "NVK_BACKSLASH": "a\\b",
+        "NVK_SPACES": "  two  spaces  ",
+        "NVK_DOUBLE": 'say "hi" $HOME `id`',
+        "NVK_EQUALS": "a=b=c",
+        "NVK_INJECT": "x\\' WINEDEBUG=+all '",
+        "NVK_EMPTY": "",
+    }
+
+    def awkward_cx_env(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            variant="default", workload="satisfactory", env=dict(self.AWKWARD)
+        )
+        return session.environment(Path("/wine"), args)["CX_ENV"]
+
+    def check_cx_env_words(self, parse):
+        # The launcher's own words come first, quoted by cx_env_quote.
+        launcher = "'CX_LIBVULKAN=/lib/libvulkan.1.dylib' 'MACNV_SOCKET=/tmp/s'"
+        words = parse(f"{launcher} {self.awkward_cx_env()}")
+        self.assertEqual(
+            words[:2], ["CX_LIBVULKAN=/lib/libvulkan.1.dylib", "MACNV_SOCKET=/tmp/s"]
+        )
+        env = dict(w.split("=", 1) for w in words[2:])
+        self.assertEqual(len(words) - 2, len(env))
+        for key, value in self.AWKWARD.items():
+            self.assertEqual(env[key], value, key)
+        self.assertNotIn("WINEDEBUG", env)
+        self.assertEqual(env["NVK_MACNV_MIRROR"], "1")
+
+    def test_cx_env_round_trips_through_shellwords(self):
+        self.check_cx_env_words(shellwords)
+        # The emulation must reject what shlex-style quoting produced.
+        with self.assertRaises(ValueError):
+            shellwords("'C:\\cache\\'")
+
+    @unittest.skipUnless(shutil.which("perl"), "perl is required")
+    def test_cx_env_round_trips_through_perl_shellwords(self):
+        try:
+            perl_shellwords("'a'")
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("Text::ParseWords is unavailable")
+        self.check_cx_env_words(perl_shellwords)
+
+    def test_game_args_cannot_change_api_window_or_resolution(self):
+        self.assertEqual(
+            session.check_game_args(["-sm5", "-dx12foo", "-widthscale", "/Game/Map"]),
+            ["-sm5", "-dx12foo", "-widthscale", "/Game/Map"],
+        )
+        for bad in (
+            "-dx11",
+            "-D3D12",
+            "-vulkan",
+            "-ResX=640",
+            "-windowed",
+            "-direct3d11",
+            "-Direct3D12",
+            "-width",
+            "-HEIGHT=600",
+            "/dx11",
+            "/Windowed",
+            "/ResX=640",
+            "/vulkan",
+            "",
+            "-a\n-b",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                session.check_game_args([bad])
+
+    def test_mirror_stats_take_the_last_cumulative_dump(self):
+        log = (
+            "nvk mirror_stats (periodic): submits=2000 cmd_only=10 global_desc=1990"
+            " full_scan=0 overflow=0 cmd_B=100 desc_only_B=900 total_B=1000"
+            " edb_marks=5 uab_marks=0\n"
+            "noise\n"
+            "nvk mirror_stats (destroy): submits=4100 cmd_only=100 global_desc=4000"
+            " full_scan=0 overflow=0 cmd_B=300 desc_only_B=2700 total_B=3000"
+            " edb_marks=9 uab_marks=1\n"
+            "nvk mirror_drain (destroy): ranged=3 full_vm=0 skipped_empty=1"
+            " disjoint_skips=2 ranged_writes=4 cause(dirty=0 non_comm=0 overlap=3)"
+            " bumps(gpu_flag=0 cmd_write=0 texel_global=0 multi_q=0 no_flag=0"
+            " non_comm=0) cmd_reasons(copy_buf=4 img2buf=0 fill_upd=0 query=0"
+            " texel=0 other=0)\n"
+        )
+        stats = session.mirror_stats(log)
+        self.assertEqual(stats["tag"], "destroy")
+        self.assertEqual(stats["submits"], 4100)
+        self.assertEqual(stats["desc_only_share"], 0.9)
+        self.assertEqual(stats["drain"]["cause_overlap"], 3)
+        self.assertEqual(stats["drain"]["cmd_reasons_copy_buf"], 4)
+        self.assertEqual((stats["dumps"], stats["destroy_dumps"]), (2, 1))
+        self.assertIsNone(session.mirror_stats("no counters here\n"))
+
+    def test_mirror_stats_count_devices_that_were_destroyed(self):
+        line = "nvk mirror_stats ({}): submits={} desc_only_B=1 total_B=2\n"
+        log = line.format("destroy", 5) + line.format("periodic", 2000)
+        stats = session.mirror_stats(log)
+        # The last device to print wins; the counts show there was more than one.
+        self.assertEqual((stats["tag"], stats["submits"]), ("periodic", 2000))
+        self.assertEqual((stats["dumps"], stats["destroy_dumps"]), (2, 1))
+        log += line.format("destroy", 4100)
+        self.assertEqual(session.mirror_stats(log)["destroy_dumps"], 2)
+
+    def test_upscaler_reports_fsr_only_when_initialised(self):
+        log = "LogFSR: Successfully initialized FSR Upscaling provider using version '3.1.5'\n"
+        self.assertEqual(sat.upscaler(log), "fsr-3.1.5")
+        self.assertIsNone(sat.upscaler("LogRHI: Vulkan\n"))
+
+    def test_compare_lists_each_side_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            a.mkdir()
+            b.mkdir()
+            old = minimal_report()
+            self.assertNotIn("overrides", old)
+            new = minimal_report(
+                variant="no-descriptor-buffer",
+                overrides={
+                    "env": {"NVK_MACNV_MIRROR_STATS": "1"},
+                    "game_args": ["-sm5"],
+                },
+            )
+            new["runs"][0]["views"]["start"]["fps"] = 25
+            new["runs"][0]["daemon_build_id"] = "b"
+            new["exit_failures"] = [{"api": "dx11", "code": 3}]
+            (a / "report.json").write_text(json.dumps(old))
+            (b / "report.json").write_text(json.dumps(new))
+            args = mock.Mock(action="compare", baseline=a, candidate=b)
+            result = bench.main(args)
+        self.assertEqual(
+            result["configurations"]["baseline"],
+            {"variant": "default", "overrides": {"env": {}, "game_args": []}},
+        )
+        self.assertEqual(
+            result["configurations"]["candidate"],
+            {"variant": "no-descriptor-buffer", "overrides": new["overrides"]},
+        )
+        self.assertEqual(result["comparison"]["dx11"]["start"]["fps_change_pct"], 25)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["exit_failures"]["baseline"], [])
+
+    def options(self, *argv):
+        with (
+            mock.patch.object(sys, "argv", ["bench", "--prefix", "/prefix", *argv]),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            try:
+                return bench.options(), err.getvalue()
+            except SystemExit as exit:
+                self.assertEqual(exit.code, 2)
+                return None, err.getvalue()
+
+    def test_dry_run_reports_variant_overrides_and_environment(self):
+        args, _ = self.options(
+            "--dry-run",
+            "--variant",
+            "no-descriptor-buffer",
+            "--env",
+            "NVK_MACNV_MIRROR_STATS=1",
+            "--env",
+            "DXVK_CONFIG=a'b\\",
+            "--game-arg=-sm5",
+        )
+        result = bench.main(args)
+        self.assertEqual(result["variant"], "no-descriptor-buffer")
+        self.assertEqual(
+            result["overrides"],
+            {
+                "env": {"NVK_MACNV_MIRROR_STATS": "1", "DXVK_CONFIG": "a'b\\"},
+                "game_args": ["-sm5"],
+            },
+        )
+        words = dict(w.split("=", 1) for w in shellwords(result["environment"]))
+        self.assertEqual(words["NVK_MACNV_MIRROR_STATS"], "1")
+        self.assertEqual(words["DXVK_CONFIG"], "a'b\\")
+        self.assertIn("VK_EXT_descriptor_buffer", words["VKD3D_DISABLE_EXTENSIONS"])
+        args, _ = self.options("--dry-run")
+        result = bench.main(args)
+        self.assertEqual(result["overrides"], {"env": {}, "game_args": []})
+        self.assertEqual(result["variant"], "default")
+
+    def test_invalid_overrides_are_usage_errors(self):
+        for argv, message in (
+            (["--env", "WINEDEBUG=1"], "only NVK_"),
+            (["--env", "NVK_X"], "KEY=VALUE"),
+            (["--env", "DXVK_LOG_LEVEL=warn"], "runner needs it"),
+            (["--env", "VKD3D_DISABLE_EXTENSIONS=x"], "--variant"),
+            (["--game-arg=-dx11"], "the benchmark sets"),
+            (["--game-arg=/windowed"], "the benchmark sets"),
+        ):
+            args, err = self.options(*argv)
+            self.assertIsNone(args, argv)
+            self.assertIn(message, err)
 
     def test_first_stop_signal_ignores_the_rest(self):
         old = {s: signal.getsignal(s) for s in bench.STOP_SIGNALS}

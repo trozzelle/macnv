@@ -60,6 +60,15 @@ def ready(api, log):
     )
 
 
+def upscaler(log):
+    # AMD's plugin initialises FSR only on D3D12, so the same settings can run
+    # different upscalers per RHI. Report what this run actually used.
+    match = re.findall(
+        r"Successfully initialized FSR Upscaling provider using version '([^']+)'", log
+    )
+    return f"fsr-{match[-1]}" if match else None
+
+
 def saved_scale(path, requested, original_mtime):
     # The game can apply a preset after loading mFloatValues and persists
     # the result only at shutdown. This is not an internal pixel count.
