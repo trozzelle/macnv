@@ -3359,6 +3359,863 @@ static void test_mirrored_upload_gart_gates(const struct test *t)
 	vkDestroyDevice(dev, NULL);
 }
 
+/*
+ * Gate 11 shader, compiled with `glslangValidator -V`. Each invocation copies one word of the
+ * uniform buffer, the read-only storage buffer and the uniform texel buffer (R32_UINT) into
+ * three consecutive regions of the writable output buffer.
+ *
+ *   #version 450
+ *   layout(local_size_x = 64) in;
+ *   layout(set = 0, binding = 0, std140) uniform Ubo { uvec4 v[1024]; } ubo;
+ *   layout(set = 0, binding = 1, std430) readonly buffer Ro { uint w[]; } ro;
+ *   layout(set = 0, binding = 2) uniform usamplerBuffer utb;
+ *   layout(set = 0, binding = 3, std430) buffer Out { uint w[]; } o;
+ *   void main()
+ *   {
+ *       uint i = gl_GlobalInvocationID.x;
+ *       o.w[i] = ubo.v[i >> 2][i & 3u];
+ *       o.w[4096u + i] = ro.w[i];
+ *       o.w[8192u + i] = texelFetch(utb, int(i)).x;
+ *   }
+ */
+static const uint32_t edb_gate_spirv[] = {
+	0x07230203, 0x00010000, 0x0008000b, 0x00000043, 0x00000000, 0x00020011, 0x00000001,
+	0x00020011, 0x0000002e, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+	0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000004,
+	0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004, 0x00000011, 0x00000040,
+	0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004,
+	0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00000069, 0x00080005, 0x0000000b,
+	0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044, 0x00030005,
+	0x00000011, 0x0074754f, 0x00040006, 0x00000011, 0x00000000, 0x00000077, 0x00030005,
+	0x00000013, 0x0000006f, 0x00030005, 0x0000001a, 0x006f6255, 0x00040006, 0x0000001a,
+	0x00000000, 0x00000076, 0x00030005, 0x0000001c, 0x006f6275, 0x00030005, 0x0000002b,
+	0x00006f52, 0x00040006, 0x0000002b, 0x00000000, 0x00000077, 0x00030005, 0x0000002d,
+	0x00006f72, 0x00030005, 0x00000038, 0x00627475, 0x00040047, 0x0000000b, 0x0000000b,
+	0x0000001c, 0x00040047, 0x00000010, 0x00000006, 0x00000004, 0x00030047, 0x00000011,
+	0x00000003, 0x00050048, 0x00000011, 0x00000000, 0x00000023, 0x00000000, 0x00040047,
+	0x00000013, 0x00000021, 0x00000003, 0x00040047, 0x00000013, 0x00000022, 0x00000000,
+	0x00040047, 0x00000019, 0x00000006, 0x00000010, 0x00030047, 0x0000001a, 0x00000002,
+	0x00050048, 0x0000001a, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000001c,
+	0x00000021, 0x00000000, 0x00040047, 0x0000001c, 0x00000022, 0x00000000, 0x00040047,
+	0x0000002a, 0x00000006, 0x00000004, 0x00030047, 0x0000002b, 0x00000003, 0x00040048,
+	0x0000002b, 0x00000000, 0x00000018, 0x00050048, 0x0000002b, 0x00000000, 0x00000023,
+	0x00000000, 0x00030047, 0x0000002d, 0x00000018, 0x00040047, 0x0000002d, 0x00000021,
+	0x00000001, 0x00040047, 0x0000002d, 0x00000022, 0x00000000, 0x00040047, 0x00000038,
+	0x00000021, 0x00000002, 0x00040047, 0x00000038, 0x00000022, 0x00000000, 0x00040047,
+	0x00000042, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+	0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040020, 0x00000007,
+	0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020,
+	0x0000000a, 0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001,
+	0x0004002b, 0x00000006, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001,
+	0x00000006, 0x0003001d, 0x00000010, 0x00000006, 0x0003001e, 0x00000011, 0x00000010,
+	0x00040020, 0x00000012, 0x00000002, 0x00000011, 0x0004003b, 0x00000012, 0x00000013,
+	0x00000002, 0x00040015, 0x00000014, 0x00000020, 0x00000001, 0x0004002b, 0x00000014,
+	0x00000015, 0x00000000, 0x00040017, 0x00000017, 0x00000006, 0x00000004, 0x0004002b,
+	0x00000006, 0x00000018, 0x00000400, 0x0004001c, 0x00000019, 0x00000017, 0x00000018,
+	0x0003001e, 0x0000001a, 0x00000019, 0x00040020, 0x0000001b, 0x00000002, 0x0000001a,
+	0x0004003b, 0x0000001b, 0x0000001c, 0x00000002, 0x0004002b, 0x00000014, 0x0000001e,
+	0x00000002, 0x0004002b, 0x00000006, 0x00000021, 0x00000003, 0x00040020, 0x00000023,
+	0x00000002, 0x00000006, 0x0004002b, 0x00000006, 0x00000027, 0x00001000, 0x0003001d,
+	0x0000002a, 0x00000006, 0x0003001e, 0x0000002b, 0x0000002a, 0x00040020, 0x0000002c,
+	0x00000002, 0x0000002b, 0x0004003b, 0x0000002c, 0x0000002d, 0x00000002, 0x0004002b,
+	0x00000006, 0x00000032, 0x00002000, 0x00090019, 0x00000035, 0x00000006, 0x00000005,
+	0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b, 0x00000036,
+	0x00000035, 0x00040020, 0x00000037, 0x00000000, 0x00000036, 0x0004003b, 0x00000037,
+	0x00000038, 0x00000000, 0x0004002b, 0x00000006, 0x00000040, 0x00000040, 0x0004002b,
+	0x00000006, 0x00000041, 0x00000001, 0x0006002c, 0x00000009, 0x00000042, 0x00000040,
+	0x00000041, 0x00000041, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+	0x000200f8, 0x00000005, 0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x00050041,
+	0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d, 0x00000006, 0x0000000f,
+	0x0000000e, 0x0003003e, 0x00000008, 0x0000000f, 0x0004003d, 0x00000006, 0x00000016,
+	0x00000008, 0x0004003d, 0x00000006, 0x0000001d, 0x00000008, 0x000500c2, 0x00000006,
+	0x0000001f, 0x0000001d, 0x0000001e, 0x0004003d, 0x00000006, 0x00000020, 0x00000008,
+	0x000500c7, 0x00000006, 0x00000022, 0x00000020, 0x00000021, 0x00070041, 0x00000023,
+	0x00000024, 0x0000001c, 0x00000015, 0x0000001f, 0x00000022, 0x0004003d, 0x00000006,
+	0x00000025, 0x00000024, 0x00060041, 0x00000023, 0x00000026, 0x00000013, 0x00000015,
+	0x00000016, 0x0003003e, 0x00000026, 0x00000025, 0x0004003d, 0x00000006, 0x00000028,
+	0x00000008, 0x00050080, 0x00000006, 0x00000029, 0x00000027, 0x00000028, 0x0004003d,
+	0x00000006, 0x0000002e, 0x00000008, 0x00060041, 0x00000023, 0x0000002f, 0x0000002d,
+	0x00000015, 0x0000002e, 0x0004003d, 0x00000006, 0x00000030, 0x0000002f, 0x00060041,
+	0x00000023, 0x00000031, 0x00000013, 0x00000015, 0x00000029, 0x0003003e, 0x00000031,
+	0x00000030, 0x0004003d, 0x00000006, 0x00000033, 0x00000008, 0x00050080, 0x00000006,
+	0x00000034, 0x00000032, 0x00000033, 0x0004003d, 0x00000036, 0x00000039, 0x00000038,
+	0x0004003d, 0x00000006, 0x0000003a, 0x00000008, 0x0004007c, 0x00000014, 0x0000003b,
+	0x0000003a, 0x00040064, 0x00000035, 0x0000003c, 0x00000039, 0x0005005f, 0x00000017,
+	0x0000003d, 0x0000003c, 0x0000003b, 0x00050051, 0x00000006, 0x0000003e, 0x0000003d,
+	0x00000000, 0x00060041, 0x00000023, 0x0000003f, 0x00000013, 0x00000015, 0x00000034,
+	0x0003003e, 0x0000003f, 0x0000003e, 0x000100fd, 0x00010038,
+};
+
+/*
+ * Gate 11 3D vertex shader, compiled with `glslangValidator -V` (fullscreen triangle).
+ *
+ *   #version 450
+ *   void main()
+ *   {
+ *       vec2 p = vec2((gl_VertexIndex & 1) << 2, (gl_VertexIndex & 2) << 1) - 1.0;
+ *       gl_Position = vec4(p, 0.0, 1.0);
+ *   }
+ */
+static const uint32_t edb_gate_vert_spirv[] = {
+	0x07230203, 0x00010000, 0x0008000b, 0x0000002a, 0x00000000, 0x00020011, 0x00000001,
+	0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
+	0x00000000, 0x00000001, 0x0007000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000,
+	0x0000000c, 0x00000021, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004,
+	0x6e69616d, 0x00000000, 0x00030005, 0x00000009, 0x00000070, 0x00060005, 0x0000000c,
+	0x565f6c67, 0x65747265, 0x646e4978, 0x00007865, 0x00060005, 0x0000001f, 0x505f6c67,
+	0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x0000001f, 0x00000000, 0x505f6c67,
+	0x7469736f, 0x006e6f69, 0x00070006, 0x0000001f, 0x00000001, 0x505f6c67, 0x746e696f,
+	0x657a6953, 0x00000000, 0x00070006, 0x0000001f, 0x00000002, 0x435f6c67, 0x4470696c,
+	0x61747369, 0x0065636e, 0x00070006, 0x0000001f, 0x00000003, 0x435f6c67, 0x446c6c75,
+	0x61747369, 0x0065636e, 0x00030005, 0x00000021, 0x00000000, 0x00040047, 0x0000000c,
+	0x0000000b, 0x0000002a, 0x00030047, 0x0000001f, 0x00000002, 0x00050048, 0x0000001f,
+	0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000001f, 0x00000001, 0x0000000b,
+	0x00000001, 0x00050048, 0x0000001f, 0x00000002, 0x0000000b, 0x00000003, 0x00050048,
+	0x0000001f, 0x00000003, 0x0000000b, 0x00000004, 0x00020013, 0x00000002, 0x00030021,
+	0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
+	0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040015,
+	0x0000000a, 0x00000020, 0x00000001, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a,
+	0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b, 0x0000000a, 0x0000000e,
+	0x00000001, 0x0004002b, 0x0000000a, 0x00000010, 0x00000002, 0x0004002b, 0x00000006,
+	0x00000018, 0x3f800000, 0x00040017, 0x0000001b, 0x00000006, 0x00000004, 0x00040015,
+	0x0000001c, 0x00000020, 0x00000000, 0x0004002b, 0x0000001c, 0x0000001d, 0x00000001,
+	0x0004001c, 0x0000001e, 0x00000006, 0x0000001d, 0x0006001e, 0x0000001f, 0x0000001b,
+	0x00000006, 0x0000001e, 0x0000001e, 0x00040020, 0x00000020, 0x00000003, 0x0000001f,
+	0x0004003b, 0x00000020, 0x00000021, 0x00000003, 0x0004002b, 0x0000000a, 0x00000022,
+	0x00000000, 0x0004002b, 0x00000006, 0x00000024, 0x00000000, 0x00040020, 0x00000028,
+	0x00000003, 0x0000001b, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+	0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009, 0x00000007, 0x0004003d,
+	0x0000000a, 0x0000000d, 0x0000000c, 0x000500c7, 0x0000000a, 0x0000000f, 0x0000000d,
+	0x0000000e, 0x000500c4, 0x0000000a, 0x00000011, 0x0000000f, 0x00000010, 0x0004006f,
+	0x00000006, 0x00000012, 0x00000011, 0x0004003d, 0x0000000a, 0x00000013, 0x0000000c,
+	0x000500c7, 0x0000000a, 0x00000014, 0x00000013, 0x00000010, 0x000500c4, 0x0000000a,
+	0x00000015, 0x00000014, 0x0000000e, 0x0004006f, 0x00000006, 0x00000016, 0x00000015,
+	0x00050050, 0x00000007, 0x00000017, 0x00000012, 0x00000016, 0x00050050, 0x00000007,
+	0x00000019, 0x00000018, 0x00000018, 0x00050083, 0x00000007, 0x0000001a, 0x00000017,
+	0x00000019, 0x0003003e, 0x00000009, 0x0000001a, 0x0004003d, 0x00000007, 0x00000023,
+	0x00000009, 0x00050051, 0x00000006, 0x00000025, 0x00000023, 0x00000000, 0x00050051,
+	0x00000006, 0x00000026, 0x00000023, 0x00000001, 0x00070050, 0x0000001b, 0x00000027,
+	0x00000025, 0x00000026, 0x00000024, 0x00000018, 0x00050041, 0x00000028, 0x00000029,
+	0x00000021, 0x00000022, 0x0003003e, 0x00000029, 0x00000027, 0x000100fd, 0x00010038,
+};
+
+/*
+ * Gate 11 3D fragment shader, compiled with `glslangValidator -V`. Each pixel of the 64x64
+ * R32G32B32A32_UINT target reads UBO, readonly SSBO and uniform texel buffer at index i.
+ *
+ *   #version 450
+ *   layout(set = 0, binding = 0, std140) uniform Ubo { uvec4 v[1024]; } ubo;
+ *   layout(set = 0, binding = 1, std430) readonly buffer Ro { uint w[]; } ro;
+ *   layout(set = 0, binding = 2) uniform usamplerBuffer utb;
+ *   layout(location = 0) out uvec4 color;
+ *   void main()
+ *   {
+ *       uint i = uint(gl_FragCoord.y) * 64u + uint(gl_FragCoord.x);
+ *       color = uvec4(ubo.v[i >> 2][i & 3u],
+ *                     ro.w[i],
+ *                     texelFetch(utb, int(i)).x,
+ *                     0u);
+ *   }
+ */
+static const uint32_t edb_gate_frag_spirv[] = {
+	0x07230203, 0x00010000, 0x0008000b, 0x0000003e, 0x00000000, 0x00020011, 0x00000001,
+	0x00020011, 0x0000002e, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+	0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004, 0x00000004,
+	0x6e69616d, 0x00000000, 0x0000000c, 0x0000001b, 0x00030010, 0x00000004, 0x00000007,
+	0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000,
+	0x00030005, 0x00000008, 0x00000069, 0x00060005, 0x0000000c, 0x465f6c67, 0x43676172,
+	0x64726f6f, 0x00000000, 0x00040005, 0x0000001b, 0x6f6c6f63, 0x00000072, 0x00030005,
+	0x0000001e, 0x006f6255, 0x00040006, 0x0000001e, 0x00000000, 0x00000076, 0x00030005,
+	0x00000020, 0x006f6275, 0x00030005, 0x0000002d, 0x00006f52, 0x00040006, 0x0000002d,
+	0x00000000, 0x00000077, 0x00030005, 0x0000002f, 0x00006f72, 0x00030005, 0x00000036,
+	0x00627475, 0x00040047, 0x0000000c, 0x0000000b, 0x0000000f, 0x00040047, 0x0000001b,
+	0x0000001e, 0x00000000, 0x00040047, 0x0000001d, 0x00000006, 0x00000010, 0x00030047,
+	0x0000001e, 0x00000002, 0x00050048, 0x0000001e, 0x00000000, 0x00000023, 0x00000000,
+	0x00040047, 0x00000020, 0x00000021, 0x00000000, 0x00040047, 0x00000020, 0x00000022,
+	0x00000000, 0x00040047, 0x0000002c, 0x00000006, 0x00000004, 0x00030047, 0x0000002d,
+	0x00000003, 0x00040048, 0x0000002d, 0x00000000, 0x00000018, 0x00050048, 0x0000002d,
+	0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000002f, 0x00000018, 0x00040047,
+	0x0000002f, 0x00000021, 0x00000001, 0x00040047, 0x0000002f, 0x00000022, 0x00000000,
+	0x00040047, 0x00000036, 0x00000021, 0x00000002, 0x00040047, 0x00000036, 0x00000022,
+	0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
+	0x00000006, 0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006,
+	0x00030016, 0x00000009, 0x00000020, 0x00040017, 0x0000000a, 0x00000009, 0x00000004,
+	0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c,
+	0x00000001, 0x0004002b, 0x00000006, 0x0000000d, 0x00000001, 0x00040020, 0x0000000e,
+	0x00000001, 0x00000009, 0x0004002b, 0x00000006, 0x00000012, 0x00000040, 0x0004002b,
+	0x00000006, 0x00000014, 0x00000000, 0x00040017, 0x00000019, 0x00000006, 0x00000004,
+	0x00040020, 0x0000001a, 0x00000003, 0x00000019, 0x0004003b, 0x0000001a, 0x0000001b,
+	0x00000003, 0x0004002b, 0x00000006, 0x0000001c, 0x00000400, 0x0004001c, 0x0000001d,
+	0x00000019, 0x0000001c, 0x0003001e, 0x0000001e, 0x0000001d, 0x00040020, 0x0000001f,
+	0x00000002, 0x0000001e, 0x0004003b, 0x0000001f, 0x00000020, 0x00000002, 0x00040015,
+	0x00000021, 0x00000020, 0x00000001, 0x0004002b, 0x00000021, 0x00000022, 0x00000000,
+	0x0004002b, 0x00000021, 0x00000024, 0x00000002, 0x0004002b, 0x00000006, 0x00000027,
+	0x00000003, 0x00040020, 0x00000029, 0x00000002, 0x00000006, 0x0003001d, 0x0000002c,
+	0x00000006, 0x0003001e, 0x0000002d, 0x0000002c, 0x00040020, 0x0000002e, 0x00000002,
+	0x0000002d, 0x0004003b, 0x0000002e, 0x0000002f, 0x00000002, 0x00090019, 0x00000033,
+	0x00000006, 0x00000005, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000,
+	0x0003001b, 0x00000034, 0x00000033, 0x00040020, 0x00000035, 0x00000000, 0x00000034,
+	0x0004003b, 0x00000035, 0x00000036, 0x00000000, 0x00050036, 0x00000002, 0x00000004,
+	0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007, 0x00000008,
+	0x00000007, 0x00050041, 0x0000000e, 0x0000000f, 0x0000000c, 0x0000000d, 0x0004003d,
+	0x00000009, 0x00000010, 0x0000000f, 0x0004006d, 0x00000006, 0x00000011, 0x00000010,
+	0x00050084, 0x00000006, 0x00000013, 0x00000011, 0x00000012, 0x00050041, 0x0000000e,
+	0x00000015, 0x0000000c, 0x00000014, 0x0004003d, 0x00000009, 0x00000016, 0x00000015,
+	0x0004006d, 0x00000006, 0x00000017, 0x00000016, 0x00050080, 0x00000006, 0x00000018,
+	0x00000013, 0x00000017, 0x0003003e, 0x00000008, 0x00000018, 0x0004003d, 0x00000006,
+	0x00000023, 0x00000008, 0x000500c2, 0x00000006, 0x00000025, 0x00000023, 0x00000024,
+	0x0004003d, 0x00000006, 0x00000026, 0x00000008, 0x000500c7, 0x00000006, 0x00000028,
+	0x00000026, 0x00000027, 0x00070041, 0x00000029, 0x0000002a, 0x00000020, 0x00000022,
+	0x00000025, 0x00000028, 0x0004003d, 0x00000006, 0x0000002b, 0x0000002a, 0x0004003d,
+	0x00000006, 0x00000030, 0x00000008, 0x00060041, 0x00000029, 0x00000031, 0x0000002f,
+	0x00000022, 0x00000030, 0x0004003d, 0x00000006, 0x00000032, 0x00000031, 0x0004003d,
+	0x00000034, 0x00000037, 0x00000036, 0x0004003d, 0x00000006, 0x00000038, 0x00000008,
+	0x0004007c, 0x00000021, 0x00000039, 0x00000038, 0x00040064, 0x00000033, 0x0000003a,
+	0x00000037, 0x0005005f, 0x00000019, 0x0000003b, 0x0000003a, 0x00000039, 0x00050051,
+	0x00000006, 0x0000003c, 0x0000003b, 0x00000000, 0x00070050, 0x00000019, 0x0000003d,
+	0x0000002b, 0x00000032, 0x0000003c, 0x00000014, 0x0003003e, 0x0000001b, 0x0000003d,
+	0x000100fd, 0x00010038,
+};
+
+enum {
+	EDB_GFX_SIDE = 64,
+	EDB_WORDS = EDB_GFX_SIDE * EDB_GFX_SIDE,
+	EDB_BYTES = EDB_WORDS * sizeof(uint32_t),
+	EDB_SOURCES = 3,
+	EDB_ROUNDS = 6,
+	EDB_PARTIAL_ROUND = 4,
+	EDB_BINDINGS = 4,
+};
+
+static uint32_t edb_pattern(uint32_t source, uint32_t round, uint32_t word)
+{
+	return (source << 28) | ((round + 1u) * 0x1000u + word);
+}
+
+/*
+ * Gate 11 (single mode): VK_EXT_descriptor_buffer descriptors written once with
+ * vkGetDescriptorEXT must keep reading current CPU data from mirrored upload memory across both
+ * compute dispatches and 3D draws without any in-command-buffer SHADER_READ barrier.
+ */
+static void test_mirrored_edb_gate_once(void)
+{
+	const char *edb_gart = getenv("NVK_MACNV_EDB_GART");
+	const char *mirror_env = getenv("NVK_MACNV_MIRROR");
+	printf("mirror Gate 11: NVK_MACNV_EDB_GART=%s NVK_MACNV_MIRROR=%s\n",
+	       edb_gart ? edb_gart : "(unset)", mirror_env ? mirror_env : "(unset)");
+
+	VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+	                         .pApplicationName = "test_macnv_nvk_live",
+	                         .apiVersion = VK_API_VERSION_1_4};
+	VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+	                            .pApplicationInfo = &app};
+	VkInstance inst = VK_NULL_HANDLE;
+	CHECK(vkCreateInstance(&ici, NULL, &inst));
+	VkPhysicalDevice physical = VK_NULL_HANDLE;
+	uint32_t pcount = 1;
+	CHECK(vkEnumeratePhysicalDevices(inst, &pcount, &physical));
+	if (!pcount)
+		FAIL("Gate 11: no Vulkan physical device");
+	VkPhysicalDeviceMemoryProperties mem_props = {0};
+	vkGetPhysicalDeviceMemoryProperties(physical, &mem_props);
+
+	uint32_t qcount = 0;
+	vkGetPhysicalDeviceQueueFamilyProperties(physical, &qcount, NULL);
+	VkQueueFamilyProperties *qfamilies = calloc(qcount ? qcount : 1u, sizeof(*qfamilies));
+	if (!qfamilies)
+		FAIL("allocating queue family properties");
+	vkGetPhysicalDeviceQueueFamilyProperties(physical, &qcount, qfamilies);
+	const VkQueueFlags qreq = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+	uint32_t family = 0;
+	while (family < qcount && (qfamilies[family].queueFlags & qreq) != qreq)
+		family++;
+	free(qfamilies);
+	if (family == qcount)
+		FAIL("Gate 11: no graphics + compute queue");
+
+	uint32_t ext_count = 0;
+	CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, NULL));
+	VkExtensionProperties *exts = calloc(ext_count ? ext_count : 1u, sizeof(*exts));
+	if (!exts)
+		FAIL("allocating device extension properties");
+	CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, exts));
+	bool have_ext = false;
+	for (uint32_t i = 0; i < ext_count; i++)
+		if (strcmp(exts[i].extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
+			have_ext = true;
+	free(exts);
+	if (!have_ext) {
+		puts("[SKIP] mirror Gate 11: VK_EXT_descriptor_buffer is not exposed");
+		vkDestroyInstance(inst, NULL);
+		return;
+	}
+	VkPhysicalDeviceDescriptorBufferFeaturesEXT edb_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+	VkPhysicalDeviceFeatures2 feat2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+	                                   .pNext = &edb_feat};
+	vkGetPhysicalDeviceFeatures2(physical, &feat2);
+	if (!edb_feat.descriptorBuffer) {
+		puts("[SKIP] mirror Gate 11: descriptorBuffer feature is unavailable");
+		vkDestroyInstance(inst, NULL);
+		return;
+	}
+	VkPhysicalDeviceDescriptorBufferPropertiesEXT edb_props = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+	VkPhysicalDeviceProperties2 props2 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &edb_props};
+	vkGetPhysicalDeviceProperties2(physical, &props2);
+
+	const float prio = 1.0f;
+	VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+	                               .queueFamilyIndex = family,
+	                               .queueCount = 1,
+	                               .pQueuePriorities = &prio};
+	VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+		.bufferDeviceAddress = VK_TRUE};
+	VkPhysicalDeviceDescriptorBufferFeaturesEXT edb_enable = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+		.pNext = &bda_feat,
+		.descriptorBuffer = VK_TRUE};
+	const char *dev_exts[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+	VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+	                          .pNext = &edb_enable,
+	                          .queueCreateInfoCount = 1,
+	                          .pQueueCreateInfos = &qci,
+	                          .enabledExtensionCount = 1,
+	                          .ppEnabledExtensionNames = dev_exts};
+	VkDevice dev = VK_NULL_HANDLE;
+	CHECK(vkCreateDevice(physical, &dci, NULL, &dev));
+	VkQueue q = VK_NULL_HANDLE;
+	vkGetDeviceQueue(dev, family, 0, &q);
+
+	PFN_vkGetDescriptorEXT get_descriptor =
+		(PFN_vkGetDescriptorEXT)vkGetDeviceProcAddr(dev, "vkGetDescriptorEXT");
+	PFN_vkGetDescriptorSetLayoutSizeEXT get_layout_size =
+		(PFN_vkGetDescriptorSetLayoutSizeEXT)vkGetDeviceProcAddr(
+			dev, "vkGetDescriptorSetLayoutSizeEXT");
+	PFN_vkGetDescriptorSetLayoutBindingOffsetEXT get_binding_offset =
+		(PFN_vkGetDescriptorSetLayoutBindingOffsetEXT)vkGetDeviceProcAddr(
+			dev, "vkGetDescriptorSetLayoutBindingOffsetEXT");
+	PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_buffers =
+		(PFN_vkCmdBindDescriptorBuffersEXT)vkGetDeviceProcAddr(
+			dev, "vkCmdBindDescriptorBuffersEXT");
+	PFN_vkCmdSetDescriptorBufferOffsetsEXT cmd_set_offsets =
+		(PFN_vkCmdSetDescriptorBufferOffsetsEXT)vkGetDeviceProcAddr(
+			dev, "vkCmdSetDescriptorBufferOffsetsEXT");
+	if (!get_descriptor || !get_layout_size || !get_binding_offset || !cmd_bind_buffers ||
+	    !cmd_set_offsets)
+		FAIL("VK_EXT_descriptor_buffer entry points are missing");
+
+	const VkMemoryPropertyFlags upload_want =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	const VkMemoryPropertyFlags upload_forbid =
+		VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	const VkMemoryPropertyFlags readback_want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+	                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+	                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+	/* Sources: mirrored upload memory (host visible, coherent, not device local). */
+	const VkBufferUsageFlags src_usage[EDB_SOURCES] = {
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	};
+	const char *src_name[EDB_SOURCES] = {"UBO", "SSBO", "UTB"};
+	struct buffer src[EDB_SOURCES];
+	uint32_t *src_map[EDB_SOURCES] = {NULL};
+	uint64_t src_addr[EDB_SOURCES];
+	for (uint32_t s = 0; s < EDB_SOURCES; s++) {
+		src[s] = make_typed_buffer(dev, &mem_props, EDB_BYTES, src_usage[s], upload_want,
+		                           upload_forbid, true);
+		CHECK(vkMapMemory(dev, src[s].memory, 0, EDB_BYTES, 0, (void **)&src_map[s]));
+		VkBufferDeviceAddressInfo bdai = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+			.buffer = src[s].handle};
+		src_addr[s] = vkGetBufferDeviceAddress(dev, &bdai);
+		if (!src_addr[s])
+			FAIL("Gate 11 vkGetBufferDeviceAddress(%s) returned 0", src_name[s]);
+		if (mem_props.memoryTypeCount == 3u && (src_addr[s] < MACNV_VK_MIRROR_VA_START ||
+		                                        src_addr[s] >= MACNV_VK_MIRROR_VA_END))
+			FAIL("Gate 11 %s BDA %#llx outside mirrored [128, 160) GiB window",
+			     src_name[s], (unsigned long long)src_addr[s]);
+	}
+
+	/* Output in VRAM and a host-visible readback copy of it. */
+	const VkDeviceSize out_bytes = (VkDeviceSize)EDB_SOURCES * EDB_BYTES;
+	struct buffer out_buf = make_typed_buffer(dev, &mem_props, out_bytes,
+	                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	                                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+	                                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+	                                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
+	VkBufferDeviceAddressInfo out_bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+	                                      .buffer = out_buf.handle};
+	const uint64_t out_addr = vkGetBufferDeviceAddress(dev, &out_bdai);
+	if (!out_addr)
+		FAIL("Gate 11 vkGetBufferDeviceAddress(out) returned 0");
+	struct buffer rb_buf =
+		make_typed_buffer(dev, &mem_props, out_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                          readback_want, 0, false);
+	uint32_t *rb_map = NULL;
+	CHECK(vkMapMemory(dev, rb_buf.memory, 0, out_bytes, 0, (void **)&rb_map));
+
+	/* Set layout, descriptor buffer and pipelines (compute + 3D). */
+	const VkShaderStageFlags read_stages =
+		VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutBinding bindings[EDB_BINDINGS] = {
+		{.binding = 0,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = read_stages},
+		{.binding = 1,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = read_stages},
+		{.binding = 2,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = read_stages},
+		{.binding = 3,
+	         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .descriptorCount = 1,
+	         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+	};
+	VkDescriptorSetLayoutCreateInfo dslci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+		.bindingCount = EDB_BINDINGS,
+		.pBindings = bindings};
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
+	VkDeviceSize layout_size = 0;
+	get_layout_size(dev, dsl, &layout_size);
+	const VkDeviceSize desc_bytes =
+		layout_size > 4096 ? ((layout_size + 4095u) & ~4095ull) : 4096;
+	struct buffer desc_buf =
+		make_typed_buffer(dev, &mem_props, desc_bytes,
+	                          VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+	                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+	                          upload_want, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+	uint8_t *desc_map = NULL;
+	CHECK(vkMapMemory(dev, desc_buf.memory, 0, desc_bytes, 0, (void **)&desc_map));
+	memset(desc_map, 0, (size_t)desc_bytes);
+	VkBufferDeviceAddressInfo desc_bdai = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = desc_buf.handle};
+	const uint64_t desc_addr = vkGetBufferDeviceAddress(dev, &desc_bdai);
+	if (!desc_addr)
+		FAIL("Gate 11 vkGetBufferDeviceAddress(descriptor buffer) returned 0");
+
+	/* Descriptors are written exactly once; rounds below only change source memory. */
+	VkDescriptorAddressInfoEXT ubo_ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	                                     .address = src_addr[0],
+	                                     .range = EDB_BYTES,
+	                                     .format = VK_FORMAT_UNDEFINED};
+	VkDescriptorAddressInfoEXT ssbo_ai = {.sType =
+	                                              VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	                                      .address = src_addr[1],
+	                                      .range = EDB_BYTES,
+	                                      .format = VK_FORMAT_UNDEFINED};
+	VkDescriptorAddressInfoEXT utb_ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	                                     .address = src_addr[2],
+	                                     .range = EDB_BYTES,
+	                                     .format = VK_FORMAT_R32_UINT};
+	VkDescriptorAddressInfoEXT out_ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+	                                     .address = out_addr,
+	                                     .range = out_bytes,
+	                                     .format = VK_FORMAT_UNDEFINED};
+	VkDescriptorGetInfoEXT get_info[EDB_BINDINGS] = {
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+	         .data = {.pUniformBuffer = &ubo_ai}},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .data = {.pStorageBuffer = &ssbo_ai}},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+	         .data = {.pUniformTexelBuffer = &utb_ai}},
+		{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+	         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	         .data = {.pStorageBuffer = &out_ai}},
+	};
+	const size_t desc_size[EDB_BINDINGS] = {
+		edb_props.uniformBufferDescriptorSize, edb_props.storageBufferDescriptorSize,
+		edb_props.uniformTexelBufferDescriptorSize, edb_props.storageBufferDescriptorSize};
+	for (uint32_t b = 0; b < EDB_BINDINGS; b++) {
+		VkDeviceSize offset = 0;
+		get_binding_offset(dev, dsl, b, &offset);
+		if (!desc_size[b] || offset + desc_size[b] > desc_bytes)
+			FAIL("Gate 11 binding %u descriptor size %zu at offset %llu exceeds %llu",
+			     b, desc_size[b], (unsigned long long)offset,
+			     (unsigned long long)desc_bytes);
+		get_descriptor(dev, &get_info[b], desc_size[b], desc_map + offset);
+	}
+
+	VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+	                                   .setLayoutCount = 1,
+	                                   .pSetLayouts = &dsl};
+	VkPipelineLayout playout = VK_NULL_HANDLE;
+	CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &playout));
+	VkShaderModuleCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+	                                 .codeSize = sizeof(edb_gate_spirv),
+	                                 .pCode = edb_gate_spirv};
+	VkShaderModule smod = VK_NULL_HANDLE;
+	CHECK(vkCreateShaderModule(dev, &smci, NULL, &smod));
+	VkComputePipelineCreateInfo cpci = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	                  .module = smod,
+	                  .pName = "main"},
+		.layout = playout};
+	VkPipeline pipe = VK_NULL_HANDLE;
+	CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+	vkDestroyShaderModule(dev, smod, NULL);
+
+	/* 3D draw target (64x64 R32G32B32A32_UINT), render pass, framebuffer and EDB pipeline. */
+	VkImageCreateInfo gfx_ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+	                             .imageType = VK_IMAGE_TYPE_2D,
+	                             .format = VK_FORMAT_R32G32B32A32_UINT,
+	                             .extent = {EDB_GFX_SIDE, EDB_GFX_SIDE, 1},
+	                             .mipLevels = 1,
+	                             .arrayLayers = 1,
+	                             .samples = VK_SAMPLE_COUNT_1_BIT,
+	                             .tiling = VK_IMAGE_TILING_OPTIMAL,
+	                             .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+	                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+	                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+	VkImage gfx_img = VK_NULL_HANDLE;
+	CHECK(vkCreateImage(dev, &gfx_ici, NULL, &gfx_img));
+	VkMemoryRequirements gfx_ireq = {0};
+	vkGetImageMemoryRequirements(dev, gfx_img, &gfx_ireq);
+	uint32_t gfx_mtype = UINT32_MAX;
+	for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+		if ((gfx_ireq.memoryTypeBits & (1u << i)) &&
+		    (mem_props.memoryTypes[i].propertyFlags &
+		     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+			gfx_mtype = i;
+			break;
+		}
+	}
+	if (gfx_mtype == UINT32_MAX)
+		FAIL("Gate 11: no DEVICE_LOCAL memory type for 3D target");
+	VkDeviceMemory gfx_imem = VK_NULL_HANDLE;
+	VkMemoryAllocateInfo gfx_imai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	                                 .allocationSize = gfx_ireq.size,
+	                                 .memoryTypeIndex = gfx_mtype};
+	CHECK(vkAllocateMemory(dev, &gfx_imai, NULL, &gfx_imem));
+	CHECK(vkBindImageMemory(dev, gfx_img, gfx_imem, 0));
+	VkImageViewCreateInfo gfx_ivci = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = gfx_img,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = gfx_ici.format,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
+	VkImageView gfx_view = VK_NULL_HANDLE;
+	CHECK(vkCreateImageView(dev, &gfx_ivci, NULL, &gfx_view));
+
+	VkAttachmentDescription gfx_att = {.format = gfx_ici.format,
+	                                   .samples = VK_SAMPLE_COUNT_1_BIT,
+	                                   .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	                                   .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+	                                   .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	                                   .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	                                   .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	                                   .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+	VkAttachmentReference gfx_att_ref = {.attachment = 0,
+	                                     .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+	VkSubpassDescription gfx_subpass = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+	                                    .colorAttachmentCount = 1,
+	                                    .pColorAttachments = &gfx_att_ref};
+	VkSubpassDependency gfx_dep = {.srcSubpass = 0,
+	                               .dstSubpass = VK_SUBPASS_EXTERNAL,
+	                               .srcStageMask =
+	                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	                               .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+	VkRenderPassCreateInfo gfx_rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+	                                   .attachmentCount = 1,
+	                                   .pAttachments = &gfx_att,
+	                                   .subpassCount = 1,
+	                                   .pSubpasses = &gfx_subpass,
+	                                   .dependencyCount = 1,
+	                                   .pDependencies = &gfx_dep};
+	VkRenderPass gfx_rp = VK_NULL_HANDLE;
+	CHECK(vkCreateRenderPass(dev, &gfx_rpci, NULL, &gfx_rp));
+	VkFramebufferCreateInfo gfx_fbci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+	                                    .renderPass = gfx_rp,
+	                                    .attachmentCount = 1,
+	                                    .pAttachments = &gfx_view,
+	                                    .width = EDB_GFX_SIDE,
+	                                    .height = EDB_GFX_SIDE,
+	                                    .layers = 1};
+	VkFramebuffer gfx_fb = VK_NULL_HANDLE;
+	CHECK(vkCreateFramebuffer(dev, &gfx_fbci, NULL, &gfx_fb));
+
+	VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE;
+	VkShaderModuleCreateInfo vsmci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+	                                  .codeSize = sizeof(edb_gate_vert_spirv),
+	                                  .pCode = edb_gate_vert_spirv};
+	VkShaderModuleCreateInfo fsmci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+	                                  .codeSize = sizeof(edb_gate_frag_spirv),
+	                                  .pCode = edb_gate_frag_spirv};
+	CHECK(vkCreateShaderModule(dev, &vsmci, NULL, &vmod));
+	CHECK(vkCreateShaderModule(dev, &fsmci, NULL, &fmod));
+	VkPipelineShaderStageCreateInfo gfx_stages[2] = {
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+	         .module = vmod,
+	         .pName = "main"},
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+	         .module = fmod,
+	         .pName = "main"}};
+	VkPipelineVertexInputStateCreateInfo gfx_vi = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+	VkPipelineInputAssemblyStateCreateInfo gfx_ia = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+		.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+	VkViewport gfx_vp = {
+		.width = (float)EDB_GFX_SIDE, .height = (float)EDB_GFX_SIDE, .maxDepth = 1.0f};
+	VkRect2D gfx_sc = {.extent = {EDB_GFX_SIDE, EDB_GFX_SIDE}};
+	VkPipelineViewportStateCreateInfo gfx_vps = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+		.viewportCount = 1,
+		.pViewports = &gfx_vp,
+		.scissorCount = 1,
+		.pScissors = &gfx_sc};
+	VkPipelineRasterizationStateCreateInfo gfx_rs = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+		.polygonMode = VK_POLYGON_MODE_FILL,
+		.cullMode = VK_CULL_MODE_NONE,
+		.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+		.lineWidth = 1.0f};
+	VkPipelineMultisampleStateCreateInfo gfx_ms = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+	VkPipelineColorBlendAttachmentState gfx_cba = {
+		.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+	                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+	VkPipelineColorBlendStateCreateInfo gfx_cb = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+		.attachmentCount = 1,
+		.pAttachments = &gfx_cba};
+	VkGraphicsPipelineCreateInfo gpci = {
+		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+		.stageCount = 2,
+		.pStages = gfx_stages,
+		.pVertexInputState = &gfx_vi,
+		.pInputAssemblyState = &gfx_ia,
+		.pViewportState = &gfx_vps,
+		.pRasterizationState = &gfx_rs,
+		.pMultisampleState = &gfx_ms,
+		.pColorBlendState = &gfx_cb,
+		.layout = playout,
+		.renderPass = gfx_rp,
+		.subpass = 0};
+	VkPipeline gfx_pipe = VK_NULL_HANDLE;
+	CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &gfx_pipe));
+	vkDestroyShaderModule(dev, fmod, NULL);
+	vkDestroyShaderModule(dev, vmod, NULL);
+
+	const VkDeviceSize gfx_rb_bytes = (VkDeviceSize)EDB_WORDS * 4u * sizeof(uint32_t);
+	struct buffer gfx_rb_buf =
+		make_typed_buffer(dev, &mem_props, gfx_rb_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                          readback_want, 0, false);
+	uint32_t *gfx_rb_map = NULL;
+	CHECK(vkMapMemory(dev, gfx_rb_buf.memory, 0, gfx_rb_bytes, 0, (void **)&gfx_rb_map));
+
+	/* Two reusable primary command buffers (compute-only and 3D-only), neither with any
+	 * SHADER_READ barrier so cross-submit SM GLOBAL_DATA/TEXTURE_DATA_CACHE invalidation is
+	 * genuinely exercised. */
+	VkCommandPoolCreateInfo cmdpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+	                                  .queueFamilyIndex = family};
+	VkCommandPool cpool = VK_NULL_HANDLE;
+	CHECK(vkCreateCommandPool(dev, &cmdpci, NULL, &cpool));
+	VkCommandBuffer cbs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+	VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	                                    .commandPool = cpool,
+	                                    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	                                    .commandBufferCount = 2};
+	CHECK(vkAllocateCommandBuffers(dev, &cbai, cbs));
+	VkCommandBuffer cb = cbs[0];
+	VkCommandBuffer cb_gfx = cbs[1];
+	const VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkDescriptorBufferBindingInfoEXT bind_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+		.address = desc_addr,
+		.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT};
+	const uint32_t buffer_index = 0;
+	const VkDeviceSize set_offset = 0;
+
+	/* Compute CB: poison out_buf with a write-only barrier (no SHADER_READ invalidation). */
+	CHECK(vkBeginCommandBuffer(cb, &bi));
+	vkCmdFillBuffer(cb, out_buf.handle, 0, out_bytes, 0xdeadbeefu);
+	barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	cmd_bind_buffers(cb, 1, &bind_info);
+	cmd_set_offsets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &buffer_index,
+	                &set_offset);
+	vkCmdDispatch(cb, EDB_WORDS / 64, 1, 1);
+	barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+	VkBufferCopy rb_copy = {.size = out_bytes};
+	vkCmdCopyBuffer(cb, out_buf.handle, rb_buf.handle, 1, &rb_copy);
+	barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cb));
+
+	/* 3D CB: clear target via LOAD_OP_CLEAR, fullscreen draw reading EDB sources, readback. */
+	CHECK(vkBeginCommandBuffer(cb_gfx, &bi));
+	VkClearValue gfx_clear = {
+		.color = {.uint32 = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu}}};
+	VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+	                              .renderPass = gfx_rp,
+	                              .framebuffer = gfx_fb,
+	                              .renderArea = {.extent = {EDB_GFX_SIDE, EDB_GFX_SIDE}},
+	                              .clearValueCount = 1,
+	                              .pClearValues = &gfx_clear};
+	vkCmdBeginRenderPass(cb_gfx, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	vkCmdBindPipeline(cb_gfx, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+	cmd_bind_buffers(cb_gfx, 1, &bind_info);
+	cmd_set_offsets(cb_gfx, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &buffer_index,
+	                &set_offset);
+	vkCmdDraw(cb_gfx, 3, 1, 0, 0);
+	vkCmdEndRenderPass(cb_gfx);
+	VkBufferImageCopy img_copy = {
+		.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+		.imageExtent = {EDB_GFX_SIDE, EDB_GFX_SIDE, 1}};
+	vkCmdCopyImageToBuffer(cb_gfx, gfx_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	                       gfx_rb_buf.handle, 1, &img_copy);
+	barrier(cb_gfx, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	CHECK(vkEndCommandBuffer(cb_gfx));
+
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+	VkSubmitInfo si_comp = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                        .commandBufferCount = 1,
+	                        .pCommandBuffers = &cb};
+	VkSubmitInfo si_gfx = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	                       .commandBufferCount = 1,
+	                       .pCommandBuffers = &cb_gfx};
+
+	static uint32_t expect[EDB_SOURCES][EDB_WORDS];
+	for (uint32_t round = 0; round < EDB_ROUNDS; round++) {
+		const bool partial = round == EDB_PARTIAL_ROUND;
+		for (uint32_t s = 0; s < EDB_SOURCES; s++) {
+			if (partial) {
+				/* Only the middle word changes; the rest must keep the prior round. */
+				const uint32_t mid = EDB_WORDS / 2;
+				expect[s][mid] = edb_pattern(s, round, mid);
+				src_map[s][mid] = expect[s][mid];
+				continue;
+			}
+			for (uint32_t i = 0; i < EDB_WORDS; i++) {
+				expect[s][i] = edb_pattern(s, round, i);
+				src_map[s][i] = expect[s][i];
+			}
+		}
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si_comp, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t s = 0; s < EDB_SOURCES; s++)
+			for (uint32_t i = 0; i < EDB_WORDS; i++) {
+				const uint32_t got = rb_map[s * EDB_WORDS + i];
+				if (got != expect[s][i])
+					FAIL("Gate 11 compute (NVK_MACNV_EDB_GART=%s) %s round "
+					     "%u%s idx %u: got %#x, want %#x",
+					     edb_gart ? edb_gart : "(unset)", src_name[s], round,
+					     partial ? " (partial)" : "", i, got, expect[s][i]);
+			}
+	}
+
+	/* Separate 3D-only loop with distinct patterns so 3D SM GLOBAL_DATA / TEXTURE_DATA_CACHE
+	 * invalidation is tested across back-to-back graphics submits without QMD uploads. */
+	for (uint32_t round = 0; round < EDB_ROUNDS; round++) {
+		const bool partial = round == EDB_PARTIAL_ROUND;
+		const uint32_t pat_round = round + EDB_ROUNDS;
+		for (uint32_t s = 0; s < EDB_SOURCES; s++) {
+			if (partial) {
+				const uint32_t mid = EDB_WORDS / 2;
+				expect[s][mid] = edb_pattern(s, pat_round, mid);
+				src_map[s][mid] = expect[s][mid];
+				continue;
+			}
+			for (uint32_t i = 0; i < EDB_WORDS; i++) {
+				expect[s][i] = edb_pattern(s, pat_round, i);
+				src_map[s][i] = expect[s][i];
+			}
+		}
+		CHECK(vkResetFences(dev, 1, &fence));
+		CHECK(vkQueueSubmit(q, 1, &si_gfx, fence));
+		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, WAIT_NS));
+		for (uint32_t i = 0; i < EDB_WORDS; i++)
+			for (uint32_t s = 0; s < EDB_SOURCES; s++) {
+				const uint32_t got = gfx_rb_map[i * 4u + s];
+				if (got != expect[s][i])
+					FAIL("Gate 11 3D (NVK_MACNV_EDB_GART=%s) %s round %u%s "
+					     "idx %u: got %#x, want %#x",
+					     edb_gart ? edb_gart : "(unset)", src_name[s], round,
+					     partial ? " (partial)" : "", i, got, expect[s][i]);
+			}
+	}
+	printf("[PASS] mirror Gate 11: EXT_descriptor_buffer compute+3D UBO/SSBO/uniform-texel "
+	       "reads track CPU writes (%u+%u rounds incl. partial, NVK_MACNV_EDB_GART=%s)\n",
+	       (unsigned)EDB_ROUNDS, (unsigned)EDB_ROUNDS, edb_gart ? edb_gart : "(unset)");
+
+	vkDestroyFence(dev, fence, NULL);
+	vkDestroyCommandPool(dev, cpool, NULL);
+	vkUnmapMemory(dev, gfx_rb_buf.memory);
+	destroy_typed_buffer(dev, gfx_rb_buf);
+	vkDestroyPipeline(dev, gfx_pipe, NULL);
+	vkDestroyFramebuffer(dev, gfx_fb, NULL);
+	vkDestroyRenderPass(dev, gfx_rp, NULL);
+	vkDestroyImageView(dev, gfx_view, NULL);
+	vkDestroyImage(dev, gfx_img, NULL);
+	vkFreeMemory(dev, gfx_imem, NULL);
+	vkDestroyPipeline(dev, pipe, NULL);
+	vkDestroyPipelineLayout(dev, playout, NULL);
+	vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+	vkUnmapMemory(dev, desc_buf.memory);
+	destroy_typed_buffer(dev, desc_buf);
+	vkUnmapMemory(dev, rb_buf.memory);
+	destroy_typed_buffer(dev, rb_buf);
+	destroy_typed_buffer(dev, out_buf);
+	for (uint32_t s = 0; s < EDB_SOURCES; s++) {
+		vkUnmapMemory(dev, src[s].memory);
+		destroy_typed_buffer(dev, src[s]);
+	}
+	vkDestroyDevice(dev, NULL);
+	vkDestroyInstance(inst, NULL);
+}
+
+/*
+ * Gate 11 wrapper: when NVK_MACNV_EDB_GART is not explicitly pinned by the caller, exercise both
+ * the default cached-GART mode and the NVK_MACNV_EDB_GART=0 mirror fallback. Must run after
+ * destroy(&t) while the process is single-threaded so setenv/unsetenv is race-free.
+ */
+static void test_mirrored_edb_gate(void)
+{
+	if (getenv("NVK_MACNV_EDB_GART") != NULL) {
+		test_mirrored_edb_gate_once();
+		return;
+	}
+	test_mirrored_edb_gate_once();
+	if (setenv("NVK_MACNV_EDB_GART", "0", 1) != 0)
+		FAIL("setenv(NVK_MACNV_EDB_GART=0)");
+	test_mirrored_edb_gate_once();
+	unsetenv("NVK_MACNV_EDB_GART");
+}
+
 static void destroy(const struct test *t)
 {
 	VkDevice dev = t->device;
@@ -3420,6 +4277,7 @@ int main(void)
 	test_gart_l2_host_wait_event(&t);
 	test_mirrored_upload_gart_gates(&t);
 	destroy(&t);
+	test_mirrored_edb_gate();
 	alarm(0);
 	puts("test_macnv_nvk_live: PASS");
 	return 0;
