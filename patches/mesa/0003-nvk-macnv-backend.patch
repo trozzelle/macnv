@@ -2162,7 +2162,7 @@ index 9fe8111..f6abacd 100644
     }
  }
 diff --git a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-index 4c596b7..8e08fe9 100644
+index 4c596b7..6c638dc 100644
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
 @@ -100,8 +100,10 @@ void
@@ -2173,7 +2173,7 @@ index 4c596b7..8e08fe9 100644
 +   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
 -      struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
        if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B) {
           P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
        }
@@ -2255,7 +2255,7 @@ index 4c596b7..8e08fe9 100644
     /* We set these through the MME */
     uint32_t base_workgroup[3] = { 0, 0, 0 };
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 362d8c5..423ec13 100644
+index 362d8c5..5bef396 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -785,8 +785,9 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
@@ -2265,7 +2265,7 @@ index 362d8c5..423ec13 100644
 +   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
 -      struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
-+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 11);
        P_MTHD(p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI);
        P_NV9097_INVALIDATE_SAMPLER_CACHE_NO_WFI(p, {
           .lines = LINES_ALL,
