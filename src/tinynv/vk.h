@@ -151,6 +151,10 @@ typedef struct tinynv_vk_chan {
   uint64_t notifier_paddr;
   int fault_reported;
   uint64_t rc_seq_start; /* gsp.rc_event_seq snapshot when this channel was created */
+  uint64_t fault_event_start; /* gsp.fault_event_seq snapshot when this channel was created */
+  /* A fault on this channel keeps GSP-RM's device-wide fault state set even after the channel is freed (the daemon's
+   * own clear channel); see tinynv_gsp_fault_try_recover. */
+  int faults_sticky;
   uint64_t ramfc_paddr;
   uint64_t mthdbuf_paddr;
   uint64_t fifo_paddr; /* 16 KiB: 1024-entry GPFIFO ring (+0) + USERD (+8192) */
