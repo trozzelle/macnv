@@ -571,6 +571,30 @@ static void gate_fault_isolation(int fd, const struct macnv_vk_info_resp *info)
 			     rbp[i], i);
 	}
 
+	/* Tear down the post-fault Vulkan client and confirm every byte of Vulkan VRAM is returned
+	 * before the first-ever CUDA kernel launch (which lazily initializes the daemon's one-time
+	 * CUDA compute arena on a freshly booted daemon). */
+	if (id_op(fd, MACNV_OP_VK_CHAN_DESTROY, gr.id) != 0 ||
+	    id_op(fd, MACNV_OP_VK_CHAN_DESTROY, ce.id) != 0 ||
+	    id_op(fd, MACNV_OP_VK_SYNC_DESTROY, s.sync_id) != 0)
+		FAIL("VK_CHAN_DESTROY / VK_SYNC_DESTROY after the fault gate");
+	struct macnv_vk_bind_op un[3] = {
+		plain_op(MACNV_VK_BIND_UNMAP, PB_VA, BUF_BYTES),
+		plain_op(MACNV_VK_BIND_UNMAP, RB_VA, BUF_BYTES),
+		plain_op(MACNV_VK_BIND_UNMAP, VRAM_VA, big_bytes),
+	};
+	if (vm_bind(fd, vm, un, 3, NULL, 0, NULL, 0) != 0 ||
+	    id_op(fd, MACNV_OP_VK_BO_FREE, pb.bo_id) != 0 ||
+	    id_op(fd, MACNV_OP_VK_BO_FREE, rb.bo_id) != 0 ||
+	    id_op(fd, MACNV_OP_VK_BO_FREE, big.bo_id) != 0 ||
+	    id_op(fd, MACNV_OP_VK_DEV_DESTROY, vm) != 0)
+		FAIL("teardown after the fault gate");
+	const uint64_t vk_end = vram_back_to(fd, before);
+	if (vk_end < before)
+		FAIL("Vulkan video memory not all returned after the fault gate (%llu before, %llu "
+		     "after)",
+		     (unsigned long long)before, (unsigned long long)vk_end);
+
 	/* a CUDA client */
 	const int cfd = connect_daemon();
 	enum { N = 4096 };
@@ -692,33 +716,28 @@ static void gate_fault_isolation(int fd, const struct macnv_vk_info_resp *info)
 	if (call(cfd, MACNV_OP_CUDA_MODULE_UNLOAD, &uq, sizeof(uq), NULL, 0) != 0 ||
 	    call(cfd, MACNV_OP_CUDA_FREE, &fq, sizeof(fq), NULL, 0) != 0)
 		FAIL("CUDA teardown after a Vulkan client's fault");
-	close(cfd);
 
-	if (id_op(fd, MACNV_OP_VK_CHAN_DESTROY, gr.id) != 0 ||
-	    id_op(fd, MACNV_OP_VK_CHAN_DESTROY, ce.id) != 0 ||
-	    id_op(fd, MACNV_OP_VK_SYNC_DESTROY, s.sync_id) != 0)
-		FAIL("VK_CHAN_DESTROY / VK_SYNC_DESTROY after the fault gate");
-	struct macnv_vk_bind_op un[3] = {
-		plain_op(MACNV_VK_BIND_UNMAP, PB_VA, BUF_BYTES),
-		plain_op(MACNV_VK_BIND_UNMAP, RB_VA, BUF_BYTES),
-		plain_op(MACNV_VK_BIND_UNMAP, VRAM_VA, big_bytes),
-	};
-	if (vm_bind(fd, vm, un, 3, NULL, 0, NULL, 0) != 0 ||
-	    id_op(fd, MACNV_OP_VK_BO_FREE, pb.bo_id) != 0 ||
-	    id_op(fd, MACNV_OP_VK_BO_FREE, rb.bo_id) != 0 ||
-	    id_op(fd, MACNV_OP_VK_BO_FREE, big.bo_id) != 0 ||
-	    id_op(fd, MACNV_OP_VK_DEV_DESTROY, vm) != 0)
-		FAIL("teardown after the fault gate");
-	const uint64_t end = vram_back_to(fd, before);
-	if (end < before)
-		FAIL("video memory not all returned after the fault gate (%llu before, %llu after)",
-		     (unsigned long long)before, (unsigned long long)end);
+	/* Now that the CUDA compute arena is initialized, verify a subsequent CUDA alloc+free
+	 * returns every byte of VRAM cleanly. */
+	const uint64_t cuda_before = vk_info(fd).vram_free_bytes;
+	struct macnv_cuda_malloc_resp mr2;
+	if (call(cfd, MACNV_OP_CUDA_MALLOC, &mq, sizeof(mq), &mr2, sizeof(mr2)) != 0)
+		FAIL("second CUDA_MALLOC after a Vulkan client's fault");
+	struct macnv_cuda_free_req fq2 = {.devptr = mr2.devptr};
+	if (call(cfd, MACNV_OP_CUDA_FREE, &fq2, sizeof(fq2), NULL, 0) != 0)
+		FAIL("second CUDA_FREE after a Vulkan client's fault");
+	close(cfd);
+	const uint64_t cuda_end = vram_back_to(fd, cuda_before);
+	if (cuda_end < cuda_before)
+		FAIL("CUDA video memory not all returned after the fault gate (%llu before, %llu "
+		     "after)",
+		     (unsigned long long)cuda_before, (unsigned long long)cuda_end);
 	printf("[PASS] 10. a child's GR write through a VA it had unmapped failed only its own "
 	       "wait "
 	       "(EIO); after it left, a 16 MiB VRAM BO read back zero, GR and copy work ran, and a "
-	       "CUDA client allocated, filled, copied, launched/synced a kernel and freed; free "
-	       "video memory back to %llu MiB\n",
-	       (unsigned long long)(end >> 20));
+	       "CUDA client allocated, filled, copied, launched/synced a kernel and freed; Vulkan "
+	       "VRAM back to %llu MiB, CUDA VRAM steady at %llu MiB\n",
+	       (unsigned long long)(vk_end >> 20), (unsigned long long)(cuda_end >> 20));
 }
 
 int main(int argc, char **argv)

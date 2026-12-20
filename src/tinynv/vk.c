@@ -401,28 +401,31 @@ static int vk_chan_faulted(tinynv_vk_chan_t *ch, int skip_idle) {
 }
 
 /* Claim at most one unreleased MMU_FAULT_QUEUED (4101) notice belonging to an MMU RC_TRIGGERED entry at rc_idx.
- * Any claimed notice must lie strictly within ch's lifetime and precede e_rc (ch->fault_event_start < en->seq < rc_seq).
- * Prefer the earliest unreleased notice after any preceding MMU RC entry so out-of-order teardown of two concurrent
- * channels does not steal an earlier channel's notice, falling back to FIFO over (ch->fault_event_start, rc_seq). */
+ * Walk unreleased entries in [0, rc_idx) tracking the surplus `bal` of notices over earlier MMU RC events (clamped at
+ * zero since an RC cannot claim a later notice). Claiming a notice at index `j` leaves every earlier unreleased MMU RC
+ * matchable iff `bal` stays >= 1 across [j, rc_idx), i.e. `j >= first_safe`. Picking the earliest such notice strictly
+ * within (ch->fault_event_start, rc_seq) handles arbitrary multi-channel teardown permutations and nested lifetimes
+ * without stealing another channel's notice or orphaning a later one. */
 static void vk_claim_mmu_notice(tinynv_gsp_t *gsp, const tinynv_vk_chan_t *ch, uint32_t rc_idx) {
   const uint64_t rc_seq = gsp->fault_events[rc_idx].seq;
-  uint64_t min_seq = ch->fault_event_start;
-  for (uint32_t j = rc_idx; j > 0; j--) {
-    const tinynv_gsp_fault_event_t *prev = &gsp->fault_events[j - 1u];
-    if (prev->fn == TINYNV_MSG_EVENT_RC_TRIGGERED && prev->mmu) {
-      if (prev->seq > min_seq) min_seq = prev->seq;
-      break;
+  uint32_t bal = 0;
+  uint32_t first_safe = 0;
+  for (uint32_t j = 0; j < rc_idx; j++) {
+    const tinynv_gsp_fault_event_t *e = &gsp->fault_events[j];
+    if (e->released) continue;
+    if (e->fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED) {
+      bal++;
+    } else if (e->fn == TINYNV_MSG_EVENT_RC_TRIGGERED && e->mmu) {
+      if (bal > 0) bal--;
     }
+    if (bal == 0) first_safe = j + 1u;
   }
-  for (int pass = 0; pass < 2; pass++) {
-    const uint64_t lo = (pass == 0) ? min_seq : ch->fault_event_start;
-    if (pass == 1 && lo == min_seq) break;
-    for (uint32_t j = 0; j < rc_idx; j++) {
-      tinynv_gsp_fault_event_t *en = &gsp->fault_events[j];
-      if (!en->released && en->fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED && en->seq > lo && en->seq < rc_seq) {
-        en->released = 1;
-        return;
-      }
+  for (uint32_t j = first_safe; j < rc_idx; j++) {
+    tinynv_gsp_fault_event_t *en = &gsp->fault_events[j];
+    if (!en->released && en->fn == TINYNV_MSG_EVENT_MMU_FAULT_QUEUED && en->seq > ch->fault_event_start &&
+        en->seq < rc_seq) {
+      en->released = 1;
+      return;
     }
   }
 }

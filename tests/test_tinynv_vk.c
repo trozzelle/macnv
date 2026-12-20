@@ -4154,6 +4154,88 @@ static void test_vk_fault_mmu_notice_attribution(void)
 	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
 	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
 
+	/* (e) 3-channel concurrent fault torn down in reverse order (C -> B -> A):
+	 * [4101, 4100_A, 4101, 4101, 4100_B, 4100_C]. C must not steal A's notice or leave seq 4
+	 * orphaned after B closes. */
+	fault_state_reset(gsp);
+	const uint64_t rec_before_e = gsp->fault_recoveries;
+	vm_a = fake_vm(&m);
+	vm_b = fake_vm(&m);
+	tinynv_vk_vm_t *vm_c = fake_vm(&m);
+	ch_a = fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	ch_b = fault_chan(&m, vm_b, 5u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	tinynv_vk_chan_t *ch_c =
+		fault_chan(&m, vm_c, 6u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 5u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_rc(&mg, 6u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_c, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 4u &&
+	      gsp->fault_recoveries == rec_before_e);
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 2u &&
+	      gsp->fault_recoveries == rec_before_e);
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u &&
+	      gsp->fault_recoveries == rec_before_e + 1u);
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_c) == TINYNV_OK);
+
+	/* (f) Nested lifetimes: ch_b is created after ch_a's 4101 notice arrives; both fault
+	 * concurrently ([4101_A, 4101_B, 4100_A, 4100_B]) and ch_b tears down first. ch_b claims
+	 * 4101_B while leaving 4101_A for ch_a, so err_state clears once both close. */
+	fault_state_reset(gsp);
+	const uint64_t rec_before_f = gsp->fault_recoveries;
+	vm_a = fake_vm(&m);
+	ch_a = fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	vm_b = fake_vm(&m);
+	ch_b = fault_chan(&m, vm_b, 5u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	fault_push_rc(&mg, 5u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 2u &&
+	      gsp->fault_recoveries == rec_before_f);
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u &&
+	      gsp->fault_recoveries == rec_before_f + 1u);
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+
+	/* (g) Multi-RC single channel interleaved with a later-created channel: ch_a faults twice
+	 * with two notices, ch_b is created after ch_a's first RC and faults once; tearing down
+	 * ch_a first must not steal ch_b's notice. */
+	fault_state_reset(gsp);
+	const uint64_t rec_before_g = gsp->fault_recoveries;
+	vm_a = fake_vm(&m);
+	ch_a = fault_chan(&m, vm_a, 4u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	vm_b = fake_vm(&m);
+	ch_b = fault_chan(&m, vm_b, 5u, 0u, TINYNV_ENGINE_TYPE_GRAPHICS, TINYNV_VK_ENGINE_ALL);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 4u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	mock_gsp_stat_push(&mg, TINYNV_MSG_EVENT_MMU_FAULT_QUEUED, NULL, 0);
+	fault_push_rc(&mg, 5u, TINYNV_ENGINE_TYPE_GRAPHICS, 1);
+	CHECK(tinynv_gsp_drain_events(m.g) == 1);
+	CHECK(tinynv_vk_chan_destroy(ch_a, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 1 && gsp->fault_event_n == 2u &&
+	      gsp->fault_recoveries == rec_before_g);
+	CHECK(tinynv_vk_chan_destroy(ch_b, 0, NULL, NULL) == TINYNV_OK);
+	CHECK(gsp->err_state == 0 && gsp->fault_event_n == 0u &&
+	      gsp->fault_recoveries == rec_before_g + 1u);
+	CHECK(tinynv_vk_vm_destroy(vm_a) == TINYNV_OK);
+	CHECK(tinynv_vk_vm_destroy(vm_b) == TINYNV_OK);
+
 	g_active_mock_gsp = NULL;
 	free(mg.qmem);
 	mock_gpu_fini(&m);
