@@ -4428,7 +4428,7 @@ index af6f89f..d7176fa 100644
                                      dst_addr, stride, flags);
  }
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 4061705..0ccf13e 100644
+index 4061705..0e1f0c3 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -3,6 +3,10 @@
@@ -4992,7 +4992,7 @@ index 4061705..0ccf13e 100644
  
     if (submit->command_buffer_count > 0) {
        nvk_descriptor_table_flush_map(dev, &dev->images);
-@@ -244,9 +770,229 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -244,9 +770,238 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -5165,10 +5165,19 @@ index 4061705..0ccf13e 100644
 +                                    nrange, r_execs);
 +            if (result != VK_SUCCESS)
 +               goto fail;
-+            if (want_mirror_drain)
++            if (!dirty_snap.has_rw_ranges) {
++               /* Only GPU-read-only descriptor pool chunks matched: keep
++                * want_mirror_sync enabled so descriptor updates still sync,
++                * but skip the GPU drain and leave drain_needed/gen armed for
++                * the next writable-mirror submit. */
++               want_mirror_drain = false;
++               if (drain_dirty || drain_non_comm)
++                  drain_evt_flags |= NVKMD_MIRROR_EVT_DRAIN_SKIPPED_EMPTY;
++            } else if (want_mirror_drain) {
 +               drain_was_ranged = true;
-+            else if (dirty_snap.any_gpu_dirty)
++            } else if (dirty_snap.any_gpu_dirty) {
 +               drain_evt_flags |= NVKMD_MIRROR_EVT_DISJOINT_GPU_DIRTY;
++            }
 +         }
 +      } else {
 +         if (dev->nvkmd->ops->snapshot_all_mirror_gpu_dirty)
@@ -5222,7 +5231,7 @@ index 4061705..0ccf13e 100644
  
        const uint32_t max_execs =
           util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
-@@ -261,8 +1007,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -261,8 +1016,13 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
              .addr = push->addr,
              .size_B = push->range,
              .incomplete = push->incomplete,
@@ -5237,7 +5246,7 @@ index 4061705..0ccf13e 100644
        }
  
        result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
-@@ -272,16 +1023,176 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -272,16 +1032,176 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
  
        if (result != VK_SUCCESS)
           goto fail;
@@ -5418,7 +5427,7 @@ index 4061705..0ccf13e 100644
  
  static VkResult
  nvk_queue_submit(struct vk_queue *vk_queue,
-@@ -416,6 +1327,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -416,6 +1336,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_alloc;
  
     nvk_queue_state_init(&queue->state);
@@ -5426,7 +5435,7 @@ index 4061705..0ccf13e 100644
  
     queue->engines =
        nvk_queue_engines_from_queue_flags(queue_family->queue_flags);
-@@ -465,6 +1377,8 @@ fail_exec_ctx:
+@@ -465,6 +1386,8 @@ fail_exec_ctx:
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
  fail_init:
@@ -5435,7 +5444,7 @@ index 4061705..0ccf13e 100644
     nvk_queue_state_finish(dev, &queue->state);
     vk_queue_finish(&queue->vk);
  fail_alloc:
-@@ -477,16 +1391,22 @@ void
+@@ -477,16 +1400,22 @@ void
  nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
@@ -5860,10 +5869,10 @@ index 6602cd9..8ab9ffc 100644
  
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
 new file mode 100644
-index 0000000..89fc8aa
+index 0000000..f3f0ec2
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv.h
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,213 @@
 +/* SPDX-License-Identifier: MIT */
 +#pragma once
 +
@@ -5938,6 +5947,7 @@ index 0000000..89fc8aa
 +   struct {
 +      uint32_t seq;          /* even = stable, odd = updating */
 +      uint32_t shift;        /* block shift (>= 17 = 128 KiB) */
++      bool ro_mirror;        /* true for GPU-read-only descriptor pool chunks */
 +      uint64_t base;         /* 0 when unused */
 +      uint64_t size;
 +      uint64_t desc_mask_lo; /* atomic OR of blocks 0..63 referenced by descriptors */
@@ -7180,10 +7190,10 @@ index 0000000..61b2f0f
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
 new file mode 100644
-index 0000000..db3448c
+index 0000000..a84e150
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/macnv/nvkmd_macnv_mem.c
-@@ -0,0 +1,1536 @@
+@@ -0,0 +1,1583 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "nvkmd_macnv.h"
 +#include "util/u_math.h"
@@ -7240,6 +7250,7 @@ index 0000000..db3448c
 +         __atomic_store_n(&dev->mirror_slots[si].base, 0, __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->mirror_slots[si].size, 0, __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->mirror_slots[si].shift, 0, __ATOMIC_RELAXED);
++         __atomic_store_n(&dev->mirror_slots[si].ro_mirror, false, __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->mirror_slots[si].desc_mask_lo, 0, __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->mirror_slots[si].desc_mask_hi, 0, __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->mirror_slots[si].seq, seq + 2u, __ATOMIC_RELEASE);
@@ -7477,30 +7488,28 @@ index 0000000..db3448c
 +{
 +   struct nvkmd_macnv_dev *dev = nvkmd_macnv_dev(base);
 +   uint32_t total = 0;
-+   struct list_head *mirror_lists[2] = {
-+      &dev->mirrored_chunks, &dev->ro_mirrored_chunks
-+   };
++   /* Intentionally exclude ro_mirrored_chunks: collect_mirrored_ranges() is
++    * only used by GPU-side whole-chunk NV90B5 resyncs after GPU writes
++    * (global GPU-write barriers, non-commutative atomics, inter-CB syncs).
++    * ro_mirrored_chunks back classic VkDescriptorPools, which are GPU-read-only
++    * and sync host descriptor updates via collect_mirror_exec_ranges(). */
 +   simple_mtx_lock(&dev->pool_mutex);
-+   for (unsigned li = 0; li < 2; li++) {
-+      list_for_each_entry(struct macnv_chunk, c, mirror_lists[li], link) {
-+         if (c->va && c->size && c->users > 0)
-+            total++;
-+      }
++   list_for_each_entry(struct macnv_chunk, c, &dev->mirrored_chunks, link) {
++      if (c->va && c->size && c->users > 0)
++         total++;
 +   }
 +   if (total <= max_ranges) {
 +      uint32_t idx = 0;
-+      for (unsigned li = 0; li < 2; li++) {
-+         list_for_each_entry(struct macnv_chunk, c, mirror_lists[li], link) {
-+            if (!c->va || !c->size || c->users == 0)
-+               continue;
-+            addrs_out[idx] = c->va->addr;
-+            sizes_out[idx] = c->size;
-+            if (pins_out != NULL) {
-+               c->users++;
-+               pins_out[idx] = c;
-+            }
-+            idx++;
++      list_for_each_entry(struct macnv_chunk, c, &dev->mirrored_chunks, link) {
++         if (!c->va || !c->size || c->users == 0)
++            continue;
++         addrs_out[idx] = c->va->addr;
++         sizes_out[idx] = c->size;
++         if (pins_out != NULL) {
++            c->users++;
++            pins_out[idx] = c;
 +         }
++         idx++;
 +      }
 +      assert(idx == total);
 +   }
@@ -7779,7 +7788,8 @@ index 0000000..db3448c
 +static inline bool
 +read_mirror_slot(struct nvkmd_macnv_dev *dev, uint32_t i, uint32_t *seq_out,
 +                 uint64_t *base_out, uint64_t *size_out, uint32_t *shift_out,
-+                 struct nvkmd_mirror_bits *desc_mask_out, bool *contended_out)
++                 bool *ro_mirror_out, struct nvkmd_mirror_bits *desc_mask_out,
++                 bool *contended_out)
 +{
 +   for (uint32_t tries = 0; tries < 64u; tries++) {
 +      const uint32_t s1 = __atomic_load_n(&dev->mirror_slots[i].seq, __ATOMIC_ACQUIRE);
@@ -7789,6 +7799,9 @@ index 0000000..db3448c
 +      const uint64_t sbase = __atomic_load_n(&dev->mirror_slots[i].base, __ATOMIC_RELAXED);
 +      const uint64_t ssize = __atomic_load_n(&dev->mirror_slots[i].size, __ATOMIC_RELAXED);
 +      const uint32_t sshift = __atomic_load_n(&dev->mirror_slots[i].shift, __ATOMIC_RELAXED);
++      const bool sro = ro_mirror_out
++         ? __atomic_load_n(&dev->mirror_slots[i].ro_mirror, __ATOMIC_RELAXED)
++         : false;
 +      const uint64_t dlo = desc_mask_out
 +         ? __atomic_load_n(&dev->mirror_slots[i].desc_mask_lo, __ATOMIC_RELAXED)
 +         : 0;
@@ -7804,6 +7817,8 @@ index 0000000..db3448c
 +         *base_out = sbase;
 +         *size_out = ssize;
 +         *shift_out = sshift;
++         if (ro_mirror_out)
++            *ro_mirror_out = sro;
 +         if (desc_mask_out) {
 +            desc_mask_out->lo = dlo;
 +            desc_mask_out->hi = dhi;
@@ -7834,7 +7849,7 @@ index 0000000..db3448c
 +         uint32_t s1 = 0, sshift = 0;
 +         uint64_t sbase = 0, ssize = 0;
 +         bool contended = false;
-+         if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &sshift, NULL, &contended)) {
++         if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &sshift, NULL, NULL, &contended)) {
 +            if (contended) {
 +               need_lock = true;
 +               break;
@@ -7908,7 +7923,7 @@ index 0000000..db3448c
 +      uint32_t s1 = 0, sshift = 0;
 +      uint64_t sbase = 0, ssize = 0;
 +      bool contended = false;
-+      if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &sshift, NULL, &contended)) {
++      if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &sshift, NULL, NULL, &contended)) {
 +         if (contended) {
 +            need_lock = true;
 +            break;
@@ -8081,6 +8096,7 @@ index 0000000..db3448c
 +   if (dirty_snap_out != NULL) {
 +      memset(dirty_snap_out->slot_mask, 0, sizeof(dirty_snap_out->slot_mask));
 +      dirty_snap_out->overlap = false;
++      dirty_snap_out->has_rw_ranges = false;
 +      uint64_t gd_any = 0;
 +      for (uint32_t w = 0; w < NVKMD_MIRROR_SLOT_WORDS; w++) {
 +         gd_slots[w] =
@@ -8090,8 +8106,10 @@ index 0000000..db3448c
 +      dirty_snap_out->any_gpu_dirty = gd_any != 0;
 +   }
 +   if (__atomic_load_n(&dev->mirror_slot_overflow, __ATOMIC_ACQUIRE) > 0) {
-+      if (dirty_snap_out != NULL)
++      if (dirty_snap_out != NULL) {
 +         (void)nvkmd_macnv_snapshot_all_mirror_gpu_dirty(base, dirty_snap_out);
++         dirty_snap_out->has_rw_ranges = true;
++      }
 +      if (stats) {
 +         __atomic_add_fetch(&dev->mirror_stats.overflow_fallbacks, 1ull, __ATOMIC_RELAXED);
 +         __atomic_add_fetch(&dev->mirror_stats.full_scan_submits, 1ull, __ATOMIC_RELAXED);
@@ -8103,6 +8121,9 @@ index 0000000..db3448c
 +   uint32_t count = 0;
 +   bool runs_overflowed = false;
 +   uint32_t nspans = 0;
++   uint16_t span_slots[NVKMD_MIRROR_MAX_SLOTS];
++   uint8_t span_b_first[NVKMD_MIRROR_MAX_SLOTS];
++   uint8_t span_b_last[NVKMD_MIRROR_MAX_SLOTS];
 +   uint64_t span_addrs[NVKMD_MIRROR_MAX_SLOTS];
 +   uint64_t span_sizes[NVKMD_MIRROR_MAX_SLOTS];
 +   uint64_t stat_cmd_bytes = 0;
@@ -8114,9 +8135,10 @@ index 0000000..db3448c
 +
 +      uint32_t s1 = 0, shift = 0;
 +      uint64_t sbase = 0, ssize = 0;
++      bool sro = false;
 +      struct nvkmd_mirror_bits dmask = { 0, 0 };
 +      bool contended = false;
-+      if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &shift,
++      if (!read_mirror_slot(dev, i, &s1, &sbase, &ssize, &shift, &sro,
 +                            include_desc ? &dmask : NULL, &contended)) {
 +         if (!contended)
 +            continue;
@@ -8124,6 +8146,7 @@ index 0000000..db3448c
 +         sbase = dev->mirror_slots[i].base;
 +         ssize = dev->mirror_slots[i].size;
 +         shift = dev->mirror_slots[i].shift;
++         sro = dev->mirror_slots[i].ro_mirror;
 +         if (sbase && include_desc) {
 +            dmask.lo = __atomic_load_n(&dev->mirror_slots[i].desc_mask_lo, __ATOMIC_ACQUIRE);
 +            dmask.hi = __atomic_load_n(&dev->mirror_slots[i].desc_mask_hi, __ATOMIC_ACQUIRE);
@@ -8175,9 +8198,14 @@ index 0000000..db3448c
 +         uint64_t span_end = (uint64_t)(b_last + 1u) * blk_sz;
 +         if (span_end > ssize)
 +            span_end = ssize;
++         span_slots[nspans] = (uint16_t)i;
++         span_b_first[nspans] = (uint8_t)b_first;
++         span_b_last[nspans] = (uint8_t)b_last;
 +         span_addrs[nspans] = sbase + span_off;
 +         span_sizes[nspans] = span_end - span_off;
 +         nspans++;
++         if (dirty_snap_out != NULL && !sro)
++            dirty_snap_out->has_rw_ranges = true;
 +      }
 +
 +      while (!runs_overflowed && (mask.lo || mask.hi)) {
@@ -8215,19 +8243,19 @@ index 0000000..db3448c
 +
 +   /* If scattered per-block runs exceeded max_ranges, coalesce each active
 +    * slot into one bounding [b_first, b_last] span before falling back to a
-+    * full-VM scan. Re-snapshot gpu_dirty so any coalesced gap overlapping a
-+    * GPU-written block drains safely. */
++    * full-VM scan. Intersect gpu_dirty only against the coalesced spans that
++    * fit in max_ranges so untouched slots and out-of-span blocks stay intact. */
 +   if (runs_overflowed) {
-+      if (dirty_snap_out != NULL && dirty_snap_out->any_gpu_dirty)
-+         (void)nvkmd_macnv_snapshot_all_mirror_gpu_dirty(base, dirty_snap_out);
 +      count = 0;
 +      for (uint32_t s = 0; s < nspans; s++) {
 +         uint64_t cur = span_addrs[s];
 +         uint64_t len = span_sizes[s];
 +         while (len > 0) {
 +            if (count >= max_ranges) {
-+               if (dirty_snap_out != NULL)
++               if (dirty_snap_out != NULL) {
 +                  (void)nvkmd_macnv_snapshot_all_mirror_gpu_dirty(base, dirty_snap_out);
++                  dirty_snap_out->has_rw_ranges = true;
++               }
 +               if (stats) {
 +                  __atomic_add_fetch(&dev->mirror_stats.overflow_fallbacks, 1ull, __ATOMIC_RELAXED);
 +                  __atomic_add_fetch(&dev->mirror_stats.full_scan_submits, 1ull, __ATOMIC_RELAXED);
@@ -8242,6 +8270,34 @@ index 0000000..db3448c
 +            cur += chunk;
 +            len -= chunk;
 +         }
++      }
++      if (dirty_snap_out != NULL && dirty_snap_out->any_gpu_dirty) {
++         memset(dirty_snap_out->slot_mask, 0, sizeof(dirty_snap_out->slot_mask));
++         dirty_snap_out->overlap = false;
++         simple_mtx_lock(&dev->gpu_dirty_mutex);
++         for (uint32_t s = 0; s < nspans; s++) {
++            const uint32_t si = span_slots[s];
++            if ((gd_slots[si >> 6] & (1ull << (si & 63u))) == 0)
++               continue;
++            const struct nvkmd_mirror_bits span_mask =
++               mirror_bits_range(span_b_first[s], span_b_last[s]);
++            const struct nvkmd_mirror_bits ov = {
++               .lo = span_mask.lo & dev->mirror_slots[si].gpu_dirty_lo,
++               .hi = span_mask.hi & dev->mirror_slots[si].gpu_dirty_hi,
++            };
++            if (ov.lo || ov.hi) {
++               dirty_snap_out->overlap = true;
++               dirty_snap_out->slot_mask[si >> 6] |= (1ull << (si & 63u));
++               dirty_snap_out->block_masks[si] = ov;
++               dirty_snap_out->gens[si] = dev->mirror_slots[si].gpu_dirty_gen;
++            }
++         }
++         simple_mtx_unlock(&dev->gpu_dirty_mutex);
++      }
++      if (stats) {
++         stat_total_bytes = 0;
++         for (uint32_t s = 0; s < nspans; s++)
++            stat_total_bytes += span_sizes[s];
 +      }
 +   }
 +
@@ -8363,6 +8419,7 @@ index 0000000..db3448c
 +            __atomic_thread_fence(__ATOMIC_SEQ_CST);
 +            __atomic_store_n(&dev->mirror_slots[si].size, c->size, __ATOMIC_RELAXED);
 +            __atomic_store_n(&dev->mirror_slots[si].shift, shift, __ATOMIC_RELAXED);
++            __atomic_store_n(&dev->mirror_slots[si].ro_mirror, c->ro_mirror, __ATOMIC_RELAXED);
 +            __atomic_store_n(&dev->mirror_slots[si].desc_mask_lo, 0, __ATOMIC_RELAXED);
 +            __atomic_store_n(&dev->mirror_slots[si].desc_mask_hi, 0, __ATOMIC_RELAXED);
 +            reset_slot_gpu_dirty(dev, (uint32_t)si);
@@ -9749,10 +9806,10 @@ index c6ffb94..619e28f 100644
        return;
  
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 3239bf2..9ef29f0 100644
+index 3239bf2..3b54f74 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
-@@ -33,6 +33,49 @@ struct vk_sync_signal;
+@@ -33,6 +33,50 @@ struct vk_sync_signal;
   * Enums
   */
  
@@ -9792,6 +9849,7 @@ index 3239bf2..9ef29f0 100644
 +   uint32_t gens[NVKMD_MIRROR_MAX_SLOTS];
 +   bool any_gpu_dirty;
 +   bool overlap;
++   bool has_rw_ranges;
 +};
 +#define NVK_MIRROR_GPU_WRITE_FLAG_VA 0x2fffff0000ull
 +/* 32-byte NV90B5 SET_RENDER_ENABLE pair in a dedicated VRAM page in [224, 256) GiB:
@@ -9802,7 +9860,7 @@ index 3239bf2..9ef29f0 100644
  enum nvkmd_mem_flags {
     /** Place memory as local as possible.
      *
-@@ -56,6 +99,16 @@ enum nvkmd_mem_flags {
+@@ -56,6 +100,16 @@ enum nvkmd_mem_flags {
  
     /** This memory object has coherent CPU maps */
     NVKMD_MEM_COHERENT   = 1 << 5,
@@ -9819,7 +9877,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  #define NVKMD_MEM_PLACEMENT_FLAGS \
-@@ -94,6 +147,9 @@ enum nvkmd_va_flags {
+@@ -94,6 +148,9 @@ enum nvkmd_va_flags {
      * Alignment requirements for GART-only are lower.
      */
     NVKMD_VA_GART = 1 << 3,
@@ -9829,7 +9887,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  enum nvkmd_engines {
-@@ -121,6 +177,18 @@ struct nvkmd_info {
+@@ -121,6 +178,18 @@ struct nvkmd_info {
     bool has_map_fixed;
     bool has_overmap;
     bool has_compression;
@@ -9848,7 +9906,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  struct nvkmd_pdev_ops {
-@@ -198,6 +266,83 @@ struct nvkmd_dev_ops {
+@@ -198,6 +267,83 @@ struct nvkmd_dev_ops {
                            struct vk_object_base *log_obj,
                            enum nvkmd_engines engines,
                            struct nvkmd_ctx **ctx_out);
@@ -9932,7 +9990,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  struct nvkmd_dev {
-@@ -309,6 +454,9 @@ struct nvkmd_ctx_exec {
+@@ -309,6 +455,9 @@ struct nvkmd_ctx_exec {
      */
     bool incomplete;
     bool no_prefetch;
@@ -9942,7 +10000,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  struct nvkmd_ctx_bind {
-@@ -354,6 +502,22 @@ struct nvkmd_ctx_ops {
+@@ -354,6 +503,22 @@ struct nvkmd_ctx_ops {
     /* Implies flush() */
     VkResult (*sync)(struct nvkmd_ctx *ctx,
                      struct vk_object_base *log_obj);
@@ -9965,7 +10023,7 @@ index 3239bf2..9ef29f0 100644
  };
  
  struct nvkmd_ctx {
-@@ -629,6 +793,23 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
+@@ -629,6 +794,23 @@ nvkmd_ctx_flush(struct nvkmd_ctx *ctx,
     return ctx->ops->flush(ctx, log_obj);
  }
  
