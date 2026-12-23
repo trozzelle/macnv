@@ -12,9 +12,9 @@
 
 **A userspace NVIDIA GPU driver daemon and relocatable CUDA SDK for Apple Silicon Macs over Thunderbolt, with System Integrity Protection enabled.**
 
-macnv runs a persistent multi-client userspace daemon (`macnvd`) on top of the stock, Apple-signed `TinyGPU.app` DriverKit extension. No kernel extension, no patched DriverKit extension, and no SIP changes. On top of the daemon it ships a relocatable SDK: the CUDA Driver API (`libcuda`), CUDA Runtime API (`libcudart`), cuBLAS v2 (`libcublas`), a `macnv-nvcc` compiler driver, and a zero-copy Apple Silicon Metal ↔ NVIDIA memory fabric, all managed by the `macnv` CLI.
+macnv runs a persistent multi-client userspace daemon (`macnvd`) on top of the stock, Apple-signed `TinyGPU.app` DriverKit extension. No kernel extension, no patched DriverKit extension, and no SIP changes. On top of the daemon it ships a relocatable SDK: the CUDA Driver API (`libcuda`), CUDA Runtime API (`libcudart`), cuBLAS v2 (`libcublas`), a `macnv-nvcc` compiler driver, and a zero-copy Apple Silicon Metal ↔ NVIDIA memory fabric, all managed by the `macnv` CLI. See [Acknowledgments](#acknowledgments) for the upstream projects and libraries macnv builds on.
 
-[Hardware support](#hardware-support) · [Install](#install) · [Quick start](#quick-start) · [SDK](#sdk-quickstart) · [Opt-in apps](#opt-in-app-recipes) · [Documentation](#documentation)
+[Hardware support](#hardware-support) · [Install](#install) · [Quick start](#quick-start) · [SDK](#sdk-quickstart) · [Opt-in apps](#opt-in-app-recipes) · [Documentation](#documentation) · [Acknowledgments](#acknowledgments)
 
 ---
 
@@ -210,3 +210,14 @@ Without `macnvd`, the ICD reports success and zero devices. The Khronos Vulkan l
 ## License
 
 MIT License ([LICENSE](LICENSE)), including the vendored userspace driver in `src/tinynv/`. NVIDIA GSP firmware and CUDA Toolkit headers are fetched under their own terms and never bundled. See [LICENSES/THIRD_PARTY_LICENSES.md](LICENSES/THIRD_PARTY_LICENSES.md).
+
+## Acknowledgments
+
+macnv builds on these projects:
+
+- **[TinyGPU](https://github.com/tinygrad/tinygpu_releases)** from [tinygrad](https://github.com/tinygrad/tinygrad): the unmodified, Apple-signed PCIDriverKit extension (`TinyGPU.app`) that gives `macnvd` PCIe access over Thunderbolt with SIP enabled.
+- **[macuda](https://github.com/Davinchy/macuda)** by Antonio Torres (`Davinchy`): the origin of `libtinynv` (`src/tinynv/`), the C userspace NVIDIA GSP/MMU/QMD driver, along with the vendored 2D copy and GEMM device kernels (`libtinycudart` / `libtinycublas`).
+- **[tinygrad](https://github.com/tinygrad/tinygrad)** by the tiny corp: the original userspace NVIDIA runtime (`ops_nv.py`) from which `libtinynv` was ported.
+- **[Mesa NVK](https://mesa3d.org)** ([GitLab](https://gitlab.freedesktop.org/mesa/mesa)): the open-source Vulkan 1.4 driver (NVK, NIL, NAK) compiled into `libvulkan_nouveau` on macOS over `macnvd`.
+- **[`linux-firmware`](https://gitlab.com/kernel-firmware/linux-firmware)** (NVIDIA GSP-RM): the redistributable NVIDIA GSP microcode fetched and SHA-256 verified at runtime.
+- **[DXVK](https://github.com/doitsujin/dxvk)** and **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)**: the Direct3D-to-Vulkan translation layers used by the optional gaming recipe.
